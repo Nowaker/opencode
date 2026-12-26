@@ -454,6 +454,23 @@ export interface Hooks {
     },
     output: { enabled: boolean },
   ) => Promise<void>
+  /**
+   * Called when a compaction is over: once it succeeded, or once it failed and none of its tries is left. A failure of the
+   * network, the provider or an account uses up no tries and is not announced here, nor is a compaction that was
+   * canceled, paused or put off.
+   *
+   * - `model`: The model that writes the summary
+   * - `attempts`: How many tries failed. Requests of different sizes within one try count once
+   * - `error`: The last error, word for word as the provider sent it
+   * - `firstFailedAt`, `failedAt`: When the first and the last try failed, in milliseconds
+   */
+  "experimental.compaction.settled"?: (
+    input: { sessionID: string; model: { providerID: string; modelID: string } } & (
+      | { outcome: "succeeded" }
+      | { outcome: "failed"; attempts: number; error: string; firstFailedAt: number; failedAt: number }
+    ),
+    output: {},
+  ) => Promise<void>
   "experimental.text.complete"?: (
     input: { sessionID: string; messageID: string; partID: string },
     output: { text: string },

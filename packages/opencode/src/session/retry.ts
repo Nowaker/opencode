@@ -3,6 +3,7 @@ import type { NamedError } from "@opencode-ai/core/util/error"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { Cause, Clock, Duration, Effect, Schedule } from "effect"
 import { MessageV2 } from "./message-v2"
+import { SessionPause } from "./pause"
 import { iife } from "@/util/iife"
 import { isRecord } from "@/util/record"
 
@@ -179,6 +180,16 @@ function parseJSON(value: unknown) {
       return undefined
     }
   })
+}
+
+/**
+ * Whether an error is a fault of the moment - the network, the provider, an account or its login - and says nothing about
+ * the request: the same one can work later, and a different one would not work now.
+ */
+export function isFault(error: Err, provider: string) {
+  if (SessionV1.AuthError.isInstance(error) || SessionPause.refusal(error)) return true
+  if (SessionV1.APIError.isInstance(error) && [401, 402, 403].includes(error.data.statusCode ?? 0)) return true
+  return retryable(error, provider) !== undefined
 }
 
 export type Retry = Retryable & {

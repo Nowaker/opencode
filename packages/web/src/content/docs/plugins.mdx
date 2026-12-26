@@ -460,6 +460,22 @@ The hook also receives what it needs to rewrite the prior summary before the mod
 - `input.conversationModel`: the model the conversation continues on after compaction, in the same shape. It is absent when that model cannot be resolved.
 - `input.retainedMessages`: the messages kept verbatim after the summary if compaction succeeds, in the order the conversation continues with them. That is the retained tail of recent turns, a message replayed after an overflow, then prompts queued during the compaction. Each entry has the original message `id`, its `role`, and its `text` in the format of the `<conversation>` block. User messages also carry `rawText`, their own text parts joined by blank lines. Nothing is retained when compaction fails.
 
+A compaction that fails is tried again at once: first as it was, then for the older half of the conversation only, then for its oldest quarter only. The hook runs before each of these tries, with the `retainedMessages` of that try.
+
+The `experimental.compaction.settled` hook fires once a compaction is over. `input.outcome` is `succeeded`, or `failed` when none of its tries worked. Then `input.attempts` counts the failed tries, `input.error` is the last error as the provider sent it, and `input.firstFailedAt` and `input.failedAt` are times in milliseconds. `input.model` is the model that writes the summary. A failure of the network, the provider or an account uses up no tries and does not fire the hook, nor does a compaction that was canceled, paused or put off.
+
+```ts title=".opencode/plugins/compaction-alert.ts"
+import type { Plugin } from "@opencode-ai/plugin"
+
+export const CompactionAlertPlugin: Plugin = async ({ $ }) => {
+  return {
+    "experimental.compaction.settled": async (input) => {
+      if (input.outcome === "failed") await $`notify-send ${`Compaction failed: ${input.error}`}`
+    },
+  }
+}
+```
+
 `output.previousSummary` starts as `input.previousSummary`, and the default prompt anchors to whatever the hook leaves there. Set it to a shorter projection to change what the summarizer sees, or to `undefined` to drop the prior summary block. The stored summary message is not changed, and `output.previousSummary` is ignored when `output.prompt` is set.
 
 ```ts title=".opencode/plugins/project-summary.ts"
@@ -489,6 +505,6 @@ export const SummaryBoundaryPlugin: Plugin = async () => ({
 
 The processor buffers only the longest suffix that could begin a sequence (at most the longest sequence's length minus one), including sequences split across deltas. A newline-prefixed sequence also matches at the very start of output without its leading newline. Matching is literal, not a semantic detector for arbitrary prose. At a match, only the preceding safe text is published; the sequence and everything after it are discarded, including later events in the same provider chunk. An unmatched suffix is published at natural text-end.
 
-On a local match, the provider stream scope closes before `experimental.text.complete` runs on the accepted narrative. The text part is finalized once and the assistant message finishes with `stop`; successful compaction and its continuation policy still apply. Completion-hook failures are never retried as provider failures, including at natural text-end with boundaries enabled or disabled. If any completion plugin throws, even after an earlier plugin appended records or consumed its snapshot, compaction fails with the original error and preserves source history rather than regenerating an unaugmented summary. Successful no-policy streaming and ordinary provider retries are unchanged. With boundaries enabled, a summary with no non-whitespace accepted narrative fails before the completion hook, preserving source history.
+On a local match, the provider stream scope closes before `experimental.text.complete` runs on the accepted narrative. The text part is finalized once and the assistant message finishes with `stop`; successful compaction and its continuation policy still apply. Completion-hook failures are never retried as provider failures, including at natural text-end with boundaries enabled or disabled. If any completion plugin throws, even after an earlier plugin appended records or consumed its snapshot, that try fails with the original error and preserves source history. The next one runs `experimental.session.compacting` first, so a plugin that consumed a snapshot can take a new one. Successful no-policy streaming and ordinary provider retries are unchanged. With boundaries enabled, a summary with no non-whitespace accepted narrative fails before the completion hook, preserving source history.
 
 Received usage and cost are preserved. No provider finish-step or final usage is fabricated. The finalized text part carries `metadata.localStop: { reason: "stop-sequence", sequenceIndex: number, finalUsage: "unavailable" }`, and the `local stream stop` log carries those fields with session and message IDs. `sequenceIndex` indexes the supplied array; sequence contents and rejected output are not logged.

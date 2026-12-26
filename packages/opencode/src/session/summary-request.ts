@@ -53,8 +53,8 @@ export type Segment = {
 
 export type Outcome =
   | { readonly kind: "written"; readonly text: string }
-  /** `message` is what the model said. */
-  | { readonly kind: "too-large"; readonly message?: string }
+  /** `message` is what the model said, `limit` how large a request `summarize` would have sent next. */
+  | { readonly kind: "too-large"; readonly message?: string; readonly limit?: number }
   /** Nobody waits for the summary any more. */
   | { readonly kind: "put-off" }
   | { readonly kind: "failed" }
@@ -253,7 +253,7 @@ export const summarize = Effect.fnUntraced(function* <E, R>(input: {
     if (outcome.kind === "too-large") {
       const sent = Buffer.byteLength(text)
       limit = smaller(sent, outcome.message)
-      if (refused === MAX_SMALLER || limit - (sent - sizeOf(parts[0])) < MIN_CONVERSATION_BYTES) return outcome
+      if (refused === MAX_SMALLER || limit - (sent - sizeOf(parts[0])) < MIN_CONVERSATION_BYTES) return { ...outcome, limit }
       refused++
       rest = parts.flat()
       continue
@@ -265,6 +265,40 @@ export const summarize = Effect.fnUntraced(function* <E, R>(input: {
     part++
   }
 })
+
+/**
+ * Where to cut a conversation that could not be summarized, so that only what is older than the message at that index is:
+ * the last place with at most `share` of the bytes before it, or without one the first place there is. Never between an
+ * input and the first step that answers it, which also keeps a command with its result. A step is one message, so a cut
+ * does not reach into one, nor between a tool call and what it returned.
+ */
+export function cutBack(messages: readonly SessionV1.WithParts[], share: number) {
+  const sizes = messages.map((message) => sizeOf(segments([message])))
+  const total = sizes.reduce((sum, size) => sum + size, 0)
+  const inputs = new Map<string, number>(messages.flatMap(({ info }, index) => (info.role === "user" ? [[info.id, index]] : [])))
+  // Up to which index the inputs read so far still wait for their first step.
+  const answers = new Map<number, number>()
+  messages.forEach(({ info }, index) => {
+    const input = info.role === "assistant" ? inputs.get(info.parentID) : undefined
+    if (input !== undefined && !answers.has(input)) answers.set(input, index)
+  })
+  // The result of a command that ran since is stored behind these messages.
+  messages.forEach(({ parts }, index) => {
+    if (!answers.has(index) && parts.some((part) => part.type === "subtask")) answers.set(index, messages.length)
+  })
+  let before = 0
+  let together = 0
+  let found: number | undefined
+  for (let index = 1; index < messages.length; index++) {
+    before += sizes[index - 1]
+    together = Math.max(together, answers.get(index - 1) ?? 0)
+    if (index <= together) continue
+    // Behind a cut there has to be something, or the same request would be sent again.
+    if (before >= total || (found !== undefined && before > total * share)) break
+    found = index
+  }
+  return found
+}
 
 export type Sizes = Map<string, { readonly bytes: number; readonly state: unknown }>
 

@@ -853,6 +853,8 @@ You can control context compaction behavior through the `compaction` option.
 - `prune` - Remove old tool outputs to save tokens (default: `false`). Set to `true` to enable pruning.
 - `reserved` - Token buffer for compaction. Leaves enough window to avoid overflow during compaction.
 
+A compaction that fails is tried again at once, before the turn goes on. If it fails again, only the older half of the conversation is summarized, then only the oldest quarter, and everything newer stays as it is. Once all of that failed, the turn goes on without a summary. If the provider has already refused the conversation as too large, the session is paused instead: its prompts wait, and unpausing tries again.
+
 ---
 
 ### Watcher

@@ -14,11 +14,12 @@ import { SessionProcessor } from "./processor"
 import { SessionRunState } from "./run-state"
 import { Agent } from "@/agent/agent"
 import { Plugin } from "@/plugin"
+import type { Hooks } from "@opencode-ai/plugin"
 import { Config } from "@/config/config"
 import { NotFoundError } from "@/storage/storage"
 import { NamedError } from "@opencode-ai/core/util/error"
 
-import { Deferred, Effect, Exit, Fiber, Layer, Context, Option, Schema } from "effect"
+import { Cause, Deferred, Effect, Exit, Fiber, Layer, Context, Option, Schema } from "effect"
 import { InstanceState } from "@/effect/instance-state"
 import { isOverflow as overflow, usable } from "./overflow"
 import { serviceUse } from "@opencode-ai/core/effect/service-use"
@@ -33,6 +34,7 @@ import { compareMessageTime, isMachineInput, queueRule, type Profile } from "./p
 import { LiveEvents } from "./live-events"
 import { SessionPause } from "./pause"
 import { SessionAbort } from "./abort"
+import { SessionRetry } from "./retry"
 import { SummaryRequest } from "./summary-request"
 
 export const Event = SessionCompactionEvent
@@ -210,6 +212,41 @@ export class CutUnavailable extends Schema.TaggedErrorClass<CutUnavailable>()("C
 /** Stored on a summary that nobody waited for any more. */
 export const PUT_OFF = "Compaction was put off because you sent a message. It is tried again once the conversation has grown."
 
+/**
+ * How much of a conversation the last tries at its summary cover, once it failed as a whole: its older half, then its
+ * oldest quarter, by the bytes the summarizer would read. What is newer stays word for word, and the next compaction
+ * summarizes it.
+ */
+const OLDER_SHARES = [1 / 2, 1 / 4]
+
+/** What ends the tries at a compaction before one works: a person who writes while the turn can go on, or a pause. */
+type Halt = "put-off" | "paused"
+
+type Try = {
+  readonly halted: Deferred.Deferred<Halt>
+  /** The messages whose changes are not somebody writing. */
+  readonly known: Set<MessageID>
+  /** The try before this one. They all write the same summary message, so what failed leaves nothing in the conversation. */
+  readonly after?: Failure
+  /** Summarize only what is older than this message. */
+  readonly cut?: MessageID
+}
+
+type Failure = {
+  readonly kind: "failed"
+  readonly message: SessionV1.Assistant
+  /** What the provider said, word for word. */
+  readonly error: string
+  /** The network, the provider or an account failed, not this compaction: other tries would end the same way now. */
+  readonly fault: boolean
+  /** Whether the same try can end differently. */
+  readonly repeatable: boolean
+  /** How large a request the next try may send. */
+  readonly limit: number
+  /** The messages it was to summarize, if a cut among them can be stored. */
+  readonly head: readonly SessionV1.WithParts[]
+}
+
 type ProcessInput = {
   readonly messages: SessionV1.WithParts[]
   readonly sessionID: SessionID
@@ -261,7 +298,14 @@ export interface Interface {
     sizes: SummaryRequest.Sizes
   }) => Effect.Effect<{ readonly bytes: number; readonly limit: number; readonly due: boolean }>
   readonly prune: (input: { sessionID: SessionID }) => Effect.Effect<void>
-  readonly process: (input: ProcessInput) => Effect.Effect<"continue" | "stop", MachineProvenance.ExecutionError>
+  /**
+   * One that fails is tried again at once, then for the older half of the conversation, then for the oldest quarter.
+   * `failed`: none of that worked. `stop`: it was put off for a person's prompt, or the provider or an account failed,
+   * which uses up no tries. `paused`: a pause ended the tries, and the request waits as if it had not been started.
+   */
+  readonly process: (
+    input: ProcessInput,
+  ) => Effect.Effect<"continue" | "stop" | "failed" | "paused", MachineProvenance.ExecutionError>
   readonly create: (input: {
     sessionID: SessionID
     agent: string
@@ -442,6 +486,99 @@ const layer = Layer.effect(
     })
 
     const processCompaction = Effect.fn("SessionCompaction.process")(function* (input: ProcessInput) {
+      const halted = yield* Deferred.make<Halt>()
+      const known = new Set(input.messages.map((item) => item.info.id))
+      const { auto } = input.part ?? input
+      // The turn can go on without a compaction it only needs soon, so a person who writes meanwhile does not wait for
+      // more attempts. One a person asked for, or without which no step fits, is tried to the end.
+      const yields = auto && !input.needed
+      return yield* Effect.acquireUseRelease(
+        events.listen((event) => {
+          if (event.type === SessionPause.Event.Updated.type) {
+            const { sessionID, pause } = event.data as typeof SessionPause.Event.Updated.data.Type
+            return sessionID === input.sessionID && pause ? Deferred.succeed(halted, "paused") : Effect.void
+          }
+          if (!yields || event.type !== SessionV1.Event.PartUpdated.type) return Effect.void
+          const { part } = event.data as typeof SessionV1.Event.PartUpdated.data.Type
+          if (part.sessionID !== input.sessionID || known.has(part.messageID)) return Effect.void
+          return MessageV2.get({ sessionID: input.sessionID, messageID: part.messageID }).pipe(
+            Effect.provideService(Database.Service, database),
+            Effect.flatMap((item) => (isPersonsInput(item) ? Deferred.succeed(halted, "put-off") : Effect.void)),
+            Effect.ignore,
+          )
+        }),
+        () => tries(input, { halted, known }),
+        (unlisten) => unlisten,
+      )
+    })
+
+    const tries = Effect.fnUntraced(function* (input: ProcessInput, shared: Pick<Try, "halted" | "known">) {
+      const first = yield* attempt(input, shared)
+      if (first.kind === "done") return yield* succeeded(input.sessionID, first.message)
+      if (first.kind !== "failed") return yield* halt(first)
+      const firstFailedAt = Date.now()
+      const cuts = new Set(OLDER_SHARES.map((share) => SummaryRequest.cutBack(first.head, share)))
+      const left: { readonly cut?: MessageID }[] = [
+        ...(first.repeatable ? [{}] : []),
+        ...[...cuts].flatMap((index) => (index === undefined ? [] : [{ cut: first.head[index].info.id }])),
+      ]
+      let failure: Failure = first
+      let attempts = 1
+      for (const { cut } of left) {
+        if (failure.fault) break
+        if (yield* pauses.get(input.sessionID)) return yield* halt({ kind: "paused", message: failure.message })
+        if (yield* Deferred.isDone(shared.halted))
+          return yield* halt({ kind: yield* Deferred.await(shared.halted), message: failure.message })
+        yield* Effect.logWarning("compaction failed, trying again", {
+          "session.id": input.sessionID, attempts, cut, error: failure.error,
+        })
+        const next = yield* attempt(input, { ...shared, after: failure, cut })
+        if (next.kind === "done") return yield* succeeded(input.sessionID, next.message)
+        if (next.kind !== "failed") return yield* halt(next)
+        failure = next
+        attempts++
+      }
+      const { message } = failure
+      // Without a finish the request waits, and the next run takes it up again: one the turn cannot go on without does.
+      if (!failure.fault && !input.needed) message.finish = "error"
+      message.time.completed ??= Date.now()
+      yield* session.updateMessage(message)
+      if (message.error) yield* events.publish(Session.Event.Error, { sessionID: input.sessionID, error: message.error })
+      if (failure.fault) return "stop" as const
+      yield* settled({
+        sessionID: input.sessionID, model: { providerID: message.providerID, modelID: message.modelID },
+        outcome: "failed", attempts, error: failure.error, firstFailedAt, failedAt: Date.now(),
+      })
+      return "failed" as const
+    })
+
+    const succeeded = (sessionID: SessionID, { providerID, modelID }: SessionV1.Assistant) =>
+      settled({ sessionID, model: { providerID, modelID }, outcome: "succeeded" }).pipe(Effect.as("continue" as const))
+
+    // The compaction is over either way, so a plugin that cannot take the news does not end the turn.
+    const settled = (input: Parameters<Required<Hooks>["experimental.compaction.settled"]>[0]) =>
+      plugin.trigger("experimental.compaction.settled", input, {}).pipe(
+        Effect.catchCauseIf(
+          (cause) => !Cause.hasInterruptsOnly(cause),
+          (cause) => Effect.logError("a plugin failed on the end of a compaction", { "session.id": input.sessionID, cause: Cause.pretty(cause) }),
+        ),
+      )
+
+    const halt = Effect.fnUntraced(function* ({ kind, message }: { readonly kind: Halt; readonly message: SessionV1.Assistant }) {
+      if (kind === "paused") {
+        // The request waits like one the pause came before: the turn it cut into goes on from its own newest step.
+        yield* session.removeMessage({ sessionID: message.sessionID, messageID: message.id })
+        return "paused" as const
+      }
+      // Not an error to tell the person about: the turn goes on, now with what they wrote.
+      message.error = new NamedError.Unknown({ message: PUT_OFF }).toObject()
+      message.finish = "error"
+      message.time.completed ??= Date.now()
+      yield* session.updateMessage(message)
+      return "stop" as const
+    })
+
+    const attempt = Effect.fn("SessionCompaction.attempt")(function* (input: ProcessInput, current: Try) {
       const parentID = input.part ? input.part.messageID : input.parentID
       const { auto, overflow } = input.part ?? input
       const parent = input.messages.findLast((m) => m.info.id === parentID)
@@ -464,7 +601,8 @@ const layer = Layer.effect(
             parts: SessionV1.Part[]
           }
         | undefined
-      if (overflow) {
+      // With a cut the refused prompt is among what stays, so it is not asked a second time.
+      if (overflow && !current.cut) {
         const before = input.messages.slice(0, input.messages.findIndex((m) => m.info.id === parentID))
         const prompts = before.filter((m) =>
           m.info.role === "user" && !m.parts.some((p) => p.type === "compaction") && !MessageV2.isNotice(m))
@@ -510,8 +648,9 @@ const layer = Layer.effect(
       const newer = (replay ? MessageV2.withoutFailedCompactions(input.messages).filter((msg) => !deferred.has(msg.info.id)) : visible)
         .filter(behind)
       // `cut` checked the message; a revert or removal since then leaves nothing to cut at, so the usual tail applies.
-      const cutIndex = visible.findIndex((msg) => msg.info.id === compactionPart?.cut)
-      const cut = cutIndex > 0 ? compactionPart?.cut : undefined
+      const wanted = current.cut ?? compactionPart?.cut
+      const cutIndex = visible.findIndex((msg) => msg.info.id === wanted)
+      const cut = cutIndex > 0 ? wanted : undefined
       // The tail reaches up to the compaction, so with one the prompt would be there twice, once with the media it was
       // refused for.
       const selected = cut
@@ -602,7 +741,7 @@ const layer = Layer.effect(
           .filter(Boolean)
           .join("\n\n")
       const ctx = yield* InstanceState.context
-      const msg: SessionV1.Assistant = {
+      const msg: SessionV1.Assistant = current.after?.message ?? {
         id: MessageID.ascending(),
         role: "assistant",
         parentID,
@@ -628,14 +767,7 @@ const layer = Layer.effect(
           created: Date.now(),
         },
       }
-      yield* session.createMessage(msg)
-      const processor = yield* processors.create({
-        assistantMessage: msg,
-        sessionID: input.sessionID,
-        model,
-        stopSequences: compacting.stopSequences,
-      })
-      // Drops what a refused request or an earlier part left in the message, which goes on being written.
+      // Drops what a refused request or an earlier part or try left in the message, which goes on being written.
       const takeText = Effect.gen(function* () {
         const { parts } = yield* MessageV2.get({ sessionID: input.sessionID, messageID: msg.id }).pipe(
           Effect.provideService(Database.Service, database),
@@ -644,98 +776,86 @@ const layer = Layer.effect(
         const texts = parts.filter((part) => part.type === "text" || part.type === "reasoning")
         for (const part of texts)
           yield* session.removePart({ sessionID: input.sessionID, messageID: msg.id, partID: part.id })
-        delete processor.message.time.completed
-        yield* session.updateMessage(processor.message)
+        delete msg.time.completed
+        delete msg.error
+        delete msg.finish
+        yield* session.updateMessage(msg)
         return texts.flatMap((part) => (part.type === "text" ? [part.text.trim()] : [])).filter(Boolean).join("\n\n")
       })
-      // The turn can go on without a compaction it only needs soon, so a person who writes meanwhile does not wait for
-      // more attempts. One a person asked for, or without which no step fits, is tried to the end.
-      const written = yield* Deferred.make<void>()
-      const known = new Set(input.messages.map((item) => item.info.id))
-      const watch = auto && !input.needed
-        ? events.listen((event) => {
-            if (event.type !== SessionV1.Event.PartUpdated.type) return Effect.void
-            const { part } = event.data as typeof SessionV1.Event.PartUpdated.data.Type
-            if (part.sessionID !== input.sessionID || part.messageID === msg.id || known.has(part.messageID)) return Effect.void
-            return MessageV2.get({ sessionID: input.sessionID, messageID: part.messageID }).pipe(
-              Effect.provideService(Database.Service, database),
-              Effect.flatMap((item) => (isPersonsInput(item) ? Deferred.succeed(written, undefined) : Effect.void)),
-              Effect.ignore,
-            )
-          })
-        : Effect.succeed(Effect.void)
+      if (current.after) yield* takeText
+      if (!current.after) {
+        current.known.add(msg.id)
+        yield* session.createMessage(msg)
+      }
+      const processor = yield* processors.create({
+        assistantMessage: msg,
+        sessionID: input.sessionID,
+        model,
+        stopSequences: compacting.stopSequences,
+      })
       // Not a race: that would not wait for the interrupted request to say on its message that it was.
-      const untilWritten = Effect.fnUntraced(function* <A, E, R>(attempt: Effect.Effect<A, E, R>) {
+      const untilHalted = Effect.fnUntraced(function* <A, E, R>(attempt: Effect.Effect<A, E, R>) {
         const request = yield* attempt.pipe(Effect.forkChild)
         const stop = Fiber.interrupt(request)
-        const watcher = yield* Deferred.await(written).pipe(Effect.andThen(stop), Effect.forkChild)
+        const watcher = yield* Deferred.await(current.halted).pipe(Effect.andThen(stop), Effect.forkChild)
         const exit = yield* Fiber.await(request).pipe(
           Effect.onInterrupt(() => stop),
           Effect.ensuring(Fiber.interrupt(watcher)),
         )
-        if (Exit.isFailure(exit) && (yield* Deferred.isDone(written))) return "written" as const
+        if (Exit.isFailure(exit) && (yield* Deferred.isDone(current.halted))) return "halted" as const
         return yield* exit
       })
-      const summarized = yield* Effect.acquireUseRelease(
-        watch,
-        () =>
-          SummaryRequest.summarize({
-            messages: msgs,
-            limit: requestLimit(cfg, model),
-            previousSummary: compacting.previousSummary,
-            ask,
-            send: Effect.fnUntraced(function* (request) {
-              if (request.refused) {
-                if (yield* Deferred.isDone(written)) return { kind: "put-off" as const }
-                yield* takeText
-              }
-              const draft = request.part < request.parts
-              const attempt = processor.process(
-                {
-                  user: userMessage,
-                  agent,
-                  sessionID: input.sessionID,
-                  meridianPurpose: "compaction",
-                  tools: {},
-                  system: [],
-                  messages: [{ role: "user", content: [{ type: "text", text: request.text }] }],
-                  model,
-                },
-                { draft, dropped: Deferred.isDone(written) },
-              )
-              const result = yield* (request.refused ? untilWritten(attempt) : attempt).pipe(
-                request.parts > 1 || request.refused
-                  ? Busy.track("compaction.part", {
-                      session: input.sessionID,
-                      detail: `${request.part} of ${request.parts}${request.refused ? `, smaller request ${request.refused}` : ""}`,
-                    })
-                  : (effect) => effect,
-              )
-              if (result === "written") return { kind: "put-off" as const }
-              if (result === "compact") return { kind: "too-large" as const, message: processor.overflow }
-              if (result !== "continue" || processor.message.error) return { kind: "failed" as const }
-              if (!draft) return { kind: "written" as const, text: "" }
-              const text = yield* takeText
-              if (text) return { kind: "written" as const, text }
-              processor.message.error = new NamedError.Unknown({
-                message: `The model wrote nothing for part ${request.part} of ${request.parts} of the summary`,
-              }).toObject()
-              processor.message.finish = "error"
-              yield* session.updateMessage(processor.message)
-              return { kind: "failed" as const }
-            }),
-          }),
-        (unlisten) => unlisten,
-      )
+      const limit = Math.min(requestLimit(cfg, model), current.after?.limit ?? Infinity)
+      const summarized = yield* SummaryRequest.summarize({
+        messages: msgs,
+        limit,
+        previousSummary: compacting.previousSummary,
+        ask,
+        send: Effect.fnUntraced(function* (request) {
+          const again = request.refused > 0 || current.after !== undefined
+          if (again && (yield* Deferred.isDone(current.halted))) return { kind: "put-off" as const }
+          if (request.refused) yield* takeText
+          const draft = request.part < request.parts
+          const sending = processor.process(
+            {
+              user: userMessage,
+              agent,
+              sessionID: input.sessionID,
+              meridianPurpose: "compaction",
+              tools: {},
+              system: [],
+              messages: [{ role: "user", content: [{ type: "text", text: request.text }] }],
+              model,
+            },
+            { draft, dropped: Deferred.isDone(current.halted) },
+          )
+          const result = yield* (again ? untilHalted(sending) : sending).pipe(
+            request.parts > 1 || again
+              ? Busy.track("compaction.part", {
+                  session: input.sessionID,
+                  detail: [
+                    `${request.part} of ${request.parts}`,
+                    ...(cut && current.cut ? ["older messages only"] : current.after ? ["second try"] : []),
+                    ...(request.refused ? [`smaller request ${request.refused}`] : []),
+                  ].join(", "),
+                })
+              : (effect) => effect,
+          )
+          if (result === "halted") return { kind: "put-off" as const }
+          if (result === "compact") return { kind: "too-large" as const, message: processor.overflow }
+          if (result !== "continue" || processor.message.error) return { kind: "failed" as const }
+          if (!draft) return { kind: "written" as const, text: "" }
+          const text = yield* takeText
+          if (text) return { kind: "written" as const, text }
+          processor.message.error = new NamedError.Unknown({
+            message: `The model wrote nothing for part ${request.part} of ${request.parts} of the summary`,
+          }).toObject()
+          return { kind: "failed" as const }
+        }),
+      })
 
-      if (summarized.kind === "put-off") {
-        // Not an error to tell the person about: the turn goes on, now with what they wrote.
-        processor.message.error = new NamedError.Unknown({ message: PUT_OFF }).toObject()
-        processor.message.finish = "error"
-        processor.message.time.completed ??= Date.now()
-        yield* session.updateMessage(processor.message)
-        return "stop"
-      }
+      if (summarized.kind === "put-off") return { kind: yield* Deferred.await(current.halted), message: processor.message }
+      const head = compactionPart ? selected.head : []
       if (summarized.kind === "too-large" || summarized.kind === "too-many") {
         const error = new SessionV1.ContextOverflowError({
           message: summarized.kind === "too-many"
@@ -745,13 +865,23 @@ const layer = Layer.effect(
             : "Session too large to compact - context exceeds model limit even after stripping media",
         }).toObject()
         processor.message.error = error
-        processor.message.finish = "error"
-        processor.message.time.completed ??= Date.now()
-        yield* session.updateMessage(processor.message)
-        yield* events.publish(Session.Event.Error, { sessionID: input.sessionID, error })
-        return "stop"
+        const said = summarized.kind === "too-large" ? summarized.message : undefined
+        return {
+          kind: "failed" as const, message: processor.message, error: said || error.data.message, fault: false, head,
+          repeatable: summarized.kind === "too-large",
+          limit: (summarized.kind === "too-large" ? summarized.limit : undefined) ?? limit,
+        }
       }
-      if (summarized.kind === "failed") return "stop"
+      if (summarized.kind === "failed") {
+        const { error } = processor.message
+        const said: Record<string, unknown> = error?.data ?? {}
+        return {
+          kind: "failed" as const, message: processor.message, head, limit,
+          error: [said.message, said.responseBody].filter((text) => typeof text === "string" && text).join("\n"),
+          fault: !error || SessionRetry.isFault(error, model.providerID),
+          repeatable: true,
+        }
+      }
       if (summarized.note)
         yield* session.updatePart({
           id: PartID.ascending(),
@@ -794,7 +924,8 @@ const layer = Layer.effect(
           onCommit: () => { committed = true },
           boundary: {
             kind: "summarized", after: msg.id, queued, resume, replay, turn: input.turn,
-            tooLarge: overflow && (mostlyMedia(history) ? "media" : "tokens"), waits, tailStart,
+            // Media in what a cut keeps are still there.
+            tooLarge: overflow && (!current.cut && mostlyMedia(history) ? "media" : "tokens"), waits, tailStart,
           },
         }).pipe(
           Effect.provideService(Database.Service, database),
@@ -811,7 +942,7 @@ const layer = Layer.effect(
         const abort = yield* SessionAbort.metadata
         if (!committed && abort?.cause === "cancel") yield* writeBoundary("canceled").pipe(Effect.orDie)
       })))
-      return "continue" as const
+      return { kind: "done" as const, message: processor.message }
     })
 
     const create = Effect.fn("SessionCompaction.create")(function* (input: {

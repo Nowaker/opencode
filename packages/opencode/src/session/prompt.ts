@@ -592,15 +592,16 @@ function lastCountedStep(msgs: SessionV1.WithParts[]) {
 }
 
 /**
- * The compaction since the last summary that was refused for its size or put off for a person's message, with the
- * conversation it was for: the next one would end the same way. Any other failure may be over by the next run.
+ * The compaction since the last summary whose tries all failed or were put off for a person's message, with the
+ * conversation it was for: the next one would end the same way. A fault of the provider or an account may be over by the
+ * next run.
  */
 function failedCompaction(stored: SessionV1.WithParts[]) {
-  const lasts = (error: SessionV1.Assistant["error"]) => SessionV1.ContextOverflowError.isInstance(error) ||
-    (NamedError.Unknown.isInstance(error) && error.data.message === SessionCompaction.PUT_OFF)
+  const lasts = ({ error, providerID }: SessionV1.Assistant) =>
+    !error || (!SessionV1.AbortedError.isInstance(error) && !SessionRetry.isFault(error, providerID))
   const attempt = stored
     .flatMap(({ info }) =>
-      info.role === "assistant" && info.summary && info.finish && (!info.error || lasts(info.error)) ? [info] : [])
+      info.role === "assistant" && info.summary && info.finish && lasts(info) ? [info] : [])
     .toSorted(compareMessageTime)
     .at(-1)
   const request = attempt?.error && userOf(stored, attempt)
@@ -3856,11 +3857,22 @@ const layer = Layer.effect(
                 result,
               },
             })
-            if (result === "stop") {
+            // The pause ended the tries, and the top of the loop stops for it. The request runs again once the session does.
+            if (result === "paused") continue
+            if (result !== "continue") {
               // A failed compaction changes nothing, so the turn it cut into goes on without it: ending the turn here
               // left 11 prompts of ses_d6467fdc0ffeY32nimoecUgT9m unanswered on 2026-12-21. At rest, a manual one is over
               // unless a prompt waits behind it, and an automatic one unless its turn was unfinished.
               if (!inflight && !cut && !task.overflow && !(task.auto ? leftUnfinished(msgs) : promptWaits(msgs))) break
+              // The provider refused the step itself and nothing made room for it: the turn and what waits behind it stay
+              // for the unpause, which takes the request up again.
+              if (task.overflow && result === "failed") {
+                const held = yield* pause({
+                  sessionID, source: { kind: "api", client: "compaction" }, reason: SessionPause.COMPACTION_PARK_REASON,
+                })
+                if (session.parentID) yield* waitForUnpause(sessionID, held.pause, cutTurn)
+                continue
+              }
               // Stored, so a run that an unpause or a restart starts goes on without it too.
               const attempt = yield* sessions
                 .findMessage(sessionID, ({ info }) =>
@@ -3872,7 +3884,7 @@ const layer = Layer.effect(
                 if (lastCounted && !lastCounted.summary) compactAgain = yield* againAfter(msgs, lastCounted, model)
                 continue
               }
-              // The provider refused the step itself, so there is nothing left to go on with.
+              // The provider refused the step itself, and a fault kept it from being compacted.
               const refused = latestWork(msgs).assistant
               if (!refused) break
               const toolsRan = history.some((msg) => msg.info.role === "assistant" && msg.info.parentID === refused.parentID &&

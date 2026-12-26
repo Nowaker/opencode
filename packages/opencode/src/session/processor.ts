@@ -1474,6 +1474,8 @@ const layer = Layer.effect(
           return
         }
         ctx.assistantMessage.error = error
+        // Another try at the summary can follow. The compaction announces the failure once none does.
+        if (ctx.assistantMessage.summary && !aborted) return
         if (!replacement) {
           yield* events.publish(Session.Event.Error, { sessionID: ctx.sessionID, error })
         }

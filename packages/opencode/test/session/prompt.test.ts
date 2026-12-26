@@ -1806,7 +1806,7 @@ for (const order of [["subtask", "compact"], ["compact", "subtask"]] as const) {
 it.instance("a subtask command stored before a /compact whose summary fails still runs once, and neither is tried again", () =>
   Effect.gen(function* () {
     const { llm, turn, command, compact, release, messages } = yield* heldTurn()
-    yield* llm.pushMatch(isSummaryHit, httpError(400, { error: { message: "summary refused" } }))
+    for (let i = 0; i < 4; i++) yield* llm.pushMatch(isSummaryHit, httpError(400, { error: { message: "summary refused" } }))
     for (const n of [1, 2, 3, 4, 5]) yield* llm.textMatch(notSummaryHit, `reply ${n}`)
     const stored = yield* command()
     yield* compact
@@ -1815,7 +1815,9 @@ it.instance("a subtask command stored before a /compact whose summary fails stil
     const answer = yield* awaitWithTimeout(Fiber.join(stored.fiber), "the subtask command's caller got no answer", "20 seconds")
     const all = yield* messages
     expect(subtaskSteps(all).map((step) => step.parentID)).toEqual([stored.messageID])
-    expect((yield* llm.hits).filter(isSummaryHit)).toHaveLength(1)
+    // The two tries of one compaction.
+    expect((yield* llm.hits).filter(isSummaryHit)).toHaveLength(2)
+    expect(all.filter(({ info }) => info.role === "assistant" && info.summary)).toHaveLength(1)
     expect(answer.info.role).toBe("assistant")
     expect(MessageV2.isAfter(answer.info, subtaskSteps(all)[0])).toBe(true)
   }),
@@ -1991,7 +1993,7 @@ it.instance("a command stored during a step refused as too large runs once, and 
     const refuse = yield* Deferred.make<void>()
     yield* Effect.addFinalizer(() => Deferred.succeed(refuse, undefined))
     yield* llm.pushMatch(notSummaryHit, httpError(413, tooLarge, deferredAsPromise(refuse)))
-    yield* llm.pushMatch(isSummaryHit, httpError(413, tooLarge))
+    yield* llm.pushMatch(isSummaryHit, httpError(401, loggedOut))
     for (const n of [1, 2, 3, 4, 5]) yield* llm.textMatch(notSummaryHit, `reply ${n}`)
     yield* release
     yield* llm.wait(2)
@@ -2149,13 +2151,14 @@ for (const compacted of ["fails", "cuts the history at the command"] as const) {
       const { llm, prompt, chat, stored, hitsSince } = yield* escDuringCommand()
       const compaction = yield* SessionCompaction.Service
       // A summary without a finish reason would be stored as "unknown", which the loop never takes for an ended turn.
-      yield* llm.pushMatch(isSummaryHit, compacted === "fails"
-        ? httpError(400, { error: { message: "summary refused" } }) : reply().text("the summary").stop())
+      if (compacted === "fails")
+        for (let i = 0; i < 4; i++) yield* llm.pushMatch(isSummaryHit, httpError(400, { error: { message: "summary refused" } }))
+      else yield* llm.pushMatch(isSummaryHit, reply().text("the summary").stop())
       for (const n of [1, 2, 3]) yield* llm.textMatch(notSummaryHit, `reply ${n}`)
       yield* compaction.create({ sessionID: chat.id, agent: "build", model: ref, auto: false,
         ...(compacted !== "fails" && { cut: stored.messageID }) })
       yield* awaitWithTimeout(prompt.loop({ sessionID: chat.id }), "the /compact never ended", "20 seconds")
-      expect((yield* hitsSince).map(isSummaryHit)).toEqual([true])
+      expect(new Set((yield* hitsSince).map(isSummaryHit))).toEqual(new Set([true]))
     }),
     { git: true },
     30_000,
@@ -4526,6 +4529,11 @@ it.instance("/compact during a turn continues that turn after the summary", () =
 
 // The test model's limit is 100k with 10k of output, so a step over 90k asks for a compaction.
 const tooLarge = { error: { message: "request entity too large" } }
+const loggedOut = { error: { message: "invalid api key" } }
+/** Refuses that many tries at a summary. A short turn has two: without an earlier prompt there is nowhere to cut it. */
+const failTries = Effect.fnUntraced(function* (llm: TestLLMServer["Service"], tries: number) {
+  for (let i = 0; i < tries; i++) yield* llm.error(413, tooLarge)
+})
 
 const startLargeTurn = Effect.fn("test.startLargeTurn")(function* () {
   const { llm } = yield* useServerConfig(providerCfg)
@@ -4541,7 +4549,7 @@ it.instance("a turn goes on when its automatic compaction fails", () =>
   Effect.gen(function* () {
     const { llm, ask, messages } = yield* startLargeTurn()
     yield* llm.push(reply().tool("first", { value: "first" }).usage({ input: 95_000, output: 10 }))
-    yield* llm.error(413, tooLarge)
+    yield* failTries(llm, 2)
     yield* llm.push(reply().tool("second", { value: "second" }).usage({ input: 96_000, output: 10 }))
     yield* llm.text("the answer", { usage: { input: 97_000, output: 10 } })
 
@@ -4551,9 +4559,9 @@ it.instance("a turn goes on when its automatic compaction fails", () =>
     const question = stored.find((msg) => msg.info.role === "user")
     expect(result.parts.some((part) => part.type === "text" && part.text === "the answer")).toBe(true)
     expect(result.info).toMatchObject({ role: "assistant", finish: "stop", parentID: question?.info.id })
-    // One try only: the conversation did not grow halfway to the limit before the turn ended.
+    // One compaction only: the conversation did not grow halfway to the limit before the turn ended.
     expect(stored.filter((msg) => msg.info.role === "assistant" && msg.info.summary)).toHaveLength(1)
-    expect(yield* llm.hits).toHaveLength(4)
+    expect(yield* llm.hits).toHaveLength(5)
   }),
   30_000,
 )
@@ -4602,7 +4610,7 @@ it.instance("a conversation too large for its summary goes on when that compacti
   Effect.gen(function* () {
     const { llm, ask, messages } = yield* startLargeTurn()
     yield* llm.push(reply().text(longText(summaryLimit + 20_000)).tool("first", { value: "first" }).usage({ input: 5_000, output: 10 }))
-    yield* llm.error(400, { error: { message: "invalid request" } })
+    for (let i = 0; i < 2; i++) yield* llm.error(400, { error: { message: "invalid request" } })
     yield* llm.push(reply().tool("second", { value: "second" }).usage({ input: 5_000, output: 10 }))
     yield* llm.text("the answer", { usage: { input: 5_000, output: 10 } })
 
@@ -4618,7 +4626,7 @@ it.instance("the next prompt does not try a compaction again that failed before 
   Effect.gen(function* () {
     const { llm, ask, messages } = yield* startLargeTurn()
     yield* llm.push(reply().tool("first", { value: "first" }).usage({ input: 95_000, output: 10 }))
-    yield* llm.error(413, tooLarge)
+    yield* failTries(llm, 2)
     yield* llm.text("the first answer", { usage: { input: 95_500, output: 10 } })
     yield* ask("do the work")
     yield* llm.text("the second answer", { usage: { input: 96_000, output: 10 } })
@@ -4627,7 +4635,7 @@ it.instance("the next prompt does not try a compaction again that failed before 
     const attempts = messages.pipe(Effect.map((all) =>
       all.flatMap(({ info }) => (info.role === "assistant" && info.summary ? [!!info.error] : []))))
     expect(yield* attempts).toEqual([true])
-    expect(yield* llm.hits).toHaveLength(4)
+    expect(yield* llm.hits).toHaveLength(5)
 
     yield* llm.push(reply().tool("second", { value: "second" }).usage({ input: 98_000, output: 10 }))
     yield* llm.text("summary of the work")
@@ -4638,11 +4646,11 @@ it.instance("the next prompt does not try a compaction again that failed before 
   30_000,
 )
 
-it.instance("the next prompt tries a compaction again that failed for another reason than its size", () =>
+it.instance("the next prompt tries a compaction again that an account kept from being written", () =>
   Effect.gen(function* () {
     const { llm, ask, messages } = yield* startLargeTurn()
     yield* llm.push(reply().tool("first", { value: "first" }).usage({ input: 95_000, output: 10 }))
-    yield* llm.error(400, { error: { message: "invalid request" } })
+    yield* llm.error(401, loggedOut)
     yield* llm.text("the first answer", { usage: { input: 95_500, output: 10 } })
     yield* ask("do the work")
     yield* llm.text("summary of the work")
@@ -4659,7 +4667,7 @@ it.instance("a failed automatic compaction is tried again once the conversation 
   Effect.gen(function* () {
     const { llm, ask, messages } = yield* startLargeTurn()
     yield* llm.push(reply().tool("first", { value: "first" }).usage({ input: 95_000, output: 10 }))
-    yield* llm.error(413, tooLarge)
+    yield* failTries(llm, 2)
     yield* llm.push(reply().tool("second", { value: "second" }).usage({ input: 98_000, output: 10 }))
     yield* llm.text("summary of the work")
     yield* llm.text("the answer")
@@ -4687,14 +4695,14 @@ it.instance("a queued prompt on a smaller model compacts on that model's own lim
     const gate = yield* Deferred.make<void>()
     const chat = yield* sessions.create({ title: "Pinned", permission: allowAll })
     yield* llm.push(reply().tool("first", { value: "first" }).usage({ input: 95_000, output: 10 }))
-    yield* llm.error(413, tooLarge)
+    yield* failTries(llm, 2)
     // Under the 97,500 at which the larger model would compact again, and over what the smaller one can take.
     yield* llm.push(reply().text("first answer").usage({ input: 96_000, output: 10 }).stop().wait(deferredAsPromise(gate)))
     yield* llm.text("summary of the work")
     yield* llm.text("second answer")
 
     const first = yield* prompt.prompt(queuedPrompt(chat.id, MessageID.ascending(), "do the work")).pipe(Effect.forkChild)
-    yield* llm.wait(3)
+    yield* llm.wait(4)
     const queuedID = MessageID.ascending()
     const second = yield* prompt
       .prompt({ ...queuedPrompt(chat.id, queuedID, "and this"), model: other })
@@ -4721,7 +4729,7 @@ it.instance("a failed compaction of a conversation past the model's limit is not
   Effect.gen(function* () {
     const { llm, ask, messages } = yield* startLargeTurn()
     yield* llm.push(reply().tool("first", { value: "first" }).usage({ input: 105_000, output: 10 }))
-    yield* llm.error(413, tooLarge)
+    yield* failTries(llm, 2)
     yield* llm.text("the answer", { usage: { input: 106_000, output: 10 } })
     yield* llm.error(413, tooLarge)
 
@@ -4729,7 +4737,7 @@ it.instance("a failed compaction of a conversation past the model's limit is not
 
     expect(result.parts.some((part) => part.type === "text" && part.text === "the answer")).toBe(true)
     expect((yield* messages).filter((msg) => msg.info.role === "assistant" && msg.info.summary)).toHaveLength(1)
-    expect(yield* llm.hits).toHaveLength(3)
+    expect(yield* llm.hits).toHaveLength(4)
   }),
   30_000,
 )
@@ -4739,15 +4747,14 @@ it.instance("a prompt sent after a manual compaction failed is answered when com
     const { llm, chat, ask } = yield* startLargeTurn()
     const prompt = yield* SessionPrompt.Service
     const compaction = yield* SessionCompaction.Service
-    const broken = { error: { message: "invalid request" } }
     yield* llm.text("worked")
     yield* ask("do the work")
     yield* compaction.create({ sessionID: chat.id, agent: "build", model: ref, auto: false })
-    yield* llm.error(400, broken)
+    yield* llm.error(401, loggedOut)
     yield* prompt.loop({ sessionID: chat.id })
     // Nothing waits behind it, so the failed request ends there.
     expect(yield* llm.calls).toBe(2)
-    yield* llm.error(400, broken)
+    yield* llm.error(401, loggedOut)
     yield* llm.text("the answer")
 
     const result = yield* ask("please answer")
@@ -4766,7 +4773,7 @@ for (const [side, count] of [["after", 1], ["before", 0]] as const) {
       yield* llm.text("ready")
       yield* ask("get ready")
       yield* llm.push(reply().tool("first", { value: "first" }).usage({ input: 95_000, output: 10 }))
-      yield* llm.error(413, tooLarge)
+      yield* failTries(llm, 3)
       yield* llm.text("the answer", { usage: { input: 50_000, output: 10 } })
       yield* ask("do the work")
       yield* llm.text("the last answer", { usage: { input: 50_000, output: 10 } })
@@ -4851,7 +4858,7 @@ it.instance("a turn whose summary a killed process left unwritten goes on when c
     const request = (yield* messages).findLast((msg) => msg.info.role === "user")
     if (!request) throw new Error("no compaction request")
     yield* sessions.createMessage({ ...row(request.info.id), agent: "compaction", mode: "compaction", summary: true })
-    yield* llm.error(413, tooLarge)
+    yield* failTries(llm, 2)
     yield* llm.text("the answer")
 
     const result = yield* prompt.loop({ sessionID: chat.id })
@@ -4861,7 +4868,7 @@ it.instance("a turn whose summary a killed process left unwritten goes on when c
   30_000,
 )
 
-it.instance("an overflow compaction left pending says the refused prompt was not answered when it fails", () =>
+it.instance("an overflow compaction left pending says the refused prompt was not answered when an account keeps it from being written", () =>
   Effect.gen(function* () {
     const { llm, sessions, chat, messages } = yield* startLargeTurn()
     const prompt = yield* SessionPrompt.Service
@@ -4886,7 +4893,7 @@ it.instance("an overflow compaction left pending says the refused prompt was not
       time: { created: Date.now(), completed: Date.now() },
     })
     yield* compaction.create({ sessionID: chat.id, agent: "build", model: ref, auto: true, overflow: true })
-    yield* llm.error(413, tooLarge)
+    yield* llm.error(401, loggedOut)
 
     yield* prompt.loop({ sessionID: chat.id })
 
@@ -5190,7 +5197,7 @@ for (const tools of [true, false]) {
       yield* prompt.prompt(typedInput(sessionID, "an earlier prompt"))
       if (tools) yield* llm.push(reply().tool("bash", { command: "echo sent", description: "send" }))
       yield* llm.error(413, tooLarge)
-      yield* llm.error(413, tooLarge)
+      yield* llm.error(401, loggedOut)
       const { info } = yield* prompt.prompt(typedInput(sessionID, "send it"))
       const text = info.role === "assistant" && info.error?.name === "ContextOverflowError" ? info.error.data.message : ""
       expect(text).toStartWith("This prompt was not answered")
@@ -5311,8 +5318,8 @@ for (const [name, status, body] of [
           yield* Deferred.succeed(gate, void 0)
           yield* waitForPause(chat.id)
           yield* Fiber.await(turn)
-          // The new run tries once more before it goes on without the summary.
-          yield* llm.error(status, body)
+          // The new run takes the compaction up from its first try before it goes on without the summary.
+          for (let i = 0; i < 2; i++) yield* llm.error(status, body)
           yield* llm.text("the answer", { usage: { input: 96_000, output: 10 } })
 
           yield* prompt.unpause({ sessionID: chat.id, ...(selection ? { selection } : {}) })
@@ -5327,19 +5334,162 @@ for (const [name, status, body] of [
   }
 }
 
+it.instance("a compaction that failed is tried again at once, before the turn takes another step", () =>
+  Effect.gen(function* () {
+    const { llm, ask, messages } = yield* startLargeTurn()
+    yield* llm.push(reply().tool("first", { value: "first" }).usage({ input: 95_000, output: 10 }))
+    yield* llm.error(400, { error: { message: "invalid request" } })
+    yield* llm.text("the summary")
+    yield* llm.text("the answer")
+
+    const result = yield* ask("do the work")
+
+    expect(result.parts.some((part) => part.type === "text" && part.text === "the answer")).toBe(true)
+    expect((yield* llm.hits).map(isSummaryHit)).toEqual([false, true, true, false])
+    const summaries = (yield* messages).flatMap(({ info }) => (info.role === "assistant" && info.summary ? [!!info.error] : []))
+    expect(summaries).toEqual([false])
+  }),
+  30_000,
+)
+
+it.instance("a compaction whose tries all failed is not started again by the next prompt, whatever the reason was", () =>
+  Effect.gen(function* () {
+    const { llm, ask } = yield* startLargeTurn()
+    yield* llm.push(reply().tool("first", { value: "first" }).usage({ input: 95_000, output: 10 }))
+    for (let i = 0; i < 2; i++) yield* llm.error(400, { error: { message: "invalid request" } })
+    yield* llm.text("the first answer", { usage: { input: 95_500, output: 10 } })
+    yield* ask("do the work")
+    yield* llm.text("the second answer", { usage: { input: 96_000, output: 10 } })
+    yield* ask("and this")
+
+    expect((yield* llm.hits).map(isSummaryHit)).toEqual([false, true, true, false, false])
+  }),
+  30_000,
+)
+
+/** Two answered prompts, then one the provider refuses as too large. */
+const refusedTurn = Effect.fn("test.refusedTurn")(function* () {
+  const large = yield* startLargeTurn()
+  yield* large.llm.text("the first answer")
+  yield* large.ask("the first prompt")
+  yield* large.llm.text("the second answer")
+  yield* large.ask("the second prompt")
+  yield* large.llm.error(413, tooLarge)
+  return { ...large, requests: large.llm.hits.pipe(Effect.map((hits) => hits.slice(3).map((hit) => JSON.stringify(hit.body)))) }
+})
+
+it.instance("a prompt too large for the model is answered once only the older part could be compacted", () =>
+  Effect.gen(function* () {
+    const { llm, ask, requests } = yield* refusedTurn()
+    yield* failTries(llm, 2)
+    yield* llm.text("the summary")
+    yield* llm.text("the answer")
+
+    const result = yield* ask("the third prompt")
+
+    expect(result.parts.some((part) => part.type === "text" && part.text === "the answer")).toBe(true)
+    const sent = yield* requests
+    expect(sent).toHaveLength(4)
+    expect(sent[2]).toContain("the first prompt")
+    expect(sent[2]).not.toContain("the second prompt")
+    for (const text of ["the summary", "the second prompt", "the second answer", "the third prompt"]) expect(occurrences(sent[3]!, text)).toBe(1)
+    expect(sent[3]).not.toContain("the first prompt")
+  }),
+  30_000,
+)
+
+it.instance("a session that fits neither the model nor a compaction waits with its prompts, and answers them after unpause", () =>
+  Effect.gen(function* () {
+    const { llm, chat, ask, messages, requests } = yield* refusedTurn()
+    const prompt = yield* SessionPrompt.Service
+    yield* failTries(llm, 3)
+    yield* ask("the third prompt")
+    yield* waitForPause(chat.id)
+    const paused = yield* (yield* SessionPause.Service).get(chat.id)
+    expect(paused).toMatchObject({ state: "paused", source: { kind: "api", client: "compaction" }, reason: SessionPause.COMPACTION_PARK_REASON })
+    const calls = yield* llm.calls
+
+    // One sent meanwhile is held, and nothing tells the person that their prompt was dropped.
+    yield* ask("the fourth prompt")
+    expect(yield* llm.calls).toBe(calls)
+    expect((yield* messages).filter(({ info }) => info.role === "assistant" && !info.summary && info.error)).toEqual([])
+
+    yield* llm.text("the summary")
+    yield* llm.text("the answer")
+    yield* prompt.unpause({ sessionID: chat.id })
+    yield* finalAnswer(messages, "the answer")
+    const last = (yield* requests).at(-1)!
+    expect(last).toContain("the summary")
+    for (const text of ["the third prompt", "the fourth prompt"]) expect(occurrences(last, text)).toBe(1)
+  }),
+  30_000,
+)
+
+for (const [name, endsTurn] of [["ESC", true], ["a program's cancel", false]] as const)
+  it.instance(`${name} during the second try at a compaction ends the tries`, () =>
+    Effect.gen(function* () {
+      const { llm, chat, ask, messages } = yield* startLargeTurn()
+      const prompt = yield* SessionPrompt.Service
+      yield* llm.push(reply().tool("first", { value: "first" }).usage({ input: 95_000, output: 10 }))
+      yield* llm.error(400, { error: { message: "invalid request" } })
+      yield* llm.push(reply().hang())
+      yield* llm.text("nobody asked for this")
+      const turn = yield* ask("do the work").pipe(Effect.forkChild)
+      yield* llm.wait(3)
+      yield* prompt.cancel(chat.id, { requester: "tui", endsTurn })
+      yield* Fiber.await(turn)
+
+      expect(yield* llm.calls).toBe(3)
+      const canceled = (yield* messages).flatMap(({ parts }) => parts).filter((part) => part.type === "text" && part.metadata?.compaction_canceled)
+      expect(canceled).toHaveLength(1)
+    }),
+    30_000,
+  )
+
+for (const manual of [false, true])
+  it.instance(`a pause during the second try at ${manual ? "a /compact" : "an automatic compaction"} ends the tries, and the turn goes on after the unpause`, () =>
+    Effect.gen(function* () {
+      const { llm, chat, ask, messages } = yield* startLargeTurn()
+      const prompt = yield* SessionPrompt.Service
+      const compaction = yield* SessionCompaction.Service
+      const gate = yield* Deferred.make<void>()
+      yield* llm.push(reply().tool("first", { value: "first" }).usage({ input: manual ? 100 : 95_000, output: 10 }).wait(deferredAsPromise(gate)))
+      yield* llm.error(400, { error: { message: "invalid request" } })
+      yield* llm.push(reply().hang())
+      const turn = yield* ask("do the work").pipe(Effect.forkChild)
+      yield* llm.wait(1)
+      if (manual) yield* compaction.create({ sessionID: chat.id, agent: "build", model: ref, auto: false })
+      yield* Deferred.succeed(gate, undefined)
+      yield* llm.wait(3)
+      yield* prompt.pause({ sessionID: chat.id })
+      yield* waitForPause(chat.id)
+      yield* Fiber.await(turn)
+      expect(yield* llm.calls).toBe(3)
+
+      yield* llm.text("the summary")
+      yield* llm.text("the answer")
+      yield* prompt.unpause({ sessionID: chat.id })
+      yield* finalAnswer(messages, "the answer")
+      const sent = (yield* llm.hits).slice(3)
+      expect(sent.map(isSummaryHit)).toEqual([true, false])
+      expect(occurrences(JSON.stringify(sent[1]?.body), goOn)).toBe(1)
+    }),
+    30_000,
+  )
+
 it.instance("a turn parked for want of an account after its compaction failed is answered after unpause", () =>
   Effect.gen(function* () {
     const { llm, chat, ask, messages } = yield* startLargeTurn()
     const prompt = yield* SessionPrompt.Service
     yield* llm.push(reply().tool("first", { value: "first" }).usage({ input: 95_000, output: 10 }))
-    yield* llm.error(413, tooLarge)
+    yield* failTries(llm, 2)
     yield* llm.error(429, {
       type: "error",
       error: { type: "rate_limit_error", code: "no_routable_account", message: "No routable Claude account", profiles: [] },
     })
     yield* ask("do the work")
     yield* waitForPause(chat.id)
-    yield* llm.error(413, tooLarge)
+    yield* failTries(llm, 2)
     yield* llm.text("the answer", { usage: { input: 96_000, output: 10 } })
 
     yield* prompt.unpause({ sessionID: chat.id })
@@ -5463,7 +5613,7 @@ it.instance("a loop with nothing new to read stays finished after a turn that we
     const { llm, chat, ask } = yield* startLargeTurn()
     const prompt = yield* SessionPrompt.Service
     yield* llm.push(reply().tool("first", { value: "first" }).usage({ input: 95_000, output: 10 }))
-    yield* llm.error(400, { error: { message: "invalid request" } })
+    yield* failTries(llm, 2)
     yield* llm.text("the answer", { usage: { input: 96_000, output: 10 } })
     yield* ask("do the work")
     const calls = yield* llm.calls
@@ -5475,7 +5625,7 @@ it.instance("a loop with nothing new to read stays finished after a turn that we
   30_000,
 )
 
-it.instance("a prompt that fits neither the model nor a compaction says it was not answered, and the next one runs", () =>
+it.instance("a prompt that does not fit the model and an account keeps from being compacted says it was not answered, and the next one runs", () =>
   Effect.gen(function* () {
     const { llm, sessions, chat, ask, messages } = yield* startLargeTurn()
     const gate = yield* Deferred.make<void>()
@@ -5483,7 +5633,7 @@ it.instance("a prompt that fits neither the model nor a compaction says it was n
     yield* llm.push(
       raw({
         wait: deferredAsPromise(gate),
-        tail: [{ error: { message: JSON.stringify({ type: "error", error: { code: "context_length_exceeded" } }) } }],
+        tail: [{ error: { message: JSON.stringify({ type: "error", error: { type: "authentication_error", message: "No routable Claude account: 3 accounts spent" } }) } }],
       }),
     )
     yield* llm.text("the answer")
@@ -8670,7 +8820,7 @@ it.instance("a compaction that fails after a broken step waits for growth from t
     const retries = yield* watchRetries(true)
     yield* breakSteps([undefined, send("a")])
     yield* llm.push(reply().tool("first", { value: "first" }).usage({ input: 88_000, output: 10 }))
-    yield* llm.error(413, tooLarge)
+    yield* failTries(llm, 3)
     yield* llm.push(reply().tool("second", { value: "second" }).usage({ input: 91_000, output: 10 }))
     yield* llm.text("the answer", { usage: { input: 91_500, output: 10 } })
     const turn = yield* prompt.prompt(typedInput(sessionID, "do the work")).pipe(Effect.forkChild)
@@ -8932,15 +9082,15 @@ for (const failed of [false, true]) {
           Effect.tap(() => prompt.pause({ sessionID })), Effect.as([])),
         then: [],
       })
-      if (failed) yield* llm.error(400, { error: { message: "refused" } })
+      if (failed) yield* failTries(llm, 2)
       else yield* llm.text("the summary")
       for (const text of ["the work goes on", "unexpected extra response"]) yield* llm.text(text)
       yield* prompt.unpause({ sessionID })
       yield* prompt.loop({ sessionID })
 
       const sent = (yield* llm.inputs).slice(1).map((body) => JSON.stringify(body))
-      expect(sent).toHaveLength(2)
-      if (failed) expect(sent[1]).toContain('"role":"tool"')
+      expect(sent).toHaveLength(failed ? 3 : 2)
+      if (failed) expect(sent[2]).toContain('"role":"tool"')
       else expect(occurrences(sent[1]!, goOn)).toBe(1)
     }),
     { git: true },

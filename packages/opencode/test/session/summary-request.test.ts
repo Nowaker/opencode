@@ -272,3 +272,38 @@ test("counts what came since the newest summary, also when an older one is read 
   const read = [request(6), summary(8), request(4), summary(5), between, grown]
   expect(SummaryRequest.measure(read, new Map()).grown).toBe(SummaryRequest.segments([grown]).reduce((sum, piece) => sum + piece.bytes + 2, 0))
 })
+
+const answer = (parent: SessionV1.WithParts, size: number) =>
+  message("assistant", [{ type: "text", text: "a".repeat(size) }], { parentID: parent.info.id })
+
+test("cuts back at the last place with at most that share of the conversation before it", () => {
+  const prompt = user("p".repeat(1_000))
+  const messages = [prompt, ...Array.from({ length: 9 }, () => answer(prompt, 1_000))]
+  expect(SummaryRequest.cutBack(messages, 1 / 2)).toBe(5)
+  expect(SummaryRequest.cutBack(messages, 1 / 4)).toBe(2)
+})
+
+test("never cuts between an input and the first step that answers it", () => {
+  const first = user("p".repeat(1_000))
+  const command = user("c".repeat(1_000))
+  // The command waited through a step of the turn before it ran, so its result is further behind.
+  const messages = [first, answer(first, 1_000), command, answer(first, 1_000), answer(command, 1_000), answer(command, 1_000), answer(command, 4_000)]
+  const cuts = Array.from({ length: 100 }, (_, share) => SummaryRequest.cutBack(messages, share / 100))
+  expect([...new Set(cuts)]).toEqual([2, 5, 6])
+})
+
+test("never cuts behind a command whose result is not among the messages, but does behind a prompt nobody answered", () => {
+  const first = user("p".repeat(1_000))
+  const command = message("user", [{ type: "text", text: "c".repeat(1_000) }, { type: "subtask", prompt: "look into it", description: "inspect", agent: "general" }])
+  const messages = (input: SessionV1.WithParts) => [first, answer(first, 1_000), input, answer(first, 1_000), answer(first, 1_000)]
+  expect(SummaryRequest.cutBack(messages(command), 0.9)).toBe(2)
+  expect(SummaryRequest.cutBack(messages(user("c".repeat(1_000))), 0.9)).toBe(4)
+})
+
+test("cuts at the first place there is when none leaves so little, and nowhere in a single turn's start", () => {
+  const prompt = user("p".repeat(9_000))
+  const messages = [prompt, answer(prompt, 100), answer(prompt, 100)]
+  expect(SummaryRequest.cutBack(messages, 1 / 4)).toBe(2)
+  expect(SummaryRequest.cutBack(messages.slice(0, 2), 1 / 2)).toBeUndefined()
+  expect(SummaryRequest.cutBack([], 1 / 2)).toBeUndefined()
+})
