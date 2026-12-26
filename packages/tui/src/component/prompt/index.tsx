@@ -805,16 +805,14 @@ export function Prompt(props: PromptProps) {
     const older = !moved && message !== undefined && adopted.at !== undefined && message.at < adopted.at
     // A prompt that chooses something else changes the row first. While the row stays, a message that repeats the last
     // one's choice is a copy, as compaction makes of a queued prompt, and a `!command` names no variant. The first
-    // message known is only history that loaded after the row: a model bump since then is on the row alone. If this
-    // TUI does not have what the row names, the prompt is not on it, and the history says more.
+    // message known is only history that loaded after the row: a model bump since then is on the row alone.
+    const late = !moved && adopted.message === undefined
     const repeats = !moved && row !== undefined && message !== undefined &&
-      ((adopted.message === undefined && untrack(() => available(row))) ||
+      ((late && untrack(() => listed(row.agent) && local.model.valid(row.model))) ||
       choice === adopted.choice ||
       (message.model.variant === undefined &&
         choice === untrack(() => identity({ agent: local.agent.current()?.name, model: local.model.current() }))))
-    // Opening a session whose row names what this TUI does not have: the newest prompt's choice, if that one works.
-    const gone = switched && row && message && untrack(() => !available(row) && available(message)) ? row : undefined
-    const next = due ?? (moved && !gone ? (row ?? message) : message)
+    const next = due ?? (row && (switched || late) ? untrack(() => opened(row, message)) : moved ? (row ?? message) : message)
     Object.assign(adopted, {
       sessionID,
       ...keys,
@@ -828,29 +826,38 @@ export function Prompt(props: PromptProps) {
         adopted.missed = next
         return
       }
-      // Says that the session's own model is missing.
-      if (gone) follow(gone, true)
-      follow(next, switched)
+      const stored = switched ? (row ?? message)?.model : undefined
+      // Changes nothing, but says that the model is missing.
+      if (stored && !local.model.valid(stored)) local.model.set({ providerID: stored.providerID, modelID: stored.modelID })
+      follow(next)
       adopted.pick = local.chosen()
       adopted.missed = undefined
     })
   })
 
-  function follow(next: SessionPick, switched: boolean) {
+  // What a session opens on: its row, and for an agent or a model this TUI does not have, the newest prompt's. The two
+  // are settled apart, so that a missing agent does not move the session to another model or account.
+  function opened(row: SessionPick, message?: SessionPick): SessionPick {
+    return {
+      agent: [row.agent, message?.agent].find(listed) ?? local.agent.current()?.name,
+      model: [row.model, message?.model].find((model) => model && local.model.valid(model)),
+    }
+  }
+
+  function listed(name: string | undefined) {
+    return local.agent.list().some((agent) => agent.name === name)
+  }
+
+  function follow(next: SessionPick) {
     // Only a primary agent, not a subagent, and never over a command line --agent.
-    if (!next.agent || !local.agent.list().some((x) => x.name === next.agent)) return
+    if (!next.agent || !listed(next.agent)) return
     if (!args.agent) local.agent.set(next.agent)
     const model = next.model
-    if (!model) return
-    // Opening a session reports a model this TUI does not have; following another client skips it quietly.
-    if (!switched && !sync.data.provider.find((item) => item.id === model.providerID)?.models[model.modelID]) return
+    // The model that stays keeps its own variant.
+    if (!model || !local.model.valid(model)) return
     local.model.set({ providerID: model.providerID, modelID: model.modelID })
     // A submission from here names the variant it was made with; setting it again would rewrite model.json each turn.
     if (model.variant !== local.model.variant.current()) local.model.variant.set(model.variant)
-  }
-
-  function available(pick: SessionPick) {
-    return local.agent.list().some((agent) => agent.name === pick.agent) && (!pick.model || local.model.valid(pick.model))
   }
 
   function currentPick() {

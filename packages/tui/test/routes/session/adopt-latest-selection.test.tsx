@@ -651,36 +651,97 @@ test("history that loads after the session's row does not take back a model bump
   })
 })
 
-// The newest prompt chose something that works, and the session's row names a model or an agent the server dropped.
-test.each([
-  { what: "model", row: { agent: "build", model: { id: "retired", providerID: "test" } } },
-  { what: "agent", row: { agent: "retired", model: { id: "model", providerID: "test" } } },
-])("a session whose $what is gone opens on its newest prompt's choice", async ({ what, row }) => {
-  const loaded = Promise.withResolvers<void>()
-  const chose = { agent: "plan", model: { providerID: "test", modelID: "other", variant: "max" } }
-  const history = (_url: URL, messages: readonly { info: { role: string } }[]) =>
-    loaded.promise.then(() =>
+/** A session's history that waits for `loaded`, and whose prompts all ran on `chose`. */
+function lateHistory(loaded: Promise<void>, chose: { agent: string; model: { providerID: string; modelID: string; variant?: string } }) {
+  return (_url: URL, messages: readonly { info: { role: string } }[]) =>
+    loaded.then(() =>
       json(messages.map((entry) => (entry.info.role === "user" ? { ...entry, info: { ...entry.info, ...chose } } : entry))))
-  await withApp({ width: 100, turns: true, choices: true, row, history }, async (rig) => {
-    const at = () => rig.api.prompt.snapshot()
-    // The row first: the prompt is up and has it, and no message yet.
-    await rig.until("the prompt to have the row", () =>
-      at().sessionID === sessionID && at().ready && rig.api.state.session.get(sessionID)?.model?.id === row.model.id)
-    if (what === "model") await rig.until("the missing model to be named", () => rig.frame().includes("test/retired is not valid"))
+}
+const stored = (id: string, variant?: string) => ({ id, providerID: "test", ...(variant ? { variant } : {}) })
+const on = (modelID: string, variant?: string) => ({ providerID: "test", modelID, ...(variant ? { variant } : {}) })
+const hasRow = (rig: Rig, modelID: string) =>
+  rig.until("the prompt to have the row", () =>
+    rig.api.prompt.snapshot().sessionID === sessionID && rig.api.prompt.snapshot().ready &&
+    rig.api.state.session.get(sessionID)?.model?.id === modelID)
+
+// "retired" is an agent or a model the server dropped. `elsewhere` is the agent of the screen before.
+test.each([
+  {
+    what: "the row's model is gone: the prompt's model, the row's agent",
+    row: { agent: "build", model: stored("retired") }, chose: { agent: "plan", model: on("other", "max") },
+    first: { agent: "build", modelID: "model" }, opens: bumped("max"), elsewhere: "plan",
+  },
+  {
+    what: "the row's agent is gone: the prompt's agent, the row's model and variant",
+    row: { agent: "retired", model: stored("other", "high") }, chose: { agent: "plan", model: on("model") },
+    first: { agent: "build", modelID: "other" }, opens: { ...bumped("high"), agent: "plan" }, elsewhere: "build",
+  },
+  {
+    what: "both are gone: the prompt's choice",
+    row: { agent: "retired", model: stored("retired") }, chose: { agent: "plan", model: on("other", "max") },
+    first: { agent: "build", modelID: "model" }, opens: { ...bumped("max"), agent: "plan" }, elsewhere: "build",
+  },
+  {
+    what: "the agent is gone in both: the agent that is there, the row's model and variant",
+    row: { agent: "retired", model: stored("other", "high") }, chose: { agent: "retired", model: on("model") },
+    first: { agent: "build", modelID: "other" }, opens: bumped("high"), elsewhere: "build",
+  },
+])("a session opens when $what", async ({ row, chose, first, opens, elsewhere }) => {
+  const loaded = Promise.withResolvers<void>()
+  await withApp({ width: 100, turns: true, choices: true, row, history: lateHistory(loaded.promise, chose) }, async (rig) => {
+    // The row first: what works of it is on the prompt before any message is there.
+    await hasRow(rig, row.model.id)
+    await rig.until("the working half of the row", () => rig.api.prompt.profile?.().model?.modelID === first.modelID)
+    expect(rig.api.prompt.profile?.().agent).toBe(first.agent)
+    if (row.model.id === "retired")
+      await rig.until("the missing model to be named", () => rig.frame().includes("test/retired is not valid"))
     expect(rig.messageIDs()).toEqual([])
     loaded.resolve()
     await rig.ready("second answer")
-    expect(await picked(rig, 1)).toEqual({ ...bumped("max"), agent: "plan" })
+    expect(await picked(rig, 1)).toEqual(opens)
 
     // Both at once: opened again, from a home screen that is on something else.
+    const at = () => rig.api.prompt.snapshot()
     rig.api.route.navigate("home")
     await rig.until("the home prompt", () => at().sessionID === null && at().ready)
-    expect(rig.api.prompt.setProfile?.({ sessionID: null, agent: "build", model: { providerID: "test", modelID: "model" } })?.status)
-      .toBe("applied")
+    expect(rig.api.prompt.setProfile?.({ sessionID: null, agent: elsewhere, model: on("model") })?.status).toBe("applied")
     rig.api.route.navigate("session", { sessionID })
     await rig.until("this session's prompt", () => at().sessionID === sessionID && at().ready)
     await rig.ready("second answer")
-    expect(await picked(rig, 2)).toEqual({ ...bumped("max"), agent: "plan" })
+    expect(await picked(rig, 2)).toEqual(opens)
+    // Later changes on the row are followed as before.
+    bump(rig, "model")
+    await rig.until("the bump", () => rig.api.prompt.profile?.().model?.modelID === "model")
+  })
+})
+
+test("a pick made by hand before the history loads stays, also when the row's agent is gone", async () => {
+  const loaded = Promise.withResolvers<void>()
+  const row = { agent: "retired", model: stored("other", "high") }
+  const history = lateHistory(loaded.promise, { agent: "plan", model: on("other", "max") })
+  await withApp({ width: 100, turns: true, choices: true, row, history }, async (rig) => {
+    await hasRow(rig, "other")
+    await rig.until("the row's model", () => rig.api.prompt.profile?.().model?.modelID === "other")
+    expect(rig.api.prompt.setProfile?.({ sessionID, model: on("model") })?.status).toBe("applied")
+    loaded.resolve()
+    await rig.ready("second answer")
+    expect(await picked(rig, 1)).toEqual(initial)
+  })
+})
+
+test("opening a session whose model is gone leaves the model that stays on its own variant", async () => {
+  await withApp({ width: 100, turns: true, choices: true }, async (rig) => {
+    await rig.ready("second answer")
+    expect(rig.api.prompt.setProfile?.({ sessionID, model: on("other"), variant: "high" })?.status).toBe("applied")
+    rig.emit({
+      id: "evt_gone_row",
+      type: "session.updated",
+      properties: { sessionID: forkID, info: { ...session, id: forkID, agent: "build", model: stored("retired") } },
+    })
+    await rig.until("the row to sync", () => rig.api.state.session.get(forkID)?.model?.id === "retired")
+    rig.api.route.navigate("session", { sessionID: forkID })
+    await rig.until("the missing model to be named", () => rig.frame().includes("test/retired is not valid"))
+    expect(rig.api.prompt.profile?.()).toMatchObject({ model: { modelID: "other" }, variant: "high" })
   })
 })
 
