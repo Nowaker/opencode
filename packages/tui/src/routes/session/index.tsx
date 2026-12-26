@@ -189,7 +189,17 @@ import { isClick, onClick } from "../../ui/click"
 import { DialogModel } from "../../component/dialog-model"
 import { TranscriptFilter } from "./transcript-filter"
 import { toolOutputRowID, TranscriptDisclosure } from "./transcript-disclosure"
-import { deliveryBadge, inboxWake, promptDeliveries, overruledProfile, transcriptOrder, type PromptDelivery } from "./prompt-delivery"
+import {
+  deliveryBadge,
+  inboxWake,
+  overruledProfile,
+  promptDeliveries,
+  queueWait,
+  transcriptOrder,
+  turnWork,
+  type PromptDelivery,
+  type TurnWork,
+} from "./prompt-delivery"
 import { DialogTranscriptFilter } from "./dialog-transcript-filter"
 import { ChatVisibilitySaveControls } from "./chat-visibility-save"
 import { ChatVisibilityStrip } from "./chat-visibility-strip"
@@ -445,6 +455,13 @@ export function Session(props: {
       inbox: (messageID) => inboxWake(sync.data.part[messageID] ?? []),
     })
   })
+
+  // Looked up only while a prompt is queued, which is the only place that names it.
+  const queuedBehind = createMemo(() =>
+    [...deliveries().values()].some((delivery) => delivery.state === "queued")
+      ? turnWork(messagesBeforeRevert(), (messageID) => sync.data.part[messageID] ?? [])
+      : [],
+  )
 
   // The messages as drawn: a prompt stays at the bottom until a step reads it, then sits just before that step. What a
   // revert took keeps its stored order at the end, so an index from the revert on is the same in `messages()`.
@@ -2272,6 +2289,7 @@ export function Session(props: {
                             message={message as UserMessage}
                             parts={sync.data.part[message.id] ?? []}
                             delivery={deliveries().get(message.id)}
+                            queuedBehind={queuedBehind()}
                           />
                         </Match>
                         <Match when={message.role === "assistant"}>
@@ -2516,6 +2534,7 @@ function UserMessage(props: {
   onMouseUp: (event: MouseEvent) => void
   index: number
   delivery?: PromptDelivery
+  queuedBehind?: readonly TurnWork[]
 }) {
   const ctx = use()
   const local = useLocal()
@@ -2576,6 +2595,15 @@ function UserMessage(props: {
     ].flatMap((detail) => (detail ? [detail] : []))
   })
   const footerText = createMemo(() => details().length > 0 || overruled() !== undefined)
+  // Kept out of `footerText`, so its appearing beside the badge moves nothing.
+  const waits = createMemo(() => {
+    if (!prompt() || props.delivery?.state !== "queued" || !props.queuedBehind?.length) return
+    return queueWait(props.queuedBehind, {
+      created: props.message.time.created,
+      now: secondTicker.watch(),
+      name: (call) => (call.tool === "task" ? `${subagentKind(local, call.state.input)} Task` : call.tool),
+    })
+  })
   const metadataVisible = createMemo(() => badge() || footerText())
   // The continuation belongs to the compaction it follows, which has no menu of its own.
   const actions = () => kind() !== "compaction" && TuiConfig.promptActionsButton(ctx.tui.message_actions)
@@ -2746,8 +2774,8 @@ function UserMessage(props: {
                           )}
                         </Show>
                         <span style={{ fg: theme.textMuted }}>
-                          {badge() && details().length ? " " : ""}
-                          {details().join(" · ")}
+                          {badge() && (details().length || waits()) ? " " : ""}
+                          {[...details(), ...(waits() ? [waits()] : [])].join(" · ")}
                         </span>
                       </text>
                       <Show when={actions()}>
@@ -3473,6 +3501,7 @@ function GenericTool(props: ToolProps) {
   const call = useContext(toolCallScope)
   // Never red: in the transcript red means a failed tool call.
   const colors = createMemo(() => toolInputColors(theme))
+  const unfinished = createMemo(() => props.part.state.status === "pending" || props.part.state.status === "running")
   const output = createMemo(() => props.output?.trim() ?? "")
   const [inputExpanded, setInputExpanded] = createSignal(false)
   const [outputExpanded, setOutputExpanded] = createSignal(false)
@@ -3609,6 +3638,7 @@ function GenericTool(props: ToolProps) {
               icon="⚙"
               pending="Writing command…"
               complete={true}
+              spinner={unfinished() && "icon"}
               part={props.part}
               footerBelow={input(props.input).includes("\n")}
               onClick={expandableOutput() ? toggleCall : undefined}
@@ -3633,6 +3663,7 @@ function GenericTool(props: ToolProps) {
           {(block) => (
             <BlockTool
               title={`# ${props.tool}`}
+              spinner={unfinished()}
               part={props.part}
               hint={expandHint(
                 block().overflow || heldOutput(),
@@ -3945,6 +3976,10 @@ export function StyledOutput(props: {
   )
 }
 
+// `true` draws the spinner before the row with its times on a line below; "icon" puts it in the icon's place, so
+// the row looks the same once the call has finished, but for its icon.
+type InlineSpinner = boolean | "icon"
+
 function InlineTool(props: {
   icon: string
   iconColor?: RGBA
@@ -3952,7 +3987,7 @@ function InlineTool(props: {
   complete: unknown
   pending: string
   failure?: string
-  spinner?: boolean
+  spinner?: InlineSpinner
   separate?: boolean
   footerBelow?: boolean
   children: JSX.Element
@@ -4053,7 +4088,7 @@ export function InlineToolRow(props: {
   complete: unknown
   pending: string
   failure?: string
-  spinner?: boolean
+  spinner?: InlineSpinner
   separate?: boolean
   footerBelow?: boolean
   timestamp?: string
@@ -4083,7 +4118,7 @@ export function InlineToolRow(props: {
       }}
     >
       <Switch>
-        <Match when={props.spinner}>
+        <Match when={props.spinner === true}>
           <Spinner color={props.color} children={props.children} textRef={props.findRef} />
           <Show when={props.timestamp}>
             <box paddingLeft={INLINE_TOOL_ICON_WIDTH}>
@@ -4107,13 +4142,22 @@ export function InlineToolRow(props: {
             when={props.complete || props.failed}
           >
             <box flexDirection="row">
-              <text
-                width={INLINE_TOOL_ICON_WIDTH}
-                fg={props.failed ? props.errorColor : (props.iconColor ?? props.color)}
-                attributes={props.denied ? TextAttributes.STRIKETHROUGH : undefined}
+              <Show
+                when={props.spinner === "icon"}
+                fallback={
+                  <text
+                    width={INLINE_TOOL_ICON_WIDTH}
+                    fg={props.failed ? props.errorColor : (props.iconColor ?? props.color)}
+                    attributes={props.denied ? TextAttributes.STRIKETHROUGH : undefined}
+                  >
+                    {props.icon}
+                  </text>
+                }
               >
-                {props.icon}
-              </text>
+                <box width={INLINE_TOOL_ICON_WIDTH} flexShrink={0}>
+                  <Spinner color={props.color} />
+                </box>
+              </Show>
               <text
                 ref={(el: TextRenderable) => { markOwnIds(el); props.findRef?.(el) }}
                 flexGrow={1}
@@ -4208,7 +4252,9 @@ function BlockTool(props: {
               </box>
             }
           >
-            <Spinner color={theme.textMuted}>{title().replace(/^# /, "")}</Spinner>
+            <box paddingLeft={3}>
+              <Spinner color={theme.textMuted}>{title().replace(/^# /, "")}</Spinner>
+            </box>
           </Show>
         )}
       </Show>
@@ -4680,12 +4726,16 @@ function taskRunning(sync: ReturnType<typeof useSync>, part: ToolPart) {
   return child !== undefined && (sync.data.session_status[child]?.type ?? "idle") !== "idle"
 }
 
+// tui.json agent_display.notices names the subagent; with 'none' the card says 'Subagent Task'.
+function subagentKind(local: ReturnType<typeof useLocal>, input: Record<string, unknown>) {
+  return local.agent.label(stringValue(input.subagent_type) ?? "general", "notices") ?? "Subagent"
+}
+
 function Task(props: ToolProps) {
   const ctx = use()
   const call = useContext(toolCallScope)
   const local = useLocal()
-  // tui.json agent_display.notices names the subagent; with 'none' the card says 'Subagent Task'.
-  const kind = () => local.agent.label(stringValue(props.input.subagent_type) ?? "general", "notices") ?? "Subagent"
+  const kind = () => subagentKind(local, props.input)
   const descriptionRef = findAffixedRef({
     messageID: props.part.messageID, anchorID: props.part.id, key: `${props.part.id}:input`,
     ordinal: findBodyOrdinal(call?.findOrdinal() ?? 0),

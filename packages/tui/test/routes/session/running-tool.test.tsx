@@ -1,0 +1,143 @@
+import { expect, setDefaultTimeout, test } from "bun:test"
+import type { ToolPart } from "@opencode-ai/sdk/v2"
+import { sessionID, withApp, type Rig } from "../../fixture/apply-revert"
+import { directory } from "../../fixture/tui-sdk"
+import { SPINNER_FRAMES } from "../../../src/component/spinner"
+
+setDefaultTimeout(60_000)
+
+const config = { footer: { time: "user", duration: "tool", message_id: "none" } } as const
+const model = { providerID: "test", modelID: "model" }
+const ago = (seconds: number) => Date.now() - seconds * 1000
+
+const busy = (rig: Rig) =>
+  rig.emit({ id: "evt_busy", type: "session.status", properties: { sessionID, status: { type: "busy" } } })
+
+function prompt(rig: Rig, id: string, created: number, body: string) {
+  rig.emit({
+    id: `evt_${id}`,
+    type: "message.updated",
+    properties: { sessionID, info: { id, sessionID, role: "user", agent: "build", model, time: { created } } },
+  })
+  rig.emit({
+    id: `evt_part_${id}`,
+    type: "message.part.updated",
+    properties: { sessionID, time: created, part: { id: `prt_${id}`, sessionID, messageID: id, type: "text", text: body } },
+  })
+}
+
+function step(rig: Rig, id: string, parentID: string, created: number, summary = false) {
+  rig.emit({
+    id: `evt_${id}`,
+    type: "message.updated",
+    properties: {
+      sessionID,
+      info: {
+        id,
+        sessionID,
+        role: "assistant",
+        parentID,
+        mode: "build",
+        agent: "build",
+        ...model,
+        path: { cwd: directory, root: directory },
+        cost: 0,
+        tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+        time: { created },
+        ...(summary ? { summary } : {}),
+      },
+    },
+  })
+}
+
+function call(rig: Rig, messageID: string, tool: string, state: ToolPart["state"]) {
+  const id = `prt_${messageID}_${tool}`
+  rig.emit({
+    id: `evt_${id}_${state.status}`,
+    type: "message.part.updated",
+    properties: { sessionID, time: Date.now(), part: { id, sessionID, messageID, type: "tool", callID: id, tool, state } },
+  })
+}
+
+const row = (rig: Rig, text: string) => rig.frame().split("\n").find((line) => line.includes(text)) ?? ""
+const spins = (rig: Rig, text: string) => SPINNER_FRAMES.some((frame) => row(rig, text).includes(`${frame} ${text}`))
+
+test("a call to a tool without its own renderer spins until it is finished, in the same place", async () => {
+  await withApp({ width: 100, config }, async (rig) => {
+    await rig.ready("second answer")
+    prompt(rig, "msg_0010", ago(30), "start work")
+    busy(rig)
+    step(rig, "msg_0011", "msg_0010", ago(29))
+    const input = { query: "needle" }
+    const start = ago(20)
+
+    call(rig, "msg_0011", "second_brain_find", { status: "pending", input: {}, raw: "" })
+    await rig.until("a spinner while the call is being written", () => spins(rig, "second_brain_find"))
+
+    call(rig, "msg_0011", "second_brain_find", { status: "running", input, time: { start } })
+    await rig.until("a spinner while it runs", () => spins(rig, "second_brain_find [query=needle]"))
+    expect(row(rig, "second_brain_find")).not.toContain("⚙")
+    const column = row(rig, "second_brain_find").indexOf("second_brain_find")
+    // The time stays on the call's own row, where it is once the call has finished.
+    expect(row(rig, "second_brain_find")).toMatch(/\[query=needle\] · .*\d+s/)
+
+    call(rig, "msg_0011", "second_brain_find", {
+      status: "completed", input, output: "found", title: "", metadata: {}, time: { start, end: Date.now() },
+    })
+    await rig.until("its icon once it is finished", () => row(rig, "second_brain_find").includes("⚙ second_brain_find"))
+    expect(spins(rig, "second_brain_find")).toBe(false)
+    expect(row(rig, "second_brain_find").indexOf("second_brain_find")).toBe(column)
+  })
+})
+
+test("a call whose input is shown as a block spins in its title", async () => {
+  await withApp({ width: 100, config: { ...config, tool_input: { collapse: { generic: 5 } } } }, async (rig) => {
+    await rig.ready("second answer")
+    prompt(rig, "msg_0010", ago(30), "start work")
+    busy(rig)
+    step(rig, "msg_0011", "msg_0010", ago(29))
+    const input = { query: "needle" }
+    const start = ago(20)
+    call(rig, "msg_0011", "second_brain_find", { status: "running", input, time: { start } })
+    await rig.until("a spinner in the title", () => spins(rig, "second_brain_find"))
+    call(rig, "msg_0011", "second_brain_find", {
+      status: "completed", input, output: "found", title: "", metadata: {}, time: { start, end: Date.now() },
+    })
+    await rig.until("the plain title", () => row(rig, "second_brain_find").includes("# second_brain_find"))
+  })
+})
+
+test("a queued prompt names the call it waits for", async () => {
+  await withApp({ width: 120, config }, async (rig) => {
+    await rig.ready("second answer")
+    prompt(rig, "msg_0010", ago(200), "start work")
+    busy(rig)
+    step(rig, "msg_0011", "msg_0010", ago(199))
+    prompt(rig, "msg_0012", ago(60), "actually, don't dismiss")
+    await rig.until("the queued prompt", () => rig.frame().includes(" QUEUED "))
+    expect(rig.frame()).not.toContain("waits for")
+
+    call(rig, "msg_0011", "second_brain_find", { status: "running", input: { query: "needle" }, time: { start: ago(72) } })
+    await rig.until("the call by name", () => /QUEUED .* · waits for second_brain_find, 1m \d+s +\[ actions/.test(row(rig, " QUEUED ")))
+    await rig.evidence("queued-prompt-waits-for-call")
+
+    call(rig, "msg_0011", "bash", { status: "running", input: { command: "sleep 900" }, time: { start: ago(20) } })
+    await rig.until("the longest call and how many more", () => /waits for second_brain_find, 1m \d+s \+1 /.test(row(rig, " QUEUED ")))
+  })
+})
+
+test("a queued prompt names a running subagent and a running compaction", async () => {
+  await withApp({ width: 120, config }, async (rig) => {
+    await rig.ready("second answer")
+    prompt(rig, "msg_0010", ago(200), "start work")
+    busy(rig)
+    step(rig, "msg_0011", "msg_0010", ago(199))
+    prompt(rig, "msg_0012", ago(60), "and another thing")
+    call(rig, "msg_0011", "task", {
+      status: "running", input: { subagent_type: "explore", description: "look around" }, time: { start: ago(20) },
+    })
+    await rig.until("the subagent", () => /waits for Explore Task, 2\ds/.test(row(rig, " QUEUED ")))
+    step(rig, "msg_0013", "msg_0010", ago(10), true)
+    await rig.until("the compaction", () => /waits for compaction, 1\ds/.test(row(rig, " QUEUED ")))
+  })
+})
