@@ -50,6 +50,7 @@ type Input = {
   blocks: TuiPluginApi["blocks"]
   sessionOptions: TuiPluginApi["sessionOptions"]
   turnErrors: TuiPluginApi["turnErrors"]
+  questions: TuiPluginApi["questions"]
 }
 
 function routeNavigate(route: ReturnType<typeof useRoute>, name: string, params?: Record<string, unknown>) {
@@ -223,6 +224,7 @@ export function createTuiApiAdapters(input: Input): Omit<TuiPluginApi, "lifecycl
     blocks: input.blocks,
     sessionOptions: input.sessionOptions,
     turnErrors: input.turnErrors,
+    questions: input.questions,
     keys: {
       formatSequence(parts) {
         return Keymap.formatKeySequence(parts, input.tuiConfig)

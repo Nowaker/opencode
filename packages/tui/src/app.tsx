@@ -523,6 +523,7 @@ function App(props: { instant: Accessor<boolean>; onSnapshot?: () => Promise<str
       blocks: { register: pluginRuntime.registerBlock },
       sessionOptions: { register: pluginRuntime.registerSessionOptions },
       turnErrors: { register: pluginRuntime.registerTurnErrors },
+      questions: { register: pluginRuntime.registerQuestions },
     }),
     (seal) => {
       if (!composerSeal?.commit(seal)) return { status: "stale" }
