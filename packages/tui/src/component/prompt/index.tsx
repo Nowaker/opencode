@@ -433,7 +433,11 @@ export function Prompt(props: PromptProps) {
     idle: () => status().type === "idle",
     read: (sessionID) =>
       sdk.client.experimental.session.running({ sessionID }, { throwOnError: true }).then((result) => result.data),
-    stop: (sessionID) => sdk.client.experimental.session.stopLeft({ sessionID }, { throwOnError: true }),
+    stop: async (sessionID) => {
+      const { data } = await sdk.client.experimental.session.stopLeft({ sessionID }, { throwOnError: true })
+      const names = data.filter((call) => !call.ended).map((call) => call.command)
+      if (names.length > 0) throw new Error(`Told to stop, but still running after 10 seconds: ${names.join(", ")}`)
+    },
     failed: (error) =>
       toast.show({ title: "Failed to stop background work", message: errorMessage(error), variant: "error" }),
   })
