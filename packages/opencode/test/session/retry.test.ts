@@ -32,6 +32,30 @@ function wrap(message: unknown): ReturnType<NamedError["toObject"]> {
   return { name: "", data: { message } }
 }
 
+describe("session.retry.recovery", () => {
+  const refused = (recovery: unknown, over: Partial<{ message: string; statusCode: number; isRetryable: boolean }> = {}) =>
+    new SessionV1.APIError({ message: "Refused.", statusCode: 401, isRetryable: false, ...over,
+      responseBody: JSON.stringify({ type: "error", error: { type: "api_error", message: "Refused.", recovery } }) }).toObject()
+  const inSeconds = (seconds: number) => new Date(Date.now() + seconds * 1000).toISOString()
+
+  test("a refusal Meridian says to repeat is retried, whatever its status", () => {
+    expect(SessionRetry.retryable(refused({ kind: "retry", retry_at: null, reason: "account_ruled_out" }), retryProvider)).toEqual({ message: "Refused." })
+    expect(SessionRetry.retryable(refused({ kind: "retry", retry_at: inSeconds(5), reason: "meridian_busy" }), retryProvider)).toBeDefined()
+    expect(SessionRetry.retryable(refused({ kind: "retry", retry_at: inSeconds(3600), reason: "meridian_busy" }), retryProvider)).toBeUndefined()
+  })
+
+  test.each(["wait", "person", "request"])("a refusal of the kind %s is not repeated, even with a status that is", (kind) => {
+    expect(SessionRetry.retryable(refused({ kind, retry_at: null, reason: "any" }, { statusCode: 503, isRetryable: true }), retryProvider)).toBeUndefined()
+  })
+
+  test("without a kind this opencode knows, the status decides as before", () => {
+    for (const recovery of [undefined, null, "retry", { kind: "later" }]) {
+      expect(SessionRetry.retryable(refused(recovery, { statusCode: 503 }), retryProvider)).toBeDefined()
+      expect(SessionRetry.retryable(refused(recovery), retryProvider)).toBeUndefined()
+    }
+  })
+})
+
 describe("session.retry.delay", () => {
   test("caps delay at 30 seconds when headers missing", () => {
     const error = apiError()

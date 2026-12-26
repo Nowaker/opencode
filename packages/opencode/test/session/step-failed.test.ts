@@ -6,6 +6,8 @@ import { SessionProjector } from "@opencode-ai/core/session/projector"
 import { FSUtil } from "@opencode-ai/core/fs-util"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
+import { DatabaseTransaction } from "@opencode-ai/core/database/transaction"
+import { Database as Sqlite } from "bun:sqlite"
 import { beforeEach, expect } from "bun:test"
 import { Deferred, Effect, Fiber, Layer } from "effect"
 import path from "path"
@@ -254,6 +256,56 @@ it.instance("a step that called a tool is kept: the tool never runs again, and t
     expect(replies(yield* ctx.sessions.messages({ sessionID })).map(({ info }) => [info.finish, info.error?.name])).toEqual([
       ["tool-calls", undefined], ["stop", undefined],
     ])
+  }), { git: true }, 30_000)
+
+it.instance("a step tried again after a wait is sent once a try, without opencode's own quick retries", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const { sessionID } = ctx
+    plugin.decide = () => plugin.asked.length === 1 ? { kind: "wait", until: Date.now() + 40, reason: REASON } : undefined
+    // By itself opencode repeats a 502 five times.
+    yield* ctx.llm.push(broken(), httpError(502, { error: { message: "Bad Gateway" } }))
+    yield* ctx.prompt.prompt(ask(sessionID))
+    yield* pollWithTimeout(ctx.sessions.messages({ sessionID }).pipe(Effect.map((all) => replies(all).some(({ info }) => info.error) || undefined)),
+      "the second try did not end the turn", "10 seconds")
+    expect(yield* steps(ctx.llm)).toHaveLength(2)
+    expect(plugin.asked).toHaveLength(2)
+  }), { git: true }, 30_000)
+
+it.instance("while another process holds the database, the failed step is kept in memory and waits once it is free", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const { sessionID } = ctx
+    const { db } = yield* Database.Service
+    const file = (yield* db.all<{ file: string }>("PRAGMA database_list").pipe(Effect.orDie))[0]!.file
+    // opencode then waits in Effect and does not block the thread that also holds the other connection.
+    yield* db.run("PRAGMA busy_timeout = 0").pipe(Effect.orDie)
+    const holder = new Sqlite(file)
+    yield* Effect.addFinalizer(() => Effect.sync(() => holder.close()))
+    const blocked = yield* Deferred.make<void>()
+    yield* Effect.acquireRelease(
+      Effect.sync(() => DatabaseTransaction.observeWait(() => {
+        Deferred.doneUnsafe(blocked, Effect.void)
+        return () => {}
+      })),
+      (stop) => Effect.sync(stop),
+    )
+    plugin.decide = () => {
+      holder.run("BEGIN IMMEDIATE")
+      return { kind: "wait", until: Date.now() + HOUR, reason: REASON }
+    }
+    yield* ctx.llm.push(broken(), reply().text("done").stop())
+    const turn = yield* ctx.prompt.prompt(ask(sessionID)).pipe(Effect.forkChild)
+    yield* awaitWithTimeout(Deferred.await(blocked), "the failed step never waited for the database")
+    expect(yield* ctx.pauses.get(sessionID)).toBeUndefined()
+    holder.run("ROLLBACK")
+    yield* Fiber.join(turn)
+    expect(yield* ctx.pauses.get(sessionID)).toMatchObject({ reason: REASON })
+
+    yield* ctx.prompt.unpause({ sessionID, source: { kind: "tui" } })
+    yield* answered(ctx.llm, 2)
+    yield* idle(sessionID)
+    expect(replies(yield* ctx.sessions.messages({ sessionID }))).toMatchObject([{ text: "done" }])
   }), { git: true }, 30_000)
 
 it.instance("no program pushes a waiting session: its prompt is held, whatever model it names", () =>

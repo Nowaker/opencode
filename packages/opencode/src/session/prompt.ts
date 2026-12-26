@@ -2495,6 +2495,9 @@ const layer = Layer.effect(
       }))
     })
 
+    // The input whose failed step a session waited out last. Its next tries are one request each: the wait before each
+    // is the retry, and opencode's own quick ones would multiply them.
+    const waitedOut = new Map<SessionID, MessageID>()
     // One timer per waiting session: nothing else runs for it, and nothing is read before its time.
     const waitTimers = new Map<SessionID, Fiber.Fiber<void>>()
     const startWait: (sessionID: SessionID, pause: SessionPause.Info) => Effect.Effect<void> = Effect.fnUntraced(function* (sessionID, pause) {
@@ -3422,6 +3425,7 @@ const layer = Layer.effect(
       })).pipe(Effect.orDie)
       // Subagents go on: what broke this step says nothing about theirs.
       if (parked.created && waits) {
+        waitedOut.set(sessionID, input.parentID)
         yield* failureNotice(sessionID, input.parentID, input.refusal.message, parked.pause)
         if (input.resumeAt !== undefined || input.session.parentID) yield* startWait(sessionID, parked.pause)
       } else if (parked.created) yield* announcePause(parkInput, parked.pause, { error: refusal, preserved: input.preserveAttempt })
@@ -4916,7 +4920,7 @@ const layer = Layer.effect(
                 assistantMessage: msg,
                 sessionID,
                 model,
-                failures,
+                failures: waitedOut.get(sessionID) === lastUser.id ? SessionRetry.RETRY_MAX_RETRIES : failures,
                 takeFailure: ({ error, toolCalled }) => decideFailure({ error, toolCalled, route: input.route }).pipe(
                   Effect.map((decision) => {
                     failed = decision && {
@@ -5231,6 +5235,7 @@ const layer = Layer.effect(
                   })
               : undefined,
           }).pipe(Effect.ensuring(Effect.sync(() => AutoSwitch.stopServing(sessionID))))
+          if (outcome !== "park") waitedOut.delete(sessionID)
           if (returning && outcome === "blocked") {
             yield* sessions.removeMessage({ sessionID, messageID: handle.message.id })
             declinedReturn = true
