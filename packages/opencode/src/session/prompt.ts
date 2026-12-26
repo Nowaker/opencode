@@ -2522,14 +2522,26 @@ const layer = Layer.effect(
       guarded: boolean,
     ) {
       const released: { readonly sessionID: SessionID; readonly pause: SessionPause.Info }[] = []
-      // The newest one that can go at all: a subagent whose pause is unreadable, or that may not be changed, would
-      // otherwise keep every older one paused for good.
+      // The newest one that can go at all: a subagent whose pause is unreadable, that may not be changed or that is under
+      // maintenance would otherwise keep every older one paused for good.
       const newest = Effect.gen(function* () {
-        for (const id of yield* pauses.inherited(sessionID)) {
+        const passed: string[] = []
+        const usable = Effect.fnUntraced(function* (id: SessionID) {
           const pause = yield* pauses.get(id)
-          if (pause && (yield* canInheritPauseChange(id, guarded))) return pause
+          return pause && (yield* canInheritPauseChange(id, guarded)) ? pause : undefined
+        })
+        let found: SessionPause.Info | undefined
+        for (const id of yield* pauses.inherited(sessionID)) {
+          found = yield* usable(id).pipe(Effect.catchCause((cause) =>
+            Effect.logWarning("subagent cannot be read", { "session.id": id, root: sessionID, cause: Cause.pretty(cause) }).pipe(
+              Effect.as(undefined),
+            )))
+          if (found) break
+          passed.push(id)
         }
-        return undefined
+        if (passed.length)
+          yield* Effect.logWarning("subagents passed over", { "session.id": sessionID, passed: passed.join(", ") })
+        return found
       })
       const own = lifted ?? (yield* newest)
       if (!own) return { released, skipped: 0 }

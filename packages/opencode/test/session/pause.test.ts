@@ -1890,8 +1890,9 @@ it.instance("unpausing a session that is not paused leaves subagents an older pa
 )
 
 for (const [stuck, change] of [
-  ["whose pause is unreadable", sql`json_remove(metadata, '$.pause.source')`],
-  ["with a protected history", sql`json_set(metadata, '$.messageHistory', json('{}'))`],
+  ["whose pause is unreadable", (id: SessionID) => sql`update ${SessionTable} set metadata = json_remove(metadata, '$.pause.source') where id = ${id}`],
+  ["with a protected history", (id: SessionID) => sql`update ${SessionTable} set metadata = json_set(metadata, '$.messageHistory', json('{}')) where id = ${id}`],
+  ["under maintenance", (id: SessionID) => sql`insert into session_maintenance_fence values(${id}, 'fixture', 'replace')`],
 ] as const) {
   it.instance(`the newest left-behind subagent ${stuck} does not keep the older ones paused`, () =>
     Effect.gen(function* () {
@@ -1902,11 +1903,13 @@ for (const [stuck, change] of [
       const { pause } = yield* ctx.prompt.pause({ sessionID: root, source: { kind: "tui" } })
       yield* ctx.pauses.write(older!.id, { ...(yield* ctx.pauses.get(older!.id))!, at: pause.at - 1 })
       yield* ctx.pauses.write(root, undefined)
-      yield* db.run(sql`update ${SessionTable} set metadata = ${change} where id = ${newest!.id}`).pipe(Effect.orDie)
+      yield* db.run(change(newest!.id)).pipe(Effect.orDie)
 
       expect((yield* ctx.prompt.unpause({ sessionID: root })).changed).toBe(true)
       expect(yield* ctx.pauses.get(older!.id)).toBeUndefined()
-      expect((yield* ctx.sessions.get(newest!.id)).metadata?.pause).toMatchObject({ root })
+      const left = yield* db.select({ metadata: SessionTable.metadata }).from(SessionTable).where(eq(SessionTable.id, newest!.id)).get()
+        .pipe(Effect.orDie)
+      expect(left?.metadata?.pause).toMatchObject({ root })
     }),
   )
 }
