@@ -647,6 +647,8 @@ export function Prompt(props: PromptProps) {
     ),
   )
 
+  // A session that waits to try its failed step again is idle, but a Stop ends that wait and its turn.
+  const stoppable = createMemo(() => status().type !== "idle" || status().paused?.source.client === "step_failed")
   const aborting = createMemo(() => !!props.sessionID && store.aborting === props.sessionID)
   let abortTimeout: ReturnType<typeof setTimeout> | undefined
   createEffect(() => {
@@ -661,7 +663,7 @@ export function Prompt(props: PromptProps) {
   function abort() {
     const sessionID = props.sessionID
     if (!sessionID) return
-    if (status().type === "idle") {
+    if (!stoppable()) {
       toast.show({ message: "Session is not running", variant: "info", duration: 2000 })
       return
     }
@@ -926,7 +928,7 @@ export function Prompt(props: PromptProps) {
         name: "session.interrupt",
         category: "Session",
         hidden: true,
-        enabled: status().type !== "idle",
+        enabled: stoppable(),
         run: () => {
           if (auto()?.visible) return
           if (!input.focused) return

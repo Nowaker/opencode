@@ -32,17 +32,19 @@ export type Answer = Effect.Success<ReturnType<typeof ask>>
 /** The plugin's decision, or none: also when it throws, hangs or answers with something else than a decision. */
 export const ask = Effect.fn("StepFailure.ask")(function* (plugin: Plugin.Interface, failure: Failure) {
   const output: { decision?: Decision } = {}
-  yield* plugin.trigger("experimental.session.step.failed", failure, output).pipe(
+  const answered = yield* plugin.trigger("experimental.session.step.failed", failure, output).pipe(
     Effect.timeout(ANSWER_LIMIT),
+    Effect.as(true),
     Effect.catchCause((cause) =>
       Cause.hasInterruptsOnly(cause)
         ? Effect.failCause(cause)
         : Effect.logWarning("plugin did not decide on a failed step", {
             "session.id": failure.sessionID, cause: Cause.pretty(cause),
-          })),
+          }).pipe(Effect.as(false))),
     Effect.orDie,
   )
-  if (output.decision === undefined) return undefined
+  // One that failed or came too late may have left half an answer.
+  if (!answered || output.decision === undefined) return undefined
   const decision = Option.getOrUndefined(decode(output.decision))
   if (!decision) yield* Effect.logWarning("plugin's decision on a failed step is malformed", { "session.id": failure.sessionID })
   return decision

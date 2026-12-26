@@ -235,7 +235,10 @@ export function next(input: {
   const error = input.parse(input.cause)
   const retry = retryable(error, input.provider)
   if (!retry || input.attempt > RETRY_MAX_RETRIES) return
-  const wait = delay(input.attempt, SessionV1.APIError.isInstance(error) ? error : undefined)
+  const wait = Math.max(
+    delay(input.attempt, SessionV1.APIError.isInstance(error) ? error : undefined),
+    (recovery(error)?.retryAt ?? 0) - Date.now(),
+  )
   return { ...retry, attempt: input.attempt, error, wait }
 }
 

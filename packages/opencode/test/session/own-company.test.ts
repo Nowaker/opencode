@@ -34,7 +34,7 @@ const route = (value: string) => {
 /** A session set to `agent` and `model`, and what a prompt to it is stored with. */
 const admit = Effect.fnUntraced(function* (
   session: { agent: string; model: string; metadata?: (id: string) => Record<string, unknown> },
-  prompt: { agent?: string; model?: string; text?: string; ignored?: true; promptOptions?: SessionV1.PromptOptions },
+  prompt: { agent?: string; model?: string; text?: string; ignored?: true; promptOptions?: SessionV1.PromptOptions; times?: number },
 ) {
   const { directory } = yield* TestInstance
   const fs = yield* FSUtil.Service
@@ -63,7 +63,8 @@ const admit = Effect.fnUntraced(function* (
   yield* sessions.setAgentModel({ sessionID, agent: session.agent, model: { id: own.modelID, providerID: own.providerID, variant: "default" }, time: Date.now() })
   if (session.metadata) yield* sessions.setMetadata({ sessionID, metadata: session.metadata(sessionID) })
   const messageID = MessageID.ascending()
-  yield* (yield* SessionPrompt.Service).prompt({
+  const service = yield* SessionPrompt.Service
+  for (let sent = 0; sent < (prompt.times ?? 1); sent++) yield* service.prompt({
     sessionID, messageID, noReply: true, ...(prompt.agent && { agent: prompt.agent }), ...(prompt.model && { model: route(prompt.model) }),
     ...(prompt.promptOptions && { promptOptions: prompt.promptOptions }),
     parts: [{ type: "text", text: prompt.text ?? "go on", ...(prompt.ignored && { ignored: true }) }],
@@ -86,6 +87,13 @@ it.instance("Hephaestus on a Claude model the session was still set to goes to i
       ran: `${HEPHAESTUS} on openai/gpt-6.3-sol#xhigh`, session: `${HEPHAESTUS} on openai/gpt-6.3-sol`, chosen: false,
       lines: [`Went on with gpt-6.3-sol on openai (xhigh): ${HEPHAESTUS} does not run on claude-opus-5-6, which this session was still set to.`],
     })
+  }), { git: true }, 30_000)
+
+it.instance("a prompt that comes twice under one ID stays corrected, with one line", () =>
+  Effect.gen(function* () {
+    const twice = yield* admit({ agent: HEPHAESTUS, model: "anthropic/claude-opus-5-6" }, { agent: HEPHAESTUS, model: "anthropic/claude-opus-5-6", times: 2 })
+    expect(twice).toMatchObject({ ran: `${HEPHAESTUS} on openai/gpt-6.3-sol#xhigh`, session: `${HEPHAESTUS} on openai/gpt-6.3-sol`, chosen: false })
+    expect(twice.lines).toHaveLength(1)
   }), { git: true }, 30_000)
 
 it.instance("Sisyphus on a GPT model the session was still set to goes to its own model", () =>

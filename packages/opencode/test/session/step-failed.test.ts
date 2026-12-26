@@ -29,14 +29,16 @@ import { awaitWithTimeout, pollWithTimeout, testEffect } from "../lib/effect"
 import { httpError, reply, TestLLMServer } from "../lib/llm-server"
 
 // The plugin under test: `decide` answers for it, once `ready` lets it, and `asked` keeps what opencode told it.
-const plugin: { decide: (failure: StepFailure) => StepFailureDecision | undefined; ready: Effect.Effect<void>; asked: StepFailure[] } = {
+const plugin: { decide: (failure: StepFailure) => StepFailureDecision | undefined; ready: Effect.Effect<void>; after: Effect.Effect<void>; asked: StepFailure[] } = {
   decide: () => undefined,
   ready: Effect.void,
+  after: Effect.void,
   asked: [],
 }
 beforeEach(() => {
   plugin.decide = () => undefined
   plugin.ready = Effect.void
+  plugin.after = Effect.void
   plugin.asked = []
 })
 const decidingPlugin = LayerNode.make({
@@ -55,7 +57,9 @@ const decidingPlugin = LayerNode.make({
                 plugin.asked.push(failure)
                 yield* plugin.ready
                 const decision = plugin.decide(failure)
-                return Object.assign(output as object, decision && { decision }) as typeof output
+                Object.assign(output as object, decision && { decision })
+                yield* plugin.after
+                return output
               }),
       })
     }),
@@ -189,6 +193,17 @@ for (const [name, decide] of [
     }), { git: true }, 30_000)
 }
 
+it.instance("a decision of a plugin that breaks afterwards does not count", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    plugin.decide = () => ({ kind: "wait", until: Date.now() + HOUR, reason: REASON })
+    plugin.after = Effect.die(new Error("the plugin broke"))
+    yield* ctx.llm.push(broken())
+    yield* ctx.prompt.prompt(ask(ctx.sessionID))
+    expect(yield* ctx.pauses.get(ctx.sessionID)).toBeUndefined()
+    expect(replies(yield* ctx.sessions.messages({ sessionID: ctx.sessionID }))[0]?.info.error?.name).toBe("APIError")
+  }), { git: true }, 30_000)
+
 it.instance("a wait drops the step without telling anybody of an error, and tries the same request at its time", () =>
   Effect.gen(function* () {
     const ctx = yield* setup()
@@ -302,7 +317,7 @@ fileBacked.instance("while another process holds the database, the failed step i
     }
     yield* ctx.llm.push(broken(), reply().text("done").stop())
     const turn = yield* ctx.prompt.prompt(ask(sessionID)).pipe(Effect.forkChild)
-    yield* awaitWithTimeout(Deferred.await(blocked), "the failed step never waited for the database")
+    yield* awaitWithTimeout(Deferred.await(blocked), "the failed step never waited for the database", "10 seconds")
     expect(yield* ctx.pauses.get(sessionID)).toBeUndefined()
     holder.run("ROLLBACK")
     yield* Fiber.join(turn)
@@ -377,12 +392,19 @@ it.instance("a subagent waits inside its turn, so its caller only ever sees the 
   Effect.gen(function* () {
     const ctx = yield* setup()
     const sessionID = yield* child(ctx)
+    // What happened in order: a pause this short may be over before a poll sees it.
+    const seen: string[] = []
+    const on = ({ payload }: GlobalEvent) => {
+      const { sessionID: id, status } = payload.properties ?? {}
+      if (payload.type === "session.status" && id === sessionID && status.paused?.source.client === "step_failed") seen.push("paused")
+    }
+    GlobalBus.on("event", on)
+    yield* Effect.addFinalizer(() => Effect.sync(() => GlobalBus.off("event", on)))
     plugin.decide = () => ({ kind: "wait", until: Date.now() + 200, reason: REASON })
     yield* ctx.llm.push(broken(), reply().text("done").stop())
-    const turn = yield* ctx.prompt.prompt(ask(sessionID)).pipe(Effect.forkChild)
-    yield* waits(ctx, sessionID)
+    const result = yield* awaitWithTimeout(ctx.prompt.prompt(ask(sessionID)), "the subagent never answered", "10 seconds")
+    expect(seen).toContain("paused")
     expect(plugin.asked).toMatchObject([{ parentSessionID: ctx.sessionID }])
-    const result = yield* awaitWithTimeout(Fiber.join(turn), "the subagent never answered", "10 seconds")
     expect(replies([result])).toMatchObject([{ text: "done" }])
   }), { git: true }, 30_000)
 

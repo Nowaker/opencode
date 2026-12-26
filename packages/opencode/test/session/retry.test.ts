@@ -44,6 +44,13 @@ describe("session.retry.recovery", () => {
     expect(SessionRetry.retryable(refused({ kind: "retry", retry_at: inSeconds(3600), reason: "meridian_busy" }), retryProvider)).toBeUndefined()
   })
 
+  test("no retry comes before the time Meridian names", () => {
+    const cause = new APICallError({ message: "Refused.", url: "http://meridian", requestBodyValues: {}, statusCode: 503, isRetryable: true,
+      responseBody: JSON.stringify({ error: { message: "Refused.", recovery: { kind: "retry", retry_at: inSeconds(20), reason: "meridian_busy" } } }) })
+    const retry = SessionRetry.next({ attempt: 1, cause, provider: retryProvider, parse: (error) => MessageV2.fromError(error, { providerID }) })
+    expect(retry?.wait).toBeGreaterThan(18_000)
+  })
+
   test.each(["wait", "person", "request"])("a refusal of the kind %s is not repeated, even with a status that is", (kind) => {
     expect(SessionRetry.retryable(refused({ kind, retry_at: null, reason: "any" }, { statusCode: 503, isRetryable: true }), retryProvider)).toBeUndefined()
   })
