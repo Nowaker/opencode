@@ -876,10 +876,9 @@ const layer = Layer.effect(
       // The input a lifted pause was to go on with. Left here, it would hide the next prompt from its own run, which can
       // start as soon as the session is free and so before the canceled run has ended.
       releasedInput.delete(sessionID)
-      // Before, so that a call that ends meanwhile starts no turn. After, for one that moved as the stop came.
+      // Only before: the next turn can begin while the canceled run still ends.
       if (canceled.endsTurn) ToolBackground.stopTurn(sessionID)
       yield* state.cancel(sessionID, options)
-      if (canceled.endsTurn) ToolBackground.stopTurn(sessionID)
       yield* dropTakingUp(sessionID, pause)
       // A run stores what the cancel ended as it stops. Before one began, nobody else does.
       if ((run && !run.drained) || (!pause && !starts.length)) return

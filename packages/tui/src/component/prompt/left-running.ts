@@ -6,8 +6,8 @@ import { createEffect, createMemo, createSignal, on, onCleanup } from "solid-js"
  *
  * That Escape must be meant for the line. People press Escape several times to stop a turn, and Vibeterm stops one by
  * pressing it in pairs 300 ms apart, again every 5 s until the turn has ended, so a pair can arrive just after the line
- * came up. An Escape therefore counts only once the line has been up for a moment, and only alone: with none shortly
- * before it and none shortly after.
+ * came up. A busy TUI reads several of them as one key. An Escape therefore counts only once the line has been up for a
+ * moment, and only alone: with none shortly before it and none shortly after, whoever took those.
  */
 export const ALONE_MS = 1_000
 
@@ -32,6 +32,8 @@ export function createLoneEscape(input: {
 }) {
   const { now, after } = input.timers ?? timers
   let last = -Infinity
+  let alone = false
+  let fresh = false
   let shownAt: number | undefined
   let callOff: (() => void) | undefined
   const drop = () => {
@@ -40,14 +42,24 @@ export function createLoneEscape(input: {
     callOff = undefined
     input.pending(false)
   }
+  const quiet = () => now() - last >= ALONE_MS
+  const heard = (several: boolean) => {
+    alone = !several && quiet()
+    fresh = true
+    last = now()
+    drop()
+  }
   return {
-    /** Every Escape, also one that stops the turn. `free` is false for one that something else takes, like an open list. */
-    press(free: boolean) {
-      const at = now()
-      const alone = at - last >= ALONE_MS
-      last = at
-      drop()
-      if (!free || !alone || shownAt === undefined || at - shownAt < ALONE_MS) return
+    /** Every Escape as it is read, before anything takes it. `several` when one read brought more than one. */
+    heard,
+    /** Whether the last Escape is a moment ago. */
+    quiet,
+    /** The Escape just heard is one nothing else takes. */
+    press() {
+      // The command can have another key than Escape.
+      if (!fresh) heard(false)
+      fresh = false
+      if (!alone || shownAt === undefined || now() - shownAt < ALONE_MS) return
       callOff = after(ALONE_MS, () => {
         callOff = undefined
         input.pending(false)
@@ -64,6 +76,13 @@ export function createLoneEscape(input: {
       shownAt ??= now()
     },
   }
+}
+
+/** Several Escapes in one read parse as alt+escape or as an unnamed key. */
+export function escapesIn(key: { readonly name: string; readonly raw?: string; readonly meta?: boolean }) {
+  const raw = key.raw ?? ""
+  if (/^\x1b{2,}$/.test(raw)) return "several"
+  if (key.name === "escape") return key.meta ? "several" : "one"
 }
 
 export function leftRunningText(calls: readonly Pick<BackgroundCall, "tool" | "command">[]) {
@@ -114,12 +133,17 @@ export function createLeftRunning(input: {
 
   const escape = createLoneEscape({ run: stop, pending: setPending })
   // Not the text: the line stays the same line while one of its calls ends.
-  createEffect(on(visible, (now) => escape.shown(now)))
+  createEffect(
+    on([visible, input.sessionID], ([now, sessionID], before) => {
+      if (before && before[1] !== sessionID) escape.shown(false)
+      escape.shown(now)
+    }),
+  )
   createEffect(on([input.sessionID, input.idle], refresh))
   onCleanup(() => {
     reads++
     escape.shown(false)
   })
 
-  return { calls, visible, stopping: createMemo(() => stopping() || pending()), refresh, stop, press: escape.press }
+  return { calls, visible, stopping: createMemo(() => stopping() || pending()), refresh, stop, press: escape.press, heard: escape.heard, quiet: escape.quiet }
 }
