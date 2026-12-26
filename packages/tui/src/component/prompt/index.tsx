@@ -3893,7 +3893,7 @@ export function Prompt(props: PromptProps) {
                   }
                 >
                   <text fg={theme.text} flexShrink={0} wrapMode="none" {...onClick(() => leftRunning.stop())}>
-                    esc <span style={{ fg: theme.textMuted }}>once more stops it</span>
+                    esc <span style={{ fg: theme.textMuted }}>once more stops {leftRunning.calls().length === 1 ? "it" : "them"}</span>
                   </text>
                 </Show>
               </box>
