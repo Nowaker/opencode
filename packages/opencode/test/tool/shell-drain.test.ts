@@ -5,7 +5,7 @@ import path from "node:path"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { FSUtil } from "@opencode-ai/core/fs-util"
-import { Clock, Deferred, Effect, Fiber, Stream } from "effect"
+import { Cause, Clock, Deferred, Effect, Exit, Fiber, Stream } from "effect"
 import { TestClock } from "effect/testing"
 import {
   ChildProcessSpawner,
@@ -43,6 +43,121 @@ const it = testEffect(
 )
 
 describe.skipIf(process.platform === "win32")("tool.shell drain", () => {
+  // The command prints a line and then waits for `go`. `broken` replaces what the tool sees of its process.
+  const pastItsLimit = (
+    broken: (handle: ChildProcessHandle, ended: Effect.Effect<unknown>) => Partial<ChildProcessHandle>,
+    exits: boolean,
+  ) =>
+    Effect.gen(function* () {
+      const instance = yield* TestInstance
+      const fifo = path.join(instance.directory, "release.fifo")
+      expect(Bun.spawnSync(["mkfifo", fifo]).exitCode).toBe(0)
+      const gate = yield* Effect.acquireRelease(
+        Effect.promise(() => open(fifo, constants.O_RDWR | constants.O_NONBLOCK)),
+        (handle) => Effect.promise(() => handle.close()),
+      )
+      const printed = yield* Deferred.make<void>()
+      const child = yield* Deferred.make<ChildProcessHandle>()
+      const never = yield* Deferred.make<never>()
+      const clock = yield* TestClock.make()
+      const spawner = yield* ChildProcessSpawner
+      const breaking = makeSpawner((command) =>
+        spawner.spawn(command).pipe(
+          Effect.tap((handle) => Deferred.succeed(child, handle)),
+          Effect.map((handle) => makeHandle({ ...handle, ...broken(handle, Deferred.await(never)) })),
+        ),
+      )
+      const tool = yield* ShellTool.pipe(
+        Effect.flatMap((info) => info.init()),
+        Effect.provideService(ChildProcessSpawner, breaking),
+      )
+      const plugins = yield* Plugin.Service
+      yield* plugins.init()
+      const call = yield* tool
+        .execute(
+          { command: "printf 'first line\\n'; read -r release <release.fifo; exit 3", timeout: 30_000 },
+          {
+            sessionID: SessionID.make("ses_test"),
+            messageID: MessageID.make("msg_test"),
+            callID: "call_past_its_limit",
+            agent: "build",
+            abort: AbortSignal.any([]),
+            messages: [],
+            ask: () => Effect.void,
+            metadata: ({ metadata }) =>
+              metadata?.output === "first line\n" ? Deferred.succeed(printed, undefined).pipe(Effect.asVoid) : Effect.void,
+          },
+        )
+        .pipe(Effect.provideService(Clock.Clock, clock), Effect.exit, Effect.forkScoped({ startImmediately: true }))
+      yield* awaitWithTimeout(Deferred.await(printed), "Bash printed nothing")
+      const handle = yield* Deferred.await(child)
+      yield* Effect.addFinalizer(() => handle.kill({ killSignal: "SIGKILL" }).pipe(Effect.ignore))
+      if (exits) {
+        yield* Effect.promise(() => gate.write("go\n"))
+        expect(yield* awaitWithTimeout(handle.exitCode, "Bash did not exit")).toBe(ExitCode(3))
+      }
+      const exit = yield* awaitWithTimeout(
+        Effect.raceFirst(Fiber.join(call), clock.adjust("1 second").pipe(Effect.forever)),
+        "the call outlived its limit",
+        "20 seconds",
+      )
+      const job = (yield* (yield* BackgroundJob.Service).list())[0]
+      return { error: Exit.isFailure(exit) ? String(Cause.squash(exit.cause)) : undefined, exit, job }
+    })
+
+  it.instance(
+    "a call whose output is never read to its end fails at its limit with the output so far",
+    () =>
+      Effect.gen(function* () {
+        const { error, job } = yield* pastItsLimit(
+          (handle, never) => ({ all: Stream.concat(handle.all, Stream.fromEffectDrain(never)) }),
+          true,
+        )
+        expect(error).toContain("exited with code 3")
+        expect(error).toContain("first line")
+        expect(job?.status).toBe("cancelled")
+      }),
+    { config: { shell: "/bin/bash" } },
+  )
+
+  it.instance(
+    "a call whose process is gone without an exit receipt fails at its limit with the output so far",
+    () =>
+      Effect.gen(function* () {
+        const { error, job } = yield* pastItsLimit(
+          (_, never) => ({ exitCode: never.pipe(Effect.as(ExitCode(0))), isRunning: Effect.succeed(true) }),
+          true,
+        )
+        expect(error).toContain("without a completion receipt")
+        expect(error).toContain("first line")
+        expect(job?.status).toBe("cancelled")
+      }),
+    { config: { shell: "/bin/bash" } },
+  )
+
+  it.instance(
+    "a call whose command cannot be stopped fails at its limit with the output so far",
+    () =>
+      Effect.gen(function* () {
+        const { error, job } = yield* pastItsLimit((_, never) => ({ kill: () => never.pipe(Effect.asVoid) }), false)
+        expect(error).toContain("could not be stopped")
+        expect(error).toContain("first line")
+        expect(job?.status).toBe("cancelled")
+      }),
+    { config: { shell: "/bin/bash", bash_background: { on_timeout: "kill" } } },
+  )
+
+  it.instance(
+    "a command that is still running at its limit moves to the background as before",
+    () =>
+      Effect.gen(function* () {
+        const { exit, job } = yield* pastItsLimit(() => ({}), false)
+        expect(Exit.isSuccess(exit) && exit.value.metadata).toMatchObject({ background: true, jobId: job?.id })
+        expect(job?.status).toBe("running")
+      }),
+    { config: { shell: "/bin/bash", bash_background: { timeout: false } } },
+  )
+
   it.instance(
     "retains final Bash stdout and stderr when the first output preview stays blocked through exit",
     () =>

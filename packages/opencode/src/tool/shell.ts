@@ -1,4 +1,4 @@
-import { Cause, Deferred, Effect, Exit, Fiber, Latch, Semaphore, Stream } from "effect"
+import { Cause, Deferred, Effect, Exit, Fiber, Latch, Option, Semaphore, Stream } from "effect"
 import os from "os"
 import { createWriteStream } from "node:fs"
 import * as Tool from "./tool"
@@ -32,6 +32,7 @@ import { ShellHandoff } from "./shell/handoff"
 import { ShellBackgroundOutput } from "./shell/background-output"
 import {
   cancelUnsettledForeground,
+  FOREGROUND_RESULT_LIMIT_MS,
   FOREGROUND_TERM_GRACE_MS,
   ForegroundResultOwner,
   ForegroundShellError,
@@ -240,6 +241,14 @@ function pathArgs(list: Part[], ps: boolean, cmd = false) {
     out.push(item.text)
   }
   return out
+}
+
+function exists(pid: number) {
+  try {
+    return process.kill(pid, 0)
+  } catch (error) {
+    return !(error instanceof Error && "code" in error && error.code === "ESRCH")
+  }
 }
 
 function preview(text: string) {
@@ -502,6 +511,7 @@ export const ShellTool = Tool.define(
       let aborted = false
       let capped = false
       let isProcessRunning = Effect.succeed(false)
+      let isExitUnnoticed = Effect.succeed(false)
       let spawnError: string | undefined
       // Undefined means the owned handle has not delivered its exit receipt.
       let exitReceipt: number | null | undefined
@@ -674,7 +684,10 @@ export const ShellTool = Tool.define(
           outputWasCut = () => CrossSpawnSpawner.wasOutputCut(handle)
           const kill = Effect.suspend(() => handle.kill({ forceKillAfter: FOREGROUND_TERM_GRACE_MS }))
           return yield* Effect.gen(function* () {
-            isProcessRunning = handle.isRunning.pipe(Effect.orDie)
+            const isRunning = handle.isRunning.pipe(Effect.orDie)
+            // Without its exit event a process that is gone looks as if it still ran.
+            isExitUnnoticed = Effect.map(isRunning, (running) => running && !exists(handle.pid))
+            isProcessRunning = Effect.map(isRunning, (running) => running && exists(handle.pid))
             exited.spawnedAt = Date.now()
             if (!isBackground && !ctx.abort.aborted) resultOwner?.spawned()
             yield* Deferred.succeed(spawned, undefined)
@@ -886,6 +899,23 @@ export const ShellTool = Tool.define(
         }).pipe(Effect.andThen(Effect.fail(error)))
 
       const deadline = performance.now() + input.timeout + 100
+      // The limit ends the call and not only the wait for its command: whatever is left to do then gets this long.
+      const withinGrace = <A, E, R>(work: Effect.Effect<A, E, R>) =>
+        work.pipe(Effect.timeoutOption(Math.max(0, deadline + FOREGROUND_RESULT_LIMIT_MS - performance.now())))
+      /** Fails the call with the output so far. What is left of its command is the registry's to clean up. */
+      const failUnsettled = (reason: ForegroundShellError["reason"], message: string) =>
+        cancelUnsettledForeground(background, id, releaseJob).pipe(
+          Effect.andThen(() => {
+            const output = tail(bufferedOutput(), limits.maxLines, limits.maxBytes).text
+            const saved = file ? ` The captured output is in ${file}.` : ""
+            return failForeground(
+              new ForegroundShellError({
+                reason,
+                message: `${message}${saved}\n\n${output ? `Output so far:\n${output}` : "There was no output."}`,
+              }),
+            )
+          }),
+        )
       const wait = (control?: typeof handoff) =>
         Effect.raceAll([
           background.wait({ id }).pipe(Effect.map(({ info }) => ({ kind: "settled", info }) as const)),
@@ -948,18 +978,28 @@ export const ShellTool = Tool.define(
             exited.code = exitReceipt
             releaseJob()
             // Native teardown can hold outputLock; the in-memory snapshot does not need to join it.
-            drainedSnapshot = yield* Deferred.await(outputDrained).pipe(Effect.map(snapshotOutput))
-          } else if (!running) {
+            if (Option.isNone(yield* withinGrace(Deferred.await(outputDrained))))
+              return yield* failUnsettled(
+                "unsettled",
+                `Bash ${exitReceipt === null ? "was ended by a signal" : `exited with code ${exitReceipt}`}, but its output could not be read to the end within the timeout of ${input.timeout} ms.`,
+              )
+            drainedSnapshot = snapshotOutput()
+          } else if (!hasSpawned) {
             receipt = yield* cancelUnsettledForeground(background, id, releaseJob)
             if (receipt?.status === "cancelled") {
               return yield* failForeground(
-                new ForegroundShellError(
-                  hasSpawned
-                    ? { reason: "missing-exit", message: "Bash exited without a completion receipt." }
-                    : { reason: "missing-spawn", message: "Bash did not acknowledge startup before the deadline." },
-                ),
+                new ForegroundShellError({
+                  reason: "missing-spawn",
+                  message: "Bash did not acknowledge startup before the deadline.",
+                }),
               )
             }
+          } else if (!running) {
+            // Such an exit may only just have happened.
+            const ended = (yield* isExitUnnoticed) ? yield* withinGrace(background.wait({ id })) : Option.none()
+            if (Option.isNone(ended))
+              return yield* failUnsettled("missing-exit", "Bash exited without a completion receipt.")
+            receipt = ended.value.info
           } else if (input.onTimeout === "background" && !BARE_SLEEP.test(input.command.trim())) {
             const choice = yield* Effect.gen(function* () {
               // Reserve promotion before yielding to the registry. Once native exit chooses foreground,
@@ -978,10 +1018,26 @@ export const ShellTool = Tool.define(
               return promoted ? "background" : "settled"
             }).pipe(Effect.uninterruptible)
             if (choice === "background") movedTo = yield* started("timeout")
-            if (choice === "foreground") receipt = (yield* background.wait({ id })).info
+            if (choice === "foreground") {
+              const ended = yield* withinGrace(background.wait({ id }))
+              if (Option.isNone(ended))
+                return yield* failUnsettled(
+                  "unsettled",
+                  `Bash exited at its timeout of ${input.timeout} ms, but its output could not be read to the end.`,
+                )
+              receipt = ended.value.info
+            }
             if (choice === "settled") receipt = yield* background.get(id)
           } else {
-            if (yield* background.cancel(id)) expired = true
+            // The job counts as cancelled at once, but what stops its command may never return.
+            const stopping = yield* background.cancel(id).pipe(Effect.forkDetach({ startImmediately: true }))
+            const stopped = yield* withinGrace(Fiber.join(stopping))
+            if (Option.isNone(stopped))
+              return yield* failUnsettled(
+                "unsettled",
+                `Bash exceeded its timeout of ${input.timeout} ms and could not be stopped. It may still be running.`,
+              )
+            if (stopped.value) expired = true
             else receipt = yield* background.get(id)
           }
         }
@@ -1015,7 +1071,9 @@ export const ShellTool = Tool.define(
             : `The command was still running after the timeout of ${input.timeout} ms, so it moved to the background as ${id} instead of being stopped. ${notice(movedTo)}`,
         )
       }
-      const snapshot = drainedSnapshot ?? (yield* outputLock.withPermits(1)(Effect.sync(snapshotOutput)))
+      const snapshot =
+        drainedSnapshot ??
+        Option.getOrElse(yield* withinGrace(outputLock.withPermits(1)(Effect.sync(snapshotOutput))), snapshotOutput)
       const end = tail(snapshot.text, limits.maxLines, limits.maxBytes)
       const truncated = snapshot.trimmed || end.cut || snapshot.partial
       const outputPath = snapshot.path || (end.cut ? yield* trunc.write(snapshot.text) : undefined)
