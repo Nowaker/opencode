@@ -1,0 +1,75 @@
+# A running turn can be asked to finish
+
+## Identity
+
+- Status: active
+- Integration branch: `dev-nowaker`
+- Development branch(es): `feat/wind-down-word`
+- First local commit: `517de4e35b`
+- Current local commit(s): `517de4e35b`
+- Upstream base when introduced: `f5019b302d`
+- Last checked against upstream: not applicable, [the session pause](./2026-11-14-session-pause.md) is local
+
+## Original request
+
+From the user, as relayed by coordinator [`ses_d6467fdc0ffeY32nimoecUgT9m`](https://portal.vibeterm.m4max.ts.nowaker.net/session/ses_d6467fdc0ffeY32nimoecUgT9m) on 2026-12-22, on sessions that give their slot to more important work:
+
+> if nothing in 3m, next step is a mid-turn injection of a message to the model saying that this session is asked to finish its chunk of work and end the turn [...] if it doesn't finish within the timeout, it's paused mid-turn as-is.
+
+## Release note
+
+- `POST /session/:id/wind-down` asks the running turn to finish. The model reads the request once, and is told to carry on when a person cancels it.
+
+## Goals
+
+- The model in a running turn learns, at its next request, that it should finish.
+- A person who sends a prompt or unpauses the session cancels that, and the model learns that too.
+- A caller's late pause can't stop a session whose wind down was canceled, nor a later turn.
+
+## Non-goals
+
+- The deadline, the reason and holding back other sessions' prompts. Those are the caller's, here Vibeterm's. If the caller dies, nobody pauses the session and it works on.
+- Surviving a restart. The state is in memory only.
+
+## Rationale and constraints
+
+- The model is told in a `<system-reminder>` behind everything else in one request, after the plugins, the conversion and the route projection. Meridian leaves reminders out when it compares a request with the conversation it knows (`stripSystemReminders` in its `lineage.ts`). A plain message missing from the next request made it send the whole conversation again.
+- The wording is the engine's. Callers send only a source and a reason.
+- One function decides whether a wind down still counts: `live` in `wind-down.ts`. It must be the one of the turn that runs here now, and that turn must not have ended. Unknown, ended, canceled and replaced all mean no. The reminder, the pause that names it and the cancel all ask it. The pause and the cancel ask under the database's write lock, so one of them comes first.
+- A turn has ended from the moment that is decided, before anything waits: when the loop finds it finished (`run.ending`), when a Stop comes (`cancel` marks the run and takes the wind down away), and when an exact abort or a disposal marks the run (`SessionAbort.State`). The pause asks last, after everything else that it looks up. Such a turn takes no new wind down either.
+- A cancel counts at once. If its transaction is rolled back, exactly that wind down counts again (`DatabaseTransaction.onRollback`), unless its turn ended or another one was started since, also one that is gone again. The status follows only the commit.
+- What the model is told is decided when an attempt goes out: in `transformParams`, the last look at a request before the provider makes its body, also for a retry inside the SDK. So a cancel during the preparation or a retry's wait still counts. A request to Meridian that waits for its fence, and one that is already out, may still say it. The next request then takes it back.
+- It is told again only while no attempt with it brought any output, also when the refused step moves to the other provider.
+- What lifts a pause cancels the wind down: a prompt or command with `unpause: true`, and an unpause, also one that finds no pause. So does another engine that ends the pause a subagent waits in here. Other prompts cancel nothing.
+- A model that has read that it should finish is told once to carry on, because Meridian's session still remembers it. That is kept apart from the wind down (`remembered.told`), so a second one that comes and goes doesn't lose it. A turn that ends by itself drops it, and one that a pause cut keeps it.
+- A pause can name the wind down it is for (`windDown: <at>`). It gets the source and reason of that one, and is refused with `WindDownRefusedError` if that one no longer counts. `reason: "over"` means that there is nothing left to pause for. `reason: "unknown"` means that this engine doesn't know it, which says nothing about the turn: the caller has to look whether the same turn still runs before it sets an ordinary pause.
+- The route takes what an exact abort takes (`SessionRunState.whileExact`): the exact turn, and the fence that proves who owns the session. Vibeterm reaches it through its own authenticated owner control. The engine's API is as open here as for an exact abort, and as for the plain `abort`, which ends a turn with no proof at all: its only guard is the server password, if one is set.
+- An engine without this route answers it with the web UI or forwards it, so `/global/health` says `windDown: 1`.
+- Of a wind down that is over, the engine remembers its number and whether the model still has to be told to carry on, for the last 1,000 sessions. One whose model is still owed the correction is never forgotten.
+- The native LLM runtime (`experimentalNativeLlm`) is left out: it builds a request some time before it goes out. The route answers `unsupported` there.
+
+## Known limits
+
+- "Asked to finish" is not "the slot is free". A long tool call, an open question or a compaction can keep the turn going. A caller has to wait for its pause, or for the turn's end.
+- An unpause through another engine doesn't cancel it here while no pause is stored.
+- A pause can still come right before a turn ends by itself. It then holds a session it has cut nothing from.
+
+## Changes
+
+| Commit | Workday | Change | Stable seam |
+|---|---|---|---|
+| `517de4e35b` | 2026-12-26 | The route, the word in the request, the named pause, the status field | `WindDown` in `packages/opencode/src/session/wind-down.ts`; `cancel`, `pauseFor`, `clearPause`, `endPause`, `createUserMessage`, `waitForUnpause`, `tracked`, `run.ending` and the `reminder` of `handle.process` in `prompt.ts`; `whileExact` in `run-state.ts`; `onRollback` in `packages/core/src/database/transaction.ts`; `StreamInput.reminder` in `llm.ts`; `markEffect` in `processor.ts`; `windDown` in `handlers/session.ts` and `isExactLocalWorkspaceRoute`; `setWindDown` in `status.ts`; `WindDown` in `packages/schema/src/session-status-event.ts` |
+
+## Verification
+
+On m4max on 2026-12-26, on top of [the unpause that survives a crash](./2026-12-26-unpause-survives-crash.md):
+
+- `test/session/wind-down.test.ts`: 27 pass, with each moment a deadline can come: before and after an unpause's look for a pause, at a Stop, at an exact abort, when the loop finds the turn finished, and while the run waits for its snapshots. Of 27 deliberate changes to the code, 24 each fail at least one test. The other three only repeat a decision that is made earlier in every tested case, or keep an ended wind down in memory longer. `packages/core/test/database-transaction.test.ts`: 19 pass. `test/session/llm.test.ts`: 33 pass. `test/server/httpapi-sdk.test.ts`: 18 pass. `test/server/httpapi-exact-abort.test.ts`: 6 pass. `test/server/httpapi-session.test.ts`: the wind-down route passes.
+- 38 cases of prompts and commands around an ordinary pause, under both queue rules: the branch's output is identical to that of the installed 1.19.6-vt-1398.
+- `vt-prompt-session` against a paused session with Vibeterm's plugins, under both queue rules: the delivery is held and answered after the unpause.
+- The branch run from source against a scratch Meridian (`5e3b6332`) with its real session resume and a fake provider: every request resumed the session, with the reminder, after it was gone, and with the one that takes it back after a pause and an unpause.
+- Not run: real Claude, type check, the larger suites.
+
+## Timeline
+
+- 2026-12-26 built by `ses_d61397930ffeCRDTK1d1Eim3W8` for coordinator `ses_d6467fdc0ffeY32nimoecUgT9m`. It replaces the unlanded `feat/session-wind-down`, which stored stages and held prompts in the engine.

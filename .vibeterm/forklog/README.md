@@ -36,6 +36,8 @@ carries every feature forward unchanged. That commit includes the full
 ## Active features
 
 - [An unpause survives an engine that dies before the run begins](./features/2026-12-26-unpause-survives-crash.md)
+- [A running turn can be asked to finish](./features/2026-12-26-wind-down-word.md)
+- [A tool result can end the turn](./features/2026-12-22-tool-ends-turn.md)
 - [A stored command or /compact waits until a step answers it](./features/2026-12-23-stored-tasks-wait.md)
 - [An agent or model picked by hand stays until a prompt is sent on it](./features/2026-12-24-hand-pick-stays.md)
 - [A very long session can be compacted](./features/2026-12-23-summary-request-fits.md)
