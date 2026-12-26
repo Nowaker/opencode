@@ -620,14 +620,17 @@ for (const { name, home, homeWire, awayWire } of directions) {
   }))
 }
 
-it.instance("Claude gets the whole history again when a person comes back to it from GPT", () => Effect.gen(function* () {
-  const ctx = yield* setup()
-  ctx.fixture.enqueue("anthropic", "one", "three", "four")
-  ctx.fixture.enqueue("openai", "two")
-  for (const model of [claude, gpt, claude, claude]) yield* ctx.submit(submission(ctx.sessionID, model, "Go on."))
-  expect(expectPosts(ctx.fixture, ["/v1/messages", "/v1/responses", "/v1/messages", "/v1/messages"])
-    .map((request) => request?.headers["x-meridian-system-prompt-reset"])).toEqual([undefined, undefined, "1", undefined])
-}))
+// Claude is not sent what GPT thought, so it misses nothing of a step that did only that.
+for (const [name, reply, reset] of [["", "two", "1"], [" unless GPT only thought", { reasoning: gptReasoning }, undefined]] as const) {
+  it.instance(`Claude gets the whole history again when a person comes back to it from GPT${name}`, () => Effect.gen(function* () {
+    const ctx = yield* setup()
+    ctx.fixture.enqueue("anthropic", "one", "three", "four")
+    ctx.fixture.enqueue("openai", reply)
+    for (const model of [claude, gpt, claude, claude]) yield* ctx.submit(submission(ctx.sessionID, model, "Go on."))
+    expect(expectPosts(ctx.fixture, ["/v1/messages", "/v1/responses", "/v1/messages", "/v1/messages"])
+      .map((request) => request?.headers["x-meridian-system-prompt-reset"])).toEqual([undefined, undefined, reset, undefined])
+  }))
+}
 
 it.instance("a Claude session with manual thinking leaves it out until the turn that ran a tool away is over", () => Effect.gen(function* () {
   const older = { ...claude, modelID: ModelV2.ID.make("claude-opus-4-5") }

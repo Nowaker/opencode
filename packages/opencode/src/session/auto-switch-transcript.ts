@@ -4,6 +4,7 @@ import type { Provider } from "@/provider/provider"
 import { isRecord } from "@/util/record"
 import { inlineImage, inlineImageTokenReserve } from "./auto-switch-image"
 import { MeridianRouting } from "@/provider/meridian-routing"
+import { upstreamProvider } from "@/provider/meridian-endpoints"
 import { MessageV2 } from "./message-v2"
 
 export type BlockReason =
@@ -55,13 +56,23 @@ export function withoutForeignReasoning(messages: SessionV1.WithParts[], model: 
 
 /**
  * Whether this is the first request to Claude behind a step of the other provider. Meridian goes on from its own copy
- * of a session it knows and sends only what the user added, so it has to be told to take the whole history.
+ * of a session it knows and sends only what the user added, so it has to be told to take the whole history. It holds for
+ * pools that never switch by themselves too, as a person can change the model. What the other provider only thought is
+ * not sent, so nothing is missing then.
  */
 export function claudeMissesStep(messages: SessionV1.WithParts[], model: ProjectionInput["model"]) {
-  if (MeridianRouting.routeProvider(model.providerID) !== "claude") return false
-  const last = messages.findLast((message) => message.info.role === "assistant" && MessageV2.replayable(message).length > 0)
-  return last?.info.role === "assistant" && MeridianRouting.routeProvider(last.info.providerID) === "chatgpt"
+  if (servedBy(model.providerID) !== "claude") return false
+  const last = messages.findLast((message) => {
+    if (message.info.role !== "assistant") return false
+    const parts = MessageV2.replayable(message)
+    return servedBy(message.info.providerID) === "chatgpt"
+      ? parts.some((part) => part.type === "tool" || (part.type === "text" && part.text.trim() !== ""))
+      : parts.length > 0
+  })
+  return last?.info.role === "assistant" && servedBy(last.info.providerID) === "chatgpt"
 }
+
+const servedBy = (providerID: string) => MeridianRouting.routeProvider(upstreamProvider(providerID))
 
 /**
  * Whether the turn goes on from tool calls that the other provider began and that no reasoning has followed since. A

@@ -352,3 +352,16 @@ test("blocks unfinished visible text even if a step marker follows it", () => {
   const result = AutoSwitchTranscript.project({ messages, model: target })
   expect(result).toEqual({ kind: "blocked", reason: "unsafe-history" })
 })
+
+test("a Claude pool that never switches by itself misses the other provider's steps too", () => {
+  const step = (route: typeof claude, id: string, text: string) => {
+    const info = { ...assistant, ...route, id: MessageID.make(id), finish: "stop" } satisfies SessionV1.Assistant
+    return { info, parts: [{ ...base(info.id, id), type: "text", text }] } satisfies SessionV1.WithParts
+  }
+  const secured = { ...claude, providerID: ProviderV2.ID.make("anthropic-cybersec") }
+  const away = [question, step(secured, "msg_1", "one"), question, step(gpt, "msg_2", "two"), question]
+  const misses = (messages: SessionV1.WithParts[]) =>
+    AutoSwitchTranscript.claudeMissesStep(messages, { ...claudeTarget, providerID: secured.providerID })
+  expect(misses(away)).toBe(true)
+  expect(misses([...away, step(secured, "msg_3", "three"), question])).toBe(false)
+})
