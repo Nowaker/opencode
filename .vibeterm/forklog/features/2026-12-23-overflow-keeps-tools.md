@@ -4,9 +4,9 @@
 
 - Status: active
 - Integration branch: `dev-nowaker`
-- Development branch(es): `overflow-keeps-tools` (on `95df0e9307`), `overflow-followups`, `retry-followups`, `final-step-after-compact` (on `e351c93275`)
+- Development branch(es): `overflow-keeps-tools` (on `95df0e9307`), `overflow-followups`, `retry-followups`, `final-step-after-compact` (on `e351c93275`), `overflow-gives-up` (on that)
 - First local commit: `06be22d96e`
-- Current local commit(s): `06be22d96e`, `a1fc93f3ee`, `76df968721`, `eda08fe09d`
+- Current local commit(s): `06be22d96e`, `a1fc93f3ee`, `76df968721`, `eda08fe09d`, `5935962fb2`
 - Upstream base when introduced: `f5019b302d`
 - Last checked against upstream: not checked. The old behavior comes from upstream.
 
@@ -19,6 +19,7 @@ Review of [the retry in a new step](./2026-12-23-retry-after-tool-ran.md): an ov
 - When a turn outgrows the model after its tools have run, the AI goes on from what they did instead of starting your prompt over.
 - After an automatic compaction, a turn keeps the answer format, the system text and the one-turn model its prompt asked for.
 - After a structured answer, your next prompt on another model is answered.
+- A prompt that still does not fit after two compactions ends with an error that says what to do. Before, the session kept compacting, and each round cost a summary.
 - A subagent you compact while it writes its last step still hands its answer to its parent. Before, the parent was told that it had stopped before it was finished.
 
 ## Rationale and constraints
@@ -28,7 +29,8 @@ Review of [the retry in a new step](./2026-12-23-retry-after-tool-ran.md): an ov
 - Otherwise there is no replay: everything is summarized, the usual tail stays, and the ordinary continuation follows. The takeover rule for prompts around a compaction applies unchanged.
 - That prompt is not always the last user message: a prompt for another model or a notice can stand behind it.
 - The prompt is not repeated behind the summary then. It is in the summary request in full, or in the tail.
-- It does not loop: the tail counts embedded media by their size, so a large image cannot stay in it.
+- The tail counts embedded media by their size, so a large image cannot stay in it and be refused again.
+- What a compaction cannot remove (system prompt, tools, a wrong limit) is refused every time. So a third refusal without an answered step since the first ends the prompt (`overflows`). The count lives in the run: a restart or an unpause starts it again.
 - The text about large media attachments is written only when media are most of the summarized part, by the length of their data; one behind a link counts as large. The plugin hook `experimental.compaction.autocontinue` still gets `overflow` for both.
 - The continuation after any automatic compaction carries `promptOptions`, `format` and `system` of the interrupted prompt (`asked`), unless another prompt takes the work over or the turn was already finished. A one-turn prompt also keeps its own agent and model; every other one goes on on the session's chosen profile.
 - A step with a structured answer has `finish: "tool-calls"`, but its turn is over (`endsTurn`).
@@ -47,6 +49,7 @@ Review of [the retry in a new step](./2026-12-23-retry-after-tool-ran.md): an ov
 | `a1fc93f3ee` | 2026-12-23 | Own steps decide, no tail for a repeated prompt, the continuation carries format, system text and one-turn model | `own`, `asked` in `compaction.ts`; `Asked`, `writeContinuation` in `compaction-continuation.ts`; `userOf` in `prompt.ts`; `decodeFormat` in `session.ts` |
 | `76df968721` | 2026-12-23 | Structured answers end their turn; the gaps the reviews found | `endsTurn` in `prompt.ts`; `mostlyMedia` in `compaction.ts`; `outcome` in `background-task.ts` |
 | `eda08fe09d` | 2026-12-26 | The step in front of a summary is the turn's answer; nothing is taken from a failed prompt | `turnResult` and the `asked` argument in `prompt.ts`; `reported` in `packages/opencode/src/tool/task.ts` |
+| `5935962fb2` | 2026-12-26 | Two compactions without an answered step between them are the limit | `overflows` and `tooLarge` in `prompt.ts` |
 
 ## Verification
 
@@ -55,6 +58,7 @@ Review of [the retry in a new step](./2026-12-23-retry-after-tool-ran.md): an ov
 - Second commit: a prompt that waited behind another one's tools and is refused on its first step, an image refused with an earlier turn in the tail, and a one-turn prompt with system text, with and without a format, after an ordinary compaction and after a refusal. All failed before.
 - Taking out a rule makes a test for it fail.
 - `eda08fe09d`, on m4max: `prompt` 346 pass, `task` 24, the subagent tests of `pause` 31. The new tests fail without the change: an answer in front of a summary that succeeds or fails, a background result that was not read, the ID on the delivered result, and a background turn behind a failed prompt.
+- `5935962fb2`: a turn refused every time, with and without a tool before it, ends after two compactions, and the next prompt is answered; before, it went on for as long as the test server refused. A turn with an answered step between its compactions may have three.
 - On m4max, second commit: `prompt` and `compaction` 356 pass and one failed, the test that downloads from npm and is fixed on `prompt-tests-without-npm`; `pause` and `processor-effect` 113, `message-v2` and `auto-switch-v1-matrix` 96, structured output 23; `bun typecheck` clean. Not tried against a real provider.
 
 ## Timeline
