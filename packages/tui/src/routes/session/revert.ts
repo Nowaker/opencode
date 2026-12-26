@@ -3,8 +3,8 @@ import type { useSync } from "../../context/sync"
 import type { useSDK } from "../../context/sdk"
 import type { useToast } from "../../ui/toast"
 import type { PromptInfo } from "../../component/prompt/history"
-import { displaySlice, promptOffsetWidth } from "../../prompt/display"
-import { freePlaceholder, stripPromptPartIDs } from "../../prompt/part"
+import { promptOffsetWidth } from "../../prompt/display"
+import { freePlaceholder, placePart, stripPromptPartIDs } from "../../prompt/part"
 import { errorMessage } from "../../util/error"
 import { requireMessageCut } from "./compact-cut"
 import { AutomaticInput } from "./automatic-input"
@@ -33,52 +33,35 @@ export function revertChoices(filesByDefault: boolean) {
 }
 
 /**
- * A message as a prompt the composer can take back: what the user wrote and the files. Automatic input stays out, as
- * the next submit would send it as if the user had typed it. A file sent without a placeholder in the text, as Portal
- * and API clients send one, gets one after it: the composer keeps an attachment only while its placeholder is there.
+ * A message as a prompt the composer can take back: what the user wrote, the files and the mentioned agents. Automatic
+ * input stays out, as the next submit would send it as if the user had typed it. A file or agent sent without a label in
+ * the text, as Portal and API clients send one, gets one after it: the composer keeps either only while its label is there.
  * The place of one it has is looked up in the text, as a stored position is off once a pasted text was expanded.
  */
 export function messagePrompt(parts: readonly Part[]) {
   let input = AutomaticInput.typedText(parts)
   const taken = new Set<number>()
-  const files = parts.flatMap((part) => {
-    if (part.type !== "file") return []
-    const file = stripPromptPartIDs(part)
-    const own = file.source?.text
-    const at = own?.value ? placeOf(own, input, taken) : -1
-    if (file.source && own && at !== -1) {
-      taken.add(at)
-      const start = promptOffsetWidth(input.slice(0, at))
-      return [{ ...file, source: { ...file.source, text: { ...own, start, end: start + promptOffsetWidth(own.value) } } }]
-    }
-    const value = freePlaceholder(input, file.mime)
+  const append = (value: string) => {
     if (input && !/\s$/.test(input)) input += " "
     const start = promptOffsetWidth(input)
     taken.add(input.length)
     input += `${value} `
-    const text = { start, end: start + promptOffsetWidth(value), value }
-    return [{ ...file, source: file.source ? { ...file.source, text } : { type: "file" as const, path: file.filename ?? "", text } }]
-  })
-  return { input, parts: files as PromptInfo["parts"] }
-}
-
-// Where a file's label stands in the text: at its stored position when it is there, else the next place after it that no
-// other file has, as an expanded paste moves a label to the right, else the first such place.
-function placeOf(label: { start: number; end: number; value: string }, text: string, taken: ReadonlySet<number>) {
-  const stored = displaySlice(text, 0, label.start).length
-  if (!taken.has(stored) && text.startsWith(label.value, stored)) return stored
-  const next = (from: number) => {
-    let at = text.indexOf(label.value, from)
-    while (at !== -1 && (taken.has(at) || continues(label.value, text, at))) at = text.indexOf(label.value, at + 1)
-    return at
+    return { start, end: start + promptOffsetWidth(value), value }
   }
-  const after = next(stored)
-  return after === -1 ? next(0) : after
-}
-
-// Whether the mention found here is only the start of a longer one, as `@a.ts` is in `@a.tsx`.
-function continues(value: string, text: string, at: number) {
-  return value.startsWith("@") && /^(?:[\w/\\#-]|\.\w)/.test(text.slice(at + value.length, at + value.length + 2))
+  const labelled = parts.flatMap((part): PromptInfo["parts"] => {
+    if (part.type === "agent") {
+      const agent = stripPromptPartIDs(part)
+      const source = agent.source ?? { value: `@${agent.name}`, start: 0, end: 0 }
+      return [placePart({ ...agent, source }, input, taken) ?? { ...agent, source: append(source.value) }]
+    }
+    if (part.type !== "file") return []
+    const file = stripPromptPartIDs(part)
+    const placed = placePart(file, input, taken)
+    if (placed) return [placed]
+    const text = append(freePlaceholder(input, file.mime))
+    return [{ ...file, source: file.source ? { ...file.source, text } : { type: "file", path: file.filename ?? "", text } }]
+  })
+  return { input, parts: labelled }
 }
 
 /** A message's prompt on one line, for a list. One that is only files goes by their names, which their labels hide. */

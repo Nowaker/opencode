@@ -123,10 +123,40 @@ describe("messagePrompt", () => {
     // A mention is not part of a longer one, but a full stop may follow it.
     expect(spans([text("pasted lines @a.tsx and @a.ts."), file("@a.ts", 9)])).toEqual([{ start: 24, end: 29, value: "@a.ts" }])
     expect(spans([text("pasted lines @a.ts.bak and @a.ts"), file("@a.ts", 9)])).toEqual([{ start: 27, end: 32, value: "@a.ts" }])
+    // Nor is a folder the start of a path in it, whatever the next name begins with.
+    for (const path of ["[id]/page.tsx", "(group)/page.tsx", "@modal/page.tsx", "$slug.tsx", "+page.svelte"]) {
+      const input = `pasted lines @app/${path} and @app/`
+      expect(spans([text(input), file("@app/", 9)])).toEqual([{ start: input.length - 5, end: input.length, value: "@app/" }])
+    }
     // Two files never share one label.
     const twice = [text("see [Image 1]"), file("[Image 1]", 4), file("[Image 1]", 0)]
     expect(messagePrompt(twice).input).toBe("see [Image 1] [Image 2] ")
     expect(spans(twice)).toEqual([{ start: 4, end: 13, value: "[Image 1]" }, { start: 14, end: 23, value: "[Image 2]" }])
+  })
+})
+
+describe("messagePrompt with agents", () => {
+  const text = (value: string) => ({ id: "prt_1", sessionID, messageID: "msg_1", type: "text", text: value }) as Part
+  const agent = (name: string, start?: number) => ({
+    id: `prt_${name}`, sessionID, messageID: "msg_1", type: "agent", name,
+    ...(start !== undefined && { source: { value: `@${name}`, start, end: start + name.length + 1 } }),
+  }) as Part
+
+  test("keeps a mentioned agent, at its mention", () => {
+    expect(messagePrompt([text("ask @explore first"), agent("explore", 4)])).toEqual({
+      input: "ask @explore first", parts: [{ type: "agent", name: "explore", source: { value: "@explore", start: 4, end: 12 } }],
+    })
+    // A pasted text before it was expanded on submit.
+    expect(messagePrompt([text("看 three lines, ask @explore"), agent("explore", 7)]).parts).toEqual([
+      { type: "agent", name: "explore", source: { value: "@explore", start: 20, end: 28 } },
+    ])
+  })
+
+  test("writes the mention of an agent sent without one, as the composer drops an agent that has none", () => {
+    expect(messagePrompt([text("look around"), agent("explore")])).toEqual({
+      input: "look around @explore ", parts: [{ type: "agent", name: "explore", source: { value: "@explore", start: 12, end: 20 } }],
+    })
+    expect(messagePrompt([text("ask @explore"), agent("explore")]).input).toBe("ask @explore")
   })
 })
 
