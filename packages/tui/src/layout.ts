@@ -138,6 +138,9 @@ export const StartupNotice = {
   gap: 1,
 } as const
 
+// For a row too narrow for the whole notice: what comes before the colon already says that nothing was sent.
+export const startupNoticeShort = (notice: string) => notice.split(":")[0]
+
 export const Spinner = {
   frames: ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"],
   interval: 80,

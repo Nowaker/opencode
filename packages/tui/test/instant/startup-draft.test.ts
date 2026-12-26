@@ -122,6 +122,19 @@ test("Enter on a first text sends nothing and says so, across the ownership gap,
   expect(painted(gap.editor)).toContain(TuiLayout.StartupNotice.queued)
 })
 
+test.each([120, 40, 20])("a final text without its Enter says that it was not sent, at %i columns", async (columns) => {
+  await using tmp = await tmpdir()
+  const worker = fixture(tmp.path)
+  worker.request(offer)
+  worker.receive()
+  const frame = () => worker.editor.compute(columns, 40).grid.map((row) => row.map((cell) => cell.ch).join("")).join("\n")
+  expect(frame()).not.toContain("Not submitted")
+  worker.request({ ...commit, submit: false })
+  worker.receive()
+  expect(frame()).toContain("Not submitted")
+  expect(frame().includes(TuiLayout.StartupNotice.interrupted)).toBe(columns === 120)
+})
+
 test("a final text that comes with its Enter is sent, also after an early Enter that was not taken", async () => {
   await using tmp = await tmpdir()
   const worker = fixture(tmp.path)

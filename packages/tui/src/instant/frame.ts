@@ -101,7 +101,8 @@ const lineText = (text: string, line: InstantEditor.Line) =>
 function statusRow(input: Input, promptWidth: number) {
   const P = TuiLayout.Prompt
   const notice = TuiLayout.StartupNotice
-  const refused = !input.queued && input.notice ? notice[input.notice] : undefined
+  const reason = !input.queued && input.notice ? notice[input.notice] : undefined
+  const refused = reason && width(reason) > promptWidth - P.statusInset ? TuiLayout.startupNoticeShort(reason) : reason
   const noticeWidth = refused ? width(refused) : 1 + notice.gap + width(notice.queued)
   const usage = input.session?.entry?.usage
   const right: [string, string][] = usage

@@ -212,7 +212,7 @@ async function empty(rig: Rig) {
 
 // What the instant screen hands the real prompt, once: the text typed there and an Enter queued on `agent`.
 async function takenOver(
-  input: { text: string; agent?: string; variants?: { shown?: string; pinned: string }; enter?: boolean; sessionID?: string; expired?: { sessionID: string | null | undefined }; session?: () => Promise<Response>; commands?: () => Promise<Response>; onCommand?: (body: string) => void },
+  input: { text: string; width?: number; agent?: string; variants?: { shown?: string; pinned: string }; enter?: boolean; sessionID?: string; expired?: { sessionID: string | null | undefined }; session?: () => Promise<Response>; commands?: () => Promise<Response>; onCommand?: (body: string) => void },
   body: Parameters<typeof whileRunning>[1],
 ) {
   const selection = { agent: input.agent ?? "build", providerID: "test", modelID: "model", variant: undefined, defaultVariant: input.variants?.shown }
@@ -221,7 +221,7 @@ async function takenOver(
   ]
   const claim = spyOn(InstantPrompt, "claim").mockImplementation((target) => (target ? claims.shift() : undefined))
   try {
-    await whileRunning(input.sessionID ? { hydrate: true, session: input.session, commands: input.commands, onCommand: input.onCommand } : { home: true, slowPlugins: true, pinned: input.variants?.pinned, commands: input.commands, onCommand: input.onCommand }, async (rig) => {
+    await whileRunning(input.sessionID ? { hydrate: true, session: input.session, commands: input.commands, onCommand: input.onCommand } : { home: true, slowPlugins: true, width: input.width, pinned: input.variants?.pinned, commands: input.commands, onCommand: input.onCommand }, async (rig) => {
       await body(rig).finally(() => empty(rig))
     })
   } finally {
@@ -302,6 +302,14 @@ test("a queued Enter whose agent changed says so until the draft is edited, and 
     await shows(rig, TuiLayout.StartupNotice.changed)
     rig.input.pressKey("x")
     await hides(rig, TuiLayout.StartupNotice.changed)
+    expect(rig.prompts).toHaveLength(0)
+  })
+})
+
+test("a narrow terminal still says that nothing was sent", async () => {
+  await takenOver({ text: "typed for another agent", agent: "plan", width: 44 }, async (rig) => {
+    await shows(rig, "Not submitted")
+    expect(await rig.show()).not.toContain(TuiLayout.StartupNotice.changed)
     expect(rig.prompts).toHaveLength(0)
   })
 })
