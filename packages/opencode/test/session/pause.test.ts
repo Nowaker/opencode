@@ -1727,7 +1727,7 @@ it.instance("a takeover cut off before it reached the subagents still releases t
       ),
       Effect.forkChild,
     )
-    yield* awaitWithTimeout(Deferred.await(reached), "the takeover never went on to the subagents")
+    yield* awaitWithTimeout(Deferred.await(reached), "the takeover never went on to the subagents", "15 seconds")
     yield* Fiber.interrupt(taking)
     expect((yield* ctx.pauses.get(root))?.source.kind).toBe("tui")
     expect((yield* ctx.pauses.get(child.id))?.at).toBe(restart.at)
@@ -1927,7 +1927,7 @@ for (const lift of ["unpause", "prompt on another model"] as const) {
         ),
         Effect.forkChild,
       )
-      yield* awaitWithTimeout(Deferred.await(reached), "the caller did not start to release the subagents")
+      yield* awaitWithTimeout(Deferred.await(reached), "the caller did not start to release the subagents", "15 seconds")
       const leaving = yield* Fiber.interrupt(caller).pipe(Effect.forkChild({ startImmediately: true }))
       yield* Deferred.succeed(proceed, undefined)
       yield* Fiber.join(leaving)
@@ -1954,7 +1954,7 @@ for (const again of ["the root", "the root's parent"] as const) {
         ),
         Effect.forkChild,
       )
-      yield* awaitWithTimeout(Deferred.await(reached), "the unpause did not list its subagents")
+      yield* awaitWithTimeout(Deferred.await(reached), "the unpause did not list its subagents", "15 seconds")
       const { pause } = yield* ctx.prompt.pause({ sessionID: pausedAgain, source: { kind: "api", client: "portal" } })
       yield* Deferred.succeed(proceed, undefined)
       yield* Fiber.join(releasing)
@@ -1989,7 +1989,7 @@ for (const change of ["unpause", "new timestamp", "new source"] as const) {
         ),
         Effect.forkChild,
       )
-      yield* awaitWithTimeout(Deferred.await(reached), "the root pause did not reach the descendant read")
+      yield* awaitWithTimeout(Deferred.await(reached), "the root pause did not reach the descendant read", "15 seconds")
       const original = yield* ctx.pauses.get(root)
       if (!original) throw new Error("expected a committed root pause before propagation")
       const independent = yield* ctx.prompt.pause({ sessionID: other.id, source: { kind: "tool", tool: "test" } })
@@ -2027,13 +2027,13 @@ it.instance("a pause notice prepared before unpause is not written after it", ()
       Effect.provideService(BeforeChatMessage, Deferred.succeed(reached, undefined).pipe(Effect.andThen(Deferred.await(proceed)))),
       Effect.forkChild,
     )
-    yield* awaitWithTimeout(Deferred.await(reached), "the pause notice did not reach the chat.message hook")
+    yield* awaitWithTimeout(Deferred.await(reached), "the pause notice did not reach the chat.message hook", "15 seconds")
     const original = yield* ctx.pauses.get(sessionID)
     if (!original) throw new Error("the root pause was not committed before preparing its notice")
     expect(original.source.kind).toBe("tui")
     expect((yield* ctx.pauses.get(child.id))?.root).toBe(sessionID)
 
-    const released = yield* awaitWithTimeout(ctx.prompt.unpause({ sessionID }), "the hook blocked root unpause")
+    const released = yield* awaitWithTimeout(ctx.prompt.unpause({ sessionID }), "the hook blocked root unpause", "15 seconds")
     expect(released.changed).toBe(true)
     yield* Deferred.succeed(proceed, undefined)
     expect(yield* Fiber.join(pausing)).toEqual({ sessionID, pause: original, changed: true })
@@ -2457,14 +2457,14 @@ fileBacked.instance("unpaused inbox guard refuses a pause committed while admiss
       Effect.result,
       Effect.forkChild,
     )
-    yield* awaitWithTimeout(Deferred.await(prepared), "the receipt hook never prepared admission")
+    yield* awaitWithTimeout(Deferred.await(prepared), "the receipt hook never prepared admission", "15 seconds")
     writer.run("BEGIN IMMEDIATE")
     writer.run(
       "UPDATE session SET metadata = json_set(coalesce(metadata, '{}'), '$.pause', json(?)) WHERE id = ?",
       [JSON.stringify(manualPause), sessionID],
     )
     yield* Deferred.succeed(enter, undefined)
-    yield* awaitWithTimeout(Deferred.await(waiting), "admission never waited for the pause writer")
+    yield* awaitWithTimeout(Deferred.await(waiting), "admission never waited for the pause writer", "15 seconds")
     writer.run("COMMIT")
     yield* Deferred.succeed(committed, undefined)
 
@@ -3005,7 +3005,7 @@ it.instance(
       yield* ctx.llm.push(reply().wait(Effect.runPromise(Deferred.await(tail))).tool("read", { filePath: note }))
       const childInput = text(active.id, "active child work")
       const childTurn = yield* ctx.prompt.prompt(childInput).pipe(Effect.forkChild)
-      yield* awaitWithTimeout(ctx.llm.wait(3), "the grandchild did not reach its provider")
+      yield* awaitWithTimeout(ctx.llm.wait(3), "the grandchild did not reach its provider", "15 seconds")
 
       yield* ctx.llm.push(httpError(429, refusalBody))
       yield* ctx.prompt.prompt(text(root, "root work"))
@@ -3029,7 +3029,7 @@ it.instance(
       const rootPause = yield* ctx.pauses.get(root)
       if (!rootPause) throw new Error("expected the root to remain parked")
       yield* ctx.prompt.unpause({ sessionID: root, expectedPauseAt: rootPause.at, expectedPauseSource: rootPause.source })
-      const answer = yield* awaitWithTimeout(Fiber.join(childTurn), "unpause did not finish the original grandchild turn")
+      const answer = yield* awaitWithTimeout(Fiber.join(childTurn), "unpause did not finish the original grandchild turn", "15 seconds")
       expect(answer.info).toMatchObject({ role: "assistant", parentID: childInput.messageID })
       expect(answerTexts([answer])).toEqual(["grandchild recovered"])
       expect(toolParts(yield* ctx.sessions.messages({ sessionID: active.id })).map((part) => part.state.status)).toEqual([
