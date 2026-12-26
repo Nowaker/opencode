@@ -10957,13 +10957,16 @@ describe.skipIf(process.platform === "win32")("tool_background", () => {
           "10 seconds",
         )
 
-        yield* (yield* SessionRevert.Service).revert({ sessionID: chat.id, messageID: asked })
-        // The process is gone by now, so nothing can write the file again.
-        expect(exited).toMatchObject([{ id: command.id, status: "cancelled", turnStopped: true }])
+        const revert = yield* SessionRevert.Service
+        yield* revert.revert({ sessionID: chat.id, messageID: asked })
+        // The process is gone by now, so nothing can write the file again. A notice of it would make the undo permanent.
+        expect(exited).toMatchObject([{ id: command.id, status: "cancelled", reportedBy: "background_cancel" }])
         expect(yield* Effect.promise(() => Bun.file(file).text())).toBe("before\n")
         expect((yield* ToolBackground.running(jobs, chat.id)).map((item) => item.id)).toEqual(["bash_on_purpose"])
         expect(notices.join("\n")).toContain("Undo stopped in the background: while [ -e kept.txt ]")
         expect(notices.join("\n")).toContain("Still running in the background: npm run dev")
+        expect((yield* revert.unrevert({ sessionID: chat.id })).revert).toBeUndefined()
+        expect(yield* Effect.promise(() => Bun.file(file).text())).toBe("written\n")
       }),
     { git: true },
     60_000,
