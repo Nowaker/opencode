@@ -18,11 +18,13 @@ export function omoIdleScenarios(test: (name: string, run: () => void | Promise<
     const slot = OwnerQuiescence.openOmoIdleSlot()
     const startup = slot.participant.reserve()
     if (startup.kind !== "admitted") throw new Error(startup.kind)
-    deepStrictEqual(owner.acquireOmoIdle(), { status: "busy", active: 1 })
+    deepStrictEqual(owner.acquireOmoIdle(), { status: "busy", active: 1, reason: "1 OMO start in progress" })
     startup.hold[Symbol.dispose]()
-    strictEqual(owner.acquireOmoIdle().status, "unknown")
+    deepStrictEqual(owner.acquireOmoIdle(), { status: "unknown", reason: "plugins are still loading" })
     const registration = slot.participant.register(() => idle)
-    strictEqual(owner.acquireOmoIdle().status, "unknown")
+    slot.withhold("plugin entry.ts has neither an id nor a package.json that names it")
+    deepStrictEqual(slot.control.acquireOmoIdle(),
+      { status: "unknown", reason: "plugin entry.ts has neither an id nor a package.json that names it" })
     slot.ready()
     {
       using lease = seal()
@@ -52,10 +54,13 @@ export function omoIdleScenarios(test: (name: string, run: () => void | Promise<
     }
     read = () => { throw new Error("reporter failed") }
     strictEqual(owner.acquireOmoIdle().status, "unknown")
-    for (const key of ["queuedTasks", "runningTasks", "pendingParentWakes", "monitors"]) {
+    for (const [key, reason] of [["queuedTasks", "2 queued tasks"], ["runningTasks", "2 running tasks"],
+      ["pendingParentWakes", "2 undelivered parent wakes"], ["monitors", "2 monitors"]] as const) {
       read = () => ({ ...idle, [key]: 2 })
-      deepStrictEqual(owner.acquireOmoIdle(), { status: "busy", active: 2 })
+      deepStrictEqual(owner.acquireOmoIdle(), { status: "busy", active: 2, reason })
     }
+    read = () => ({ ...idle, runningTasks: 1, monitors: 2 })
+    deepStrictEqual(owner.acquireOmoIdle(), { status: "busy", active: 3, reason: "1 running task, 2 monitors" })
     read = () => idle
     {
       using lease = seal()
@@ -212,7 +217,7 @@ export function omoIdleScenarios(test: (name: string, run: () => void | Promise<
         const legacy = owner.acquire()
         strictEqual(legacy.status, "acquired")
         if (legacy.status === "acquired") legacy.lease[Symbol.dispose]()
-        deepStrictEqual(owner.acquireOmoIdle(), { status: "busy", active: 1 })
+        deepStrictEqual(owner.acquireOmoIdle(), { status: "busy", active: 1, reason: "1 Bash command" })
       } finally {
         Deferred.doneUnsafe(finish, Effect.void)
       }
