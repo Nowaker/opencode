@@ -85,7 +85,8 @@ import { EffectBridge } from "@/effect/bridge"
 import { LLM } from "./llm"
 import { Shell } from "@opencode-ai/core/shell"
 import { ShellID } from "@/tool/shell/id"
-import { ShellHandoff } from "@/tool/shell/handoff"
+import { ToolBackground } from "@/tool/background"
+import { BackgroundJob } from "@/background/job"
 import { FSUtil } from "@opencode-ai/core/fs-util"
 import { Truncate } from "@/tool/truncate"
 import { Image } from "@/image/image"
@@ -453,15 +454,15 @@ function newestUser(msgs: SessionV1.WithParts[], accept: (msg: SessionV1.WithPar
 }
 
 /*
- * How a message reached the session, or undefined for one that never moves a command. Vibeterm names it on its inbox
+ * How a message reached the session, or undefined for one that never moves a call. Vibeterm names it on its inbox
  * receipt part, the only place that tells wake=later from wake=never (both are stored without starting a turn) and a
  * prompt a person typed in Portal from a notice.
  *
- * A notice about a background command moves nothing: the command it moved would send the next one, and so on while the
- * model keeps starting long commands. A Vibeterm that does not name them yet is recognized by the call its provenance
+ * A notice about background work moves nothing: the call it moved would send the next one, and so on while the model
+ * keeps starting long calls. A Vibeterm that does not name them yet is recognized by the call its provenance
  * binds, which only Vibeterm writes; the text could say anything.
  */
-function arrivalOf(msg: SessionV1.WithParts, noReply: boolean): ShellHandoff.Arrival | undefined {
+function arrivalOf(msg: SessionV1.WithParts, noReply: boolean): ToolBackground.Arrival | undefined {
   const texts = msg.parts.filter((part) => part.type === "text")
   const receipt = texts.find((part) => part.metadata?.vibetermInboxReceipt !== undefined)
   const named = Option.getOrUndefined(decodeArrival(receipt?.metadata?.vibetermInboxArrival))
@@ -791,6 +792,7 @@ const layer = Layer.effect(
     const lsp = yield* LSP.Service
     const registry = yield* ToolRegistry.Service
     const truncate = yield* Truncate.Service
+    const jobs = yield* BackgroundJob.Service
     const image = yield* Image.Service
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner
     const scope = yield* Scope.Scope
@@ -2104,7 +2106,7 @@ const layer = Layer.effect(
       // The input the next read is held to, although newer ones wait.
       nextInput?: MessageID
       // Messages stored since the run's last read, and the signal that another one came.
-      readonly arrivals: Map<MessageID, ShellHandoff.Arrival>
+      readonly arrivals: Map<MessageID, ToolBackground.Arrival>
       arrived: Deferred.Deferred<void>
       resume?: PendingResume
       drained?: boolean
@@ -2209,7 +2211,7 @@ const layer = Layer.effect(
 
     /*
      * What the next request reads of the stored messages. The loop asks before each step and `waitingMessage` while a
-     * step's tools run, so a command is moved only for a message that step is about to read.
+     * step's tools run, so a call is moved only for a message that step is about to read.
      */
     const unreadHistory = (run: Run, stored: SessionV1.WithParts[], owes: boolean) => {
       const unwithdrawn = stored.filter((msg) => !run.withdrawn.has(msg.info.id))
@@ -2232,8 +2234,8 @@ const layer = Layer.effect(
       )
 
     /*
-     * Completes once a stored message should move the running step's foreground bash commands to the background: its
-     * `bash_background.on_message` switch is on and the turn reads it at its next step. One the turn holds back
+     * Completes once a stored message should move the running step's calls to the background: its
+     * `tool_background.on_message` switch is on and the turn reads it at its next step. One the turn holds back
      * (`queued_prompts: "turn_end"`, no match under `queued_prompts_match`, a pause) would gain nothing from it.
      */
     const waitingMessage = Effect.fn("SessionPrompt.waitingMessage")(function* (sessionID: SessionID) {
@@ -2243,7 +2245,7 @@ const layer = Layer.effect(
         const arrived = run.arrived
         const cfg = yield* config.get()
         const rule = queueRule(cfg)
-        const enabled = ShellHandoff.onMessage(cfg)
+        const enabled = ToolBackground.onMessage(cfg)
         const asking = [...run.arrivals].filter(([id, arrival]) => enabled[arrival] && !run.withdrawn.has(id))
         if (asking.length > 0 && !rule.turnEnd && !(yield* pauses.get(sessionID))) {
           const history = yield* MessageV2.filterCompactedEffect(sessionID).pipe(
@@ -2260,6 +2262,10 @@ const layer = Layer.effect(
         yield* Deferred.await(arrived)
       }
     })
+
+    // A subagent told not to wait for its call could end its turn, and its parent would get no result.
+    const backgroundHost = (session: Session.Info): ToolBackground.Host | undefined =>
+      session.parentID ? undefined : { waitingMessage: waitingMessage(session.id), jobs, events }
 
     const unqueue = Effect.fn("SessionPrompt.unqueue")(function* (input: {
       sessionID: SessionID
@@ -3349,7 +3355,7 @@ const layer = Layer.effect(
         bypassAgentCheck: false,
         messages: input.msgs,
         promptOps: yield* ops(),
-        waitingMessage: input.session.parentID ? undefined : waitingMessage(input.sessionID),
+        background: backgroundHost(input.session),
       }).pipe(
         Effect.provideService(Plugin.Service, plugin),
         Effect.provideService(Permission.Service, permission),
@@ -3372,15 +3378,24 @@ const layer = Layer.effect(
             time: { start: Date.now() },
           },
         } satisfies SessionV1.ToolPart)
+        let running: Promise<unknown> | undefined
         const exit = execute
           ? yield* Effect.tryPromise({
-              try: (signal) =>
-                Promise.resolve(
+              try: (signal) => {
+                running = Promise.resolve(
                   execute(part.state.input, { toolCallId: part.callID, messages: [], abortSignal: signal }),
-                ),
+                )
+                return running
+              },
               catch: (error) => error,
             }).pipe(
-              Effect.onInterrupt(() => interrupt(part.callID)),
+              // The call may store its own end, or that it goes on in the background, as a streamed one does.
+              Effect.onInterrupt(() =>
+                Effect.promise(async () => running?.catch(() => {})).pipe(
+                  Effect.timeoutOption("250 millis"),
+                  Effect.andThen(interrupt(part.callID)),
+                ),
+              ),
               Effect.exit,
             )
           : Exit.fail(new Error(`Tool "${part.tool}" is not available in this session`))
@@ -4562,8 +4577,7 @@ const layer = Layer.effect(
                 bypassAgentCheck,
                 messages: msgs,
                 promptOps,
-                // A subagent told not to wait for its command could end its turn, and its parent would get no result.
-                waitingMessage: session.parentID ? undefined : waitingMessage(sessionID),
+                background: backgroundHost(session),
                 autoSwitch: routeContext,
                 // Whether the agent changes too or only its model: away, the session does what its own agent may do outright.
                 sourcePermission: switched ? sourceAgent.permission : undefined,
@@ -5853,6 +5867,7 @@ export const node = LayerNode.make({
     MCP.node,
     LSP.node,
     ToolRegistry.node,
+    BackgroundJob.node,
     Truncate.node,
     Image.node,
     CrossSpawnSpawner.node,

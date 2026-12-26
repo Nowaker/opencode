@@ -46,7 +46,6 @@ import type { Provider } from "@/provider/provider"
 import { Effect, Option, Schema } from "effect"
 import { SqlErrorMessage } from "./sql-error"
 import { SessionAbort } from "./abort"
-import { ShellID } from "@/tool/shell/id"
 import { createPartCache, type Admission } from "./message-part-cache"
 
 /** Error shape thrown by Bun's fetch() when gzip/br decompression fails mid-stream */
@@ -551,27 +550,20 @@ export const NEVER_RUN_COMPACTION = "Not run: an older OpenCode dropped this com
 
 function stillRunning(metadata: Record<string, any> | undefined) {
   if (metadata?.background !== true || typeof metadata.jobId !== "string") return
-  return `Tool execution aborted, but its command is still running in the background as ${metadata.jobId}: do not start it again. You will be notified when it exits. Output is being written to: ${metadata.outputPath}`
+  const output = typeof metadata.outputPath === "string" ? ` Output is being written to: ${metadata.outputPath}` : ""
+  return `Tool execution aborted, but its work is still running in the background as ${metadata.jobId}: do not start it again. You will be notified when it ends.${output}`
 }
 
 /**
- * What the model reads of a call the end of its step cut off. A command that had already moved to the background goes on
+ * What the model reads of a call the end of its step cut off. Work that had already moved to the background goes on
  * without the call, unless the whole engine is going away.
  */
 export const interruptedCall = Effect.fnUntraced(function* (part: SessionV1.ToolPart | undefined) {
   const run = yield* SessionAbort.Current
-  if (part?.tool !== ShellID.ToolID || part.state.status === "pending" || run?.metadata?.cause === "dispose")
+  if (!part || part.state.status === "pending" || run?.metadata?.cause === "dispose")
     return INTERRUPTED_CALL
   return stillRunning(part.state.metadata) ?? INTERRUPTED_CALL
 })
-
-/** The call of a background command that ended with the turn a person stopped. */
-export function endedWithTurn(part: SessionV1.ToolPart): SessionV1.ToolPart {
-  if (part.state.status === "error") return { ...part, state: { ...part.state, error: INTERRUPTED_CALL } }
-  if (part.state.status !== "completed") return part
-  const output = `${part.state.output}\n\n<shell_metadata>\nThe turn was then stopped, and the command with it.\n</shell_metadata>`
-  return { ...part, state: { ...part.state, output } }
-}
 
 /** What an interrupted call had put out so far, which alone would look like its whole result. */
 export function interruptedOutput(state: SessionV1.ToolStateError) {

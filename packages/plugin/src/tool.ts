@@ -41,6 +41,12 @@ export type ToolContext = {
   abort: AbortSignal
   metadata(input: { title?: string; metadata?: { [key: string]: any } }): void
   ask(input: AskInput): Promise<void>
+  /**
+   * Runs `work`, which waits for a person: a question, a password, a
+   * fingerprint. Meanwhile the call's time limit stands still and the call
+   * does not move to the background (`tool_background`).
+   */
+  waitForPerson<T>(work: () => Promise<T>): Promise<T>
 }
 
 type AskInput = {
@@ -81,6 +87,19 @@ export function tool<Args extends z.ZodRawShape>(input: {
   taskModelDefault?: 2
   /** On the `task` tool: every target a task can start on, with its own setting. It ignores picks and changes nothing. */
   taskModelRows?(input: { sessionID: string }): Promise<TaskModelRows>
+  /**
+   * `false` keeps the tool's calls out of the background (`tool_background`),
+   * however long they take: for one whose result the model must have before it
+   * goes on, or that acts on the session itself.
+   */
+  background?: false
+  /**
+   * The tool only looks something up and changes nothing, in the project or
+   * anywhere else. A call of it does not wait for the project's file snapshot,
+   * and a person who stops the turn stops it too. Any other call that is
+   * already executing then finishes in the background.
+   */
+  readOnly?: boolean
   execute(args: z.infer<z.ZodObject<Args>>, context: ToolContext): Promise<ToolResult>
 }) {
   return input

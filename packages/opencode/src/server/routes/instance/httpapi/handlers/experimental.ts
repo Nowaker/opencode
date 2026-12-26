@@ -1,6 +1,7 @@
 import { Account } from "@/account/account"
 import { Agent } from "@/agent/agent"
 import { BackgroundJob } from "@/background/job"
+import { ToolBackground } from "@/tool/background"
 import { Config } from "@/config/config"
 import { InstanceState } from "@/effect/instance-state"
 import { RuntimeFlags } from "@/effect/runtime-flags"
@@ -185,12 +186,13 @@ export const experimentalHandlers = HttpApiBuilder.group(InstanceHttpApi, "exper
     }) {
       const { toolResultForSessionID, requestedBySessionID } = ctx.query
       const sessionID = toolResultForSessionID ?? requestedBySessionID
-      const backgroundBash = (job: BackgroundJob.Info) => job.type === ShellID.ToolID && job.metadata?.background === true
+      const backgroundCall = (job: BackgroundJob.Info) =>
+        (job.type === ShellID.ToolID || job.type === ToolBackground.JOB_TYPE) && job.metadata?.background === true
       if (toolResultForSessionID === undefined && requestedBySessionID !== undefined) {
-        // A fork copies the call with the ID of its command, which stays with the session that ran it.
+        // A fork copies the call with the ID of its command or background work, which stays with the session that ran it.
         const job = yield* background.get(ctx.params.jobID)
-        if (job?.status === "running" && backgroundBash(job) && job.metadata?.parentSessionId !== requestedBySessionID)
-          return yield* new ConflictError({ message: "The command belongs to another session" })
+        if (job?.status === "running" && backgroundCall(job) && job.metadata?.parentSessionId !== requestedBySessionID)
+          return yield* new ConflictError({ message: "The call belongs to another session" })
       }
       const stopped = yield* background.cancel(
         ctx.params.jobID,
@@ -198,7 +200,7 @@ export const experimentalHandlers = HttpApiBuilder.group(InstanceHttpApi, "exper
           ? undefined
           : {
               ...(toolResultForSessionID === undefined ? {} : { source: "background_cancel" }),
-              matches: (job) => backgroundBash(job) && job.metadata?.parentSessionId === sessionID,
+              matches: (job) => backgroundCall(job) && job.metadata?.parentSessionId === sessionID,
             },
       )
       return stopped !== undefined

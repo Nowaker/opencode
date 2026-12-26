@@ -62,6 +62,7 @@ import { SystemPrompt } from "../../src/session/system"
 import { Shell } from "@opencode-ai/core/shell"
 import { Snapshot } from "../../src/snapshot"
 import { ToolRegistry } from "@/tool/registry"
+import type { ToolContext, ToolResult } from "@opencode-ai/plugin/tool"
 import { Truncate } from "@/tool/truncate"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { Npm } from "@opencode-ai/core/npm"
@@ -10571,9 +10572,10 @@ it.instance(
   30_000,
 )
 
-describe.skipIf(process.platform === "win32")("bash_background.on_message", () => {
-  type OnMessage = NonNullable<NonNullable<ConfigV1.Info["bash_background"]>["on_message"]>
-  type Kind = Exclude<keyof OnMessage, "min_runtime">
+describe.skipIf(process.platform === "win32")("tool_background", () => {
+  type Settings = NonNullable<ConfigV1.Info["tool_background"]>
+  type OnMessage = NonNullable<Settings["on_message"]>
+  type Kind = keyof OnMessage
   type Started = typeof ShellBackgroundEvent.Started.data.Type
   type Exited = typeof ShellBackgroundEvent.Exited.data.Type
   const words = "words sent during bash"
@@ -10590,6 +10592,7 @@ describe.skipIf(process.platform === "win32")("bash_background.on_message", () =
   const sendDuringBash = <R>(input: {
     send: (sessionID: SessionID) => Effect.Effect<unknown, unknown, R>
     on_message?: OnMessage
+    times?: Pick<Settings, "after_message" | "after">
     on_timeout?: "kill"
     config?: Partial<ConfigV1.Info>
     commands?: number
@@ -10602,7 +10605,8 @@ describe.skipIf(process.platform === "win32")("bash_background.on_message", () =
       const { dir, llm } = yield* useServerConfig((url) => ({
         ...twoModelCfg(url),
         ...input.config,
-        bash_background: { on_timeout: input.on_timeout, on_message: { min_runtime: 0, ...input.on_message } },
+        bash_background: { on_timeout: input.on_timeout },
+        tool_background: { after_message: 0, after: false, ...input.times, on_message: input.on_message },
       }))
       const count = input.commands ?? 1
       const started: Started[] = []
@@ -10833,28 +10837,12 @@ describe.skipIf(process.platform === "win32")("bash_background.on_message", () =
     )
   }
 
-  it.instance(
-    "ending the turn ends a command a message moved, on its call and without an exit notice",
-    () =>
-      Effect.gen(function* () {
-        const answer = yield* Deferred.make<void>()
-        const run = yield* sendDuringBash({ send: send(typed), second: deferredAsPromise(answer) })
-        const [started] = yield* run.moved
-        yield* run.llm.wait(2)
-        yield* (yield* SessionPrompt.Service).cancel(run.sessionID, { requester: "tui", endsTurn: true })
-        expect(yield* run.exited).toMatchObject([
-          { id: started.id, status: "cancelled", reportedBy: "background_cancel" },
-        ])
-        yield* run.turn
-        const [tool] = yield* run.tools
-        expect(tool.state.status === "completed" && tool.state.output).toContain("The turn was then stopped, and the command with it.")
-        yield* Deferred.succeed(answer, undefined)
-      }),
-    { git: true },
-    30_000,
-  )
-
   const left: { name: string; reason: "timeout" | "message"; cancel: SessionAbort.CancelOptions }[] = [
+    {
+      name: "ending the turn leaves a command a message moved running",
+      reason: "message",
+      cancel: { requester: "tui", endsTurn: true },
+    },
     {
       name: "ending the turn leaves a command that moved at its timeout running",
       reason: "timeout",
@@ -10896,7 +10884,7 @@ describe.skipIf(process.platform === "win32")("bash_background.on_message", () =
       Effect.gen(function* () {
         const { dir, llm } = yield* useServerConfig((url) => ({
           ...twoModelCfg(url),
-          bash_background: { on_message: { min_runtime: 0 } },
+          tool_background: { after_message: 0 },
         }))
         const plugin = yield* Plugin.Service
         const trigger = plugin.trigger
@@ -10948,7 +10936,7 @@ describe.skipIf(process.platform === "win32")("bash_background.on_message", () =
 
         yield* llm.wait(2)
         const request = JSON.stringify((yield* llm.inputs)[1])
-        expect(request).toContain("its command is still running in the background as bash_")
+        expect(request).toContain("its work is still running in the background as bash_")
         expect(request).not.toContain("It may have run")
         yield* Effect.promise(() => Bun.write(path.join(dir, "release"), ""))
         yield* awaitWithTimeout(Fiber.join(turn), "the turn did not end", "10 seconds")
@@ -10964,7 +10952,7 @@ describe.skipIf(process.platform === "win32")("bash_background.on_message", () =
         Effect.gen(function* () {
           const { dir, llm } = yield* useServerConfig((url) => ({
             ...twoModelCfg(url),
-            bash_background: { on_message: { min_runtime: 0 } },
+            tool_background: { after_message: 0 },
           }))
           const events = yield* EventV2Bridge.Service
           const moved = yield* Deferred.make<Started["reason"]>()
@@ -11061,11 +11049,11 @@ describe.skipIf(process.platform === "win32")("bash_background.on_message", () =
   )
 
   it.instance(
-    "moves a command younger than min_runtime once it reaches that age",
+    "moves a command younger than after_message once it reaches that age",
     () =>
       Effect.gen(function* () {
         const jobs = yield* BackgroundJob.Service
-        const run = yield* sendDuringBash({ on_message: { min_runtime: 1_000 }, send: send(typed) })
+        const run = yield* sendDuringBash({ times: { after_message: 1_000 }, send: send(typed) })
         const [started] = yield* run.moved
         const age = Date.now() - ((yield* jobs.get(started.id))?.started_at ?? Infinity)
         expect(started.reason).toBe("message")
@@ -11079,10 +11067,10 @@ describe.skipIf(process.platform === "win32")("bash_background.on_message", () =
   )
 
   it.instance(
-    "keeps a command that exits before min_runtime in the foreground",
+    "keeps a command that exits before after_message in the foreground",
     () =>
       Effect.gen(function* () {
-        const run = yield* sendDuringBash({ on_message: { min_runtime: 60_000 }, send: send(typed) })
+        const run = yield* sendDuringBash({ times: { after_message: 60_000 }, send: send(typed) })
         yield* run.release
         yield* run.turn
         const [tool] = yield* run.tools
@@ -11100,7 +11088,7 @@ describe.skipIf(process.platform === "win32")("bash_background.on_message", () =
       Effect.gen(function* () {
         const { dir, llm } = yield* useServerConfig((url) => ({
           ...providerCfg(url),
-          bash_background: { on_message: { min_runtime: 0 } },
+          tool_background: { after_message: 0 },
         }))
         const streamed = yield* Deferred.make<void>()
         const prompt = yield* SessionPrompt.Service
@@ -11208,6 +11196,415 @@ describe.skipIf(process.platform === "win32")("bash_background.on_message", () =
         yield* run.release
         yield* prompt.unpause({ sessionID: run.sessionID })
         yield* run.turn
+      }),
+    { git: true },
+    30_000,
+  )
+
+  it.instance(
+    "a command moves after its time without any message",
+    () =>
+      Effect.gen(function* () {
+        const run = yield* sendDuringBash({ times: { after: 200 }, send: () => Effect.void })
+        expect((yield* run.moved)[0].reason).toBe("time")
+        yield* run.turn
+        const [tool] = yield* run.tools
+        expect(tool.state).toMatchObject({ metadata: { movedBy: "time" } })
+        yield* run.release
+        expect(yield* run.exited).toMatchObject([{ status: "completed", output: "finished\n" }])
+      }),
+    { git: true },
+    30_000,
+  )
+
+  type Held = {
+    readonly context: ToolContext
+    readonly finish: (result: ToolResult) => void
+    readonly fail: (error: Error) => void
+  }
+  /*
+   * Plugin tools whose calls run until the test ends them: `held_look` only reads, `held_change` does not say so,
+   * `held_pinned` never moves and `held_person` waits for a person first.
+   */
+  const heldTools = Effect.fn("test.heldTools")(function* (settings: Settings, timeout: number | false = 60_000) {
+    const { directory } = yield* TestInstance
+    const key = `test.held.${directory}`
+    const calls = new Map<string, Held>()
+    const people = new Map<string, () => void>()
+    const holder = globalThis as unknown as Record<string, unknown>
+    holder[key] = {
+      call: (name: string, context: ToolContext) =>
+        new Promise<ToolResult>((finish, fail) => void calls.set(name, { context, finish, fail })),
+      person: (name: string) => new Promise<void>((resolve) => void people.set(name, resolve)),
+    }
+    yield* Effect.addFinalizer(() => Effect.sync(() => delete holder[key]))
+    const tool = (name: string, extra: string, body = "") =>
+      `export const ${name} = { description: "held", args: { name: { type: "string" } }, timeout: ${timeout}, ${extra} async execute(args, context) { ${body} return held.call(args.name, context) } }`
+    yield* writeText(
+      path.join(directory, ".opencode", "tool", "held.ts"),
+      [
+        `const held = globalThis[${JSON.stringify(key)}]`,
+        tool("look", "readOnly: true,"),
+        tool("change", ""),
+        tool("pinned", "background: false,"),
+        tool("person", "", "await context.waitForPerson(() => held.person(args.name));"),
+      ].join("\n"),
+    )
+    const { llm } = yield* useServerConfig((url) => ({ ...twoModelCfg(url), tool_background: settings }))
+    const started: Started[] = []
+    const exited: Exited[] = []
+    const events = yield* EventV2Bridge.Service
+    const off = yield* events.listen((event) =>
+      Effect.sync(() => {
+        if (event.type === ShellBackgroundEvent.Started.type) started.push(event.data as Started)
+        if (event.type === ShellBackgroundEvent.Exited.type) exited.push(event.data as Exited)
+      }),
+    )
+    yield* Effect.addFinalizer(() => off)
+    const sessions = yield* Session.Service
+    const until = <A>(read: () => A | undefined, message: string) => pollWithTimeout(Effect.sync(read), message, "10 seconds")
+    return {
+      llm,
+      started,
+      exited,
+      call: (name: string) => until(() => calls.get(name), `the call ${name} never executed`),
+      person: (name: string) => until(() => people.get(name), `the call ${name} never asked a person`),
+      moved: (count = 1) => until(() => (started.length >= count ? started : undefined), "no call moved"),
+      ended: (count = 1) => until(() => (exited.length >= count ? exited : undefined), "no end was reported"),
+      tools: (sessionID: SessionID) =>
+        sessions
+          .messages({ sessionID })
+          .pipe(Effect.map((msgs) => msgs.flatMap((msg) => msg.parts.filter((part) => part.type === "tool")))),
+    }
+  })
+  const work = Effect.fn("test.work")(function* (parentID?: SessionID) {
+    const prompt = yield* SessionPrompt.Service
+    const chat = yield* (yield* Session.Service).create({ title: "Pinned", permission: allowAll, parentID })
+    const turn = yield* prompt
+      .prompt(queuedPrompt(chat.id, MessageID.ascending(), "do the work"))
+      .pipe(Effect.forkChild)
+    return { prompt, sessionID: chat.id, turn: awaitWithTimeout(Fiber.join(turn), "the turn did not end", "10 seconds") }
+  })
+
+  it.instance(
+    "a plugin's call moves after its time, its late result is reported once, ends no turn and starts none",
+    () =>
+      Effect.gen(function* () {
+        const held = yield* heldTools({ after: 200 })
+        yield* held.llm.push(reply().tool("held_change", { name: "a" }), reply().text("the answer").stop())
+        const { sessionID, turn } = yield* work()
+        const call = yield* held.call("a")
+        const [started] = yield* held.moved()
+        expect(started).toMatchObject({ reason: "time", tool: "held_change", command: "a" })
+        expect(started.timeoutMs).toBeGreaterThanOrEqual(60_000)
+        yield* turn
+        expect(OwnerQuiescence.status().active).toBeGreaterThan(0)
+        const request = JSON.stringify((yield* held.llm.inputs)[1])
+        expect(request).toContain(started.id)
+        expect(request).toContain("do not make the same call again, and start nothing that depends on its result")
+
+        const image = "data:image/png;base64,aGVsbG8="
+        call.finish({
+          output: "the late result",
+          endTurn: true,
+          attachments: [{ type: "file", mime: "image/png", url: image }],
+        } as ToolResult)
+        const [ended] = yield* held.ended()
+        expect(ended).toMatchObject({ id: started.id, tool: "held_change", command: "a", status: "completed" })
+        expect(ended.startedAt).toBe(started.startedAt)
+        expect(ended.turnStopped).toBeUndefined()
+        const file = ended.output.match(/^the late result\nAttachment \(image\/png\) saved to: (.*)$/)?.[1]
+        expect(yield* Effect.promise(() => Bun.file(file ?? "").text())).toBe("hello")
+        yield* pollWithTimeout(
+          Effect.sync(() => (OwnerQuiescence.status().active === 0 ? true : undefined)),
+          "the ended call kept its owner busy",
+        )
+        const [tool] = yield* held.tools(sessionID)
+        expect(tool.state).toMatchObject({ status: "completed", metadata: { background: true, jobId: started.id } })
+        expect(JSON.stringify(tool.state)).not.toContain("endTurn")
+        expect(held.exited).toHaveLength(1)
+        expect(yield* held.llm.calls).toBe(2)
+      }),
+    { git: true },
+    30_000,
+  )
+
+  it.instance(
+    "a waiting prompt is read while a plugin's call goes on, and its error is reported as a failure",
+    () =>
+      Effect.gen(function* () {
+        const held = yield* heldTools({ after_message: 0, after: false })
+        yield* held.llm.push(reply().tool("held_look", { name: "a" }), reply().text("read it").stop())
+        const { sessionID, turn } = yield* work()
+        const call = yield* held.call("a")
+        yield* send(typed)(sessionID)
+        const [started] = yield* held.moved()
+        expect(started.reason).toBe("message")
+        yield* turn
+        expect(JSON.stringify((yield* held.llm.inputs)[1])).toContain(words)
+        call.fail(new Error("no such thing"))
+        expect(yield* held.ended()).toMatchObject([{ id: started.id, status: "failed", output: "no such thing" }])
+      }),
+    { git: true },
+    30_000,
+  )
+
+  it.instance(
+    "a call that never moves and one that waits for a person hold the step, whatever the clock says",
+    () =>
+      Effect.gen(function* () {
+        const held = yield* heldTools({ after_message: 0, after: 0, tools: { held_look: false } })
+        yield* held.llm.push(
+          reply()
+            .tool("held_change", { name: "moves" })
+            .tool("held_pinned", { name: "pinned" })
+            .tool("held_look", { name: "configured" })
+            .tool("held_person", { name: "person" }),
+          reply().text("the answer").stop(),
+        )
+        const { sessionID, turn } = yield* work()
+        const pinned = yield* held.call("pinned")
+        const configured = yield* held.call("configured")
+        const answer = yield* held.person("person")
+        yield* send(typed)(sessionID)
+        expect((yield* held.moved()).map((item) => item.command)).toEqual(["moves"])
+        pinned.finish("pinned result")
+        configured.finish("configured result")
+        yield* pollWithTimeout(
+          held.tools(sessionID).pipe(
+            Effect.map((tools) => (tools.filter((tool) => tool.state.status === "completed").length === 3 ? true : undefined)),
+          ),
+          "the calls that do not wait for a person never ended",
+        )
+        expect(held.started).toHaveLength(1)
+        expect(yield* held.llm.calls).toBe(1)
+
+        answer()
+        expect((yield* held.moved(2))[1].command).toBe("person")
+        yield* turn
+        for (const name of ["moves", "person"]) (yield* held.call(name)).finish(`${name} result`)
+        expect((yield* held.ended(2)).map((item) => item.output).toSorted()).toEqual(["moves result", "person result"])
+      }),
+    { git: true },
+    30_000,
+  )
+
+  for (const moment of ["as the first call moves", "as it moves itself"] as const) {
+    it.instance(
+      `three calls have one outcome each when the middle one ends ${moment}`,
+      () =>
+        Effect.gen(function* () {
+          const held = yield* heldTools({ after_message: 0, after: false })
+          const jobs = yield* BackgroundJob.Service
+          const start = jobs.start
+          const names = ["one", "two", "three"]
+          yield* Effect.acquireRelease(
+            Effect.sync(() =>
+              spyOn(jobs, "start").mockImplementation((input) =>
+                Effect.gen(function* () {
+                  if (input.title === `held_change ${moment === "as it moves itself" ? "two" : "one"}`)
+                    (yield* held.call("two").pipe(Effect.orDie)).finish("two result")
+                  return yield* start(input)
+                }),
+              ),
+            ),
+            (spy) => Effect.sync(() => spy.mockRestore()),
+          )
+          yield* held.llm.push(
+            names.reduce((step, name) => step.tool("held_change", { name }), reply()),
+            reply().text("the answer").stop(),
+          )
+          const { sessionID, turn } = yield* work()
+          const calls = yield* Effect.forEach(names, held.call)
+          yield* send(typed)(sessionID)
+          yield* turn
+          calls[0].finish("one result")
+          calls[2].finish("three result")
+          const outcomes = Effect.gen(function* () {
+            const tools = yield* held.tools(sessionID)
+            return tools.flatMap((tool) => {
+              if (tool.state.status !== "completed") return []
+              const { metadata, output } = tool.state
+              return metadata.background ? held.exited.filter((item) => item.id === metadata.jobId).map((item) => item.output) : [output]
+            })
+          })
+          yield* pollWithTimeout(
+            outcomes.pipe(Effect.map((list) => (list.length >= 3 ? true : undefined))),
+            "a call has no outcome",
+          )
+          expect(yield* outcomes).toEqual(["one result", "two result", "three result"])
+        }),
+      { git: true },
+      30_000,
+    )
+  }
+
+  it.instance(
+    "stopping the turn stops a lookup, lets a call that may change something finish, and starts none that was still written",
+    () =>
+      Effect.gen(function* () {
+        const held = yield* heldTools({ after_message: false, after: false })
+        const step = reply().tool("held_look", { name: "look" }).tool("held_change", { name: "change" })
+        yield* held.llm.push(step.pendingTool("held_change", { name: "unwritten" }).hang())
+        const { prompt, sessionID, turn } = yield* work()
+        const look = yield* held.call("look")
+        const change = yield* held.call("change")
+        look.context.abort.addEventListener("abort", () => look.fail(new Error("stopped")))
+        yield* prompt.cancel(sessionID, { requester: "tui", endsTurn: true })
+        yield* turn
+        expect(look.context.abort.aborted).toBe(true)
+        expect(change.context.abort.aborted).toBe(false)
+        const [started] = yield* held.moved()
+        expect(started).toMatchObject({ reason: "stopped", command: "change" })
+        const tools = yield* held.tools(sessionID)
+        expect(tools.map((tool) => tool.state.status)).toEqual(["error", "completed", "error"])
+        expect(tools[1].state.status === "completed" && tools[1].state.output).toContain("The turn was stopped while this call was executing")
+
+        change.finish("changed")
+        expect(yield* held.ended()).toMatchObject([{ id: started.id, status: "completed", output: "changed", turnStopped: true }])
+        expect(held.started).toHaveLength(1)
+        expect(yield* held.llm.calls).toBe(1)
+      }),
+    { git: true },
+    30_000,
+  )
+
+  it.instance(
+    "stopping the turn leaves a lookup that had already moved running",
+    () =>
+      Effect.gen(function* () {
+        const held = yield* heldTools({ after: 0 })
+        const answer = yield* Deferred.make<void>()
+        yield* held.llm.push(reply().tool("held_look", { name: "look" }), reply().wait(deferredAsPromise(answer)).text("no").stop())
+        const { prompt, sessionID, turn } = yield* work()
+        const look = yield* held.call("look")
+        yield* held.llm.wait(2)
+        yield* prompt.cancel(sessionID, { requester: "tui", endsTurn: true })
+        yield* turn
+        expect(look.context.abort.aborted).toBe(false)
+        look.finish("found")
+        const [ended] = yield* held.ended()
+        expect(ended).toMatchObject({ status: "completed", output: "found" })
+        expect(ended.turnStopped).toBeUndefined()
+        yield* Deferred.succeed(answer, undefined)
+      }),
+    { git: true },
+    30_000,
+  )
+
+  it.instance(
+    "a moved call without a time limit ends at tool_background.timeout with an unknown outcome",
+    () =>
+      Effect.gen(function* () {
+        const held = yield* heldTools({ after: 0, timeout: 500 }, false)
+        yield* held.llm.push(reply().tool("held_change", { name: "a" }), reply().text("the answer").stop())
+        const { turn } = yield* work()
+        const call = yield* held.call("a")
+        expect((yield* held.moved())[0].timeoutMs).toBe(500)
+        const [ended] = yield* held.ended()
+        expect(ended.status).toBe("unknown")
+        expect(ended.output).toContain("check before repeating it")
+        expect(call.context.abort.aborted).toBe(true)
+        yield* turn
+        yield* pollWithTimeout(
+          Effect.sync(() => (OwnerQuiescence.status().active === 0 ? true : undefined)),
+          "a call nobody waits for kept its owner busy",
+        )
+      }),
+    { git: true },
+    30_000,
+  )
+
+  it.instance(
+    "a cancel by its job reports the call as cancelled once",
+    () =>
+      Effect.gen(function* () {
+        const held = yield* heldTools({ after: 0 })
+        const jobs = yield* BackgroundJob.Service
+        yield* held.llm.push(reply().tool("held_change", { name: "a" }), reply().text("the answer").stop())
+        const { turn } = yield* work()
+        const call = yield* held.call("a")
+        const [started] = yield* held.moved()
+        yield* turn
+        expect(yield* jobs.cancel(started.id, { matches: () => true, source: "background_cancel" })).toBeDefined()
+        expect(call.context.abort.aborted).toBe(true)
+        expect(yield* held.ended()).toMatchObject([{ id: started.id, status: "cancelled", reportedBy: "background_cancel" }])
+        call.finish("too late")
+        expect(yield* jobs.cancel(started.id)).toBeUndefined()
+        expect(held.exited).toHaveLength(1)
+      }),
+    { git: true },
+    30_000,
+  )
+
+  it.instance(
+    "a pending pause takes hold once the call has run for its time, and a deferred call moves too",
+    () =>
+      Effect.gen(function* () {
+        const held = yield* heldTools({ after: 300 })
+        const streamed = yield* Deferred.make<void>()
+        yield* held.llm.push(
+          reply().tool("held_change", { name: "running" }).wait(deferredAsPromise(streamed)).tool("held_change", { name: "deferred" }),
+          reply().text("the answer").stop(),
+        )
+        const { prompt, sessionID, turn } = yield* work()
+        yield* held.call("running")
+        yield* prompt.pause({ sessionID })
+        yield* Deferred.succeed(streamed, undefined)
+        yield* turn
+        expect(held.started.map((item) => item.command)).toEqual(["running"])
+        expect(yield* held.llm.calls).toBe(1)
+
+        yield* prompt.unpause({ sessionID })
+        yield* held.call("deferred")
+        expect((yield* held.moved(2))[1]).toMatchObject({ command: "deferred", reason: "time" })
+        yield* held.llm.wait(2)
+        for (const name of ["running", "deferred"]) (yield* held.call(name)).finish(name)
+        expect((yield* held.ended(2)).map((item) => item.output).toSorted()).toEqual(["deferred", "running"])
+      }),
+    { git: true },
+    30_000,
+  )
+
+  it.instance(
+    "stopping the turn lets a deferred call that may change something finish",
+    () =>
+      Effect.gen(function* () {
+        const held = yield* heldTools({ after_message: false, after: false })
+        const streamed = yield* Deferred.make<void>()
+        yield* held.llm.push(reply().wait(deferredAsPromise(streamed)).tool("held_change", { name: "a" }))
+        const { prompt, sessionID, turn } = yield* work()
+        yield* held.llm.wait(1)
+        yield* prompt.pause({ sessionID })
+        yield* Deferred.succeed(streamed, undefined)
+        yield* turn
+        yield* prompt.unpause({ sessionID })
+        const call = yield* held.call("a")
+        yield* prompt.cancel(sessionID, { requester: "tui", endsTurn: true })
+        const [started] = yield* held.moved()
+        const [tool] = yield* held.tools(sessionID)
+        expect(tool.state).toMatchObject({ status: "completed", metadata: { jobId: started.id, movedBy: "stopped" } })
+        call.finish("changed")
+        expect(yield* held.ended()).toMatchObject([{ status: "completed", output: "changed", turnStopped: true }])
+      }),
+    { git: true },
+    30_000,
+  )
+
+  it.instance(
+    "a subagent's call stays in the foreground",
+    () =>
+      Effect.gen(function* () {
+        const held = yield* heldTools({ after_message: 0, after: 0 })
+        const parent = yield* (yield* Session.Service).create({ title: "Parent" })
+        yield* held.llm.push(reply().tool("held_change", { name: "a" }), reply().text("the answer").stop())
+        const { sessionID, turn } = yield* work(parent.id)
+        const call = yield* held.call("a")
+        yield* send(typed)(sessionID)
+        call.finish("the result")
+        yield* turn
+        expect(held.started).toEqual([])
+        expect((yield* held.tools(sessionID))[0].state).toMatchObject({ status: "completed", output: "the result" })
       }),
     { git: true },
     30_000,

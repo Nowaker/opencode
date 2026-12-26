@@ -12,8 +12,10 @@ import { ToolJsonSchema } from "@/tool/json-schema"
 import { ToolRegistry } from "@/tool/registry"
 import { Truncate } from "@/tool/truncate"
 import { ToolTimeout } from "@/tool/timeout"
+import { ShellID } from "@/tool/shell/id"
 import { FOREGROUND_ATTEMPT, ForegroundResultOwner } from "@/tool/shell/foreground"
-import { ShellHandoff } from "@/tool/shell/handoff"
+import { ToolBackground } from "@/tool/background"
+import { SessionAbort } from "./abort"
 import { Config } from "@/config/config"
 
 import { Plugin } from "@/plugin"
@@ -47,6 +49,12 @@ const SUPPORTED_MCP_RESOURCE_ATTACHMENT_MIMES = new Set([
   "image/webp",
 ])
 
+// They end with the subagent they wait for, which a stop of the parent's turn also stops.
+const WAITS_FOR_SUBAGENT = new Set(["task", "call_omo_agent"])
+
+type Progress = { title?: string; metadata: Record<string, unknown> }
+type Call = ToolTimeout.Call & { readonly progress: Progress }
+
 class SnapshotWaitTimeout extends Error {
   override readonly name = "SnapshotWaitTimeout"
 
@@ -65,7 +73,8 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
   bypassAgentCheck: boolean
   messages: SessionV1.WithParts[]
   promptOps: TaskPromptOps
-  waitingMessage?: Effect.Effect<ShellHandoff.Arrival>
+  /** Lets calls move to the background. A subagent has none: it could end its turn before their results are there. */
+  background?: ToolBackground.Host
 }) {
   const tools: Record<string, AITool> = {}
   const switchedAgent = input.autoSwitch && input.autoSwitch.preferred.agent !== input.autoSwitch.effective.agent
@@ -93,7 +102,10 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
   const truncate = yield* Truncate.Service
   const flags = yield* RuntimeFlags.Service
   const config = yield* Config.Service
-  const limits = (yield* config.get()).tool_timeout
+  const cfg = yield* config.get()
+  const limits = cfg.tool_timeout
+  const abort = yield* SessionAbort.Current
+  const movable = ToolBackground.enabled(cfg)
   const routeContext = input.autoSwitch ? { autoSwitch: input.autoSwitch } : {}
 
   // Only the waiter races this deadline; the processor still owns the snapshot
@@ -195,26 +207,98 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
 
   // Every tool call runs under a hard time limit; see ToolTimeout.resolve for
   // how a call's limit is chosen.
-  const guard = <A, E>(
+  const guard = <A extends ToolBackground.Output, E>(
+    args: unknown,
     options: ToolExecutionOptions,
-    limit: { tool: string; declared?: ToolTimeout.Limit; call?: number; readOnly?: boolean; attempt?: object },
-    execute: (call: ToolTimeout.Call) => Effect.Effect<A, E>,
+    limit: {
+      tool: string
+      declared?: ToolTimeout.Limit
+      call?: number
+      readOnly?: boolean
+      background?: false
+      /** Stopping the turn stops the call, although it changes something. */
+      stops?: boolean
+      attempt?: object
+    },
+    execute: (call: Call) => Effect.Effect<A, E>,
+  ): Promise<A | ToolBackground.Moved> => {
+    const resolved = ToolTimeout.resolve({ ...limit, config: limits })
+    const progress: Progress = { metadata: {} }
+    const start = (signal: AbortSignal | undefined, clock?: ToolBackground.Clock) =>
+      ToolTimeout.run(resolved, signal, (timed) => {
+        const call = {
+          ...timed,
+          progress,
+          hold: <A, E, R>(effect: Effect.Effect<A, E, R>) => timed.hold(clock ? clock.hold(effect) : effect),
+        }
+        return run.fork(
+          Effect.gen(function* () {
+            if (call.signal.aborted) return yield* Effect.fail(AppProcess.abortError(call.signal))
+            if (!limit.readOnly) yield* beforeWrite(limit.tool, options.toolCallId, call, limit.attempt)
+            if (call.signal.aborted) return yield* Effect.fail(AppProcess.abortError(call.signal))
+            clock?.start()
+            return yield* execute(call)
+          }),
+        )
+      })
+    const host = input.background
+    // bash moves its own commands, and stops them with the turn.
+    if (!host || !movable || limit.tool === ShellID.ToolID) return start(options.abortSignal)
+    return run.promise(
+      ToolBackground.supervise({
+        host,
+        run: abort,
+        call: {
+          tool: limit.tool,
+          args: toRecord(args),
+          sessionID: input.session.id,
+          messageID: input.processor.message.id,
+          callID: options.toolCallId,
+        },
+        times: ToolBackground.times(cfg, { id: limit.tool, background: limit.background }),
+        limit: resolved.ms,
+        timeout: cfg.tool_background?.timeout,
+        stops: !!limit.readOnly || !!limit.stops,
+        parent: options.abortSignal,
+        work: start,
+        progress: () => progress,
+        store: (output) => input.processor.completeToolCall(options.toolCallId, output),
+        report: (metadata) => updateMetadata({}, options, { metadata }).pipe(Effect.asVoid),
+        write: truncate.write,
+      }),
+    )
+  }
+
+  const updateMetadata = (
+    args: Record<string, unknown>,
+    options: ToolExecutionOptions,
+    val: { title?: string; metadata?: Record<string, unknown> },
+    attempt?: object,
   ) =>
-    ToolTimeout.run(ToolTimeout.resolve({ ...limit, config: limits }), options.abortSignal, (call) =>
-      run.fork(
-        Effect.gen(function* () {
-          if (call.signal.aborted) return yield* Effect.fail(AppProcess.abortError(call.signal))
-          if (!limit.readOnly) yield* beforeWrite(limit.tool, options.toolCallId, call, limit.attempt)
-          if (call.signal.aborted) return yield* Effect.fail(AppProcess.abortError(call.signal))
-          return yield* execute(call)
-        }),
-      ),
+    input.processor.updateToolCall(
+      options.toolCallId,
+      (match) => {
+        if (match.state.status !== "running" && match.state.status !== "pending") return match
+        const engine = match.state.metadata?.engine
+        return {
+          ...match,
+          state: {
+            title: val.title ?? (match.state.status === "running" ? match.state.title : undefined),
+            metadata: { ...match.state.metadata, ...val.metadata, ...(engine !== undefined && { engine }) },
+            status: "running",
+            input: match.state.status === "running" ? match.state.input : args,
+            time: match.state.status === "running" ? match.state.time : { start: Date.now() },
+          },
+        }
+      },
+      undefined,
+      attempt,
     )
 
   const context = (
     args: Record<string, unknown>,
     options: ToolExecutionOptions,
-    call: ToolTimeout.Call,
+    call: Call,
     attempt?: object,
   ): Tool.Context => ({
     sessionID: input.session.id,
@@ -225,26 +309,12 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
     agent: input.agent.name,
     ...(input.autoSwitch && { autoSwitch: input.autoSwitch }),
     messages: input.messages,
-    metadata: (val) =>
-      input.processor.updateToolCall(
-        options.toolCallId,
-        (match) => {
-          if (match.state.status !== "running" && match.state.status !== "pending") return match
-          const engine = match.state.metadata?.engine
-          return {
-            ...match,
-            state: {
-              title: val.title ?? (match.state.status === "running" ? match.state.title : undefined),
-              metadata: { ...match.state.metadata, ...val.metadata, ...(engine !== undefined && { engine }) },
-              status: "running",
-              input: match.state.status === "running" ? match.state.input : args,
-              time: match.state.status === "running" ? match.state.time : { start: Date.now() },
-            },
-          }
-        },
-        undefined,
-        attempt,
-      ),
+    metadata: (val) => {
+      if (val.title !== undefined) call.progress.title = val.title
+      Object.assign(call.progress.metadata, val.metadata)
+      return updateMetadata(args, options, val, attempt).pipe(Effect.asVoid)
+    },
+    hold: call.hold,
     ask: (req) => {
       if (ceiling) {
         // Permission.ask appends remembered approvals. Only decisions allowed by every policy may run here.
@@ -271,6 +341,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
     },
   })
 
+  const shellDue = ToolBackground.shellDue(input.background, ToolBackground.times(cfg, { id: ShellID.ToolID }))
   for (const item of yield* registry.tools({
     modelID: ModelV2.ID.make(input.model.api.id),
     providerID: input.model.providerID,
@@ -290,12 +361,14 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
           declared: item.timeout === undefined ? undefined : { ms: item.timeout, source: "tool default" },
           call: item.callTimeout?.(toRecord(args)),
           readOnly: item.readOnly,
+          background: item.background,
+          stops: WAITS_FOR_SUBAGENT.has(item.id),
           attempt,
         }
         const owner = attempt
           ? input.processor.foregroundResult?.({ callID: options.toolCallId, input: toRecord(args), attempt })
           : undefined
-        const execution = guard(options, limit, (call) =>
+        const execution = guard(args, options, limit, (call) =>
           Effect.gen(function* () {
             const ctx = context(args, options, call, attempt)
             yield* plugin.trigger(
@@ -305,7 +378,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
             )
             const work = item
               .execute(args, ctx)
-              .pipe(Effect.provideService(ShellHandoff.WaitingMessage, input.waitingMessage))
+              .pipe(Effect.provideService(ToolBackground.Due, shellDue))
             const result = yield* (owner
               ? work.pipe(Effect.provideService(ForegroundResultOwner, { ...owner, signal: call.signal }))
               : work)
@@ -367,7 +440,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
         }),
       ),
       execute(args, opts) {
-        return guard(opts, { tool: MCP_RESOURCE_TOOLS.list }, (call) =>
+        return guard(args, opts, { tool: MCP_RESOURCE_TOOLS.list, stops: true }, (call) =>
           Effect.gen(function* () {
             const parsed = parseListMcpResourcesArgs(args)
             const ctx = context(toRecord(args), opts, call)
@@ -456,7 +529,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
         }),
       ),
       execute(args, opts) {
-        return guard(opts, { tool: MCP_RESOURCE_TOOLS.listTemplates }, (call) =>
+        return guard(args, opts, { tool: MCP_RESOURCE_TOOLS.listTemplates, stops: true }, (call) =>
           Effect.gen(function* () {
             const parsed = parseListMcpResourcesArgs(args)
             const ctx = context(toRecord(args), opts, call)
@@ -554,7 +627,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
         }),
       ),
       execute(args, opts) {
-        return guard(opts, { tool: MCP_RESOURCE_TOOLS.read }, (call) =>
+        return guard(args, opts, { tool: MCP_RESOURCE_TOOLS.read, stops: true }, (call) =>
           Effect.gen(function* () {
             const parsed = parseReadMcpResourceArgs(args)
             const ctx = context(toRecord(args), opts, call)
@@ -638,13 +711,14 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
     item.inputSchema = jsonSchema(transformed)
     const limit = {
       tool: key,
+      stops: entry.def.annotations?.readOnlyHint === true,
       declared:
         entry.toolTimeout === undefined
           ? undefined
           : { ms: entry.toolTimeout, source: `config: mcp.${entry.server}.tool_timeout` },
     }
     item.execute = (args, opts) =>
-      guard(opts, limit, (call) =>
+      guard(args, opts, limit, (call) =>
         Effect.gen(function* () {
           const ctx = context(args, opts, call)
           yield* plugin.trigger(
