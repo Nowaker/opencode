@@ -592,6 +592,48 @@ test("a change a pick made by hand kept out is followed once the person goes bac
   })
 })
 
+test("a model bump is followed also while the session's own agent is gone, but not over a pick made by hand", async () => {
+  await withApp({ width: 100, turns: true, choices: true }, async (rig) => {
+    await rig.ready("second answer")
+    bump(rig, "other", "max", "retired")
+    await rig.until("the footer to show the bumped model", () => rig.frame().includes("Build · Other"))
+    expect(await picked(rig, 1)).toEqual(bumped("max"))
+
+    bump(rig, "model", "default", "retired")
+    await rig.until("the footer to show the next one", () => rig.frame().includes("Build · Model"))
+    await byHand.agent(rig)
+    bump(rig, "other", "high", "retired")
+    await synced(rig, "other")
+    expect(await picked(rig, 2)).toEqual({ ...initial, agent: "plan" })
+    // Kept out, it is due once the person goes back to the old choice.
+    await rig.press("\t")
+    await rig.until("the footer to show the change kept out", () => rig.frame().includes("Build · Other"))
+    expect(await picked(rig, 3)).toEqual(bumped("high"))
+  })
+})
+
+test("a session's row that names a subagent leaves the pick alone, model included", async () => {
+  await withApp({ width: 100, turns: true, choices: true }, async (rig) => {
+    await rig.ready("second answer")
+    bump(rig, "other", "max", "explore")
+    await synced(rig, "other")
+    expect(await picked(rig, 1)).toEqual(initial)
+  })
+})
+
+test("a session whose last prompt ran on a subagent opens without that prompt's model", async () => {
+  const loaded = Promise.withResolvers<void>()
+  const row = { agent: "explore", model: stored("other", "max") }
+  const history = lateHistory(loaded.promise, { agent: "explore", model: on("other", "max") })
+  await withApp({ width: 100, turns: true, choices: true, row, history }, async (rig) => {
+    await hasRow(rig, "other")
+    expect(rig.api.prompt.profile?.()).toMatchObject({ agent: "build", model: { modelID: "model" } })
+    loaded.resolve()
+    await rig.ready("second answer")
+    expect(await picked(rig, 1)).toEqual(initial)
+  })
+})
+
 test("a send the server refuses leaves the pick made by hand in force", async () => {
   await withApp({ width: 100, turns: true, choices: true }, async (rig) => {
     await rig.ready("second answer")

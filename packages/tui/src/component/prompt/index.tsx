@@ -812,7 +812,7 @@ export function Prompt(props: PromptProps) {
       choice === adopted.choice ||
       (message.model.variant === undefined &&
         choice === untrack(() => identity({ agent: local.agent.current()?.name, model: local.model.current() }))))
-    const next = due ?? (row && (switched || late) ? untrack(() => opened(row, message)) : moved ? (row ?? message) : message)
+    const next = due ?? (row && (moved || late) ? untrack(() => usable(row, switched || late ? message : undefined)) : message)
     Object.assign(adopted, {
       sessionID,
       ...keys,
@@ -835,12 +835,15 @@ export function Prompt(props: PromptProps) {
     })
   })
 
-  // What a session opens on: its row, and for an agent or a model this TUI does not have, the newest prompt's. The two
-  // are settled apart, so that a missing agent does not move the session to another model or account.
-  function opened(row: SessionPick, message?: SessionPick): SessionPick {
+  // What a session's row gives the prompt. Opening the session, an agent or a model this TUI does not have comes from the
+  // newest prompt instead. The two are settled apart, so that a missing agent does not move the session to another model
+  // or account, nor keep it off the one it was moved to. An agent that is there but cannot be picked, a subagent or a
+  // hidden one, is different: somebody ran one prompt on it, so its model is not for the agent on the prompt either.
+  function usable(row: SessionPick, message?: SessionPick): SessionPick {
+    const picks = [row, message].filter((pick) => pick && (listed(pick.agent) || !local.agent.names().includes(pick.agent ?? "")))
     return {
-      agent: [row.agent, message?.agent].find(listed) ?? local.agent.current()?.name,
-      model: [row.model, message?.model].find((model) => model && local.model.valid(model)),
+      agent: picks.map((pick) => pick?.agent).find(listed),
+      model: picks.map((pick) => pick?.model).find((model) => model && local.model.valid(model)),
     }
   }
 
@@ -849,9 +852,9 @@ export function Prompt(props: PromptProps) {
   }
 
   function follow(next: SessionPick) {
-    // Only a primary agent, not a subagent, and never over a command line --agent.
-    if (!next.agent || !listed(next.agent)) return
-    if (!args.agent) local.agent.set(next.agent)
+    // Only a primary agent, not a subagent, and never over a command line --agent. Without one the agent stays.
+    if (next.agent && !listed(next.agent)) return
+    if (next.agent && !args.agent) local.agent.set(next.agent)
     const model = next.model
     // The model that stays keeps its own variant.
     if (!model || !local.model.valid(model)) return
