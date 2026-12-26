@@ -2602,3 +2602,35 @@ it.instance(
     },
   },
 )
+
+for (const order of [["work", "home"], ["home", "work"]])
+  it.instance(
+    `a fast mode model without a regular one of its name pairs by price, never by config order (${order[0]} first)`,
+    Effect.gen(function* () {
+      const providers = yield* list
+      const standard = (id: string) => providers[ProviderV2.ID.make(id)].models["claude-opus-4-8-fast"].standard
+      expect(standard("differing")).toBeUndefined()
+      expect(standard("same")?.cost.input).toBe(5)
+      expect(standard("plain")).toMatchObject({ id: "claude-opus-4-8", cost: { input: 5 } })
+    }),
+    {
+      config: () => {
+        const regular = fastTierModels["claude-opus-4-8"]
+        const pinned = (price: (profile: string) => number) =>
+          Object.fromEntries(order.map((profile) => [`${profile}/claude-opus-4-8`, { ...regular, cost: { ...regular.cost, input: price(profile) } }]))
+        const provider = (models: Record<string, unknown>) => ({
+          npm: "@ai-sdk/anthropic",
+          options: { apiKey: "test-only", baseURL: closedBaseURL },
+          models: { "claude-opus-4-8-fast": fastTierModels["claude-opus-4-8-fast"], ...models },
+        })
+        const differing = pinned((profile) => (profile === "work" ? 4 : 6))
+        return {
+          provider: {
+            differing: provider(differing),
+            same: provider(pinned(() => 5)),
+            plain: provider({ ...differing, "claude-opus-4-8": regular }),
+          },
+        } as never
+      },
+    },
+  )

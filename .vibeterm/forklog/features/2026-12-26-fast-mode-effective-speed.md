@@ -31,8 +31,8 @@ Relayed by `ses_fe8a27c6effe6KEx3TRNvOLgUo`:
 - Meridian dropped `speed: "fast"` until 2026-12-26, and accounts without usage credits are answered at regular speed, while opencode priced every such step at the fast rate, double.
 - Only the answer's `usage.speed` proves fast. A missing one is priced as regular, the likelier truth, but `ran as` is never shown for it: opencode records a model only when the answer named a speed. An older Meridian leaves it out of JSON (non-streaming) answers; an answer cut off before `message_start` has none either, and usually has no finished step.
 - A step whose answer says fast records the fast model itself, so a reader can tell proven fast from unknown.
-- The regular model is paired after the config is applied and before models are filtered: a config can define both models itself, as Vibeterm's `anthropic-prioritized` and `anthropic-unrestricted` do, or change the regular price. The one of the same name without `-fast` comes first, then any with the same api id. Without one, the catalog's pair stays.
-- The native LLM route (off by default) neither sends `speed` nor reports the answer's, so fast mode models stay on the AI SDK.
+- The regular model is paired after the config is applied and before models are filtered: a config can define both models itself, as Vibeterm's `anthropic-prioritized` and `anthropic-unrestricted` do, or change the regular price. The one of the same name without `-fast` comes first, then the one whose own id is the api id, then any with the same api id if all of them cost the same. Otherwise the catalog's pair stays, so the order of a config never decides a price.
+- The native LLM route (off by default) neither sends `speed` nor reports the answer's, so a request whose prepared options say `speed: "fast"`, by model or variant, stays on the AI SDK.
 - `modelID` stays the model asked for, because auto-switch and pins compare it.
 - Every step is priced on its own. The message's `cost` is their sum, and its `effectiveModelID` names the latest step's model, as `tokens` holds the latest step's.
 - Titles, compaction and subtasks go through the same `getUsage`; a title stores no cost.
@@ -46,7 +46,7 @@ Relayed by `ses_fe8a27c6effe6KEx3TRNvOLgUo`:
 
 ## Verification
 
-- `packages/opencode`: `processor-meridian.test.ts` 52 pass, `compaction.test.ts` 87 pass and 1 existing skip, `provider.test.ts` 136 pass, `llm.test.ts` 33 pass. `packages/tui`: `machine-footer.test.tsx` 3 pass, `transcript.test.ts` 20 pass, `model.test.ts` 2 pass.
+- `packages/opencode`: `processor-meridian.test.ts` 52 pass, `compaction.test.ts` 87 pass and 1 existing skip, `provider.test.ts` 138 pass, `llm.test.ts` 33 pass. `packages/tui`: `machine-footer.test.tsx` 3 pass, `transcript.test.ts` 20 pass, `model.test.ts` 2 pass.
 - With `session.ts` from `e351c93275` the price tests in `processor-meridian.test.ts` and `compaction.test.ts` fail.
 - Typechecks pass in `schema`, `opencode`, `core`, `client`, `sdk/js` and `tui`. `packages/client` generation changes nothing.
 - Not run: a built binary, because m1pro was short of disk space.
@@ -56,6 +56,9 @@ Relayed by `ses_fe8a27c6effe6KEx3TRNvOLgUo`:
 - 2026-12-26 `ses_d4b719946ffe8C0A0RwZsBsRQc` - initial build.
 
 ## Current maintenance notes
+
+- Known limit: a whitelist that allows only the fast model makes Vibeterm's `loaner-tiers.ts` leave the regular one out, so the pair is missing. No machine had a whitelist on an `anthropic*` provider on 2026-12-26 (all five machines).
+- Known limit, older than this change: a config entry that only renames a model loses its price tiers over 200k, regular models included.
 
 - After changing the schema run `./packages/sdk/js/script/build.ts`, then `bun dev generate > ../sdk/openapi.json` from `packages/opencode`.
 - A fast mode model is one on an Anthropic package whose options say `speed: "fast"`, from the catalog (`experimental.modes.fast.provider.body`) or a config. One without a regular model in its provider or the catalog keeps its own name and price.

@@ -323,8 +323,8 @@ const live: Layer.Layer<
 
       // Runtime seam: native is an opt-in adapter over @opencode-ai/llm. It
       // either returns a ready LLMEvent stream or a concrete fallback reason.
-      // It neither sends Claude's `speed` nor reports the answer's, so fast mode models stay on the AI SDK.
-      if (flags.experimentalNativeLlm && !source && !fenced && !input.model.standard) {
+      // It neither sends Claude's `speed` nor reports the answer's, so a fast request, by model or variant, stays on the AI SDK.
+      if (flags.experimentalNativeLlm && !source && !fenced && prepared.params.options.speed !== "fast") {
         const native = LLMNativeRuntime.stream({
           model: input.model,
           provider: item,

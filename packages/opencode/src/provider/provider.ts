@@ -6,7 +6,7 @@ import { Config } from "@/config/config"
 import { ConfigSecrets } from "@/config/secret"
 import { ConfigVariable } from "@/config/variable"
 import { ConfigSecret } from "@opencode-ai/core/config/secret"
-import { mapValues, mergeDeep, omit, pickBy, sortBy } from "remeda"
+import { isDeepEqual, mapValues, mergeDeep, omit, pickBy, sortBy } from "remeda"
 import { NoSuchModelError, type Provider as SDK } from "ai"
 import { Npm } from "@opencode-ai/core/npm"
 import { Hash } from "@opencode-ai/core/util/hash"
@@ -1554,7 +1554,8 @@ function fromModelsDevModel(provider: ModelsDev.Provider, model: ModelsDev.Model
 /**
  * Give each Claude fast mode model of a provider its regular model as finally configured: id and price. A config can
  * define both itself (Vibeterm's `anthropic-prioritized`) or change either, so the catalog's pair only stands in when
- * the provider has no regular model.
+ * the provider has no regular model, or several at different prices and none that is the plain one: the order of a
+ * config never decides a price.
  */
 function pairFastModels(models: Info["models"]) {
   const claude = (model: Model) => model.api.npm === "@ai-sdk/anthropic" || model.api.npm === "@ai-sdk/google-vertex/anthropic"
@@ -1566,7 +1567,12 @@ function pairFastModels(models: Info["models"]) {
     const regular = (item: Model | undefined) =>
       item !== undefined && claude(item) && item.api.id === model.api.id && item.options.speed !== "fast"
     // Models pinned to a Meridian profile share an api id, so the one of the same name comes first.
-    const found = [models[key.replace(/-fast$/, "")], ...Object.values(models)].find(regular)
+    const named = models[key.replace(/-fast$/, "")]
+    const others = Object.values(models).filter(regular)
+    const found = regular(named)
+      ? named
+      : (others.find((item) => item.id === item.api.id) ??
+        (others.every((item) => isDeepEqual(item.cost, others[0].cost)) ? others[0] : undefined))
     if (found) model.standard = { id: found.id, cost: found.cost }
   }
 }

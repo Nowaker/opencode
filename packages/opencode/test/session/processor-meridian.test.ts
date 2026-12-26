@@ -933,10 +933,15 @@ native.live("the native route leaves fast mode to the AI SDK, which sends the sp
     const fast = { providerID: ProviderV2.ID.anthropic, modelID: ModelV2.ID.make("claude-opus-4-8-fast") }
     yield* provideTmpdirInstance((dir) => Effect.gen(function* () {
       const { handle } = yield* attempt(dir, fast)
-      expect(asked).toEqual(["fast"])
+      // The variant every attempt asks for, on a model without a regular partner.
+      yield* attempt(dir, { providerID: fast.providerID, modelID: ModelV2.ID.make("claude-alias") })
+      expect(asked).toEqual(["fast", "fast"])
       expect(handle.message.effectiveModelID).toBe(ModelV2.ID.make("claude-opus-4-8"))
     }), { config: {
       enabled_providers: [fast.providerID],
-      provider: { [fast.providerID]: { options: { baseURL: new URL("/v1", server.url).href, apiKey: "test-only" } } },
+      provider: { [fast.providerID]: {
+        options: { baseURL: new URL("/v1", server.url).href, apiKey: "test-only" },
+        models: { "claude-alias": { id: wireClaude, name: "Alias", limit: { context: 100_000, output: 10_000 }, variants: { high: { speed: "fast" } } } },
+      } },
     } })
   }), 30_000)
