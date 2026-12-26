@@ -1,0 +1,66 @@
+# A session carries on by itself after a failed step
+
+## Identity
+
+- Status: active
+- Integration branch: `dev-nowaker`
+- Development branch(es): `carry-on` (on `c3d5302847`, `linked-resubmission-next`)
+- First local commit: `79f2833699`
+- Current local commit(s): see Changes
+- Upstream base when introduced: `f5019b302d`
+- Last checked against upstream: not checked. Upstream has no such hook.
+
+## Original request
+
+Damian, passed on by the forks coordinator `ses_d63d4bd4cffe1wuhnRs1HsBQAu`:
+
+> in general yes, but need some reasonable timeout so the cpu doesn't get pegged when nothing can continue. or is it idle then, and nothing really happens? actually it should be that way so if cpu pegged, memory drained, then something is wrong, and this is where the fixs is needed. so i agree, keep trying.
+
+> nah, just switch to the right model. heph -> never anthropic, always openai / sis -> the opposite
+
+## Release note
+
+- When the connection, the provider or the database fails, a session tries the step again by itself instead of stopping. A model that cannot run is replaced by the right one, and Hephaestus and Sisyphus stay on their own company's models.
+
+## Rationale and constraints
+
+- opencode only asks and carries out. What an error means, how long to wait and which model comes next is decided in opencode-tools (`_lib/carry-on`), through the plugin hook `experimental.session.step.failed`. Without a plugin, or without a usable answer, the turn ends with its error as before.
+- The hook comes after opencode's own retries and before the error is stored or published, so OMO's fallback, finish notices and waiting parents never see a failure that is being retried.
+- A wait is a session pause with the source client `step_failed` and an optional `resumeAt`. The engine that owns the session has one timer for it. A waiting subagent sleeps on a latch and no longer reads its pause every two seconds.
+- A step that called a tool is kept and the turn goes on from its results. Any other failed step is dropped and asked again.
+- A Stop ends the wait and its turn. Any other pause takes the wait over, which then no longer ends by itself. A prompt that does not unpause is held whatever model it names.
+- The step of a waited-out input is sent once per try (`waitedOut`): the five quick retries would have made six requests of each. After an engine restart one round of them can come again.
+- At most four reroutes in a row, and none for a turn an automatic switch moved.
+- `error.recovery` is Meridian's field. The SDKs read a stream's error by a fixed list of fields, so both patches name it.
+- The agent and not the model stays when a session is still set to the other company's model (`ownModel`). A prompt names a model only when it differs from the session's own: every client sends the session's model along. Such a named model wins, and the agent changes, as since `aff13c832e`.
+- The dropped step and its wait are one write, and so are a Stop's end of the wait and the reply that marks the turn aborted. Between two writes a Stop left an input the next prompt took up again.
+- A prompt that comes again under its ID (the inbox sends one twice) still names the model it first came with. `correctedBefore` keeps the stored one.
+- Known: a subagent that waits without a time looks at its pause every 15 minutes, for an unpause another engine wrote. That is its only database read.
+- Rejected: ending the turn after six hours. A subagent's parent would take the failure for its answer.
+
+## Changes
+
+| Commit | Workday | Change | Stable seam |
+|---|---|---|---|
+| `79f2833699` | 2026-12-26 | The hook, the wait, another model | `step-failure.ts`; `takeFailure` in `processor.ts`; `decideFailure`, `reroute`, `park`, `startWait`, `endWait`, `waitForUnpause`, `failureNotice` in `prompt.ts`; `waitsOutFailure` in `pause.ts` |
+| `a0eb076f6f` | 2026-12-26 | Meridian's `error.recovery`, one request per try | `recovery`, `retryable` in `retry.ts`; `waitedOut` in `prompt.ts`; `patches/@ai-sdk%2Fanthropic@3.0.111.patch`, `patches/@ai-sdk%2Fopenai@3.0.88.patch` |
+| `fe29b05dc9` | 2026-12-26 | A Stop while the plugin decides | `interrupted` in `process` in `processor.ts` |
+| `533749951e` | 2026-12-26 | Hephaestus and Sisyphus go back to their own model | `ownModel`, `ACCOUNT_CLASSES` in `prompt.ts`; `wrongCompany` in `auto-switch.ts` |
+| `5af1b59a78` | 2026-12-26 | Findings of the review: Esc and `/abort`, a Stop between two writes, a prompt sent twice, a plugin that breaks or hangs | `stoppable` in `packages/tui/src/component/prompt/index.tsx`; `endWait`, `park`, `stopTimer`, `correctedBefore` in `prompt.ts`; `ask` in `step-failure.ts`; `trigger` in `plugin/index.ts` |
+
+## Verification
+
+- `step-failed.test.ts`, `own-company.test.ts`, `stream-recovery.test.ts` and `retry.test.ts`, on mini.
+- `pause` and `pause-refusal` 153 pass, `prompt` and `tier-park-wire` 347 pass and 1 skip, `gpt-primary` and `gpt-primary-http` 21 pass, on mini.
+- What waiting costs, on hania-arch under strace, 60 seconds each: ten waiting sessions, five of them subagents, took no database lock and 480 ms CPU. The same server with those ten deleted took 490 and 450 ms. Five subagents under a person's pause, which still polls, took 895 locks.
+- Not tried against a real Meridian that sends `error.recovery`.
+
+## Timeline
+
+- 2026-12-26 `ses_d4efd2e0bffeWG20iHBbwPauwr` - written.
+
+## Current maintenance notes
+
+- An SDK bump needs both patches again: in the error chunk of a stream, `recovery` must survive the schema. `stream-recovery.test.ts` fails without it.
+- `recovery` in `retry.ts` sits between the hunks of `retry-header-delay-cap.patch`, which still applies.
+- The collector in opencode-tools ends waits whose engine is gone, and those that wait for an account.

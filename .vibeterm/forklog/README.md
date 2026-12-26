@@ -35,6 +35,7 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Active features
 
+- [A session carries on by itself after a failed step](./features/2026-12-26-failed-step-carries-on.md)
 - [A stored command or /compact waits until a step answers it](./features/2026-12-23-stored-tasks-wait.md)
 - [An agent or model picked by hand stays until a prompt is sent on it](./features/2026-12-24-hand-pick-stays.md)
 - [A very long session can be compacted](./features/2026-12-23-summary-request-fits.md)
