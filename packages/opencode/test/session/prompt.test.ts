@@ -8060,6 +8060,49 @@ for (const [name, auto, answered] of [
   )
 }
 
+// An engine that is killed before it reads a prompt leaves it at rest, and the next thing a person sends can be /compact.
+for (const [name, waiting, answered, stopped] of [
+  ["a prompt nothing has read is answered after a /compact at rest", ["prompt"], true],
+  ["a prompt nothing has read and the note behind it are read in order after a /compact at rest", ["prompt", "note"], true],
+  ["a /compact at rest starts no turn on a note nothing has read", ["note"], false],
+  ["a /compact at rest starts no turn on a prompt nothing has read when a person stopped the step before it", ["prompt"], false, true],
+] as const) {
+  it.instance(name, () =>
+    Effect.gen(function* () {
+      const { llm } = yield* useServerConfig(providerCfg)
+      const compaction = yield* SessionCompaction.Service
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const { id: sessionID } = yield* sessions.create({ title: "Pinned", permission: allowAll })
+      for (const text of ["first answer", "the summary", "answered", "unexpected extra response"]) yield* llm.text(text)
+      const first = yield* prompt.prompt(typedInput(sessionID, "first question"))
+      if (stopped && first.info.role === "assistant") yield* sessions.updateMessage({
+        ...first.info, error: MessageV2.fromError(new DOMException("Aborted", "AbortError"), {
+          providerID: ref.providerID, aborted: true, abort: { cause: "cancel" },
+        }),
+      })
+      for (const kind of waiting) {
+        const { info } = yield* prompt.prompt(typedInput(sessionID, `the waiting ${kind}`, { noReply: true }))
+        if (info.role !== "user") throw new Error("expected the stored input")
+        const { noReply, ...sent } = info
+        if (kind === "prompt") yield* sessions.updateMessage(sent)
+      }
+      yield* compaction.create({ sessionID, agent: "build", model: ref, auto: false })
+      yield* prompt.loop({ sessionID })
+
+      const inputs = (yield* llm.inputs).map((body) => JSON.stringify(body))
+      expect(inputs).toHaveLength(answered ? 3 : 2)
+      const texts = waiting.map((kind) => `the waiting ${kind}`)
+      if (!answered) return expect(inputs[1]).toContain(texts[0])
+      for (const text of texts) expect(inputs[1]).not.toContain(text)
+      const at = ["the summary", ...texts].map((text) => inputs[2]!.indexOf(text))
+      expect(at[0]).toBeGreaterThan(0)
+      expect(at).toEqual(at.toSorted((left, right) => left - right))
+    }),
+    30_000,
+  )
+}
+
 it.instance("a prompt held while the session is paused at rest is answered after a /compact sent with it", () =>
   Effect.gen(function* () {
     const { llm } = yield* useServerConfig(providerCfg)

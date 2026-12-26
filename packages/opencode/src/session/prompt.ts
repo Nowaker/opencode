@@ -4494,6 +4494,11 @@ const layer = Layer.effect(
             for (const msg of meanwhile ?? []) if (isQueuedInput(msg)) profileDeferred.add(msg.info.id)
             if (inflight || task.auto) for (const msg of unread) {
               if (ended || isQueuedInput(msg)) profileDeferred.add(msg.info.id)
+            } else if (!stopped && !(last && MessageV2.isCanceled(last))) {
+              // At rest, a killed engine can have left a prompt it never read. A note asked for no turn, so on its own it is
+              // summarized, and what waited when a person stopped the session does not come back through a /compact.
+              const waits = unread.findIndex((msg) => isQueuedInput(msg) && msg.info.noReply !== true)
+              if (waits >= 0) for (const msg of unread.slice(waits)) if (isQueuedInput(msg)) profileDeferred.add(msg.info.id)
             }
             // Nor is a prompt behind a continuation nothing has read history yet, also when a killed engine left both.
             if (unreadContinuation) for (const msg of history) {
