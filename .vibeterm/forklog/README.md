@@ -35,6 +35,7 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Active features
 
+- [A switched turn goes on after its own tool calls](./features/2026-12-25-switched-turn-goes-on.md)
 - [Long sessions can switch to the other provider and come back](./features/2026-12-23-switch-long-sessions.md)
 - [A stored command or /compact waits until a step answers it](./features/2026-12-23-stored-tasks-wait.md)
 - [An agent or model picked by hand stays until a prompt is sent on it](./features/2026-12-24-hand-pick-stays.md)
