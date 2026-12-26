@@ -580,6 +580,17 @@ function hasCompactionCohort(msgs: SessionV1.WithParts[], answered: SessionV1.In
   return !!tail && compareMessageTime(tail.info, answered) > 0
 }
 
+/** Why the prompt a step answered stays unanswered once compacting cannot make the conversation fit. */
+function tooLarge(msgs: SessionV1.WithParts[], prompt: MessageID, reason: string) {
+  const toolsRan = msgs.some((msg) => msg.info.role === "assistant" && msg.info.parentID === prompt && msg.parts.some(MessageV2.mayHaveRun))
+  return new SessionV1.ContextOverflowError({
+    message:
+      `This prompt was not answered: the conversation no longer fits the model, and ${reason}. ` +
+      (toolsRan ? "What its tools did is kept in the conversation. " : "") +
+      "Compact before an earlier message or switch to a model with a larger context, then send it again.",
+  }).toObject()
+}
+
 /** The prompt a step answered. */
 function userOf(msgs: SessionV1.WithParts[], step: SessionV1.Assistant) {
   const info = msgs.find((msg) => msg.info.id === step.parentID)?.info
@@ -3420,6 +3431,8 @@ const layer = Layer.effect(
         // how many in all, which do not use up the agent's steps.
         let failures = 0
         let brokenSteps = 0
+        // Compactions made because the provider refused a step as too large, since the last step it answered.
+        let overflows = 0
         let nextInput: MessageID | undefined
         let activeRelease: MessageID | undefined
         const session = yield* sessions.requireExecutionHome(sessionID)
@@ -3885,14 +3898,7 @@ const layer = Layer.effect(
               // The provider refused the step itself, so there is nothing left to go on with.
               const refused = latestWork(msgs).assistant
               if (!refused) break
-              const toolsRan = history.some((msg) => msg.info.role === "assistant" && msg.info.parentID === refused.parentID &&
-                msg.parts.some(MessageV2.mayHaveRun))
-              const error = new SessionV1.ContextOverflowError({
-                message:
-                  "This prompt was not answered: the conversation no longer fits the model, and compacting it failed. " +
-                  (toolsRan ? "What its tools did is kept in the conversation. " : "") +
-                  "Compact before an earlier message or switch to a model with a larger context, then send it again.",
-              }).toObject()
+              const error = tooLarge(history, refused.parentID, "compacting it failed")
               yield* events.publish(Session.Event.Error, { sessionID, error })
               yield* endWithError(refused.parentID, error)
             } else compactAgain = undefined
@@ -4251,6 +4257,7 @@ const layer = Layer.effect(
               }
               if (handle.refusal) return "park" as const
 
+              if (handle.message.finish && !handle.message.error) overflows = 0
               const finished = handle.message.finish && !["tool-calls", "unknown"].includes(handle.message.finish)
               if (finished && !handle.message.error) {
                 // Surface any content-filter finish (e.g. Anthropic stop_reason:
@@ -4280,6 +4287,13 @@ const layer = Layer.effect(
               if (result === "compact") {
                 if (input.projectHistory) return "break" as const
                 if (handle.message.finish && !mayCompact(handle.message.tokens, handle.message)) return "continue" as const
+                if (!handle.message.finish && ++overflows > 2) {
+                  handle.message.error = tooLarge(history, handle.message.parentID, "compacting it twice did not help")
+                  handle.message.finish = "error"
+                  yield* sessions.updateMessage(handle.message)
+                  yield* events.publish(Session.Event.Error, { sessionID, error: handle.message.error })
+                  return "continue" as const
+                }
                 yield* compactionDebug({
                   event: "assistant_result_compact",
                   sessionID,

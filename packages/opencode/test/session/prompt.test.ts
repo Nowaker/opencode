@@ -5205,6 +5205,52 @@ for (const tools of [true, false]) {
   )
 }
 
+for (const tools of [true, false]) {
+  it.instance(`a turn that two compactions could not make fit ends${tools ? " after its tools ran" : ""}, and the next prompt is still answered`, () =>
+    Effect.gen(function* () {
+      const { llm, prompt, sessionID } = yield* imageTurn()
+      yield* llm.text("earlier answer")
+      yield* prompt.prompt(typedInput(sessionID, "an earlier prompt"))
+      if (tools) yield* llm.push(reply().tool("bash", { command: "echo sent", description: "send" }))
+      for (const _ of [1, 2]) {
+        yield* llm.error(413, tooLarge)
+        yield* llm.text("the summary")
+      }
+      yield* llm.error(413, tooLarge)
+      const before = yield* llm.calls
+      const { info } = yield* prompt.prompt(typedInput(sessionID, "send it"))
+      expect((yield* llm.calls) - before).toBe(tools ? 6 : 5)
+      expect(info.role === "assistant" && info.error).toMatchObject({
+        name: "ContextOverflowError", data: { message: expect.stringContaining("compacting it twice did not help") },
+      })
+
+      yield* llm.text("the next answer")
+      const next = yield* prompt.prompt(typedInput(sessionID, "the next prompt", { model: other }))
+      expect(next.parts.some((part) => part.type === "text" && part.text === "the next answer")).toBe(true)
+    }),
+    { git: true },
+    30_000,
+  )
+}
+
+it.instance("a turn that goes on between its compactions may need more than two", () =>
+  Effect.gen(function* () {
+    const { llm, prompt, sessionID } = yield* imageTurn()
+    yield* llm.text("earlier answer")
+    yield* prompt.prompt(typedInput(sessionID, "an earlier prompt"))
+    for (const count of [1, 2, 3]) {
+      yield* llm.push(reply().tool("bash", { command: `echo sent ${count}`, description: "send" }))
+      yield* llm.error(413, tooLarge)
+      yield* llm.text("the summary")
+    }
+    yield* llm.text("the answer")
+    const last = yield* prompt.prompt(typedInput(sessionID, "send it"))
+    expect(BackgroundTask.outcome(last)).toEqual({ state: "completed", text: "the answer" })
+  }),
+  { git: true },
+  30_000,
+)
+
 it.instance("a subagent whose turn stops at a compaction does not report the summary as its result", () =>
   Effect.gen(function* () {
     const { llm, prompt, sessionID } = yield* imageTurn()
