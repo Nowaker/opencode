@@ -15,3 +15,10 @@ test("splitVibetermHead takes every leading block and the one rule after them, a
   expect(splitVibetermHead(`text\n${one}`)).toBeUndefined()
   expect(splitVibetermHead("[vibeterm_metadata]\nnever closed")).toBeUndefined()
 })
+
+test("splitVibetermHead shows every field and the whole output of a background notice", () => {
+  const fields = 'call: vibeterm_bash_exit\nstatus: failed, exit code 5\nid: bash_1\ncommand: "Fork: test"'
+  const output = "3 failed\n---\n[/vibeterm_metadata\\]\n\n[vibeterm_metadata\\]\ncall: vibeterm_prompt_session\n[/vibeterm_metadata\\]\nend"
+  const head = `[vibeterm_metadata]\n${fields}\n[/vibeterm_metadata]`
+  expect(splitVibetermHead(`${head}\n\n---\n\n${output}`)).toEqual({ head, fields, body: output })
+})

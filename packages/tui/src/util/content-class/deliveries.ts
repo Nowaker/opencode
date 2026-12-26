@@ -76,6 +76,9 @@ export const VT_DELIVERIES: Readonly<Record<string, VtDelivery>> = {
   vibeterm_bash_exit: { tag: "vt-bash-exit" },
   vibeterm_bash_lines: { tag: "vt-bash-lines" },
   vibeterm_monitor_event: { tag: "vt-monitor" },
+  /* OMO's own notices about subagents and monitors, in the form `../background-notice` describes. */
+  background_task: { tag: "omo-task" },
+  background_reminder: { tag: "omo-reminder" },
   vibeterm_queued_action_outcome: { tag: "vt-approved-action" },
   vibeterm_unarchive_notice: { tag: "vt-unarchive" },
   vibeterm_user_message: { tag: "vtum" },
@@ -114,6 +117,8 @@ export const VT_DELIVERIES: Readonly<Record<string, VtDelivery>> = {
   /* `source:` rather than `call:` */
   "vibeterm meridian restart": { tag: "vt-meridian-restart" },
   "vibeterm tmux restart": { tag: "vt-tmux-restart" },
+  "vibeterm tab restart": { tag: "vt-tab-restart" },
+  "vibeterm lost unpause": { tag: "vt-lost-unpause" },
   "vibeterm session priority": { tag: "vt-priority" },
   "meridian-exhausted": { tag: "vt-meridian-resume" },
   "ai-access": { tag: "vt-ai-access" },
@@ -124,6 +129,8 @@ export const VT_DELIVERIES: Readonly<Record<string, VtDelivery>> = {
   /* An inbound webhook (`vibeterm-api/hooks.ts`): a CI system or other app talking. */
   "vibeterm hook": { tag: "vt-hook" },
   vibeterm_meridian_redelivery: { tag: "vt-redelivery" },
+  /* Hand-offs an audit's own script wrote to the sessions it asked, in stored history only; nothing here produces it. */
+  audit_owner_dispatch: { tag: "vt-audit" },
 };
 
 function deliveryOf(identifier: string): VtDelivery | undefined {

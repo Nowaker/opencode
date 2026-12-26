@@ -43,19 +43,51 @@ export function compareMessageTime(left: SessionV1.Info, right: SessionV1.Info) 
 
 const INTERNAL_INITIATOR = /<!--\s*OMO_INTERNAL_INITIATOR\s*-->/
 
+type InputPart = { readonly type: string; readonly text?: string; readonly metadata?: Readonly<Record<string, unknown>> }
+
+/*
+ * A notice about background work that keeps its facts in a `[vibeterm_metadata]` head and carries no marker in its
+ * text. `status:` tells it from the older notices with the same `call:`, which still carry the marker below. A text
+ * alone proves nothing, because a person can paste one, and neither does a mark left on a text that was changed. OMO
+ * (`noticeMark` in `packages/utils/src/background-notice.ts`) and Vibeterm (`_lib/background-notice/recognize.ts`)
+ * decide by the same rule.
+ */
+const NOTICE_HEAD = /^\[vibeterm_metadata\]\n[\s\S]*?\n\[\/vibeterm_metadata\](?=\n|$)/
+// A delivery with a profile of its own has `profile_override:` above its call.
+const NOTICE_CALL =
+  /^\[vibeterm_metadata\]\r?\n(?:profile_override: \S+\r?\n)?call: (?:vibeterm_bash_exit|vibeterm_bash_lines|vibeterm_monitor_event|background_task|background_reminder)\r?\nstatus: /
+// The lines of OMO's head that only OMO reads; the text leaves them out.
+const NOTICE_HIDDEN = /\n(?: {2})?(?:run|all_done): [^\n]*/g
+
+/** A notice OMO sent itself, past Vibeterm's inbox: its mark holds one whole head, and the text opens with that head. */
+export function isOmoNotice(part: InputPart) {
+  const mark = part.type === "text" ? part.metadata?.backgroundNotice : undefined
+  if (!isRecord(mark) || typeof mark.head !== "string" || part.text === undefined) return false
+  return NOTICE_CALL.test(mark.head) && NOTICE_HEAD.exec(mark.head)?.[0] === mark.head &&
+    NOTICE_HEAD.exec(part.text)?.[0] === mark.head.replace(NOTICE_HIDDEN, "")
+}
+
+function isBackgroundNotice(part: InputPart) {
+  if (isOmoNotice(part)) return true
+  const provenance = isRecord(part.metadata?.vibeterm) ? part.metadata.vibeterm.provenance : undefined
+  return part.type === "text" && isRecord(provenance) && provenance.modelText === part.text &&
+    typeof provenance.block === "string" && NOTICE_CALL.test(provenance.block)
+}
+
 /*
  * Input whose profile nobody chose: an OMO background notice copies the stamp of the session's recent messages.
  * Admitting it must not rewrite the session's chosen profile; OMO's wakes had turned
  * ses_db3847fb5ffejnoEK26vSvBe4c's back to GPT, and every Vibeterm notice inherits that profile.
  */
-export function isDerivedInput(parts: ReadonlyArray<{ readonly type: string; readonly text?: string }>) {
-  return parts.some((part) => part.type === "text" && part.text !== undefined && INTERNAL_INITIATOR.test(part.text))
+export function isDerivedInput(parts: ReadonlyArray<InputPart>) {
+  return parts.some((part) => isBackgroundNotice(part) ||
+    (part.type === "text" && part.text !== undefined && INTERNAL_INITIATOR.test(part.text)))
 }
 
 /*
  * Input a machine queued for the session, stamped with the profile its sender saw when it queued it. A Vibeterm
  * delivery (finish and bash notices, schedules, other sessions' prompts) binds Vibeterm provenance to its text and
- * gains an inbox receipt part; an OMO background notice carries OMO's internal-initiator marker; an approved action's
+ * gains an inbox receipt part; an OMO background notice is marked in its metadata, an older one by OMO's internal-initiator marker; an approved action's
  * outcome carries its receipt marker.
  */
 export function isMachineInput(msg: SessionV1.WithParts) {
