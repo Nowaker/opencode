@@ -673,7 +673,7 @@ function App(props: { instant: Accessor<boolean>; onSnapshot?: () => Promise<str
   function forkStartupSession(sessionID: string) {
     const finish = startup.progress?.start("Fork startup session")
     void sdk.client.session
-      .fork({ sessionID })
+      .fork({ sessionID, route: "tui:startup-fork" })
       .then((result) => {
         const forkID = result.data?.id
         if (forkID) return openStartupSession(forkID).then(() => finish?.())

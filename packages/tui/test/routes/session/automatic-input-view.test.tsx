@@ -258,7 +258,7 @@ test("/fork offers a prompt of only a file and leaves with the file in the promp
     const forked = rig.gate(forkPath)
     await rig.click("[Image 1]")
     await rig.until("the fork request", () => rig.bodies(forkPath).length === 1)
-    expect(rig.bodies(forkPath)).toEqual([{ messageID: "msg_0101" }])
+    expect(rig.bodies(forkPath)).toEqual([{ messageID: "msg_0101", route: "tui:fork-dialog" }])
     forked.resolve(json({ ...session, id: forkID }))
     await rig.until("the prompt in the new session", () => rig.draft().input === "[Image 1] " && rig.api.prompt.snapshot().focused)
     await rig.press("look")

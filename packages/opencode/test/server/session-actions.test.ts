@@ -58,7 +58,10 @@ describe("session action routes", () => {
         const fork = (yield* forked.json) as SessionNs.Info
         expect(fork.metadata).toEqual({
           ...next.metadata,
-          vibeterm: { lineage: { sessionId: fork.id, kind: "native-fork", originalObjectId: session.id } },
+          vibeterm: {
+            lineage: { sessionId: fork.id, kind: "native-fork", originalObjectId: session.id },
+            copyRequest: { sessionId: fork.id, route: "http" },
+          },
         })
 
         const reset = yield* requestInDirectory(`/session/${session.id}`, test.directory, {

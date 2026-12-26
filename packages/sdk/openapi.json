@@ -8561,6 +8561,12 @@
                   },
                   "permission": {
                     "$ref": "#/components/schemas/PermissionRuleset"
+                  },
+                  "route": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128,
+                    "description": "What asks for the copy, such as tui:fork-dialog, kept in the copy's metadata. Defaults to http."
                   }
                 },
                 "additionalProperties": false

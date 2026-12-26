@@ -82,3 +82,27 @@ it.instance("preserves only source-bound lineage through nested native forks wit
     expect((yield* sessions.get(source.id)).metadata?.vibeterm.lineage).toEqual(lineage)
   }),
 )
+
+it.instance("a copy keeps what asked for it and where it was cut, never its source's own record", () =>
+  Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const source = yield* sessions.create({})
+    const [kept, cut] = [MessageID.ascending(), MessageID.ascending()]
+    for (const id of [kept, cut])
+      yield* sessions.updateMessage({
+        id,
+        sessionID: source.id,
+        role: "user",
+        time: { created: 1 },
+        agent: "build",
+        model: { providerID: ProviderV2.ID.make("test"), modelID: ModelV2.ID.make("test") },
+      })
+    const first = yield* sessions.fork({ sessionID: source.id, route: "tui:fork-dialog", messageID: cut })
+    expect(first.metadata?.vibeterm.copyRequest).toEqual({ sessionId: first.id, route: "tui:fork-dialog", messageId: cut })
+    expect((yield* sessions.messages({ sessionID: first.id })).length).toBe(1)
+
+    const second = yield* sessions.fork({ sessionID: first.id })
+    expect(second.metadata?.vibeterm.copyRequest).toBeUndefined()
+    expect(second.metadata?.vibeterm.lineage.originalObjectId).toBe(first.id)
+  }),
+)

@@ -11383,6 +11383,10 @@ export type SessionForkData = {
      */
     title?: string
     permission?: PermissionRuleset
+    /**
+     * What asks for the copy, such as tui:fork-dialog, kept in the copy's metadata. Defaults to http.
+     */
+    route?: string
   }
   path: {
     sessionID: string

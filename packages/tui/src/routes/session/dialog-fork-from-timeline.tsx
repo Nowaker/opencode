@@ -26,7 +26,7 @@ export function DialogForkFromTimeline(props: { sessionID: string; onMove: (mess
       title: "Full session",
       value: undefined,
       onSelect: async (dialog: DialogContext) => {
-        const forked = await sdk.client.session.fork({ sessionID: props.sessionID })
+        const forked = await sdk.client.session.fork({ sessionID: props.sessionID, route: "tui:fork-dialog" })
         route.navigate({
           sessionID: forked.data!.id,
           type: "session",
@@ -49,6 +49,7 @@ export function DialogForkFromTimeline(props: { sessionID: string; onMove: (mess
           const { forked, prompt } = await sdk.client.session.fork({
             sessionID,
             messageID: message.id,
+            route: "tui:fork-dialog",
           }).then((forked) => ({ forked, prompt: messagePrompt(sync.data.part[message.id] ?? []) })).finally(release)
           route.navigate({
             sessionID: forked.data!.id,

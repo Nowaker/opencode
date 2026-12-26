@@ -384,6 +384,7 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
         parentID: ctx.payload?.parentID,
         title: ctx.payload?.title,
         permission: ctx.payload?.permission,
+        route: ctx.payload?.route ?? "http",
       }).pipe(
         Effect.catchTag("NotFoundError", (error) => Effect.fail(notFound(error.message))),
         SessionError.mapProtectedHistory,
