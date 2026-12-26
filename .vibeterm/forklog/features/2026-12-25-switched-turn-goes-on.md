@@ -40,6 +40,7 @@ The review of [long sessions can switch](./2026-12-23-switch-long-sessions.md) f
 - `auto-switch-transcript.test.ts`: the request each provider gets, with parallel calls, a failed call, a cleared result and a summary.
 - `auto-switch-v1-matrix.test.ts`, each for a Claude and a GPT session: several tool calls away, coming home in the middle of a turn, an image, a compacted session.
 - On the old code the tests for tool calls away and for a compacted session fail. Fake providers only; no real provider has been tried yet.
+- On m4max, 2026-12-26, on `d2ac3edef6`: `auto-switch-v1-matrix` and `pause` 214 pass, `prompt` and `compaction` 428, `message-v2` and `processor-effect` 116, `processor-meridian` and `auto-switch-transcript` 82, `auto-switch-inheritance` and `llm` 41, `auto-switch-budget` and `auto-switch-authorize` 21, `prompt-admission` 12; `bun typecheck` clean. The `/global/health` schema written by hand equals the generated one.
 
 ## Timeline
 
