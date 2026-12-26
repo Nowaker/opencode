@@ -459,6 +459,55 @@ it.live("a turn that somebody is stopping takes no new wind down", () =>
   ),
 )
 
+it.live("a Stop without a wind down ends the turn that has taken over while it was on its way", () =>
+  provideTmpdirServer(
+    Effect.fnUntraced(function* ({ llm }) {
+      const ctx = yield* setup(llm)
+      const first = held()
+      yield* llm.push(reply().wait(first.wait).text("first answer").stop())
+      const turn = yield* ctx.ask("first").pipe(Effect.forkChild)
+      yield* awaitWithTimeout(llm.wait(1), "the first turn never reached the model", "60 seconds")
+      yield* llm.push(reply().wait(new Promise(() => {})).text("never said").stop())
+
+      // The Stop has marked the first turn and is not at the runner yet when that turn ends and the next one starts.
+      const pauses = yield* SessionPause.Service
+      const supersede = pauses.supersede
+      const reached: string[] = []
+      let next: Effect.Success<ReturnType<typeof ctx.send>> | undefined
+      const spy = spyOn(pauses, "supersede").mockImplementation((sessionID) =>
+        Effect.gen(function* () {
+          if (reached.length) return yield* supersede(sessionID)
+          reached.push("stopping")
+          yield* first.release
+          yield* Fiber.await(turn)
+          reached.push("first ended")
+          next = yield* ctx.ask("second").pipe(Effect.forkDetach)
+          yield* awaitWithTimeout(llm.wait(2), "the second turn never reached the model", "60 seconds").pipe(Effect.orDie)
+          reached.push("second runs")
+          return yield* supersede(sessionID)
+        }))
+      yield* Effect.addFinalizer(() => Effect.sync(() => spy.mockRestore()))
+      yield* ctx.prompt.cancel(ctx.sessionID)
+      expect(reached).toEqual(["stopping", "first ended", "second runs"])
+      yield* awaitWithTimeout(Fiber.await(next!), "the second turn outlived the Stop", "60 seconds")
+
+      const answers = (yield* (yield* Session.Service).messages({ sessionID: ctx.sessionID })).flatMap(({ info, parts }) =>
+        info.role === "assistant"
+          ? [{ text: parts.flatMap((part) => (part.type === "text" ? [part.text] : [])).join(""), error: info.error?.name }]
+          : [])
+      expect(answers).toEqual([
+        { text: "first answer", error: undefined },
+        { text: "", error: "MessageAbortedError" },
+      ])
+      expect(yield* ctx.status).toEqual({ type: "idle" })
+      yield* llm.text("third answer")
+      yield* ctx.ask("third")
+      expect(yield* llm.calls).toBe(3)
+    }),
+    { git: true, config },
+  ),
+)
+
 it.live("a wind down is over as soon as an exact abort has claimed the turn", () =>
   provideTmpdirServer(
     Effect.fnUntraced(function* ({ llm }) {
