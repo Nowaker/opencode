@@ -211,6 +211,8 @@ type Boundary =
       readonly after: MessageID
       readonly queued: readonly SessionV1.WithParts[]
       readonly resume: boolean
+      /** A person ended the work before it. Only what came in since is to be answered. */
+      readonly answersOnly?: boolean
       /** What the turn it cut into ran on. */
       readonly turn?: Profile
       /** The continuation waits for a person's prompt: always after a cancel, for a debt only while none is queued. */
@@ -416,6 +418,9 @@ const writeContinuation = Effect.fnUntraced(function* (input: Input, profile: Pr
   const overflow = boundary.kind === "summarized" && boundary.tooLarge === "media"
     ? "The previous request exceeded the provider's size limit due to large media attachments. The conversation was compacted and media files were removed from context. If the user was asking about attached images or files, explain that the attachments were too large to process and suggest they try again with smaller or fewer files.\n\n"
     : ""
+  const next = boundary.kind === "summarized" && boundary.answersOnly
+    ? "The user ended the work before the summary. Do not take that work up again. Answer what came in after they ended it, and then stop."
+    : "Continue if you have next steps, or stop and ask for clarification if you are unsure how to proceed."
   return yield* session.updatePart({
     id: PartID.ascending(), messageID: message.id, sessionID, type: "text", synthetic: true,
     metadata: {
@@ -426,7 +431,7 @@ const writeContinuation = Effect.fnUntraced(function* (input: Input, profile: Pr
       ...(waits && { [WAITING]: true }),
       ...(input.linked && { [LINKED]: true }),
     },
-    text: overflow + "Continue if you have next steps, or stop and ask for clarification if you are unsure how to proceed.",
+    text: overflow + next,
     time: { start: created, end: created },
   })
 })
