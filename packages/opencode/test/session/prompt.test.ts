@@ -12,6 +12,7 @@ import { APICallError } from "ai"
 import { LLMEvent } from "@opencode-ai/llm"
 import { Cause, Clock, Deferred, Duration, Effect, Exit, Fiber, Layer, Schema, Stream } from "effect"
 import { TestClock } from "effect/testing"
+import type { ModelMessage } from "ai"
 import { ChildProcessSpawner } from "effect/unstable/process"
 import path from "path"
 import { closeSync, constants, openSync } from "fs"
@@ -7367,7 +7368,7 @@ it.instance(
 
       expect(part?.state.status).toBe("error")
       if (part?.state.status === "error")
-        expect(part.state.error).toBe("tool call exceeded its 300ms limit (tool default)")
+        expect(part.state.error).toBe(LIMIT_ERROR)
       expect(yield* llm.calls).toBe(2)
       expect(JSON.stringify((yield* llm.inputs)[1])).toContain("tool call exceeded its 300ms limit (tool default)")
       expect(result.parts.some((item) => item.type === "text" && item.text === "after the tool")).toBe(true)
@@ -7380,27 +7381,37 @@ it.instance(
   30_000,
 )
 
-// The model calls `hang`, which ends at its limit, and stops in the middle of its next call without closing the stream.
+// The model calls `hang` or a command, which ends at its limit, and stops in the middle of its next call without closing the
+// stream. `beside` runs too, but nothing of that call ever arrives.
 const stalledAfterLimit = Effect.fn("test.stalledAfterLimit")(function* (input: {
   /** What the stream still brings of the ended call. */
   delivers: "nothing" | "its error" | "a late result"
-  /** Runs beside it, and the stream brings its result. */
-  beside?: Effect.Effect<string>
+  overdue?: { tool: string; args: Record<string, unknown> }
+  beside?: { tool: string; args: Record<string, unknown> }
+  permission?: PermissionV1.Ruleset
 }) {
   const { directory } = yield* TestInstance
   yield* writeText(
     path.join(directory, ".opencode", "tool", "hang.ts"),
     "export default { description: 'never finishes', args: {}, timeout: 300, execute: () => new Promise(() => {}) }\n",
   )
-  yield* useServerConfig(providerCfg)
+  yield* writeText(
+    path.join(directory, ".opencode", "tool", "gated.ts"),
+    "export default { description: 'waits for the test', args: {}, execute: () => globalThis.gatedToolResult }\n",
+  )
+  yield* useServerConfig((url) => ({ ...providerCfg(url), shell: "/bin/sh", bash_background: { on_timeout: "kill" } }))
   const prompt = yield* SessionPrompt.Service
   const sessions = yield* Session.Service
   const llm = yield* LLM.Service
-  const chat = yield* sessions.create({ title: "Pinned", permission: [{ permission: "*", pattern: "*", action: "allow" }] })
-  const requests: string[] = []
+  const chat = yield* sessions.create({
+    title: "Pinned",
+    permission: [{ permission: "*", pattern: "*", action: "allow" }, ...(input.permission ?? [])],
+  })
+  const overdue = input.overdue ?? { tool: "hang", args: {} }
+  const requests: ModelMessage[][] = []
   const executed: string[] = []
   const stream = spyOn(llm, "stream").mockImplementation(({ tools, messages }) => {
-    requests.push(JSON.stringify(messages))
+    requests.push(structuredClone(messages))
     if (requests.length > 1)
       return Stream.make(
         LLMEvent.textStart({ id: "final" }),
@@ -7409,48 +7420,40 @@ const stalledAfterLimit = Effect.fn("test.stalledAfterLimit")(function* (input: 
         LLMEvent.stepFinish({ index: 0, reason: "stop" }),
       )
     const ctrl = new AbortController()
+    const run = ({ tool, args }: { tool: string; args: Record<string, unknown> }, toolCallId: string) => {
+      executed.push(toolCallId)
+      return Promise.resolve(tools[tool].execute!(args, { toolCallId, messages: [], abortSignal: ctrl.signal }))
+    }
     const ended = Effect.promise(() => {
-      executed.push("hang")
-      return Promise.resolve(tools.hang.execute!({}, { toolCallId: "ended", messages: [], abortSignal: ctrl.signal })).then(
+      const work = run(overdue, "ended")
+      if (input.beside) void run(input.beside, "beside")
+      return work.then(
         () => [],
         (error: Error) =>
           input.delivers === "nothing"
             ? []
             : input.delivers === "its error"
-              ? [LLMEvent.toolError({ id: "ended", name: "hang", message: error.message })]
-              : [LLMEvent.toolResult({ id: "ended", name: "hang", result: { type: "text", value: "late result" } })],
+              ? [LLMEvent.toolError({ id: "ended", name: overdue.tool, message: error.message })]
+              : [LLMEvent.toolResult({ id: "ended", name: overdue.tool, result: { type: "text", value: "late result" } })],
       )
     }).pipe(Stream.fromEffect, Stream.flatMap(Stream.fromIterable))
-    const beside = input.beside
-      ? Stream.concat(
-          Stream.make(
-            LLMEvent.toolInputStart({ id: "beside", name: "beside" }),
-            LLMEvent.toolCall({ id: "beside", name: "beside", input: {} }),
-          ),
-          Stream.fromEffect(
-            input.beside.pipe(
-              Effect.map((value) => LLMEvent.toolResult({ id: "beside", name: "beside", result: { type: "text", value } })),
-            ),
-          ),
-        )
-      : Stream.empty
-    const next = Stream.make(
-      LLMEvent.toolInputStart({ id: "ended", name: "hang" }),
-      LLMEvent.toolCall({ id: "ended", name: "hang", input: {} }),
+    return Stream.make(
+      LLMEvent.toolInputStart({ id: "ended", name: overdue.tool }),
+      LLMEvent.toolCall({ id: "ended", name: overdue.tool, input: overdue.args }),
       LLMEvent.toolInputStart({ id: "half", name: "hang" }),
       LLMEvent.toolInputDelta({ id: "half", name: "hang", text: '{"command":' }),
-    )
-    return next.pipe(
-      Stream.concat(Stream.merge(ended, beside)),
+    ).pipe(
+      Stream.concat(ended),
       Stream.concat(Stream.never),
       Stream.ensuring(Effect.sync(() => ctrl.abort())),
     )
   })
   yield* Effect.addFinalizer(() => Effect.sync(() => stream.mockRestore()))
-  const errors: string[] = []
+  const settled: string[] = []
   const updatePart = sessions.updatePart
   const written = spyOn(sessions, "updatePart").mockImplementation((part) => {
-    if (part.type === "tool" && part.state.status === "error") errors.push(part.callID)
+    if (part.type === "tool" && (part.state.status === "error" || part.state.status === "completed"))
+      settled.push(`${part.callID} ${part.state.status}`)
     return updatePart(part)
   })
   yield* Effect.addFinalizer(() => Effect.sync(() => written.mockRestore()))
@@ -7459,38 +7462,53 @@ const stalledAfterLimit = Effect.fn("test.stalledAfterLimit")(function* (input: 
   yield* clock.setTime(Date.now())
   yield* user(chat.id, "go")
   const run = yield* prompt.loop({ sessionID: chat.id }).pipe(Effect.provideService(Clock.Clock, clock), Effect.forkScoped)
-  const calls = Effect.map(sessions.messages({ sessionID: chat.id }), (messages) =>
-    messages.flatMap((message) => message.parts.filter((part): part is SessionV1.ToolPart => part.type === "tool")),
+  const messages = sessions.messages({ sessionID: chat.id })
+  const call = (id: string) =>
+    Effect.map(messages, (all) =>
+      all.flatMap((message) => message.parts).find((part): part is SessionV1.ToolPart => part.type === "tool" && part.callID === id))
+  const passing = clock.adjust("1 second").pipe(Effect.forever)
+  // A command's limit follows this clock, a tool's does not. The command itself takes real time to start.
+  if (input.overdue)
+    yield* pollWithTimeout(
+      call("ended").pipe(Effect.map((part) => (part?.state.status === "running" && part.state.metadata?.output ? true : undefined))),
+      "the command printed nothing",
+      "20 seconds",
+    )
+  yield* Effect.raceFirst(
+    pollWithTimeout(
+      call("ended").pipe(Effect.map((part) => (part && !["pending", "running"].includes(part.state.status) ? true : undefined))),
+      "the end of the call that passed its limit was never stored",
+      "20 seconds",
+    ),
+    input.overdue ? passing : Effect.never,
   )
-  const call = (id: string) => Effect.map(calls, (parts) => parts.find((part) => part.callID === id))
-  yield* pollWithTimeout(
-    call("ended").pipe(Effect.map((part) => (part?.state.status === "error" ? true : undefined))),
-    "the call that passed its limit never became an error",
-    "20 seconds",
-  )
-  const finished = awaitWithTimeout(
-    Effect.raceFirst(Fiber.join(run), clock.adjust("1 second").pipe(Effect.forever)),
-    "the turn never went on",
-    "30 seconds",
-  )
-  return { clock, calls, call, finished, requests, executed, errors, sessionID: chat.id, sessions }
+  const finished = awaitWithTimeout(Effect.raceFirst(Fiber.join(run), passing), "the turn never went on", "30 seconds")
+  return { clock, call, messages, finished, requests, executed, settled }
 })
 
-const LIMIT_ERROR = "tool call exceeded its 300ms limit (tool default)"
+const LIMIT_ERROR =
+  "tool call exceeded its 300ms limit (tool default). It may already have taken effect: check before repeating it."
+/** What a request tells the model of each call: its result's text, or nothing if it has none. */
+const pairs = (request: ModelMessage[]) => {
+  const parts = request.flatMap((message) => (typeof message.content === "string" ? [] : [...message.content]))
+  const results = new Map(parts.flatMap((part) =>
+    part.type === "tool-result" ? [[part.toolCallId, "value" in part.output ? String(part.output.value) : ""] as const] : []))
+  return parts.flatMap((part) => (part.type === "tool-call" ? [[part.toolCallId, results.get(part.toolCallId)] as const] : []))
+}
+
 for (const delivers of ["nothing", "its error", "a late result"] as const)
   it.instance(`the turn goes on after a call's limit when the stalled stream still brings ${delivers} of it`, () =>
     Effect.gen(function* () {
-      const { finished, call, requests, executed, errors, sessions, sessionID } = yield* stalledAfterLimit({ delivers })
+      const { finished, call, requests, executed, settled, messages } = yield* stalledAfterLimit({ delivers })
       const result = yield* finished
       expect(result.parts.some((part) => part.type === "text" && part.text === "went on")).toBe(true)
       expect((yield* call("ended"))?.state).toMatchObject({ status: "error", input: {}, error: LIMIT_ERROR })
       expect((yield* call("half"))?.state).toMatchObject({ status: "error", error: "Tool execution aborted" })
-      expect(errors).toEqual(["ended", "half"])
-      expect(executed).toEqual(["hang"])
+      expect(settled).toEqual(["ended error", "half error"])
+      expect(executed).toEqual(["ended"])
       expect(requests).toHaveLength(2)
-      expect(requests[1]).toContain(LIMIT_ERROR)
-      expect(requests[1]).not.toContain("late result")
-      const [, broken] = yield* sessions.messages({ sessionID })
+      expect(pairs(requests[1])).toEqual([["ended", LIMIT_ERROR], ["half", "Tool execution aborted"]])
+      const [, broken] = yield* messages
       expect(broken.info).toMatchObject({ role: "assistant", finish: "tool-calls" })
       expect(broken.info.role === "assistant" && broken.info.error).toBeUndefined()
       expect(broken.parts.find((part) => part.type === "retry")).toMatchObject({
@@ -7501,16 +7519,70 @@ for (const delivers of ["nothing", "its error", "a late result"] as const)
     60_000,
   )
 
-it.instance("a stalled stream is kept while another call of its step still runs", () =>
+unix("the turn goes on after a command was stopped at its limit and the stream stalls", () =>
   Effect.gen(function* () {
-    const release = yield* Deferred.make<string>()
-    const { clock, finished, call, requests } = yield* stalledAfterLimit({ delivers: "its error", beside: Deferred.await(release) })
+    const { finished, call, requests, settled } = yield* stalledAfterLimit({
+      delivers: "nothing",
+      overdue: { tool: "bash", args: { command: "echo before; sleep 60", timeout: 1_000, description: "runs too long" } },
+    })
+    yield* finished
+    const { state } = (yield* call("ended"))!
+    expect(state).toMatchObject({ status: "completed", input: { timeout: 1_000 }, metadata: { timedOut: true } })
+    expect(state.status === "completed" && state.output).toContain("before")
+    expect(state.status === "completed" && state.output).toContain("terminated command after exceeding timeout 1000 ms")
+    expect(settled).toEqual(["ended completed", "half error"])
+    expect(pairs(requests[1])).toEqual([
+      ["ended", state.status === "completed" ? state.output : ""],
+      ["half", "Tool execution aborted"],
+    ])
+  }),
+  60_000,
+)
+
+it.instance("a stalled stream is kept while a call it never announced still runs, whose result then stays", () =>
+  Effect.gen(function* () {
+    const gate = Promise.withResolvers<string>()
+    Object.assign(globalThis, { gatedToolResult: gate.promise })
+    yield* Effect.addFinalizer(() => Effect.sync(() => Reflect.deleteProperty(globalThis, "gatedToolResult")))
+    const { clock, finished, call, requests, executed, settled } = yield* stalledAfterLimit({
+      delivers: "nothing",
+      beside: { tool: "gated", args: {} },
+    })
+    expect(executed).toEqual(["ended", "beside"])
     yield* clock.adjust("20 minutes")
-    expect((yield* call("beside"))?.state.status).toBe("running")
     expect(requests).toHaveLength(1)
-    yield* Deferred.succeed(release, "finished beside it")
+    expect(settled).toEqual(["ended error"])
+    gate.resolve("finished beside it")
     yield* finished
     expect((yield* call("beside"))?.state).toMatchObject({ status: "completed", output: "finished beside it" })
+    expect(requests).toHaveLength(2)
+    expect(new Map(pairs(requests[1]))).toEqual(
+      new Map([["ended", LIMIT_ERROR], ["half", "Tool execution aborted"], ["beside", "finished beside it"]]),
+    )
+  }),
+  60_000,
+)
+
+it.instance("a stalled stream is kept while a call beside it waits for a permission", () =>
+  Effect.gen(function* () {
+    const permission = yield* Permission.Service
+    const file = path.join((yield* TestInstance).directory, "asked.txt")
+    yield* writeText(file, "read once allowed")
+    const { clock, finished, call, requests } = yield* stalledAfterLimit({
+      delivers: "its error",
+      beside: { tool: "read", args: { filePath: file } },
+      permission: [{ permission: "read", pattern: "*", action: "ask" }],
+    })
+    const [asked] = yield* pollWithTimeout(
+      permission.list().pipe(Effect.map((all) => (all.length ? all : undefined))),
+      "the call never asked",
+      "10 seconds",
+    )
+    yield* clock.adjust("20 minutes")
+    expect(requests).toHaveLength(1)
+    yield* permission.reply({ requestID: asked.id, reply: "once" })
+    yield* finished
+    expect((yield* call("beside"))?.state).toMatchObject({ status: "completed", output: expect.stringContaining("read once allowed") })
     expect(requests).toHaveLength(2)
   }),
   60_000,
@@ -7574,7 +7646,7 @@ unix(
 
       expect(part?.state.status).toBe("error")
       if (part?.state.status === "error")
-        expect(part.state.error).toBe("tool call exceeded its 300ms limit (config: tool_timeout.default)")
+        expect(part.state.error).toStartWith("tool call exceeded its 300ms limit (config: tool_timeout.default)")
       expect(Date.now() - started).toBeLessThan(10_000)
       expect(yield* llm.calls).toBe(2)
       expect(result.parts.some((item) => item.type === "text" && item.text === "after the tool")).toBe(true)
@@ -7594,7 +7666,7 @@ unix(
       })
       expect(part?.state.status).toBe("error")
       if (part?.state.status === "error")
-        expect(part.state.error).toBe("tool call exceeded its 300ms limit (config: tool_timeout.bash)")
+        expect(part.state.error).toStartWith("tool call exceeded its 300ms limit (config: tool_timeout.bash)")
       expect(Date.now() - started).toBeLessThan(10_000)
     }),
   { git: true },

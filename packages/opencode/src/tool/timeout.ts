@@ -21,7 +21,9 @@ export class ExceededError extends Error {
   override readonly name = "ToolTimeoutExceededError"
 
   constructor(limitMs: number, limit: Limit) {
-    super(`tool call exceeded its ${format(limitMs)} limit (${limit.source})`)
+    super(
+      `tool call exceeded its ${format(limitMs)} limit (${limit.source}). It may already have taken effect: check before repeating it.`,
+    )
   }
 }
 

@@ -12,7 +12,7 @@ import { ToolJsonSchema } from "@/tool/json-schema"
 import { ToolRegistry } from "@/tool/registry"
 import { Truncate } from "@/tool/truncate"
 import { ToolTimeout } from "@/tool/timeout"
-import { FOREGROUND_ATTEMPT, ForegroundResultOwner, ForegroundShellError } from "@/tool/shell/foreground"
+import { FOREGROUND_ATTEMPT, ForegroundResultOwner } from "@/tool/shell/foreground"
 import { Config } from "@/config/config"
 
 import { Plugin } from "@/plugin"
@@ -60,7 +60,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
   agent: Agent.Info
   model: Provider.Model
   session: Session.Info
-  processor: Pick<SessionProcessor.Handle, "message" | "updateToolCall" | "completeToolCall" | "endToolCall" | "foregroundResult" | "waitForSnapshots" | "skipSnapshot">
+  processor: Pick<SessionProcessor.Handle, "message" | "updateToolCall" | "completeToolCall" | "foregroundResult" | "waitForSnapshots" | "skipSnapshot">
   bypassAgentCheck: boolean
   messages: SessionV1.WithParts[]
   promptOps: TaskPromptOps
@@ -193,7 +193,6 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
   // Every tool call runs under a hard time limit; see ToolTimeout.resolve for
   // how a call's limit is chosen.
   const guard = <A, E>(
-    args: unknown,
     options: ToolExecutionOptions,
     limit: { tool: string; declared?: ToolTimeout.Limit; call?: number; readOnly?: boolean; attempt?: object },
     execute: (call: ToolTimeout.Call) => Effect.Effect<A, E>,
@@ -207,23 +206,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
           return yield* execute(call)
         }),
       ),
-    ).catch((error: unknown) => {
-      // The result reaches the session through the model's stream, which may be stuck itself.
-      if (
-        error instanceof ToolTimeout.ExceededError ||
-        (error instanceof ForegroundShellError && error.reason !== "startup-failed")
-      )
-        run.fork(
-          input.processor.endToolCall?.({
-            callID: options.toolCallId,
-            tool: limit.tool,
-            input: toRecord(args),
-            error,
-            attempt: limit.attempt,
-          }) ?? Effect.void,
-        )
-      throw error
-    })
+    )
 
   const context = (
     args: Record<string, unknown>,
@@ -309,7 +292,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
         const owner = attempt
           ? input.processor.foregroundResult?.({ callID: options.toolCallId, input: toRecord(args), attempt })
           : undefined
-        const execution = guard(args, options, limit, (call) =>
+        const execution = guard(options, limit, (call) =>
           Effect.gen(function* () {
             const ctx = context(args, options, call, attempt)
             yield* plugin.trigger(
@@ -379,7 +362,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
         }),
       ),
       execute(args, opts) {
-        return guard(args, opts, { tool: MCP_RESOURCE_TOOLS.list }, (call) =>
+        return guard(opts, { tool: MCP_RESOURCE_TOOLS.list }, (call) =>
           Effect.gen(function* () {
             const parsed = parseListMcpResourcesArgs(args)
             const ctx = context(toRecord(args), opts, call)
@@ -468,7 +451,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
         }),
       ),
       execute(args, opts) {
-        return guard(args, opts, { tool: MCP_RESOURCE_TOOLS.listTemplates }, (call) =>
+        return guard(opts, { tool: MCP_RESOURCE_TOOLS.listTemplates }, (call) =>
           Effect.gen(function* () {
             const parsed = parseListMcpResourcesArgs(args)
             const ctx = context(toRecord(args), opts, call)
@@ -566,7 +549,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
         }),
       ),
       execute(args, opts) {
-        return guard(args, opts, { tool: MCP_RESOURCE_TOOLS.read }, (call) =>
+        return guard(opts, { tool: MCP_RESOURCE_TOOLS.read }, (call) =>
           Effect.gen(function* () {
             const parsed = parseReadMcpResourceArgs(args)
             const ctx = context(toRecord(args), opts, call)
@@ -656,7 +639,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
           : { ms: entry.toolTimeout, source: `config: mcp.${entry.server}.tool_timeout` },
     }
     item.execute = (args, opts) =>
-      guard(args, opts, limit, (call) =>
+      guard(opts, limit, (call) =>
         Effect.gen(function* () {
           const ctx = context(args, opts, call)
           yield* plugin.trigger(
