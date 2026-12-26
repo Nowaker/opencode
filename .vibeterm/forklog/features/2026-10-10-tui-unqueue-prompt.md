@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `revert-modes`; upstream `v1-unqueue-prompt`
 - First local commit: `ddfb911883`
-- Current local commit(s): `ddfb911883`, `296a2bf922`
+- Current local commit(s): `ddfb911883`, `296a2bf922`, `f1b56629d5`
 - Upstream base when introduced: `907b3bc518` (upstream `dev`, contains `v1.18.34`)
 - Last checked against upstream: `dfb56f76c7` (upstream `v1`, contains `v1.19.0`)
 - Upstream: PR [#54437](https://github.com/anomalyco/opencode/pull/54437) (`v1-unqueue-prompt`, `d86f7b11ea`), stacked on #54436. **Needs a v2 port later.**
@@ -35,6 +35,7 @@ the user:
 ## Non-goals
 
 - No change to how prompts are queued or picked up.
+- In a paused session at rest, a prompt from before the pause can't be taken back: the pause doesn't hold it, it belongs to the stopped turn.
 - A prompt waiting behind a `!` shell run has no loop to withdraw it from and
   is refused as `idle`.
 
@@ -62,6 +63,8 @@ the user:
 - A summary counts as answering every prompt stored before it, though its
   parent is the compaction marker: compaction re-stores held prompts after
   the summary, so anything older than a summary was summarized.
+- A prompt that the session's pause holds (`metadata.pause.held`) can be taken back without a run. The pause stays without it, also after the last one: whoever paused the session ends the pause. The run's `seen`, the session's home and whether its history is protected are checked in the transaction that deletes the prompt.
+- A pause that this or another living engine is lifting holds nothing that can be taken back this way: the ordinary path with the run decides. Before the run exists the answer is `idle`, before it has read the prompt it is removed, and afterwards the answer is `started`. No pause stays behind in any of them. If the engine that lifted it is gone, the prompt can be taken back, and the repeated unpause ends the pause.
 - The fork restores into the composer with item 22's `mergeFailedPrompt`
   (above typed text, `--` separator). Upstream lacks it, so PR #54437 stashes
   the typed text instead.
@@ -72,6 +75,7 @@ the user:
 |---|---|---|---|
 | `ddfb911883` | 2026-10-10 | Unqueue route, loop pickup guard, `PromptNotQueuedError`, TUI "Unqueue" action and composer restore, docs | `SessionPrompt.unqueue`, `runs`/`tracked`/`pickUp` in `packages/opencode/src/session/prompt.ts`; `POST /session/:id/message/:messageID/unqueue` (`session.unqueue`); `PromptNotQueuedError` in `httpapi/errors.ts`; `DialogMessage` `queued`/`restorePrompt`; generated `session.unqueue` |
 | `296a2bf922` | 2026-12-17 | Unqueue accepts a prompt held unread behind a turn that started after it; "already read" follows the TUI badge rule instead of the run's start time | `MessageV2.answered` in `packages/opencode/src/session/message-v2.ts`; `SessionPrompt.unqueue` |
+| `f1b56629d5` | 2026-12-26 | A prompt that a pause holds can be taken back at rest | `unhold` and `unqueue` in `prompt.ts`; `queued` in `packages/tui/src/routes/session/index.tsx` |
 
 ## Verification
 
@@ -104,6 +108,7 @@ Session [`ses_ed759a0b4ffeCubC9xxc8hYgHY`](../sessions/2026-10-10-revert-unqueue
   unqueue of a QUEUED prompt held behind another profile's turn was refused
   as "not queued behind a running turn"; fixed by `MessageV2.answered`.
   Evidence: `296a2bf922`.
+- 2026-12-26 `ses_d61397930ffeCRDTK1d1Eim3W8` for coordinator `ses_d6467fdc0ffeY32nimoecUgT9m` - prompts held by a pause. On m4max: `test/session/pause.test.ts` 181 pass, `test/session/prompt.test.ts -t unqueue` 5 pass, the TUI's `automatic-input-view.test.tsx` 9 pass, the route over HTTP. Not run: type check, larger suites, a real TUI. Evidence: `f1b56629d5`.
 
 ## Current maintenance notes
 
