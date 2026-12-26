@@ -903,12 +903,7 @@ const layer = Layer.effect(
         return Deferred.succeed(reached, undefined)
       })))
       yield* dropTakingUp(sessionID, pause)
-      const ran = run !== undefined && !run.drained
-      yield* endWait(sessionID, options, {
-        // The run of a prompt that ended the wait answers that prompt, and may do so without a step for the input that waited.
-        lifted: () => starts.find((start) => start.lifted && (start.unpause || !ran))?.lifted,
-        ran,
-      })
+      yield* endWait(sessionID, options, () => starts.find((start) => start.lifted)?.lifted)
       // A run stores what the cancel ended as it stops. Before one began, nobody else does.
       if ((run && !run.drained) || (!pause && !starts.some((start) => !start.unpause || start.lifted))) return
       // Its writes share a minute, as the closing writes of a run do. It has logged what it could not store.
@@ -2625,18 +2620,17 @@ const layer = Layer.effect(
     })
 
     // A Stop ends a wait for good: the step is not tried again, and its turn is over. An unpause may have ended the wait
-    // just before (`lifted`), also while this waits for the write lock. A run that got as far as a step (`ran`) has told of
+    // just before (`lifted`), also while this waits for the write lock. A run that got as far as a step since has told of
     // its end there.
-    const endWait: (sessionID: SessionID, options: SessionAbort.CancelOptions | undefined, unpaused: {
-      readonly lifted: () => SessionPause.Info | undefined
-      readonly ran: boolean
-    }) => Effect.Effect<void> = Effect.fnUntraced(function* (sessionID, options, { lifted, ran }) {
+    const endWait: (sessionID: SessionID, options: SessionAbort.CancelOptions | undefined,
+      lifted: () => SessionPause.Info | undefined) => Effect.Effect<void> = Effect.fnUntraced(function* (sessionID, options, lifted) {
       const attempt = Effect.gen(function* () {
         const resting = yield* pauses.get(sessionID)
         const ended = resting ?? lifted()
         if (!ended || !SessionPause.waitsOutFailure(ended)) return true
         const messageID = ended.error?.retryMessageID
-        if (!resting && ran && messageID && Option.isSome(yield* reply(sessionID, messageID))) return true
+        const step = resting ? Option.none() : yield* sessions.findMessage(sessionID, ({ info }) => info.role === "assistant").pipe(Effect.orDie)
+        if (Option.isSome(step) && step.value.info.time.created >= ended.at) return true
         const line = messageID && (yield* failureLine(sessionID, messageID))
         const expected = resting && { expectedPauseAt: resting.at, expectedPauseSource: resting.source }
         // One write: with the wait gone and no reply stored, the next prompt would take the stopped input up again.

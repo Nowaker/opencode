@@ -51,6 +51,7 @@ const runner: { ready: Effect.Effect<void> } = { ready: Effect.void }
 beforeEach(() => {
   runner.ready = Effect.void
   release.ready = Effect.void
+  release.look = Effect.void
   plugin.decide = () => undefined
   plugin.ready = Effect.void
   plugin.after = Effect.void
@@ -83,12 +84,18 @@ const decidingPlugin = LayerNode.make({
   deps: [EventV2Bridge.node, Config.node, RuntimeFlags.node, Session.node, LiveEvents.node, SessionStatus.node, Database.node],
 })
 
-// Runs between the end of a session's pause and the release of whoever waits in it.
-const release: { ready: Effect.Effect<void> } = { ready: Effect.void }
+// `ready` runs between the end of a session's pause and the release of whoever waits in it, `look` once, as a pause is
+// read next: set as a run is asked for, that is the run's own first look, before it has a step.
+const release: { ready: Effect.Effect<void>; look: Effect.Effect<void> } = { ready: Effect.void, look: Effect.void }
 const gatedPause = LayerNode.make({
   service: SessionPause.Service,
   layer: Layer.effect(SessionPause.Service, Effect.map(SessionPause.Service, (real) => SessionPause.Service.of({
     ...real,
+    get: (sessionID) => Effect.suspend(() => {
+      const { look } = release
+      release.look = Effect.void
+      return look
+    }).pipe(Effect.andThen(real.get(sessionID))),
     inherited: (...args) => Effect.suspend(() => release.ready).pipe(Effect.andThen(real.inherited(...args))),
   }))).pipe(Layer.provide(SessionPause.node.implementation as Layer.Layer<SessionPause.Service>)),
   deps: [Session.node, SessionStatus.node, LiveEvents.node, EventV2Bridge.node, Database.node],
@@ -405,6 +412,7 @@ for (const [when, by, gate] of [
   ["an unpause ended a wait, before its run is there", "unpause", "run"],
   ["an unpause ended a wait, before a run is asked for", "unpause", "release"],
   ["another prompt ended a wait, before a run is asked for", "prompt", "release"],
+  ["another prompt ended a wait, before its run has a step", "prompt", "step"],
 ] as const) {
   it.instance(`a Stop just after ${when}, still ends the turn`, () =>
     Effect.gen(function* () {
@@ -414,6 +422,7 @@ for (const [when, by, gate] of [
       const hold = () => {
         const held = Deferred.succeed(asked, undefined).pipe(Effect.andThen(Deferred.await(ready)))
         if (gate === "run") runner.ready = held
+        else if (gate === "step") runner.ready = Effect.sync(() => { release.look = held })
         else release.ready = held
       }
       plugin.decide = () => {
