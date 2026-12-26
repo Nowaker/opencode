@@ -90,6 +90,7 @@ import { useArgs } from "../../context/args"
 import { OPENCODE_BASE_MODE, useBindings, useCommandShortcut, useCommandSlashes, useLeaderActive, useOpencodeKeymap } from "../../keymap"
 import { useTuiConfig } from "../../config"
 import { StatusButton, StatusMessage } from "./status-message"
+import { createLeftRunning, leftRunningText } from "./left-running"
 import { usePromptWorkspace } from "./workspace"
 import { usePromptMove } from "./move"
 import { autoSwitchTransport, createAutoSwitch } from "./auto-switch"
@@ -427,6 +428,18 @@ export function Prompt(props: PromptProps) {
   event.on("session.status", (evt) => {
     if (evt.properties.sessionID === props.sessionID && evt.properties.status.type === "idle") autoSwitch.refresh()
   })
+  const leftRunning = createLeftRunning({
+    sessionID: () => props.sessionID,
+    idle: () => status().type === "idle",
+    read: (sessionID) =>
+      sdk.client.experimental.session.running({ sessionID }, { throwOnError: true }).then((result) => result.data),
+    stop: (sessionID) => sdk.client.experimental.session.stopLeft({ sessionID }, { throwOnError: true }),
+    failed: (error) =>
+      toast.show({ title: "Failed to stop background work", message: errorMessage(error), variant: "error" }),
+  })
+  event.on("shell.background.exited", (evt) => {
+    if (evt.properties.sessionID === props.sessionID) leftRunning.refresh()
+  })
   // Runs an auto-switch control, or says why it cannot run; it never touches the draft or sends a prompt.
   function autoSwitchAction(run: () => string | undefined) {
     const refusal = run()
@@ -662,6 +675,7 @@ export function Prompt(props: PromptProps) {
     const sessionID = props.sessionID
     if (!sessionID) return
     if (status().type === "idle") {
+      if (leftRunning.visible()) return leftRunning.stop()
       toast.show({ message: "Session is not running", variant: "info", duration: 2000 })
       return
     }
@@ -926,8 +940,9 @@ export function Prompt(props: PromptProps) {
         name: "session.interrupt",
         category: "Session",
         hidden: true,
-        enabled: status().type !== "idle",
+        enabled: status().type !== "idle" || leftRunning.visible(),
         run: () => {
+          leftRunning.press(!auto()?.visible && input.focused && store.mode !== "shell")
           if (auto()?.visible) return
           if (!input.focused) return
           // TODO: this should be its own command
@@ -936,6 +951,8 @@ export function Prompt(props: PromptProps) {
             return
           }
           if (!props.sessionID) return
+          // Its Escape is one that comes alone, which `press` waits for.
+          if (status().type === "idle") return
 
           setStore("interrupt", store.interrupt + 1)
 
@@ -3595,6 +3612,28 @@ export function Prompt(props: PromptProps) {
                     .join(" · ")}
                   fg={paused()?.error ? theme.error : theme.textMuted}
                 />
+              </box>
+            </Match>
+            <Match when={leftRunning.visible()}>
+              {/* Only the hint stops anything: a click on the text opens it whole. */}
+              <box flexDirection="row" gap={TuiLayout.Prompt.statusGap} paddingLeft={3} flexGrow={1} flexShrink={1}>
+                <StatusMessage
+                  title="Still running in the background"
+                  text={leftRunningText(leftRunning.calls())}
+                  fg={theme.warning}
+                />
+                <Show
+                  when={!leftRunning.stopping()}
+                  fallback={
+                    <text fg={theme.warning} flexShrink={0} wrapMode="none">
+                      stopping…
+                    </text>
+                  }
+                >
+                  <text fg={theme.text} flexShrink={0} wrapMode="none" {...onClick(() => leftRunning.stop())}>
+                    esc <span style={{ fg: theme.textMuted }}>once more stops it</span>
+                  </text>
+                </Show>
               </box>
             </Match>
             <Match when={approvedRunning()}>

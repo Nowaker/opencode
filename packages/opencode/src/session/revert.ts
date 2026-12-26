@@ -17,6 +17,8 @@ import { MessageV2 } from "./message-v2"
 import { SessionID, MessageID, PartID } from "./schema"
 import { SessionRunState } from "./run-state"
 import { SessionSummary } from "./summary"
+import { BackgroundJob } from "@/background/job"
+import { ToolBackground } from "@/tool/background"
 import { skippedSnapshot } from "./snapshot-gap"
 import { InstanceState } from "@/effect/instance-state"
 import { NamedError } from "@opencode-ai/core/util/error"
@@ -62,6 +64,7 @@ const layer = Layer.effect(
     const summary = yield* SessionSummary.Service
     const state = yield* SessionRunState.Service
     const database = yield* Database.Service
+    const jobs = yield* BackgroundJob.Service
 
     const withWritableHistory = <A, E, R>(sessionID: SessionID, work: Effect.Effect<A, E, R>) =>
       OwnerQuiescence.activity(Effect.gen(function* () {
@@ -180,11 +183,15 @@ const layer = Layer.effect(
         return yield* new NoUndoSnapshot({ message })
       }
 
+      // Before the files are read: a command that goes on would write over what this puts back.
+      const background = yield* ToolBackground.stopUndone(jobs, input.sessionID, jobsIn(all, rev))
       rev.snapshot = session.revert?.snapshot ?? (yield* snap.track(input.sessionID))
       // Empty means it failed, undefined that snapshots are off. Without it nothing could bring the current files back.
       if (rev.snapshot === "" && patches.length) {
-        const message =
-          "No undo snapshot could be taken of the current files, so no file was changed. Use Revert messages to keep file changes."
+        const message = [
+          "No undo snapshot could be taken of the current files, so no file was changed. Use Revert messages to keep file changes.",
+          backgroundNotice(background),
+        ].filter(Boolean).join("\n")
         yield* events.publish(Session.Event.Error, {
           sessionID: input.sessionID,
           error: new NamedError.Unknown({ message }).toObject(),
@@ -204,7 +211,7 @@ const layer = Layer.effect(
             }
           : undefined,
       )
-      yield* report(input.sessionID, "Undo", result)
+      yield* report(input.sessionID, "Undo", result, backgroundNotice(background))
       if (rev.snapshot) rev.diff = yield* snap.diff(rev.snapshot)
       const index = all.findIndex((msg) => msg.info.id === rev.messageID)
       const range = index < 0 ? [] : all.slice(index)
@@ -228,8 +235,13 @@ const layer = Layer.effect(
       return yield* sessions.get(input.sessionID).pipe(Effect.orDie)
     })
 
-    const report = Effect.fnUntraced(function* (sessionID: SessionID, action: "Undo" | "Redo", result: Snapshot.Undone) {
-      const notice = result.undo && takenAway(action, result.undo)
+    const report = Effect.fnUntraced(function* (
+      sessionID: SessionID,
+      action: "Undo" | "Redo",
+      result: Snapshot.Undone,
+      background?: string,
+    ) {
+      const notice = [result.undo && takenAway(action, result.undo), background].filter(Boolean).join("\n")
       if (!result.kept.length) {
         if (notice) yield* events.publish(TuiEvent.ToastShow, { message: notice, variant: "info", duration: 10_000 })
         return
@@ -334,6 +346,33 @@ const layer = Layer.effect(
 const patchesIn = (messages: SessionV1.WithParts[]): Snapshot.Patch[] =>
   messages.flatMap((msg) => msg.parts.filter((part) => part.type === "patch"))
 
+/** The jobs of the calls a revert to `rev` takes back. */
+function jobsIn(messages: SessionV1.WithParts[], rev: NonNullable<Session.Info["revert"]>): Set<string> {
+  const index = messages.findIndex((msg) => msg.info.id === rev.messageID)
+  const parts = index < 0 ? [] : messages.slice(index).flatMap((msg) => msg.parts)
+  return new Set(
+    parts.slice(Math.max(0, parts.findIndex((part) => part.id === rev.partID))).flatMap((part) => {
+      const id: unknown = part.type === "tool" && part.state.status !== "pending" ? part.state.metadata?.jobId : undefined
+      return typeof id === "string" ? [id] : []
+    }),
+  )
+}
+
+function backgroundNotice(background: { readonly stopped: ToolBackground.Running[]; readonly left: ToolBackground.Running[] }) {
+  const named = (calls: ToolBackground.Running[]) =>
+    calls
+      .slice(0, 3)
+      .map(({ tool, command }) => {
+        const text = tool === "bash" ? command : `${tool} ${command}`
+        return text.length > 60 ? `${text.slice(0, 59)}…` : text
+      })
+      .join(", ") + (calls.length > 3 ? ` and ${calls.length - 3} more` : "")
+  return [
+    ...(background.stopped.length ? [`Undo stopped in the background: ${named(background.stopped)}`] : []),
+    ...(background.left.length ? [`Still running in the background: ${named(background.left)}`] : []),
+  ].join("\n")
+}
+
 const count = (files: number) => (files === 1 ? "1 file" : `${files} files`)
 
 function takenAway(action: "Undo" | "Redo", undo: NonNullable<Snapshot.Undone["undo"]>) {
@@ -357,6 +396,7 @@ export const node = LayerNode.make({
     EventV2Bridge.node,
     SessionSummary.node,
     SessionRunState.node,
+    BackgroundJob.node,
   ],
 })
 

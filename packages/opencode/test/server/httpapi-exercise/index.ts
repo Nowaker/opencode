@@ -598,6 +598,27 @@ const scenarios: Scenario[] = [
       check(body === false, "background route should be a no-op without running subagents")
     }),
   http.protected
+    .get("/experimental/session/{sessionID}/background", "experimental.session.running")
+    .seeded((ctx) => ctx.session({ title: "Background list owner" }))
+    .at((ctx) => ({
+      path: route("/experimental/session/{sessionID}/background", { sessionID: ctx.state.id }),
+      headers: ctx.headers(),
+    }))
+    .json(200, (body) => {
+      check(Array.isArray(body) && body.length === 0, "a session without background work should list none")
+    }),
+  http.protected
+    .post("/experimental/session/{sessionID}/background/stop", "experimental.session.stopLeft")
+    .mutating()
+    .seeded((ctx) => ctx.session({ title: "Background stop owner" }))
+    .at((ctx) => ({
+      path: route("/experimental/session/{sessionID}/background/stop", { sessionID: ctx.state.id }),
+      headers: ctx.headers(),
+    }))
+    .json(200, (body) => {
+      check(Array.isArray(body) && body.length === 0, "nothing should be stopped without background work")
+    }),
+  http.protected
     .post("/experimental/background/{jobID}/cancel", "experimental.background.cancel")
     .mutating()
     .at((ctx) => ({

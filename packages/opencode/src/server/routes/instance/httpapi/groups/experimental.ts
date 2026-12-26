@@ -92,6 +92,15 @@ export const SessionListQuery = Schema.Struct({
   archived: Schema.optional(QueryBoolean),
 })
 
+export const RunningCall = Schema.Struct({
+  id: Schema.String.annotate({ description: "The job, which `experimental.background.cancel` takes" }),
+  tool: Schema.String,
+  command: Schema.String.annotate({ description: "The command, or what another tool was asked, on one line" }),
+  leftByStop: Schema.Boolean.annotate({
+    description: "It moved by itself during the turn a person then stopped, so its end starts no turn",
+  }),
+}).annotate({ identifier: "BackgroundCall" })
+
 export const ExperimentalPaths = {
   capabilities: "/experimental/capabilities",
   console: "/experimental/console",
@@ -103,6 +112,8 @@ export const ExperimentalPaths = {
   worktreeReset: "/experimental/worktree/reset",
   session: "/experimental/session",
   sessionBackground: "/experimental/session/:sessionID/background",
+  sessionRunning: "/experimental/session/:sessionID/background",
+  sessionStopLeft: "/experimental/session/:sessionID/background/stop",
   backgroundCancel: "/experimental/background/:jobID/cancel",
   resource: "/experimental/resource",
 } as const
@@ -249,6 +260,32 @@ export const ExperimentalApi = HttpApi.make("experimental")
             summary: "Background subagents",
             description:
               "Detach any synchronous subagents currently blocking the session and continue them in the background.",
+          }),
+        ),
+        HttpApiEndpoint.get("sessionRunning", ExperimentalPaths.sessionRunning, {
+          params: { sessionID: SessionID },
+          query: WorkspaceRoutingQuery,
+          success: described(Schema.Array(RunningCall), "What the session runs in the background"),
+          error: HttpApiError.BadRequest,
+        }).annotateMerge(
+          OpenApi.annotations({
+            identifier: "experimental.session.running",
+            summary: "List background work",
+            description:
+              "The bash commands and other tool calls a session runs in the background, oldest first. Ask after an abort what still runs.",
+          }),
+        ),
+        HttpApiEndpoint.post("sessionStopLeft", ExperimentalPaths.sessionStopLeft, {
+          params: { sessionID: SessionID },
+          query: WorkspaceRoutingQuery,
+          success: described(Schema.Array(RunningCall), "What was stopped"),
+          error: HttpApiError.BadRequest,
+        }).annotateMerge(
+          OpenApi.annotations({
+            identifier: "experimental.session.stopLeft",
+            summary: "Stop what a stopped turn left running",
+            description:
+              "Stop the calls that moved to the background by themselves during the turn a person then stopped (`leftByStop`). Work somebody put in the background on purpose goes on, and once another turn has begun nothing is stopped.",
           }),
         ),
         HttpApiEndpoint.post("backgroundCancel", ExperimentalPaths.backgroundCancel, {
