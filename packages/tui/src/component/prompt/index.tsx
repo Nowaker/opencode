@@ -275,8 +275,10 @@ type StashedStartup = {
   notice?: StartupNotice
   taken?: InstantSession.Queued
   draft?: StartupDraft
-  // Set while Vibeterm may still have a newer text than the draft: the next prompt does not send it either.
+  // Set while Vibeterm may still have a newer text than the draft: the next prompt does not send it either, and takes the
+  // newer one if nobody has changed anything since the draft was handed over.
   transfer?: Transfer
+  untouched?: boolean
 }
 type StartupNotice =
   | ({ type: "queued"; mountedEnter?: "early" | "settled" } & InstantSession.Queued)
@@ -2663,6 +2665,8 @@ export function Prompt(props: PromptProps) {
   let lastText = ""
   let closeStartup: (() => void) | undefined
   let startupTransfer: Transfer | undefined
+  // Whether the text, mode, options, agent and model are still those the draft was handed over with.
+  let startupUntouched: (() => boolean) | undefined
   let startupOwner = 0
   const startupTarget = () => props.sessionID ?? null
   const ownsStartup = (sessionID: string | null) => props.visible !== false && startupTarget() === sessionID &&
@@ -2734,18 +2738,31 @@ export function Prompt(props: PromptProps) {
     let offeredAt = restored && offered.revision === instant.revision ? edits() : undefined
     let initialOptions = promptOptions()
     let offeredCaret = restored ? readCaret().offset : undefined
-    closeStartup = watchStartupDraft(startupTransfer, (request) => {
-      if (!ownsStartup(target) || store.mode !== "normal" || disabled() || input.isDestroyed || submitting ||
-          startupSubmission() !== undefined ||
-          dialog.stack.length > 0 || untrack(handoffRevision) !== baseline || promptOptions() !== initialOptions)
-        return "conflict"
+    // The draft comes back from a prompt that something else took the place of, such as a permission.
+    const returned = saved?.startup?.untouched && startupDraft() ? saved.startup.transfer : undefined
+    if (returned) {
+      offeredAt = edits()
+      offeredCaret = startupDraft()?.caret
+    }
+    // Its choice of agent and model was applied there already, so only a change since counts.
+    const returnedSelection = returned && !startupDraft()?.profile ? untrack(startupSelection) : undefined
+    startupUntouched = () => {
       const current = startupDraft()
-      if (current && resolvedProfile === current && appliedProfile && !sameStartupSelection(appliedProfile, startupSelection()))
-        return "conflict"
-      if (request.phase === "offer"
-        ? !pristine || edits() !== 0 || !!input.plainText || typing.draftID !== initialID
-        : !current || edits() !== offeredAt || typing.draftID !== current.draftID || input.plainText !== current.text)
-        return "conflict"
+      return !!current && edits() === offeredAt && typing.draftID === current.draftID && input.plainText === current.text &&
+        store.mode === "normal" && untrack(handoffRevision) === baseline && promptOptions() === initialOptions &&
+        (resolvedProfile !== current || !appliedProfile || sameStartupSelection(appliedProfile, startupSelection())) &&
+        (!returnedSelection || sameStartupSelection(returnedSelection, startupSelection()))
+    }
+    let mounting = true
+    closeStartup = watchStartupDraft(startupTransfer, (request) => {
+      if (!ownsStartup(target) || disabled() || input.isDestroyed || submitting || startupSubmission() !== undefined ||
+          dialog.stack.length > 0) return "conflict"
+      // The final text came while the draft was in no prompt: what took its place may have changed what the person wants.
+      if (mounting && returned && request.phase === "commit") return "conflict"
+      const current = startupDraft()
+      if (request.phase === "commit" ? !startupUntouched?.()
+        : !pristine || edits() !== 0 || !!input.plainText || typing.draftID !== initialID || store.mode !== "normal" ||
+          untrack(handoffRevision) !== baseline || promptOptions() !== initialOptions) return "conflict"
       const caret = current && input.plainText === request.text ? readCaret() : undefined
       const moved = caret && (caret.offset !== offeredCaret || caret.selection)
       if (current && sameDraft(current, request) && resolvedProfile === current) resolvedProfile = request
@@ -2761,6 +2778,7 @@ export function Prompt(props: PromptProps) {
       if (request.phase === "commit" && request.submit && input.plainText.trim() && startupNotice()?.type !== "queued")
         setStartupNotice({ type: "queued", selection: instant?.cachedSelection, inherited: true })
     })
+    mounting = false
   }
 
   function takeInstant(target: string | null, instant: InstantPrompt.Handoff) {
@@ -2850,6 +2868,7 @@ export function Prompt(props: PromptProps) {
         promptOptions: { ...startupTurnOptions(), ...promptOptions() },
       },
       transfer: draft && awaitsCommit(startupTransfer) ? startupTransfer : undefined,
+      untouched: startupUntouched?.(),
     }
   }
 

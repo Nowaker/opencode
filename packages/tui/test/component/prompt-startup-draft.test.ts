@@ -157,17 +157,36 @@ test("a prompt that brings its own text is sent while a first text is unconfirme
   })
 })
 
-test("Enter on a first text stays held in the prompt that follows a permission, until the final one is answered", async () => {
-  await handedOver({ draft: drafted("an older text") }, async (rig, commit) => {
+test.each([
+  { scenario: "nothing was changed", edit: "", status: "accepted" },
+  { scenario: "the text was changed before it", edit: "x", status: "conflict" },
+])("after a permission the final text is still taken, unless there is something of the person's to keep: $scenario", async ({ edit, status }) => {
+  const draft = drafted("an older text")
+  await handedOver({ draft }, async (rig, commit) => {
+    if (edit) rig.input.pressKey(edit)
+    await rig.advance(0)
     await answerPermission(rig)
     rig.input.pressEnter()
     await shows(rig, TuiLayout.StartupNotice.unconfirmed)
-    expect(rig.prompts).toHaveLength(0)
-    // This prompt did not take the first text from Vibeterm, which hears that and keeps its own.
-    expect(await commit(false, { text: "an older text, finished" })).toBe("conflict")
-    expect(rig.api.prompt.read().input).toBe("an older text")
+    const text = "an older text, finished"
+    expect(await commit(false, { text, caret: text.length })).toBe(status)
+    expect(rig.api.prompt.read().input).toBe(edit ? draft.text + edit : text)
     rig.input.pressEnter()
-    expect(typed((await rig.post()).sent)?.text).toBe("an older text")
+    await sentNothingBefore(rig, edit ? draft.text + edit : text)
+  })
+})
+
+test("a final text that comes while a permission is in the prompt's place is not taken, and its Enter sends nothing", async () => {
+  await handedOver({ draft: drafted("an older text") }, async (rig, commit, directory) => {
+    await askPermission(rig)
+    const answer = commit(true, { text: "an older text, finished" })
+    const request = path.join(directory, "startup-draft.request.json")
+    await reaches(rig, "the final text coming", async () => JSON.parse(await readFile(request, "utf8")).phase === "commit")
+    await replyPermission(rig)
+    expect(await answer).toBe("conflict")
+    expect(rig.api.prompt.read().input).toBe("an older text")
+    rig.submit("a later prompt")
+    await sentNothingBefore(rig, "a later prompt")
   })
 })
 
@@ -512,12 +531,20 @@ test("a space typed right after a queued Enter on an unknown command shows no me
 
 // A permission replaces the prompt until it is answered.
 async function answerPermission(rig: Rig) {
+  await askPermission(rig)
+  await replyPermission(rig)
+}
+
+async function askPermission(rig: Rig) {
   await rig.emit({
     id: "evt_asked",
     type: "permission.asked",
     properties: { id: "per_1", sessionID, permission: "bash", patterns: ["ls"], metadata: { command: "ls" }, always: [] },
   })
   await shows(rig, "Permission required")
+}
+
+async function replyPermission(rig: Rig) {
   await rig.emit({ id: "evt_replied", type: "permission.replied", properties: { sessionID, requestID: "per_1", reply: "once" } })
   await hides(rig, "Permission required")
 }
