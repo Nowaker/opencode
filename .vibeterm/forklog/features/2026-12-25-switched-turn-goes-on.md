@@ -5,8 +5,8 @@
 - Status: active
 - Integration branch: `dev-nowaker`
 - Development branch(es): `switch-own-steps` (after `claude-full-history`)
-- First local commit: `d8d2b8518d`
-- Current local commit(s): `d8d2b8518d`, `7854f99726`
+- First local commit: `35bebbc3db`
+- Current local commit(s): `35bebbc3db`, `3c9f018351`
 - Upstream base when introduced: fork only, the automatic switch is ours
 
 ## Original request
@@ -32,8 +32,8 @@ The review of [long sessions can switch](./2026-12-23-switch-long-sessions.md) f
 
 | Commit | Workday | Change | Stable seam |
 |---|---|---|---|
-| `d8d2b8518d` | 2026-12-25 | One form of history, capability flag | `cannotCross` and `withoutForeignReasoning` in `packages/opencode/src/session/auto-switch-transcript.ts`; `requestMessages` in `runAttempt` in `prompt.ts`; `groups/global.ts` and `handlers/global.ts` |
-| `7854f99726` | 2026-12-25 | Claude without an effort | `requestEffort` and `probe` in `packages/opencode/src/provider/meridian-routing.ts`; `eligiblePair` and the policy's `source` in `auto-switch.ts` |
+| `35bebbc3db` | 2026-12-25 | One form of history, capability flag | `cannotCross` and `withoutForeignReasoning` in `packages/opencode/src/session/auto-switch-transcript.ts`; `requestMessages` in `runAttempt` in `prompt.ts`; `groups/global.ts` and `handlers/global.ts` |
+| `3c9f018351` | 2026-12-25 | Claude without an effort | `requestEffort` and `probe` in `packages/opencode/src/provider/meridian-routing.ts`; `eligiblePair` and the policy's `source` in `auto-switch.ts` |
 
 ## Verification
 

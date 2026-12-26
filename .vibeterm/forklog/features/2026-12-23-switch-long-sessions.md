@@ -5,8 +5,8 @@
 - Status: active
 - Integration branch: `dev-nowaker`
 - Development branch(es): `switch-budget-tokens`, then `switch-own-steps` (after `claude-full-history`)
-- First local commit: `311dbaee72`
-- Current local commit(s): `311dbaee72`, `253848f1a0`, `7b769c117d`
+- First local commit: `111c93db05`
+- Current local commit(s): `111c93db05`, `aefb1d39d5`, `8aa53cf520`
 - Upstream base when introduced: fork only, the automatic switch is ours
 
 ## Original request
@@ -35,14 +35,14 @@ The size check before a switch counted every byte as a token, so a session with 
 
 | Commit | Workday | Change | Stable seam |
 |---|---|---|---|
-| `311dbaee72` | 2026-12-23 | Size check in tokens of the destination | `bytesPerToken` and `checkBudget` in `packages/opencode/src/session/auto-switch-transcript.ts` |
-| `253848f1a0` | 2026-12-23 | Too large away, or on the way home | `returnFirst`, `result === "compact"` in `runAttempt` and `noteCleanEnd` in `runLoop` in `packages/opencode/src/session/prompt.ts` |
-| `7b769c117d` | 2026-12-25 | Review follow-ups: park at home, return delay, subagent result, margin, pause text | the `ContextOverflowError` branch behind `runAttempt` and `answering` in `runLoop`; `settle` in `auto-switch.ts`; `outcome` in `background-task.ts`; `switchParkReason` in `pause.ts` |
+| `111c93db05` | 2026-12-23 | Size check in tokens of the destination | `bytesPerToken` and `checkBudget` in `packages/opencode/src/session/auto-switch-transcript.ts` |
+| `aefb1d39d5` | 2026-12-23 | Too large away, or on the way home | `returnFirst`, `result === "compact"` in `runAttempt` and `noteCleanEnd` in `runLoop` in `packages/opencode/src/session/prompt.ts` |
+| `8aa53cf520` | 2026-12-25 | Review follow-ups: park at home, return delay, subagent result, margin, pause text | the `ContextOverflowError` branch behind `runAttempt` and `answering` in `runLoop`; `settle` in `auto-switch.ts`; `outcome` in `background-task.ts`; `switchParkReason` in `pause.ts` |
 
 ## Verification
 
 - `auto-switch-budget.test.ts`: the limit for each provider, images.
-- `auto-switch-v1-matrix.test.ts`: 330 KB of history switched each way; too large on the way home; too large away after a tool call, then the next prompt; the first request away too large; a return that failed, then a turn that paused.
+- `auto-switch-v1-matrix.test.ts`: 300 KB of history switched each way; too large on the way home; too large away after a tool call, then the next prompt; the first request away too large; a return that failed, then a turn that paused.
 - Taking out a rule makes a test for it fail.
 - On m4max on 2026-12-23, first two commits only: `auto-switch-v1-matrix` and `pause` 163 pass, `prompt` and `compaction` 367, `message-v2` and `processor-effect` 88, `processor-meridian` and `auto-switch-transcript` 82, `auto-switch-inheritance` and `llm` 41; `bun typecheck` clean. Fake providers only.
 
