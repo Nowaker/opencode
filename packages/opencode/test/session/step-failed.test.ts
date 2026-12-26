@@ -50,6 +50,7 @@ const plugin: {
 const runner: { ready: Effect.Effect<void> } = { ready: Effect.void }
 beforeEach(() => {
   runner.ready = Effect.void
+  release.ready = Effect.void
   plugin.decide = () => undefined
   plugin.ready = Effect.void
   plugin.after = Effect.void
@@ -80,6 +81,17 @@ const decidingPlugin = LayerNode.make({
     }),
   ).pipe(Layer.provide(Plugin.node.implementation as Layer.Layer<Plugin.Service>)),
   deps: [EventV2Bridge.node, Config.node, RuntimeFlags.node, Session.node, LiveEvents.node, SessionStatus.node, Database.node],
+})
+
+// Runs between the end of a session's pause and the release of whoever waits in it.
+const release: { ready: Effect.Effect<void> } = { ready: Effect.void }
+const gatedPause = LayerNode.make({
+  service: SessionPause.Service,
+  layer: Layer.effect(SessionPause.Service, Effect.map(SessionPause.Service, (real) => SessionPause.Service.of({
+    ...real,
+    inherited: (...args) => Effect.suspend(() => release.ready).pipe(Effect.andThen(real.inherited(...args))),
+  }))).pipe(Layer.provide(SessionPause.node.implementation as Layer.Layer<SessionPause.Service>)),
+  deps: [Session.node, SessionStatus.node, LiveEvents.node, EventV2Bridge.node, Database.node],
 })
 
 const gatedRunState = LayerNode.make({
@@ -114,6 +126,7 @@ const replacements = [
   [SessionSummary.node, summary],
   [Plugin.node, decidingPlugin],
   [SessionRunState.node, gatedRunState],
+  [SessionPause.node, gatedPause],
   [RuntimeFlags.node, RuntimeFlags.layer({ experimentalEventSystem: true, experimentalBackgroundSubagents: true })],
 ] as const
 const it = testEffect(LayerNode.compile(root, replacements))
@@ -496,6 +509,29 @@ it.instance("a subagent waiting without a time goes on once it is unpaused, and 
     yield* ctx.prompt.unpause({ sessionID: resumed })
     expect(replies([yield* awaitWithTimeout(Fiber.join(first), "the subagent never went on", "10 seconds")])).toMatchObject([{ text: "done" }])
     expect(yield* steps(ctx.llm)).toHaveLength(3)
+  }), { git: true }, 30_000)
+
+it.instance("a Stop just after a subagent's wait was ended, before it hears of that, still ends its turn", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const sessionID = yield* child(ctx)
+    const [asked, ready] = [yield* Deferred.make<void>(), yield* Deferred.make<void>()]
+    plugin.decide = () => ({ kind: "wait", reason: REASON })
+    yield* ctx.llm.push(broken(), reply().text("too late").stop())
+    const input = ask(sessionID)
+    const turn = yield* ctx.prompt.prompt(input).pipe(Effect.forkChild)
+    yield* waits(ctx, sessionID)
+    release.ready = Deferred.succeed(asked, undefined).pipe(Effect.andThen(Deferred.await(ready)))
+    const lifting = yield* ctx.prompt.unpause({ sessionID, source: { kind: "tui" } }).pipe(Effect.forkChild)
+    yield* awaitWithTimeout(Deferred.await(asked), "the wait never ended", "10 seconds")
+    expect(yield* ctx.pauses.get(sessionID)).toBeUndefined()
+    yield* ctx.prompt.cancel(sessionID, { requester: "tui", endsTurn: true })
+    yield* Deferred.succeed(ready, undefined)
+    yield* Fiber.join(lifting)
+    yield* awaitWithTimeout(Fiber.await(turn), "the subagent never ended", "10 seconds")
+    expect(yield* steps(ctx.llm)).toHaveLength(1)
+    expect(replies(yield* ctx.sessions.messages({ sessionID }))).toMatchObject([
+      { info: { parentID: input.messageID, error: { name: "MessageAbortedError" } } }])
   }), { git: true }, 30_000)
 
 it.instance("a subagent that waits in another engine is left to that one when it is unpaused here", () =>

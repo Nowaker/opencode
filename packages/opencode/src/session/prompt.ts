@@ -764,12 +764,14 @@ type WaitTimer = { readonly pause: SessionPause.Info; fiber?: Fiber.Fiber<void>;
 // A receipt an unpause reopened and is still handing to a run, and whether a run waited for it then.
 type Reopened = { readonly sessionID: SessionID; readonly waiterID: string; readonly waited: boolean }
 // A run asked for that has not begun yet. `idles`: a pause release showed the session as busy, and whoever is left
-// without a run has to end that. `lifted`: the wait that ended, once its run was asked for: from then on a Stop ends its
-// turn, and before that the unpause does. `canceled` stays set when a run that began stopped takes `stopped` off.
+// without a run has to end that. `unpause`: it stands for an unpause, which means nothing to a Stop until that has ended a
+// wait to try a failed step again and asked for its run (`lifted`): from then on a Stop ends the turn, and before that the
+// unpause does. `canceled` stays set when a run that began stopped takes `stopped` off.
 type Start = {
   readonly sessionID: SessionID
   stopped: boolean
   idles: boolean
+  readonly unpause?: true
   lifted?: SessionPause.Info
   canceled?: SessionAbort.CancelOptions
 }
@@ -876,6 +878,8 @@ const layer = Layer.effect(
 
     // Admitted prompts whose run has not started yet: Stop finds no run to end for them, so it marks them.
     const starting = new Set<Start>()
+    // Stops that have not reached the session's run yet. A subagent that waits in a pause must not go on meanwhile.
+    const stopping = new Map<SessionID, Deferred.Deferred<void>>()
 
     const cancel: Interface["cancel"] = Effect.fn("SessionPrompt.cancel")(function* (sessionID, options) {
       yield* Effect.logInfo("cancel", { "session.id": sessionID })
@@ -885,13 +889,18 @@ const layer = Layer.effect(
       for (const start of starts) Object.assign(start, { stopped: true, canceled: options ?? {} })
       const run = runs.get(sessionID)
       const canceled = { at: Date.now(), endsTurn: options?.endsTurn === true }
+      const reached = yield* Deferred.make<void>()
+      stopping.set(sessionID, reached)
       // First, and to its end: a wait whose time comes now leaves the input it released, and names the run it asked for.
       const timer = waitTimers.get(sessionID)
       if (timer?.fiber) yield* Fiber.interrupt(timer.fiber)
       // The input a lifted pause was to go on with. Left here, it would hide the next prompt from its own run, which can
       // start as soon as the session is free and so before the canceled run has ended.
       releasedInput.delete(sessionID)
-      yield* state.cancel(sessionID, options)
+      yield* state.cancel(sessionID, options).pipe(Effect.ensuring(Effect.suspend(() => {
+        if (stopping.get(sessionID) === reached) stopping.delete(sessionID)
+        return Deferred.succeed(reached, undefined)
+      })))
       yield* dropTakingUp(sessionID, pause)
       const lifted = starts.find((start) => start.lifted)?.lifted
       const retried = lifted?.error?.retryMessageID
@@ -899,7 +908,7 @@ const layer = Layer.effect(
       const told = run && !run.drained && retried !== undefined && Option.isSome(yield* reply(sessionID, retried))
       yield* endWait(sessionID, options, told ? undefined : lifted)
       // A run stores what the cancel ended as it stops. Before one began, nobody else does.
-      if ((run && !run.drained) || (!pause && !starts.length)) return
+      if ((run && !run.drained) || (!pause && !starts.some((start) => !start.unpause || start.lifted))) return
       // Its writes share a minute, as the closing writes of a run do. It has logged what it could not store.
       yield* storeCanceled(sessionID, canceled).pipe(
         Effect.provideService(DatabaseTransaction.Deadline, SessionRunState.runDeadline(() => true)),
@@ -3269,10 +3278,8 @@ const layer = Layer.effect(
     })
 
     const unpause = Effect.fn("SessionPrompt.unpause")(function* (request: UnpauseInput) {
-      const waited = yield* pauses.get(request.sessionID)
-      if (!waited || !SessionPause.waitsOutFailure(waited)) return yield* liftPause(request)
       // Between the end of a wait and its run there is neither a pause nor a run for a Stop to end.
-      const start: Start = { sessionID: request.sessionID, stopped: false, idles: false }
+      const start: Start = { sessionID: request.sessionID, stopped: false, idles: false, unpause: true }
       starting.add(start)
       return yield* liftPause(request, start).pipe(Effect.onExit((exit) => Effect.sync(() => {
         if (Exit.isFailure(exit) || !start.lifted) starting.delete(start)
@@ -3280,7 +3287,7 @@ const layer = Layer.effect(
       // A caller that goes away halfway, as Portal on a phone does, would leave subagents paused and their work idle.
     }, handingOver, Effect.uninterruptible)
 
-    const liftPause = Effect.fnUntraced(function* (request: UnpauseInput, start?: Start) {
+    const liftPause = Effect.fnUntraced(function* (request: UnpauseInput, asked: Start) {
       yield* retireUnsendable(request.sessionID)
       // The TUI sends its current model with every unpause; a linked turn stays on the route its parent chose.
       const input = request.selection && (yield* storedLinkedTurn(request.sessionID)) ? { ...request, selection: undefined } : request
@@ -3310,6 +3317,7 @@ const layer = Layer.effect(
         !run?.seen.has(MessageID.make(messageID)) && !run?.withdrawn.has(MessageID.make(messageID)))
       // Another engine's loop waits in this pause and takes its turn up itself.
       const elsewhere = !reopened && !run && waiterElsewhere(current.waiter)
+      const start = SessionPause.waitsOutFailure(current) ? asked : undefined
       const canceled = start?.canceled
       if (elsewhere || canceled) releasedInput.delete(input.sessionID)
       if (canceled) yield* endWait(input.sessionID, canceled, current)
@@ -3669,6 +3677,11 @@ const layer = Layer.effect(
       })
       // Only waiting, so the owner may be sealed and replaced meanwhile: the replacement resumes the turn.
       return yield* OwnerQuiescence.park(sessionID, Effect.raceFirst(Deferred.await(signal), cleared)).pipe(
+        // The Stop is about to end this run.
+        Effect.andThen(Effect.suspend(() => {
+          const reached = stopping.get(sessionID)
+          return reached ? Deferred.await(reached) : Effect.void
+        })),
         Effect.andThen(Effect.gen(function* () {
           const session = yield* sessions.requireExecutionHome(sessionID)
           return ParkedChildResubmission.receipts(session)?.find((receipt) =>
@@ -4035,7 +4048,7 @@ const layer = Layer.effect(
 
     const idleWithoutRun = Effect.fnUntraced(function* (sessionID: SessionID) {
       // Another prompt still on its way to a run keeps the session busy, and ends that in turn if none comes.
-      const other = [...starting].find((start) => start.sessionID === sessionID)
+      const other = [...starting].find((start) => start.sessionID === sessionID && !start.unpause)
       if (other) {
         other.idles = true
         return
