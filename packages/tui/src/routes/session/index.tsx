@@ -1159,7 +1159,9 @@ export function Session(props: {
         dialog.clear()
         const revert = session()?.revert
         if (!revert) return
-        const message = messages().find((x) => x.role === "user" && x.id > revert.messageID)
+        const message = messages().find(
+          (x) => x.role === "user" && x.id > revert.messageID && !revert.kept?.includes(x.id),
+        )
         if (!message) {
           void unrevertSession({ sync, sdk, toast, sessionID: route.sessionID })
           // Only a reverted prompt was put in the composer; after a step revert, what is there is the user's own.
@@ -1872,7 +1874,7 @@ export function Session(props: {
   const revertedLabel = () => {
     const prompts = revertRevertedMessages().length
     if (prompts) return Locale.pluralize(prompts, "{} message reverted", "{} messages reverted")
-    const steps = messages().length - revertMessageIndex()
+    const steps = messages().slice(revertMessageIndex()).filter((message) => !revertInfo()?.kept?.includes(message.id)).length
     return Locale.pluralize(steps, "{} step reverted", "{} steps reverted")
   }
 
@@ -1883,7 +1885,7 @@ export function Session(props: {
     if (index === -1) return []
     return messages()
       .slice(index)
-      .filter((message) => message.role === "user")
+      .filter((message) => message.role === "user" && !revertInfo()?.kept?.includes(message.id))
   })
 
   const revert = createMemo(() => {
@@ -2303,7 +2305,12 @@ export function Session(props: {
                           })()}
                         </Match>
                         <Match
-                          when={revert()?.messageID && revertMessageIndex() !== -1 && index() >= revertMessageIndex()}
+                          when={
+                            revert()?.messageID &&
+                            revertMessageIndex() !== -1 &&
+                            index() >= revertMessageIndex() &&
+                            !revertInfo()?.kept?.includes(message.id)
+                          }
                         >
                           <></>
                         </Match>

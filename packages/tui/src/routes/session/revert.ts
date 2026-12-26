@@ -176,6 +176,8 @@ function showRevert(sync: Sync, sessionID: string, revert: Session["revert"]) {
   const current = sync.data.session[index].revert
   const previous = current && structuredClone(unwrap(current))
   const shown = revert?.messageID
+  // What was stored since the undo stays outside a further one.
+  const next = revert && { ...revert, kept: previous?.kept }
   const assign = (at: number, value: Session["revert"]) =>
     sync.set(
       "session",
@@ -184,7 +186,7 @@ function showRevert(sync: Sync, sessionID: string, revert: Session["revert"]) {
         draft.revert = value && { ...value }
       }),
     )
-  assign(index, revert)
+  assign(index, next)
   return () => {
     const at = find()
     if (at === -1 || sync.data.session[at].revert?.messageID !== shown) return

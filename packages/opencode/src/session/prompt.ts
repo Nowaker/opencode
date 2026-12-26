@@ -1993,7 +1993,10 @@ const layer = Layer.effect(
           )) {
             return yield* new AdmissionRejected({ message: "The session's next-turn override changed before admission" })
           }
-          yield* revert.cleanup(current)
+          // Only a turn makes an undo permanent. A note or a notice of background work leaves redo possible.
+          yield* input.noReply === true && admittedInfo.sessionID === current.id
+            ? revert.keep(current, admittedInfo.id)
+            : revert.cleanup(current)
           const pause = input.noReply === true ? undefined : yield* pauses.get(input.sessionID)
           const releaseInput = { sessionID: input.sessionID, source: { kind: "api", client: "prompt" } } as const
           const escape = pause && liftedByRoute(pause, admittedInfo)
@@ -3567,6 +3570,14 @@ const layer = Layer.effect(
         let brokenSteps = 0
         let activeRelease: MessageID | undefined
         const session = yield* sessions.requireExecutionHome(sessionID)
+        // A turn can begin without a prompt of its own, such as one that only reads stored notes.
+        if (session.revert)
+          yield* live
+            .guard(
+              sessionID,
+              DatabaseTransaction.batch(db, Effect.flatMap(sessions.requireExecutionHome(sessionID), revert.cleanup)),
+            )
+            .pipe(Effect.orDie)
         const previousIdle = AutoSwitch.begin(sessionID)
         let declinedReturn = false
         // After a compaction failed, how full the conversation must be for another one on the same model. Another model

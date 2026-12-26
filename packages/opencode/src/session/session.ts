@@ -87,6 +87,7 @@ export function fromRow(row: SessionRow): Info {
         partID: row.revert.partID ? PartID.make(row.revert.partID) : undefined,
         snapshot: row.revert.snapshot,
         diff: row.revert.diff,
+        kept: row.revert.kept?.map((id) => MessageID.make(id)),
       }
     : undefined
   return {
@@ -162,6 +163,7 @@ export function toRow(info: Info) {
           partID: info.revert.partID,
           snapshot: info.revert.snapshot,
           diff: info.revert.diff,
+          kept: info.revert.kept?.map((id) => SessionMessage.ID.make(id)),
         }
       : null,
     permission: info.permission,
