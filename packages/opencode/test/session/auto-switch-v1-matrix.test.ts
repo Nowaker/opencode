@@ -734,20 +734,16 @@ it.instance("parks a Luna refusal when Haiku lacks the approved explicit effort"
     const pause = yield* pauses.get(ctx.sessionID)
     expect(pause?.error).toMatchObject({ code: "no_routable_account", model: {
       providerID: source.providerID, modelID: source.modelID,
-    }, retryMessageID: input.messageID, resubmissionEvidence: {
-      kind: "first-step-no-effects",
-      refusedAssistantID: expect.stringMatching(/^msg_/),
-      retryUserID: input.messageID,
-    } })
-    const mismatched = SessionPause.read({ pause: {
-      ...pause,
-      error: {
-        ...pause?.error,
-        resubmissionEvidence: { ...pause?.error?.resubmissionEvidence, retryUserID: MessageID.ascending() },
-      },
-    } })
-    expect(mismatched?.error?.retryMessageID).toBe(input.messageID)
-    expect(mismatched?.error?.resubmissionEvidence).toBeUndefined()
+    }, retryMessageID: input.messageID })
+    // Only a parked child can be resubmitted, so a root session keeps no proof for it.
+    expect(pause?.error?.resubmissionEvidence).toBeUndefined()
+    const evidence = { kind: "first-step-no-effects", refusedAssistantID: MessageID.ascending(), retryUserID: input.messageID }
+    const reads = (retryUserID: string) =>
+      SessionPause.read({ pause: { ...pause, error: { ...pause?.error, resubmissionEvidence: { ...evidence, retryUserID } } } })?.error
+    expect(reads(input.messageID)?.resubmissionEvidence).toMatchObject(evidence)
+    const mismatched = reads(MessageID.ascending())
+    expect(mismatched?.retryMessageID).toBe(input.messageID)
+    expect(mismatched?.resubmissionEvidence).toBeUndefined()
   }),
 )
 
