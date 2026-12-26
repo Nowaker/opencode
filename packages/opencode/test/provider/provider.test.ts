@@ -23,6 +23,8 @@ import { InstanceStore } from "@/project/instance-store"
 import { testEffect } from "../lib/effect"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
+import { Usage } from "@opencode-ai/llm"
+import { Session } from "@/session/session"
 
 const originalEnv = new Map<string, string | undefined>()
 
@@ -1867,6 +1869,11 @@ test("mode options and cost are derived from the base model", () => {
   expect(model.cost.cache.read).toEqual(0.5)
   expect(model.cost.cache.write).toEqual(0)
   expect(model.options["serviceTier"]).toEqual("priority")
+  // Its answers carry no Claude `usage.speed`, so it keeps its own name and price whatever they say.
+  expect(model.standard).toBeUndefined()
+  const spent = Session.getUsage({ model, usage: new Usage({ inputTokens: 1_000_000, outputTokens: 0 }) })
+  expect(spent.cost).toEqual(5)
+  expect(spent).not.toHaveProperty("effectiveModelID")
   const pro = Provider.fromModelsDevProvider(provider).models["gpt-5.6-sol-pro"]
   expect(pro.api.id).toEqual("gpt-5.6-sol")
   expect(pro.options).toEqual({ reasoningMode: "pro", serviceTier: "priority" })

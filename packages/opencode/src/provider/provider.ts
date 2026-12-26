@@ -1281,6 +1281,11 @@ export const Model = Schema.Struct({
   headers: Schema.Record(Schema.String, Schema.String),
   release_date: Schema.String,
   variants: optional(Schema.Record(Schema.String, Schema.Record(Schema.String, Schema.Any))),
+  standard: optional(
+    Schema.Struct({ id: Schema.String, cost: ProviderCost }).annotate({
+      description: "On a Claude fast mode model: the regular model, whose price a step pays unless its answer says it ran fast.",
+    }),
+  ),
 }).annotate({ identifier: "Model" })
 export type Model = Types.DeepMutable<Schema.Schema.Type<typeof Model>>
 
@@ -1560,6 +1565,7 @@ export function fromModelsDevProvider(provider: ModelsDev.Provider): Info {
         cost: opts.cost ? mergeDeep(base.cost, cost(opts.cost)) : base.cost,
         options: modeOptions(base, opts.provider?.body),
         headers: opts.provider?.headers ?? base.headers,
+        ...(opts.provider?.body?.speed === "fast" && { standard: { id: base.id, cost: base.cost } }),
       }
     }
   }
@@ -1838,6 +1844,7 @@ const layer = Layer.effect(
               family: model.family ?? existingModel?.family ?? "",
               release_date: model.release_date ?? existingModel?.release_date ?? "",
               variants: {},
+              ...(existingModel?.standard && { standard: existingModel.standard }),
             }
             // Configured reasoning options replace the catalog variants; configured variants still apply on top.
             const variants =

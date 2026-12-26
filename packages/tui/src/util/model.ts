@@ -27,6 +27,17 @@ export function name(
   return get(list, providerID, modelID)?.name ?? modelID
 }
 
+/** What to add to a message's model when the provider ran another one than was asked for, else nothing. */
+export function ranAs(
+  list: Provider[] | ReadonlyMap<string, Provider> | undefined,
+  message: { providerID: string; modelID: string; effectiveModelID?: string },
+  style: "name" | "id" | undefined,
+) {
+  const ran = message.effectiveModelID
+  if (!ran || ran === message.modelID) return ""
+  return ` (ran as ${style === "id" ? ran : name(list, message.providerID, ran)})`
+}
+
 export function label(
   list: Provider[] | ReadonlyMap<string, Provider> | undefined,
   providerID: string,
