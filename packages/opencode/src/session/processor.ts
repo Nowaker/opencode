@@ -124,6 +124,11 @@ export interface Handle {
   /** What the provider said when it refused the request for its size, which `process` answers with `compact`. */
   readonly overflow?: string | undefined
   /**
+   * How the text of a summary finished. Its message is left without a finish: that counts as a summary to go on from, so
+   * the compaction stores it together with what stays behind it.
+   */
+  readonly finished?: string | undefined
+  /**
    * A `draft` leaves the message unfinished and its text to the caller: one part of a summary that others follow. Plugins
    * get to complete only the text that stays. Once `dropped` holds, an interruption is the caller's own doing, which then
    * says on the message why it ended. A cancel still counts as one.
@@ -155,6 +160,8 @@ export interface Interface {
   readonly create: (input: Input) => Effect.Effect<Handle>
   /** Waits for the session's background snapshot work, including the step-start, step-finish and patch parts it writes. */
   readonly settle: (sessionID: SessionID) => Effect.Effect<void>
+  /** Ends a message's background snapshot work without waiting for it, so nothing more is stored on it. For a message about to be removed. */
+  readonly discardSnapshots: (message: Pick<SessionV1.Assistant, "id" | "sessionID">) => Effect.Effect<void>
 }
 
 type ToolCall = {
@@ -194,7 +201,11 @@ const HeldToolPermit = Context.Reference<object | undefined>("@opencode/SessionP
 })
 
 type SnapshotPublication = { allowed: boolean; readonly revoked: Latch.Latch }
-type SnapshotWork<A> = { readonly publication: SnapshotPublication; readonly fiber: Fiber.Fiber<A> }
+type SnapshotWork<A> = {
+  readonly messageID: MessageID
+  readonly publication: SnapshotPublication
+  readonly fiber: Fiber.Fiber<A>
+}
 
 interface ProcessorContext extends Input {
   toolcalls: Record<string, ToolCall>
@@ -253,7 +264,11 @@ const layer = Layer.effect(
 
     const background = <A>(
       sessionID: SessionID,
-      options: { readonly enabled: () => boolean; readonly replaces?: SnapshotWork<unknown> },
+      options: {
+        readonly messageID: MessageID
+        readonly enabled: () => boolean
+        readonly replaces?: SnapshotWork<unknown>
+      },
       work: (publication: SnapshotPublication) => Effect.Effect<A>,
     ) =>
       publications.withLock(sessionID)(
@@ -268,7 +283,7 @@ const layer = Layer.effect(
             ),
             Effect.forkIn(scope),
           )
-          const entry = { publication, fiber }
+          const entry = { messageID: options.messageID, publication, fiber }
           if (options.replaces) replacements.set(options.replaces, entry)
           const entries = pending.get(sessionID) ?? new Set<SnapshotWork<unknown>>()
           pending.set(sessionID, entries)
@@ -292,6 +307,24 @@ const layer = Layer.effect(
         )
     })
 
+    /** Runs inside the session's publication lock, so no write is under way when a right to publish ends. */
+    const revoke = (sessionID: SessionID, entries: readonly SnapshotWork<unknown>[]) => {
+      const left = pending.get(sessionID)
+      for (const entry of entries) {
+        entry.publication.allowed = false
+        entry.publication.revoked.openUnsafe()
+        left?.delete(entry)
+      }
+      if (left?.size === 0) pending.delete(sessionID)
+      // Revocation is complete before requesting interruption; Git cleanup may still hold its store lock.
+      for (const { fiber } of entries) fiber.interruptUnsafe()
+    }
+
+    const discardSnapshots: Interface["discardSnapshots"] = ({ id, sessionID }) =>
+      publications.withLock(sessionID)(
+        Effect.sync(() => revoke(sessionID, [...(pending.get(sessionID) ?? [])].filter((entry) => entry.messageID === id))),
+      )
+
     const hashOf = (entry: SnapshotWork<string | undefined>) =>
       awaitSnapshot(entry).pipe(Effect.map((exit) => (exit && Exit.isSuccess(exit) ? exit.value : undefined)))
 
@@ -304,6 +337,7 @@ const layer = Layer.effect(
       let completingText = false
       let draft = false
       let overflow: string | undefined
+      let finished: string | undefined
       let hasEffects = false
       let dispatchBlocked = false
       let routeRefusal: MeridianRouting.Refusal | undefined
@@ -367,7 +401,7 @@ const layer = Layer.effect(
       // write wait for it through waitForSnapshots; the model request and read-only tools do not.
       let snapshotSkipped = false
       const snapshotAllowed = () => !snapshotSkipped
-      const publish = { enabled: snapshotAllowed }
+      const publish = { messageID: input.assistantMessage.id, enabled: snapshotAllowed }
       const snapshotLock = publications.withLock(input.sessionID)
       const ctx: ProcessorContext = {
         assistantMessage: input.assistantMessage,
@@ -533,14 +567,7 @@ const layer = Layer.effect(
             }
             if (snapshotSkipped) return true
             snapshotSkipped = true
-            const entries = [...(pending.get(ctx.sessionID) ?? [])]
-            for (const { publication } of entries) {
-              publication.allowed = false
-              publication.revoked.openUnsafe()
-            }
-            pending.delete(ctx.sessionID)
-            // Revocation is complete before requesting interruption; Git cleanup may still hold its store lock.
-            for (const { fiber } of entries) fiber.interruptUnsafe()
+            revoke(ctx.sessionID, [...(pending.get(ctx.sessionID) ?? [])])
             if (failure) {
               yield* session.updatePart({
                 id: PartID.ascending(),
@@ -957,6 +984,11 @@ const layer = Layer.effect(
         )
       })
 
+      const finishWith = (reason: string) => {
+        if (!ctx.assistantMessage.summary) ctx.assistantMessage.finish = reason
+        finished = reason
+      }
+
       const finishStoppedText = Effect.fn("SessionProcessor.finishStoppedText")(function* (sequenceIndex: number) {
         const localStop = { reason: "stop-sequence", sequenceIndex, finalUsage: "unavailable" }
         yield* mutate(
@@ -970,7 +1002,7 @@ const layer = Layer.effect(
           ...localStop,
         })
         yield* finishText()
-        if (!draft) ctx.assistantMessage.finish = "stop"
+        if (!draft) finishWith("stop")
       })
 
       const toolResultOutput = (
@@ -1276,7 +1308,7 @@ const layer = Layer.effect(
               usage: value.usage ?? new Usage({}),
               metadata: value.providerMetadata,
             })
-            if (!draft) ctx.assistantMessage.finish = value.reason
+            if (!draft) finishWith(value.reason)
             ctx.assistantMessage.cost += usage.cost
             ctx.assistantMessage.tokens = usage.tokens
             const finish = {
@@ -1443,7 +1475,8 @@ const layer = Layer.effect(
             foreground.clear()
           }),
         )
-        ctx.assistantMessage.time.completed = Date.now()
+        // Like its finish, the end of a summary that worked is the compaction's to store.
+        if (!ctx.assistantMessage.summary || ctx.assistantMessage.error) ctx.assistantMessage.time.completed = Date.now()
         yield* recordCompletion(
           mutate(
             DatabaseTransaction.boundedBatch(
@@ -1524,6 +1557,8 @@ const layer = Layer.effect(
           return
         }
         ctx.assistantMessage.error = error
+        // Another try at the summary can follow. The compaction announces the failure once none does.
+        if (ctx.assistantMessage.summary && !aborted) return
         if (!replacement) {
           yield* events.publish(Session.Event.Error, { sessionID: ctx.sessionID, error })
         }
@@ -1707,6 +1742,7 @@ const layer = Layer.effect(
             // No attempt follows one that ran a tool of ours. A call the provider ran for a broken one never ends any more.
             executing.clear()
             acceptedNarrative = false
+            finished = undefined
             yield* status.set(ctx.sessionID, { type: "busy" })
             const bash = tools[ShellID.ToolID]
             const execute = bash?.execute
@@ -1782,11 +1818,15 @@ const layer = Layer.effect(
             }),
             Effect.andThen(() =>
               Effect.gen(function* () {
-                if (!stopSequences) return
                 if (stopped !== undefined) yield* finishStoppedText(stopped)
-                if (ctx.assistantMessage.summary && !acceptedNarrative) {
+                if (!ctx.assistantMessage.summary) return
+                // A text the provider left open is whole once it gave a reason for the end. Plugins still have to complete it.
+                if (!draft && finished !== undefined) yield* finishText()
+                // The caller judges a draft itself.
+                if (!acceptedNarrative && (stopSequences || !draft)) {
                   throw new Error("Compaction produced no accepted narrative")
                 }
+                if (!draft && ctx.currentText) throw new Error("The summary broke off in the middle of its text")
               }),
             ),
             Effect.onInterrupt(() =>
@@ -1826,6 +1866,9 @@ const layer = Layer.effect(
         get overflow() {
           return overflow
         },
+        get finished() {
+          return finished
+        },
         get message() {
           return ctx.assistantMessage
         },
@@ -1859,7 +1902,7 @@ const layer = Layer.effect(
       } satisfies Handle
     })
 
-    return Service.of({ create, settle })
+    return Service.of({ create, settle, discardSnapshots })
   }),
 )
 

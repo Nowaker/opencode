@@ -381,9 +381,14 @@ describe("session.message-v2.toModelMessage", () => {
           },
         ] as SessionV1.Part[],
       },
+      // The compaction's request is shown only with its summary.
+      {
+        info: { ...assistantInfo("m-summary", messageID), summary: true, finish: "stop" } as SessionV1.Assistant,
+        parts: [{ ...basePart("m-summary", "s1"), type: "text", text: "the summary" }] as SessionV1.Part[],
+      },
     ]
 
-    expect(await MessageV2.toModelMessages(input, model)).toStrictEqual([
+    expect((await MessageV2.toModelMessages(input, model)).slice(0, 1)).toStrictEqual([
       {
         role: "user",
         content: [
@@ -1446,6 +1451,23 @@ describe("session.message-v2.toModelMessage", () => {
         metadata: { interrupted: true, engine: { phase: "waiting-for-snapshot", snapshotWaitStartedAt: 1 } },
       })])], model)
       expect(messages).toEqual([])
+    })
+
+    test("a summary is read once it has a finish, and never before, whatever it holds", async () => {
+      const read = async (info: Record<string, unknown>) =>
+        JSON.stringify(await MessageV2.toModelMessages([step([{ type: "text", text: "half a summary" }], { summary: true, error: undefined, ...info })], model))
+      expect(await read({ finish: undefined })).toBe("[]")
+      expect(await read({ finish: "unknown" })).toContain("half a summary")
+    })
+
+    test("a compaction's request is read only with its finished summary", async () => {
+      const request = { info: userInfo("m-user"), parts: [{ ...basePart("m-user", "c1"), type: "compaction", auto: true }] } as SessionV1.WithParts
+      const summary = (info: Record<string, unknown>) => step([{ type: "text", text: "a summary" }], { summary: true, error: undefined, ...info })
+      const read = async (...answers: SessionV1.WithParts[]) => JSON.stringify(await MessageV2.toModelMessages([request, ...answers], model))
+      expect(await read()).toBe("[]")
+      expect(await read(summary({ finish: undefined }))).toBe("[]")
+      expect(await read(summary({ error: failed, finish: "error" }), summary({ finish: undefined }))).toBe("[]")
+      expect(await read(summary({ finish: undefined }), summary({ finish: "stop" }))).toContain("What did we do so far?")
     })
 
     test("stays out as a failed compaction, whatever it holds", async () => {

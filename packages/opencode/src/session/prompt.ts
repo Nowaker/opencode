@@ -205,7 +205,8 @@ function modelNotFound(err: Provider.ModelNotFoundError) {
 
 // A step that finished its turn though it stopped at a tool call: a person ended it there, or the call was the answer.
 function endsTurn(step: SessionV1.Assistant) {
-  return !!step.ended || step.structured !== undefined
+  // A finished summary answers its request, whatever reason the provider gave for the end of its text, if any.
+  return !!step.ended || step.structured !== undefined || (step.summary === true && !!step.finish && !step.error)
 }
 
 function hasOutstandingTurn(msg: SessionV1.WithParts) {
@@ -592,15 +593,16 @@ function lastCountedStep(msgs: SessionV1.WithParts[]) {
 }
 
 /**
- * The compaction since the last summary that was refused for its size or put off for a person's message, with the
- * conversation it was for: the next one would end the same way. Any other failure may be over by the next run.
+ * The compaction since the last summary whose tries all failed or were put off for a person's message, with the
+ * conversation it was for: the next one would end the same way. A fault of the provider or an account may be over by the
+ * next run.
  */
 function failedCompaction(stored: SessionV1.WithParts[]) {
-  const lasts = (error: SessionV1.Assistant["error"]) => SessionV1.ContextOverflowError.isInstance(error) ||
-    (NamedError.Unknown.isInstance(error) && error.data.message === SessionCompaction.PUT_OFF)
+  const lasts = ({ error, providerID }: SessionV1.Assistant) =>
+    !error || (!SessionV1.AbortedError.isInstance(error) && !SessionRetry.isFault(error, providerID))
   const attempt = stored
     .flatMap(({ info }) =>
-      info.role === "assistant" && info.summary && info.finish && (!info.error || lasts(info.error)) ? [info] : [])
+      info.role === "assistant" && info.summary && info.finish && lasts(info) ? [info] : [])
     .toSorted(compareMessageTime)
     .at(-1)
   const request = attempt?.error && userOf(stored, attempt)
@@ -623,6 +625,19 @@ function turnAt(msgs: SessionV1.WithParts[]) {
     (endsTurn(latest.assistant) || (!["tool-calls", "unknown"].includes(latest.assistant.finish) && !hasToolCalls)) &&
     latest.assistant.parentID === latest.user?.id
   return { latest, assistantMessage, hasToolCalls, finished }
+}
+
+/**
+ * What an unpause with a chosen agent and model changes: the newest input first and, when that is a compaction that still
+ * waits, also the one the turn goes on with if the compaction fails.
+ */
+function resumedInputs(msgs: SessionV1.WithParts[]) {
+  const { user, tasks } = MessageV2.latest(msgs)
+  if (!user) return []
+  const waiting = new Set<string>(tasks.flatMap((task) => (task.type === "compaction" ? [task.messageID] : [])))
+  if (!waiting.has(user.id)) return [user.id]
+  const work = turnAt(msgs.filter(({ info }) => !waiting.has(info.role === "assistant" && info.summary ? info.parentID : info.id)))
+  return work.finished || !work.latest.user ? [user.id] : [user.id, work.latest.user.id]
 }
 
 /*
@@ -2490,16 +2505,17 @@ const layer = Layer.effect(
                 current.held?.length ||
                 history.some((msg) => msg.parts.some(isDeferredToolPart))
               ) {
-                const turn = turnAt(projectTurnHistory(history, resume.rule, exact))
-                if (!turn.finished && turn.latest.user) {
-                  const exactTarget = yield* MessageV2.get({ sessionID: input.sessionID, messageID: turn.latest.user.id }).pipe(
+                const msgs = projectTurnHistory(history, resume.rule, exact)
+                const turn = turnAt(msgs)
+                if (!turn.finished) for (const messageID of resumedInputs(msgs)) {
+                  const target = yield* MessageV2.get({ sessionID: input.sessionID, messageID }).pipe(
                     Effect.provideService(Database.Service, database),
                     Effect.option,
                   )
-                  if (Option.isSome(exactTarget) && exactTarget.value.info.role === "user") {
-                    yield* applyResumeSelection(exactTarget.value.info, selection, true)
-                    if (!resume.rule.turnEnd) exact = exactTarget.value.info.id
-                  }
+                  if (Option.isNone(target) || target.value.info.role !== "user") continue
+                  const newest = messageID === turn.latest.user?.id
+                  yield* applyResumeSelection(target.value.info, selection, newest)
+                  if (!resume.rule.turnEnd && newest) exact = messageID
                 }
               }
             }
@@ -2754,18 +2770,20 @@ const layer = Layer.effect(
         } satisfies PendingResume
       })
       const retry = observed?.error?.retryMessageID
-      const turn = selection && observed && (needsResume(observed, deferred) || observed.state === "pending")
-        ? turnAt(projectTurnHistory(
+      const msgs = selection && observed && (needsResume(observed, deferred) || observed.state === "pending")
+        ? projectTurnHistory(
             MessageV2.withoutSettledCompactions(history.filter((msg) => !withdrawals.get(sessionID)?.has(msg.info.id))),
             rule,
             retry,
-          ))
+          )
         : undefined
-      const target = turn && !turn.finished ? turn.latest.user : undefined
-      const user = target && (yield* MessageV2.get({ sessionID, messageID: target.id }).pipe(
-        Effect.provideService(Database.Service, database),
-        Effect.catchIf(NotFoundError.isInstance, () => Effect.void),
-      ))?.info
+      const targets = yield* Effect.forEach(msgs && !turnAt(msgs).finished ? resumedInputs(msgs) : [], (messageID) =>
+        MessageV2.get({ sessionID, messageID }).pipe(
+          Effect.provideService(Database.Service, database),
+          Effect.map(({ info }) => (info.role === "user" ? info : undefined)),
+          Effect.catchIf(NotFoundError.isInstance, () => Effect.void),
+        ))
+      const user = targets[0]
 
       // The event sequence changes on session, message and part writes. Never re-read history under the writer lock.
       return yield* live.guard(sessionID, pauses.mutate(input, (current) =>
@@ -2775,16 +2793,17 @@ const layer = Layer.effect(
           const handoff = resume && run && !run.drained ? run : undefined
           if (!current || session.time.archived !== undefined || JSON.stringify(current) !== JSON.stringify(observed) ||
             sequence !== (yield* EventV2.latestSequence(db, sessionID)) ||
-            (!handoff && target && (user?.role !== "user" || withdrawals.get(sessionID)?.has(target.id))))
+            (!handoff && targets.some((target) => !target || withdrawals.get(sessionID)?.has(target.id))))
             return yield* new SessionPause.ChangedError({ sessionID })
 
-          const exact = !handoff && !rule.turnEnd && user?.role === "user" ? user.id : retry
+          const exact = !handoff && !rule.turnEnd && user ? user.id : retry
           if (exact) yield* DatabaseTransaction.afterCommit(Effect.sync(() => releasedInput.set(sessionID, exact)))
           if (handoff && resume) {
             // Publish the gated handoff before the clear is visible. Only a loop that continues will consume it.
             handoff.resume = resume
             yield* DatabaseTransaction.afterCommit(Deferred.succeed(resume.committed, true).pipe(Effect.asVoid))
-          } else if (selection && user?.role === "user") yield* applyResumeSelection(user, selection, true)
+          } else if (selection) for (const target of targets)
+            if (target) yield* applyResumeSelection(target, selection, target === user)
           const recorded = yield* sessions.recordExecution(sessionID, (row) => Effect.succeed(row.time.archived === undefined))
           if (!recorded) return yield* new SessionPause.ChangedError({ sessionID })
           yield* endPause(sessionID, current)
@@ -3574,19 +3593,21 @@ const layer = Layer.effect(
                   DatabaseTransaction.batch(
                     db,
                     Effect.gen(function* () {
-                      const target = yield* MessageV2.get({ sessionID, messageID: lastUser.id }).pipe(
-                        Effect.provideService(Database.Service, database),
-                        Effect.option,
-                      )
-                      if (Option.isNone(target) || target.value.info.role !== "user") return
                       const newest = yield* sessions
                         .findMessage(sessionID, (msg) => msg.info.role === "user" && !MessageV2.isNotice(msg))
                         .pipe(Effect.orDie)
-                      yield* applyResumeSelection(
-                        target.value.info,
-                        resume.selection,
-                        Option.isSome(newest) && resume.eligible.has(newest.value.info.id),
-                      )
+                      for (const messageID of resumedInputs(msgs)) {
+                        const target = yield* MessageV2.get({ sessionID, messageID }).pipe(
+                          Effect.provideService(Database.Service, database),
+                          Effect.option,
+                        )
+                        if (Option.isNone(target) || target.value.info.role !== "user" || !resume.eligible.has(messageID)) continue
+                        yield* applyResumeSelection(
+                          target.value.info,
+                          resume.selection,
+                          messageID === lastUser.id && Option.isSome(newest) && resume.eligible.has(newest.value.info.id),
+                        )
+                      }
                     }),
                   ),
                 )
@@ -3792,9 +3813,15 @@ const layer = Layer.effect(
             const newest = newestStep(history).assistant
             const stopped = !!newest?.ended || !!last?.ended || (!!last && last.id !== newest?.id && MessageV2.isCanceled(last))
             const behind = pendingContinuation(history, last)
-            const resume = inflight
-              ? !(lastAssistant?.finish && !["tool-calls", "unknown"].includes(lastAssistant.finish) && !hasToolCalls)
-              : cut || !!behind || (task.cut !== undefined && leftUnfinished(msgs))
+            const requested = history.find((msg) => msg.info.id === task.messageID)?.info
+            // Behind a summary of this same run there is only the continuation it left. One older than this request has to
+            // be written again, summarized or kept in the tail: behind this summary the turn counts as answered, and the
+            // loop would end. A newer one stays behind this summary too.
+            const resume = !inflight
+              ? cut || !!behind || (task.cut !== undefined && leftUnfinished(msgs))
+              : lastAssistant?.summary && endsTurn(lastAssistant)
+                ? !!behind && !!requested && compareMessageTime(behind, requested) < 0
+                : !(lastAssistant?.finish && !["tool-calls", "unknown"].includes(lastAssistant.finish) && !hasToolCalls)
             yield* compactionDebug({
               event: "compaction_task_start",
               sessionID,
@@ -3868,11 +3895,22 @@ const layer = Layer.effect(
                 result,
               },
             })
-            if (result === "stop") {
+            // The pause ended the tries, and the top of the loop stops for it. The request runs again once the session does.
+            if (result === "paused") continue
+            if (result !== "continue") {
               // A failed compaction changes nothing, so the turn it cut into goes on without it: ending the turn here
               // left 11 prompts of ses_d6467fdc0ffeY32nimoecUgT9m unanswered on 2026-12-21. At rest, a manual one is over
               // unless a prompt waits behind it, and an automatic one unless its turn was unfinished.
               if (!inflight && !cut && !task.overflow && !(task.auto ? leftUnfinished(msgs) : promptWaits(msgs))) break
+              // The provider refused the step itself and nothing made room for it: the turn and what waits behind it stay
+              // for the unpause, which takes the request up again.
+              if (task.overflow && result === "failed") {
+                const held = yield* pause({
+                  sessionID, source: { kind: "api", client: "compaction" }, reason: SessionPause.COMPACTION_PARK_REASON,
+                })
+                if (session.parentID) yield* waitForUnpause(sessionID, held.pause, cutTurn)
+                continue
+              }
               // Stored, so a run that an unpause or a restart starts goes on without it too.
               const attempt = yield* sessions
                 .findMessage(sessionID, ({ info }) =>
@@ -3884,7 +3922,7 @@ const layer = Layer.effect(
                 if (lastCounted && !lastCounted.summary) compactAgain = yield* againAfter(msgs, lastCounted, model)
                 continue
               }
-              // The provider refused the step itself, so there is nothing left to go on with.
+              // The provider refused the step itself, and a fault kept it from being compacted.
               const refused = latestWork(msgs).assistant
               if (!refused) break
               const toolsRan = history.some((msg) => msg.info.role === "assistant" && msg.info.parentID === refused.parentID &&

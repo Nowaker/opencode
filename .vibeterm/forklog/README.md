@@ -41,6 +41,7 @@ carries every feature forward unchanged. That commit includes the full
 - [A tool call and its output are one box](./features/2026-12-27-tool-call-box.md)
 - [A chat.message hook can refuse one prompt, and the chat says why](./features/2026-12-11-chat-message-prompt-refusal.md)
 - [A failed turn says what went wrong](./features/2026-12-25-turn-error-card.md)
+- [A failed compaction is tried again, then for the older part only](./features/2026-12-26-compaction-tries.md)
 - [A stored command or /compact waits until a step answers it](./features/2026-12-23-stored-tasks-wait.md)
 - [An agent or model picked by hand stays until a prompt is sent on it](./features/2026-12-24-hand-pick-stays.md)
 - [A very long session can be compacted](./features/2026-12-23-summary-request-fits.md)
