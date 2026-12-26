@@ -74,7 +74,7 @@ const setup = Effect.fnUntraced(function* (fixtureOptions: {
   readonly oneStepAway?: "openai" | "anthropic"
   readonly port?: number
   readonly compaction?: ConfigV1.Info["compaction"]
-  readonly observePreference?: (preference: string, returnPreference: string) => void
+  readonly observePreference?: (preference: string, returnPreference: string, effort: string | null | undefined) => void
   readonly afterAvailability?: "policy-revision" | "route-removed"
 } = {}) {
   const openai = fixtureOptions.routes?.source ?? gpt
@@ -110,6 +110,7 @@ const setup = Effect.fnUntraced(function* (fixtureOptions: {
         npm: "@ai-sdk/anthropic", options: fixtureOptions.managedClaude ? { ...options, baseURL: `${managedOrigin}/v1` } : options,
         models: { [anthropic.modelID]: {
           ...model, limit: { ...model.limit, input: fixtureOptions.claudeInputLimit }, variants: {
+            medium: { effort: "medium" },
             [anthropic.variant]: {
               effort: anthropic.variant, disabled: fixtureOptions.disableClaudeEffort,
               ...(fixtureOptions.manualThinking && { thinking: { type: "enabled", budgetTokens: 1024 } }),
@@ -128,7 +129,7 @@ const setup = Effect.fnUntraced(function* (fixtureOptions: {
     Effect.provideService(MatrixConfig, config),
     Effect.provideService(AutoSwitch.Owner, () => owner),
     Effect.provideService(AutoSwitch.Policy, ({ source, preference, returnPreference }) => {
-      fixtureOptions.observePreference?.(preference, returnPreference)
+      fixtureOptions.observePreference?.(preference, returnPreference, source?.variant)
       const afterAvailability = fixture.captured.some((request) => request.wire === "availability")
       return {
         enabled: !fixtureOptions.oneStepAway || !fixture.captured.some((request) => request.wire === fixtureOptions.oneStepAway),
@@ -754,6 +755,32 @@ for (const [name, reply, reset] of [["", "two", "1"], [" unless GPT only thought
     for (const model of [claude, gpt, claude, claude]) yield* ctx.submit(submission(ctx.sessionID, model, "Go on."))
     expect(expectPosts(ctx.fixture, ["/v1/messages", "/v1/responses", "/v1/messages", "/v1/messages"])
       .map((request) => request?.headers["x-meridian-system-prompt-reset"])).toEqual([undefined, undefined, reset, undefined])
+  }))
+}
+
+for (const variant of [undefined, "default"]) {
+  it.instance(`a Claude session with ${variant ?? "no"} effort switches as one with medium and comes back without one`, () => Effect.gen(function* () {
+    const efforts = new Set<string | null | undefined>()
+    const ctx = yield* setup({ observePreference: (_, __, effort) => efforts.add(effort) })
+    ctx.fixture.enqueue("anthropic", refusal, "home again")
+    ctx.fixture.enqueue("openai", "away answer")
+    const model = { providerID: claude.providerID, modelID: claude.modelID }
+    const prompt = (text: string) => ({ ...submission(ctx.sessionID, claude, text), model, variant })
+    const first = prompt("First.")
+    expectAnswer(yield* ctx.submit(first), gpt, first.messageID, "away answer")
+    yield* awaitFreshAdmission(ctx.sessionID)
+    const second = prompt("Second.")
+    const result = yield* ctx.submit(second)
+    expect(result.info).toMatchObject({ parentID: second.messageID, providerID: claude.providerID })
+    expect(result.parts.filter((part) => part.type === "text").map((part) => part.text)).toEqual(["home again"])
+
+    expect([...efforts]).toEqual(["medium"])
+    expect(ctx.fixture.captured.filter((request) => request.wire === "availability").map((request) => request.query)).toEqual([
+      { provider: "chatgpt", model: gpt.modelID, variant: gpt.variant }, { provider: "claude", model: claude.modelID, variant: "medium" },
+    ])
+    const [before, , after] = expectPosts(ctx.fixture, ["/v1/messages", "/v1/responses", "/v1/messages"])
+    for (const request of [before, after]) expect(JSON.stringify(request?.body)).not.toContain('"effort"')
+    expect((yield* ctx.sessions.get(ctx.sessionID)).model?.variant ?? "default").toBe("default")
   }))
 }
 

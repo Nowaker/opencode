@@ -130,13 +130,11 @@ const live: Layer.Layer<
       }
       const trust = yield* MeridianRouting.resolvedTrust()
       const routeProvider = MeridianRouting.routeProvider(input.model.providerID)
-      const target = beforeDispatch && routeProvider && {
-        effort: MeridianRouting.wireEffort({
-          provider: routeProvider,
-          model: input.model,
-          variant: input.user.model.variant ?? null,
-        }),
-      }
+      const target = beforeDispatch && routeProvider && MeridianRouting.requestEffort({
+        provider: routeProvider,
+        model: input.model,
+        variant: input.user.model.variant ?? null,
+      })
       const item = yield* provider.getProvider(input.model.providerID)
       const source = beforeDispatch ? undefined : MeridianRouting.transportFor(trust, input.model, undefined, item.options.baseURL)
       const attribution = input.meridianPurpose
@@ -191,7 +189,7 @@ const live: Layer.Layer<
         options: prepared.params.options,
       }) ?? Effect.succeed(true)
       const fenced = (() => {
-        if (!beforeDispatch || !target || target.effort === undefined) return undefined
+        if (!beforeDispatch || !target) return undefined
         const fence = {
           effort: target.effort,
           singleDispatch: input.retries === 0,

@@ -3621,7 +3621,7 @@ const layer = Layer.effect(
           const preferredRoute = {
             ...lastUser.model,
             agent: yield* effectivePrimaryAgent(lastUser),
-            variant: lastUser.model.variant ?? null,
+            variant: lastUser.model.variant === "default" ? null : lastUser.model.variant ?? null,
           }
           const withoutForeignReasoning = (messages: SessionV1.WithParts[], model: Provider.Model) =>
             hasSwitched ? AutoSwitchTranscript.withoutForeignReasoning(messages, model) : messages
@@ -4432,11 +4432,11 @@ const layer = Layer.effect(
               : !handle.routeRefusal && !handle.tierRefusedBeforeInference ? "stale-evidence" : episode?.turnID === lastUser.id || sticky ? "attempted" : "route-ineligible"
             let alternateProjectionReason: AutoSwitchTranscript.BlockReason | undefined
             let fencePredicate: AutoSwitch.FencePredicate | undefined
-            const sourceEffort = preferredProvider && MeridianRouting.wireEffort({ provider: preferredProvider, model, variant: preferredRoute.variant })
+            const sourceEffort = preferredProvider && MeridianRouting.requestEffort({ provider: preferredProvider, model, variant: preferredRoute.variant })
             const exactSource = model.id === model.api.id && sourceEffort !== undefined && (
               handle.tierRefusedBeforeInference && AutoSwitch.same(preferredRoute, effectiveRoute) ||
               handle.routeRefusal?.type === preferredProvider && handle.routeRefusal?.wireModel === model.api.id &&
-                handle.routeRefusal?.variant === sourceEffort
+                handle.routeRefusal?.variant === sourceEffort.effort
             )
             let gate = !exactSource ? "source-wire" : !plannedAlternate ? "policy-candidate" : "source-admission"
             if (
