@@ -11,6 +11,10 @@ const PostCommit = Context.Reference<Array<Effect.Effect<void>> | undefined>("op
   defaultValue: () => undefined,
 })
 
+const Undo = Context.Reference<Array<() => void> | undefined>("opencode/DatabaseTransaction.Undo", {
+  defaultValue: () => undefined,
+})
+
 // Set while a transaction below retries a busy BEGIN in Effect. bun:sqlite and node:sqlite wait out busy_timeout on the
 // calling thread, so a BEGIN that waited for another process's write lock held the event loop for up to 5 s per try
 // (m4max: `begin immediate` blocks of 4-26 s mid-step). Such a BEGIN fails at once instead, and the retry sleeps.
@@ -88,6 +92,12 @@ export const afterCommit = (work: Effect.Effect<void>) =>
     pending.push(work)
   })
 
+/**
+ * For memory that has to change with the open transaction: `undo` runs if that one, or one around it, does not commit. It
+ * knows only the transactions of `batch` and `boundedBatch`. In any other one, and outside of all, `undo` never runs.
+ */
+export const onRollback = (undo: () => void) => Effect.map(Undo, (pending) => void pending?.push(undo))
+
 /** Defer observer effects until the whole batch commits; rollback drops them. */
 export const batch = <A, E, R>(db: Database.Interface["db"], work: Effect.Effect<A, E, R>) =>
   batchWith(db, work, false)
@@ -96,12 +106,23 @@ export const boundedBatch = <A, E, R>(db: Database.Interface["db"], work: Effect
   batchWith(db, work, true)
 
 const batchWith = <A, E, R>(db: Database.Interface["db"], work: Effect.Effect<A, E, R>, preventYield: boolean) =>
-  Effect.suspend(() => {
+  Effect.flatMap(Undo, (outer) => {
     const pending: Array<Effect.Effect<void>> = []
-    return immediateWith(db, () => work.pipe(Effect.provideService(PostCommit, pending)), {
-      afterCommit: () => Effect.forEach(pending, afterCommit, { discard: true }),
-      preventYield,
-    })
+    let undos: Array<() => void> = []
+    return immediateWith(
+      db,
+      () => work.pipe(Effect.provideService(PostCommit, pending), Effect.provideService(Undo, undos)),
+      {
+        afterCommit: () => {
+          outer?.push(...undos)
+          undos = []
+          return Effect.forEach(pending, afterCommit, { discard: true })
+        },
+        preventYield,
+      },
+    ).pipe(Effect.ensuring(Effect.suspend(() => Effect.forEach(undos.reverse(), (undo) =>
+      Effect.sync(undo).pipe(Effect.catchDefect((defect) => Effect.logError("change not taken back after a rollback", defect))),
+    { discard: true }))))
   })
 
 export function immediate<A, E, R, E2 = never, R2 = never>(

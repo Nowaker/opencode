@@ -216,6 +216,12 @@ export class PauseChangedError extends Schema.TaggedErrorClass<PauseChangedError
   { httpApiStatus: 409 },
 ) {}
 
+export class WindDownRefusedError extends Schema.TaggedErrorClass<WindDownRefusedError>()(
+  "WindDownRefusedError",
+  { sessionID: Schema.String, reason: Schema.Literals(["over", "unknown"]), message: Schema.String },
+  { httpApiStatus: 409 },
+) {}
+
 export class PromptNotQueuedError extends Schema.TaggedErrorClass<PromptNotQueuedError>()(
   "PromptNotQueuedError",
   {

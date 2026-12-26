@@ -1572,6 +1572,47 @@ describe("session HttpApi", () => {
     { git: true, config: { formatter: false, lsp: false } },
   )
 
+  it.instance(
+    "a wind down needs the proof of an exact abort, and a pause for one never heard of is refused",
+    () =>
+      Effect.gen(function* () {
+        const test = yield* TestInstance
+        const headers = { "x-opencode-directory": test.directory, "content-type": "application/json" }
+        const session = yield* createSession({ title: "wind down" })
+        const post = (path: string, body: unknown, sessionID = session.id, query = "") =>
+          request(`${pathFor(path, { sessionID })}${query}`, { method: "POST", headers, body: JSON.stringify(body) })
+        const ask = {
+          version: 1, ownerGeneration: "another", admissionID: "another", messageID: MessageID.ascending(),
+          fence: { machineId: "fixture-api", authority: { kind: "execution", epoch: 0 }, deadlineMs: Number.MAX_SAFE_INTEGER },
+          source: { kind: "tool" }, reason: "a slot is needed",
+        }
+        const refusal = Effect.fnUntraced(function* (query?: string) {
+          const response = yield* post(SessionPaths.windDown, ask, session.id, query)
+          expect(response.status).toBe(200)
+          return yield* response.json
+        })
+        const previous = process.env.VIBETERM_MACHINE_ID
+        yield* Effect.addFinalizer(() => Effect.sync(() => {
+          if (previous === undefined) delete process.env.VIBETERM_MACHINE_ID
+          else process.env.VIBETERM_MACHINE_ID = previous
+        }))
+        delete process.env.VIBETERM_MACHINE_ID
+        expect(yield* refusal()).toEqual({ kind: "refused", code: "unverified" })
+        process.env.VIBETERM_MACHINE_ID = "fixture-api"
+        expect(yield* refusal("?workspace=wrk_other")).toEqual({ kind: "refused", code: "unverified" })
+        // It has never run here, so nothing proves that this machine is its home.
+        expect(yield* refusal()).toEqual({ kind: "refused", code: "wrong-home" })
+        expect((yield* post(SessionPaths.windDown, { reason: "a slot is needed" })).status).toBe(400)
+        expect((yield* post(SessionPaths.windDown, ask, SessionID.descending())).status).toBe(404)
+
+        const paused = yield* post(SessionPaths.pause, { windDown: 1 })
+        expect(paused.status).toBe(409)
+        expect(yield* paused.json).toMatchObject({ _tag: "WindDownRefusedError", sessionID: session.id, reason: "unknown" })
+        expect((yield* requestJson<Record<string, unknown>>(SessionPaths.status, { headers }))[session.id]).toBeUndefined()
+      }),
+    { git: true, config: { formatter: false, lsp: false } },
+  )
+
   for (const action of ["unpause", "discard"] as const) {
     for (const changed of ["at", "source", "missing"] as const) {
       it.instance(

@@ -13,6 +13,8 @@ import { SessionRevert } from "@/session/revert"
 import { SessionStatus } from "@/session/status"
 import { SessionSummary } from "@/session/summary"
 import { Todo } from "@/session/todo"
+import { SessionPause } from "@/session/pause"
+import { WindDown } from "@/session/wind-down"
 import { MessageID, PartID, SessionID } from "@/session/schema"
 import { Snapshot } from "@/snapshot"
 import { Schema, Struct } from "effect"
@@ -40,6 +42,7 @@ import {
   PromptNotQueuedError,
   SendNowRefusedError,
   PauseChangedError,
+  WindDownRefusedError,
   SessionBusyError,
   SessionArchivedError,
   SessionModelMovedError,
@@ -102,13 +105,11 @@ export const ExactAbortPayload = Schema.Struct({
   ...ExactAbortTarget.fields,
   fence: ExactOwnerFence,
 })
-const ExactAbortResult = Schema.Union([
-  Schema.Struct({ kind: Schema.Literal("accepted") }),
-  Schema.Struct({
-    kind: Schema.Literal("refused"),
-    code: Schema.Literals(["stale", "wrong-home", "expired", "unverified"]),
-  }),
-])
+const ExactRefusal = Schema.Struct({
+  kind: Schema.Literal("refused"),
+  code: Schema.Literals(["stale", "wrong-home", "expired", "unverified"]),
+})
+const ExactAbortResult = Schema.Union([Schema.Struct({ kind: Schema.Literal("accepted") }), ExactRefusal])
 export const StatusMap = Schema.Record(Schema.String, SessionStatus.Info)
 export const UpdatePayload = Schema.Struct({
   title: Schema.optional(Schema.String),
@@ -155,6 +156,23 @@ export const PromptPayload = Schema.Struct(Struct.omit(SessionPrompt.PromptInput
 export const CommandPayload = Schema.Struct(Struct.omit(SessionPrompt.CommandInput.fields, ["sessionID"]))
 export const ShellPayload = Schema.Struct(Struct.omit(SessionPrompt.ShellInput.fields, ["sessionID"]))
 export const RevertPayload = Schema.Struct(Struct.omit(SessionRevert.RevertInput.fields, ["sessionID"]))
+export const WindDownPayload = Schema.Struct({
+  ...ExactAbortPayload.fields,
+  source: Schema.optional(SessionPause.Source),
+  reason: Schema.optional(Schema.String).annotate({ description: "Shown with the wind down and with the pause that ends it." }),
+})
+const WindDownResult = Schema.Union([
+  Schema.Struct({
+    kind: Schema.Literal("accepted"),
+    windDown: WindDown.Info,
+    changed: Schema.Boolean.annotate({ description: "False when a wind down was already in place, which is returned." }),
+  }),
+  ExactRefusal,
+  Schema.Struct({
+    kind: Schema.Literal("refused"),
+    code: Schema.Literal("unsupported").annotate({ description: "This server runs its models through the native LLM runtime." }),
+  }),
+])
 export const PausePayload = Schema.Struct(Struct.omit(SessionPrompt.PauseInput.fields, ["sessionID"]))
 export const UnpausePayload = Schema.Struct(Struct.omit(SessionPrompt.UnpauseInput.fields, ["sessionID"]))
 export const DiscardPayload = Schema.Struct(Struct.omit(SessionPrompt.DiscardInput.fields, ["sessionID"]))
@@ -194,6 +212,7 @@ export const SessionPaths = {
   deleteMessage: `${root}/:sessionID/message/:messageID`,
   unqueue: `${root}/:sessionID/message/:messageID/unqueue`,
   sendNow: `${root}/:sessionID/send-now`,
+  windDown: `${root}/:sessionID/wind-down`,
   pause: `${root}/:sessionID/pause`,
   unpause: `${root}/:sessionID/unpause`,
   discard: `${root}/:sessionID/discard`,
@@ -733,12 +752,32 @@ export const SessionApi = HttpApi.make("session")
               "Start a turn that reads every message stored after the last assistant message, such as notes delivered without starting a turn. Queued messages keep their IDs and content; the turn runs in the background and appends its own messages, as the turn of a prompt does. Fails with 409 when a turn is already running, nothing is queued, or the session is paused or archived.",
           }),
         ),
+        HttpApiEndpoint.post("windDown", SessionPaths.windDown, {
+          params: { sessionID: SessionID },
+          query: WorkspaceRoutingQuery,
+          payload: WindDownPayload,
+          success: described(WindDownResult, "The turn's wind down, or why it was not asked"),
+          error: [HttpApiError.BadRequest, ApiNotFoundError, OwnerSealedError, ProtectedMessageHistoryError],
+        }).annotateMerge(
+          OpenApi.annotations({
+            identifier: "session.windDown",
+            summary: "Ask the turn to finish",
+            description:
+              "Tell the model in the running turn's next request, once, that it should finish and end its turn. It names the turn and proves who owns the session as an exact abort does, with the target that GET exact-abort returns. Nothing is stored, held or stopped: a caller that cannot wait longer pauses the session and names this wind down, which is refused once it is over. A prompt with unpause: true and an unpause cancel it, and a model that was told is then told to carry on. A wind down already in place is returned unchanged. It ends with the turn and with the engine.",
+          }),
+        ),
         HttpApiEndpoint.post("pause", SessionPaths.pause, {
           params: { sessionID: SessionID },
           query: WorkspaceRoutingQuery,
           payload: [HttpApiSchema.NoContent, PausePayload],
           success: described(SessionPrompt.PauseResult, "The session's pause"),
-          error: [HttpApiError.BadRequest, ApiNotFoundError, OwnerSealedError, ProtectedMessageHistoryError],
+          error: [
+            HttpApiError.BadRequest,
+            ApiNotFoundError,
+            WindDownRefusedError,
+            OwnerSealedError,
+            ProtectedMessageHistoryError,
+          ],
         }).annotateMerge(
           OpenApi.annotations({
             identifier: "session.pause",

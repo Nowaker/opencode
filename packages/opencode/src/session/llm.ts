@@ -36,6 +36,7 @@ import * as OtelTracer from "@effect/opentelemetry/Tracer"
 import { LLMAISDK } from "./llm/ai-sdk"
 import { LLMNativeRuntime } from "./llm/native-runtime"
 import { LLMRequestPrep } from "./llm/request"
+import type { WindDown } from "./wind-down"
 
 export const OUTPUT_TOKEN_MAX = ProviderTransform.OUTPUT_TOKEN_MAX
 const isSessionID = Schema.is(SessionID)
@@ -49,6 +50,9 @@ export type PreparedRequest = {
   readonly options: Readonly<Record<string, unknown>>
 }
 
+/** Something the model is told behind the messages of one attempt, if it still holds when that one goes out. */
+export type Reminder = Pick<WindDown.Reminder, "take" | "answered">
+
 export type StreamInput = {
   user: SessionV1.User
   sessionID: string
@@ -58,6 +62,7 @@ export type StreamInput = {
   permission?: PermissionV1.Ruleset
   system: string[]
   messages: ModelMessage[]
+  readonly reminder?: Reminder
   small?: boolean
   tools: Record<string, Tool>
   retries?: number
@@ -176,13 +181,14 @@ const live: Layer.Layer<
         autoSwitch: input.autoSwitch,
       }).pipe(Busy.track("llm.prepare", { detail: `${input.messages.length} messages` }))
 
+      let reminder: string | undefined
       // Wire up toolExecutor for DWS workflow models so that tool calls
       // from the workflow service are executed via opencode's tool system
       // and results sent back over the WebSocket.
       const bridge = yield* EffectBridge.make()
       const validate = () => validateRequest?.({
         model: input.model,
-        messages: prepared.messages,
+        messages: reminder === undefined ? prepared.messages : [...prepared.messages, { role: "user", content: reminder }],
         system: prepared.system,
         tools: prepared.tools,
         maxOutputTokens: prepared.params.maxOutputTokens,
@@ -432,6 +438,11 @@ const live: Layer.Layer<
                 specificationVersion: "v3" as const,
                 async transformParams(args) {
                   if (args.type === "stream") {
+                    // The last look at the request before the provider makes its body of it, also for a retry inside the
+                    // SDK. A fenced request still waits for its fence with that body.
+                    reminder = input.reminder?.take()
+                    if (reminder !== undefined)
+                      args.params.prompt = [...args.params.prompt, { role: "user", content: [{ type: "text", text: reminder }] }]
                     // @ts-expect-error
                     args.params.prompt = ProviderTransform.message(
                       args.params.prompt,

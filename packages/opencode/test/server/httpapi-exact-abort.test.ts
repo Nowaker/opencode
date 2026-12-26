@@ -175,6 +175,8 @@ test("exact routes stay local without widening the legacy forwarding classificat
     ["GET", "/session/ses_a/exact-abort", true, true],
     ["POST", "/session/ses_a/exact-abort", true, true],
     ["POST", "/question/que_a/settle-exact", true, true],
+    ["POST", "/session/ses_a/wind-down", true, true],
+    ["GET", "/session/ses_a/wind-down", false, true],
     ["GET", "/session/ses_a/exact-abort/extra", false, true],
     ["POST", "/session/ses_a/exact-abort/", false, false],
     ["POST", "/session/ses_a/extra/exact-abort", false, false],

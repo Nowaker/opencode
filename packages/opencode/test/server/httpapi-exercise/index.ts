@@ -1461,6 +1461,22 @@ const scenarios: Scenario[] = [
       check(body === true, "missing session abort should remain a no-op success")
     }),
   http.protected
+    .post("/session/{sessionID}/wind-down", "session.windDown")
+    .preserveDatabase()
+    .seeded((ctx) => ctx.session({ title: "Wind down session" }))
+    .at((ctx) => ({
+      path: route("/session/{sessionID}/wind-down", { sessionID: ctx.state.id }),
+      headers: ctx.headers(),
+      body: {
+        version: 1, ownerGeneration: "none", admissionID: "none", messageID: "msg_none",
+        fence: { machineId: "none", authority: { kind: "execution", epoch: 0 }, deadlineMs: 1 },
+      },
+    }))
+    .json(200, (body) => {
+      object(body)
+      check(body.kind === "refused" && body.code === "unverified", "nothing proves here who runs the session")
+    }),
+  http.protected
     .post("/session/{sessionID}/init", "session.init")
     .preserveDatabase()
     .withLlm()

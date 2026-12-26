@@ -279,6 +279,11 @@ const layer = Layer.effect(
       let draft = false
       let overflow: string | undefined
       let hasEffects = false
+      let reminder: LLM.Reminder | undefined
+      const markEffect = () => {
+        hasEffects = true
+        reminder?.answered()
+      }
       // Whether a result asked to end the turn.
       let endRequested = false
       let dispatchBlocked = false
@@ -335,7 +340,7 @@ const layer = Layer.effect(
       }
       const observeTool = <Args extends unknown[], A>(callback: (...args: Args) => A) =>
         function (this: unknown, ...args: Args): A {
-          hasEffects = true
+          markEffect()
           return callback.apply(this, args)
         }
       // Start the snapshot before the LLM stream starts. The AI SDK may execute tools internally before
@@ -958,7 +963,7 @@ const layer = Layer.effect(
       }
 
       const handleEvent = Effect.fnUntraced(function* (value: StreamEvent) {
-        if (value.type !== "step-start" && value.type !== "provider-error") hasEffects = true
+        if (value.type !== "step-start" && value.type !== "provider-error") markEffect()
         switch (value.type) {
           case "reasoning-start":
             setPhase("llm.reasoning")
@@ -1502,6 +1507,7 @@ const layer = Layer.effect(
         routeRefusal = undefined
         tierRefusedBeforeInference = false
         hasEffects = false
+        reminder = streamInput.reminder
         toolCalled = false
         dispatchBlocked = false
         attempts = 0

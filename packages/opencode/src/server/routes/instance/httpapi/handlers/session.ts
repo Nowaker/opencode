@@ -43,6 +43,7 @@ import {
   ListQuery,
   MessagesQuery,
   PausePayload,
+  WindDownPayload,
   PermissionResponsePayload,
   PromptPayload,
   UnpausePayload,
@@ -716,7 +717,22 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
     }) {
       const payload = yield* pauseBody(ctx.request)
       yield* requireSession(ctx.params.sessionID)
-      return yield* promptSvc.pause({ ...payload, sessionID: ctx.params.sessionID }).pipe(SessionError.mapProtectedHistory)
+      return yield* promptSvc.pause({ ...payload, sessionID: ctx.params.sessionID }).pipe(
+        SessionError.mapWindDownRefused,
+        SessionError.mapProtectedHistory,
+      )
+    })
+
+    const windDown = Effect.fn("SessionHttpApi.windDown")(function* (ctx: {
+      params: { sessionID: SessionID }
+      payload: typeof WindDownPayload.Type
+    }) {
+      yield* requireSession(ctx.params.sessionID)
+      if ((yield* localExactControl)?.sessionID !== ctx.params.sessionID) return { kind: "refused", code: "unverified" } as const
+      const { version: _, fence, source, reason, ...target } = ctx.payload
+      return yield* promptSvc.windDown({ sessionID: ctx.params.sessionID, target, fence, source, reason }).pipe(
+        SessionError.mapProtectedHistory,
+      )
     })
 
     const unpause = Effect.fn("SessionHttpApi.unpause")(function* (ctx: {
@@ -833,6 +849,7 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       .handle("unrevert", unrevert)
       .handle("unqueue", unqueue)
       .handle("sendNow", sendNow)
+      .handle("windDown", windDown)
       .handleRaw("pause", pause)
       .handleRaw("unpause", unpause)
       .handleRaw("discard", discard)

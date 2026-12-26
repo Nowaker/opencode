@@ -20,9 +20,11 @@ import { AutoSwitch } from "./auto-switch"
 import type { MachineProvenance } from "./machine-provenance"
 import { type ExactOwnerFence, claimExactOwner } from "./exact-owner-fence"
 
-type ExactAbortResult =
-  | { readonly kind: "accepted" }
-  | { readonly kind: "refused"; readonly code: "stale" | "wrong-home" | "expired" | "unverified" }
+export type ExactRefusal = {
+  readonly kind: "refused"
+  readonly code: "stale" | "wrong-home" | "expired" | "unverified"
+}
+type ExactAbortResult = { readonly kind: "accepted" } | ExactRefusal
 
 export interface Interface {
   readonly assertNotBusy: (sessionID: SessionID) => Effect.Effect<void, Session.BusyError>
@@ -33,6 +35,16 @@ export interface Interface {
     target: Runner.ExactTarget,
     fence: ExactOwnerFence,
   ) => Effect.Effect<ExactAbortResult, EffectDrizzleQueryError | SqlError>
+  /**
+   * Runs `use` while exactly `target` runs here, under the same proof as an exact abort. `use` may only change memory.
+   * `unverified` can also mean that it ran and the proof then failed.
+   */
+  readonly whileExact: <A>(
+    sessionID: SessionID,
+    target: Runner.ExactTarget,
+    fence: ExactOwnerFence,
+    use: () => A,
+  ) => Effect.Effect<{ readonly kind: "accepted"; readonly value: A } | ExactRefusal>
   readonly ensureRunning: (
     sessionID: SessionID,
     onInterrupt: Effect.Effect<SessionV1.WithParts>,
@@ -195,6 +207,30 @@ const layer = Layer.effect(
       },
     )
 
+    const whileExact: Interface["whileExact"] = Effect.fn("SessionRunState.whileExact")(
+      function* (sessionID, target, fence, use) {
+        const data = yield* InstanceState.get(state)
+        return yield* claimExactOwner(database.db, sessionID, fence, (checkDeadline) =>
+          Effect.sync(() => {
+            if (!checkDeadline()) return { kind: "expired" } as const
+            const current = data.disposal.metadata ? null : data.runners.get(sessionID)?.runner.exactTarget()
+            const same = current?.ownerGeneration === target.ownerGeneration &&
+              current.admissionID === target.admissionID && current.messageID === target.messageID
+            return { kind: "claimed", value: same ? { used: use() } : undefined } as const
+          }),
+        ).pipe(
+          Effect.map((claim) => {
+            if (claim.kind !== "claimed") return { kind: "refused", code: claim.kind } as const
+            return claim.value ? { kind: "accepted", value: claim.value.used } as const : { kind: "refused", code: "stale" } as const
+          }),
+          Effect.catch((error) =>
+            Effect.logWarning("session authority could not be verified", { sessionID, error }).pipe(
+              Effect.as({ kind: "refused", code: "unverified" } as const),
+            )),
+        )
+      },
+    )
+
     const ensureRunning = Effect.fn("SessionRunState.ensureRunning")(function* (
       sessionID: SessionID,
       onInterrupt: Effect.Effect<SessionV1.WithParts>,
@@ -245,6 +281,7 @@ const layer = Layer.effect(
       cancel,
       exactTarget,
       exactAbort,
+      whileExact,
       ensureRunning: (...args) => OwnerQuiescence.activity(ensureRunning(...args)).pipe(OwnerQuiescence.subject(args[0])),
       startShell: (...args) => OwnerQuiescence.activity(startShell(...args)).pipe(OwnerQuiescence.subject(args[0])),
     })

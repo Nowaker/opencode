@@ -7,6 +7,7 @@ import { SessionArchive } from "@/session/archive"
 import { MessageHistoryState } from "@/session/message-history-state"
 import { SessionCompaction } from "@/session/compaction"
 import { SessionPause } from "@/session/pause"
+import { WindDown } from "@/session/wind-down"
 import { MachineProvenance } from "@/session/machine-provenance"
 import type { SessionID } from "@/session/schema"
 import * as ApiError from "../errors"
@@ -110,6 +111,22 @@ export function mapPauseChanged<A, E, R>(self: Effect.Effect<A, SessionPause.Cha
         ? new ApiError.PauseChangedError({
             sessionID: error.sessionID,
             message: "The pause changed; no action was taken",
+          })
+        : error,
+    ),
+  )
+}
+
+export function mapWindDownRefused<A, E, R>(self: Effect.Effect<A, WindDown.RefusedError | E, R>) {
+  return self.pipe(
+    Effect.mapError((error) =>
+      error instanceof WindDown.RefusedError
+        ? new ApiError.WindDownRefusedError({
+            sessionID: error.sessionID,
+            reason: error.reason,
+            message: error.reason === "over"
+              ? "The wind down is over: its turn ended or was stopped, or it was canceled or replaced. The session was not paused"
+              : "This engine knows of no such wind down. The session was not paused",
           })
         : error,
     ),

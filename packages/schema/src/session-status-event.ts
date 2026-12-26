@@ -10,6 +10,15 @@ import { SessionPauseEvent } from "./session-pause-event"
 // A paused session keeps its status type; `paused` says it holds its wakes until unpause.
 const paused = optional(SessionPauseEvent.Info)
 
+/** The running turn was asked to finish and give up its slot. Gone once that turn ends or somebody cancels it. */
+export interface WindDown extends Schema.Schema.Type<typeof WindDown> {}
+export const WindDown = Schema.Struct({
+  at: NonNegativeInt,
+  source: SessionPauseEvent.Source,
+  reason: optional(Schema.String),
+}).annotate({ identifier: "SessionWindDown" })
+const windDown = optional(WindDown)
+
 // One open piece of work: `name` is `component.operation` (`snapshot.track`, `llm.wait`), `since` its start in epoch ms.
 export const StageNode = Schema.Struct({
   name: Schema.String,
@@ -59,11 +68,13 @@ export const Info = Schema.Union([
     ),
     next: NonNegativeInt,
     paused,
+    windDown,
     stage,
   }),
   Schema.Struct({
     type: Schema.Literal("busy"),
     paused,
+    windDown,
     stage,
   }),
 ]).annotate({ identifier: "SessionStatus" })

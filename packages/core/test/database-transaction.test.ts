@@ -144,6 +144,30 @@ for (const code of [
   )
 }
 
+it.effect("takes back a change in memory unless the transaction, and every one around it, commits", () =>
+  Effect.gen(function* () {
+    const db = (yield* Database.Service).db
+    const undone: string[] = []
+    const change = (name: string) => DatabaseTransaction.onRollback(() => void undone.push(name))
+    const inner = DatabaseTransaction.batch(db, change("inner"))
+    yield* DatabaseTransaction.batch(db, Effect.andThen(change("outer"), inner))
+    expect(undone).toEqual([])
+    // Outside a transaction there is nothing to wait for.
+    yield* change("alone")
+    yield* DatabaseTransaction.batch(db, Effect.andThen(change("outer"), Effect.andThen(inner, Effect.die("refused")))).pipe(Effect.exit)
+    expect(undone.splice(0)).toEqual(["inner", "outer"])
+    yield* DatabaseTransaction.batch(db, Effect.andThen(
+      change("outer"), DatabaseTransaction.batch(db, Effect.andThen(change("inner"), Effect.die("refused"))).pipe(Effect.exit)))
+    expect(undone.splice(0)).toEqual(["inner"])
+    // One that fails keeps no other from running.
+    const failing = DatabaseTransaction.onRollback(() => { throw new Error("cannot") })
+    const refused = yield* DatabaseTransaction.batch(db, Effect.andThen(
+      change("first"), Effect.andThen(failing, Effect.andThen(change("last"), Effect.die("refused"))))).pipe(Effect.exit)
+    expect(undone).toEqual(["last", "first"])
+    expect(Exit.isFailure(refused) && Cause.squash(refused.cause)).toBe("refused")
+  }),
+)
+
 it.effect("protects entered work, COMMIT and afterCommit from a pending interruption", () =>
   Effect.gen(function* () {
     const db = (yield* Database.Service).db
