@@ -15,6 +15,7 @@ import { RuntimeFlags } from "@/effect/runtime-flags"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { MeridianRouting } from "@/provider/meridian-routing"
 import { AutoSwitch } from "@/session/auto-switch"
+import { BackgroundTask } from "@/session/background-task"
 import { SessionCompaction } from "@/session/compaction"
 import { SessionPause } from "@/session/pause"
 import { SessionPrompt } from "@/session/prompt"
@@ -637,6 +638,44 @@ for (const { name, home, away, homeWire, awayWire } of directions) {
     }))
   }
 
+  it.instance(`a ${name} session waits at home when the first request away is refused as too large`, () => Effect.gen(function* () {
+    const ctx = yield* switched(roomy, { tooLarge: true })
+    const pauses = yield* SessionPause.Service
+    expect(yield* pauses.get(ctx.sessionID)).toMatchObject({
+      reason: expect.stringContaining("too large"),
+      error: { code: "no_routable_account", model: { providerID: home.providerID, modelID: home.modelID } },
+    })
+    expect(ctx.posts()).toHaveLength(2)
+    expect(AutoSwitch.stored(yield* ctx.sessions.get(ctx.sessionID)).episode).toMatchObject({ state: "returned" })
+    expect((yield* ctx.sessions.messages({ sessionID: ctx.sessionID })).filter(({ info }) => info.role === "assistant")).toEqual([])
+
+    ctx.fixture.enqueue(homeWire, "home again")
+    const next = submission(ctx.sessionID, home, "Go on.")
+    expectAnswer(yield* ctx.submit({ ...next, unpause: true }), home, next.messageID, "home again")
+  }))
+
+  it.instance(`a ${name} session whose return failed tries again after a turn that paused away`, () => Effect.gen(function* () {
+    const ctx = yield* switched(roomy, "away answer")
+    ctx.fixture.enqueue(homeWire, refusal)
+    ctx.fixture.enqueue(awayWire, { tool: todo, inputTokens: 250_000 })
+    const stopped = yield* ctx.submit(submission(ctx.sessionID, home, "Second."))
+    expect(yield* ctx.pause).toContain("will not fit")
+    // A parent that waits for this session must not take the step for its answer.
+    expect(BackgroundTask.outcome(stopped)).toEqual({ state: "error", text: "Stopped before it was finished" })
+    expect(AutoSwitch.stored(yield* ctx.sessions.get(ctx.sessionID)).episode).toMatchObject({ returnCooldown: true })
+
+    yield* awaitFreshAdmission(ctx.sessionID)
+    yield* ctx.submit({ ...submission(ctx.sessionID, home, "Third."), unpause: true })
+    expect(yield* ctx.pause).toContain("will not fit")
+    expect(ctx.posts()).toHaveLength(4)
+
+    yield* awaitFreshAdmission(ctx.sessionID)
+    ctx.fixture.enqueue(homeWire, "the summary", "home again")
+    const result = yield* ctx.submit({ ...submission(ctx.sessionID, home, "Fourth."), unpause: true })
+    expect(result.parts.filter((part) => part.type === "text").map((part) => part.text)).toEqual(["home again"])
+    expect(yield* ctx.pause).toBeUndefined()
+  }))
+
   it.instance(`a ${name} session back from a switch sends the same from an engine that doesn't own it`, () => Effect.gen(function* () {
     const ctx = yield* switched({}, { reasoning: thought[awayWire], text: "away answer" })
     ctx.fixture.enqueue(homeWire, "home again", "elsewhere")
@@ -901,7 +940,7 @@ for (const cause of ["unsupported-output", "context-budget", "missing response m
         expect(pause?.reason).not.toContain("Claude")
         return
       }
-      expect(pause?.reason).toContain(cause)
+      expect(pause?.reason).toContain(cause === "context-budget" ? "too large" : cause)
     }),
   )
 }

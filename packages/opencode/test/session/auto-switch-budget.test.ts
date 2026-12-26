@@ -64,7 +64,7 @@ test("accepts a short text request with a local schema and reserved output", asy
 
 // Bytes per token as measured in real sessions, on the careful side.
 test.each([
-  ["Claude", "@ai-sdk/anthropic", 145_000, 155_000],
+  ["Claude", "@ai-sdk/anthropic", 128_000, 138_000],
   ["GPT", "@ai-sdk/openai", 255_000, 275_000],
 ] as const)("counts a history as %s would", async (_, npm, fits, tooLarge) => {
   const model = { ...request.model, api: { npm }, limit: { context: 100_000, output: 10_000 } }

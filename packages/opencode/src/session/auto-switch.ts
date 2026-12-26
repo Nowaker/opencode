@@ -417,7 +417,7 @@ export function save(
 export const settle = Effect.fnUntraced(function* (
   sessions: Session.Interface,
   claim: AutoSwitchSchema.Episode,
-  failed: boolean,
+  result: "active" | "failed" | "returned",
   options?: SessionV1.PromptOptions,
 ) {
   for (let retry = 0; retry < 3; retry++) {
@@ -428,7 +428,7 @@ export const settle = Effect.fnUntraced(function* (
       yield* save(sessions, current, {
         episode: {
           ...episode,
-          state: episode.returnPending ? "returned" : failed ? "failed" : "active",
+          state: episode.returnPending ? "returned" : result,
           returnPending: false,
         },
       })

@@ -3411,6 +3411,8 @@ const layer = Layer.effect(
         let failures = 0
         let brokenSteps = 0
         let nextInput: MessageID | undefined
+        // The prompt whose turn this run last took a step of.
+        let answering: MessageID | undefined
         let activeRelease: MessageID | undefined
         const session = yield* sessions.requireExecutionHome(sessionID)
         const previousIdle = AutoSwitch.begin(sessionID)
@@ -3606,6 +3608,7 @@ const layer = Layer.effect(
           }
 
           input?.select(lastUser.id, resumed)
+          answering = lastUser.id
           step++
           if (step === 1)
             yield* title({
@@ -4563,12 +4566,21 @@ const layer = Layer.effect(
                     fencePredicate ??= alternateProjectionReason ? "history-or-request-projection" : "dispatch-guard"
                     yield* sessions.removeMessage({ sessionID, messageID: attempt.handle.message.id })
                     break
+                  } else if (
+                    SessionV1.ContextOverflowError.isInstance(attempt.handle.message.error) && !attempt.handle.hasEffects
+                  ) {
+                    // Nothing was done away, so the session waits at home for its account, as if it had not switched.
+                    alternateProjectionReason = "context-budget"
+                    blockedReason = "route-ineligible"
+                    yield* sessions.removeMessage({ sessionID, messageID: attempt.handle.message.id })
+                    yield* AutoSwitch.settle(sessions, claim, "returned", lastUser.promptOptions)
+                    break
                   } else {
                     yield* sessions.removeMessage({ sessionID, messageID: handle.message.id })
                     yield* AutoSwitch.settle(
                       sessions,
                       claim,
-                      !!attempt.handle.refusal || !!attempt.handle.message.error,
+                      attempt.handle.refusal || attempt.handle.message.error ? "failed" : "active",
                       lastUser.promptOptions,
                     )
                     if (attempt.handle.refusal) {
@@ -4638,7 +4650,13 @@ const layer = Layer.effect(
         const pending = yield* pauses.get(sessionID)
         if (pending?.state === "pending") yield* markPaused(sessionID, pending)
         // The other provider cannot go on, so the next prompt may take the session home, as after a finished turn.
-        if (pending?.source?.kind === "api" && pending.source.client === "auto-switch") AutoSwitch.noteCleanEnd(sessionID)
+        if (pending?.source?.kind === "api" && pending.source.client === "auto-switch") {
+          AutoSwitch.noteCleanEnd(sessionID)
+          // The delay after a return that failed is over with the next turn, also when that one paused.
+          const current = answering ? yield* AutoSwitch.inspect(sessions, sessionID) : undefined
+          if (current?.episode?.returnCooldown && current.episode.turnID !== answering)
+            yield* AutoSwitch.save(sessions, current, { episode: { ...current.episode, returnCooldown: false } })
+        }
         yield* processor.settle(sessionID)
         yield* compaction.prune({ sessionID }).pipe(Effect.ignore, (work) => OwnerQuiescence.fork(work, scope))
     const result = yield* lastAssistant(sessionID)

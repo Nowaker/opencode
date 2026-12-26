@@ -162,9 +162,9 @@ export function cannotCross(input: ProjectionInput): BlockReason | undefined {
 }
 
 // How many bytes of a request make one token, at least. In 95% of about a thousand real sessions, Claude counted one
-// for 1.7 bytes or more, GPT for 3.4 or more (2026-12-23). An estimate too low costs one refused request, one too high
+// for 1.7 bytes or more, GPT for 3.4 or more (2026-12-23); these leave some margin. An estimate too low costs one refused request, one too high
 // keeps the session from switching.
-const bytesPerToken = { claude: 1.7, gpt: 3 }
+const bytesPerToken = { claude: 1.5, gpt: 3 }
 
 // Budget the prepared request, not the old provider's recorded tokens: the two count the same text differently.
 export async function checkBudget(input: BudgetInput): Promise<Blocked | { readonly kind: "fits" }> {
