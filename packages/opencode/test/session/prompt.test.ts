@@ -7388,6 +7388,8 @@ const stalledStep = Effect.fn("test.stalledStep")(function* (input: {
   delivers: "nothing" | "its end" | "a late result"
   /** The model sends nothing at all after the call. */
   noHalf?: boolean
+  /** The input of that next call still ends, but the call itself never comes. */
+  inputEnds?: boolean
   /** The command goes on in the background at its timeout. */
   moves?: boolean
   /** The call is announced only after its end and after these events, or never. */
@@ -7468,6 +7470,7 @@ const stalledStep = Effect.fn("test.stalledStep")(function* (input: {
     const half = input.noHalf ? [] : [
       LLMEvent.toolInputStart({ id: "half", name: "hang" }),
       LLMEvent.toolInputDelta({ id: "half", name: "hang", text: '{"command":' }),
+      ...(input.inputEnds ? [LLMEvent.toolInputEnd({ id: "half", name: "hang" })] : []),
     ]
     const late = Stream.fromIterable([
       ...(input.delivers === "a late result"
@@ -7585,6 +7588,144 @@ const pairs = (request: ModelMessage[]) => {
   expect(results.map(({ id }) => id).toSorted()).toEqual(calls.toSorted())
   return calls.map((id) => [id, ...results.filter((result) => result.id === id).map(({ text }) => text)])
 }
+
+// The model calls one tool, and the stream then stands still until somebody stops the turn. The end of the stream aborts the
+// call: `obeys` ends of that before anything is stored, and `ignores` not before the turn is over.
+const stoppedStep = Effect.fn("test.stoppedStep")(function* (input: {
+  call: { tool: string; args: Record<string, unknown> }
+  announced: boolean
+  ends: "before" | "after"
+  /** Runs instead of waiting for the tool to start, and returns what has to go on once the call is stored. */
+  held?: Effect.Effect<Effect.Effect<unknown>, unknown, SessionPrompt.Service>
+}) {
+  const { directory } = yield* TestInstance
+  const over = Promise.withResolvers<void>()
+  const started = yield* Deferred.make<void>()
+  Object.assign(globalThis, { toolStarted: () => Deferred.doneUnsafe(started, Effect.void), toolOver: over.promise })
+  yield* Effect.addFinalizer(() => Effect.sync(() => {
+    over.resolve()
+    Reflect.deleteProperty(globalThis, "toolStarted")
+    Reflect.deleteProperty(globalThis, "toolOver")
+  }))
+  yield* writeText(
+    path.join(directory, ".opencode", "tool", "obeys.ts"),
+    `export default { description: "stops when told", args: {}, execute: (_, { abort }) => new Promise((_, reject) => {
+      abort.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")))
+      globalThis.toolStarted()
+    }) }\n`,
+  )
+  yield* writeText(
+    path.join(directory, ".opencode", "tool", "ignores.ts"),
+    `export default { description: "goes on", args: {}, execute: async () => {
+      globalThis.toolStarted()
+      await globalThis.toolOver
+      return "too late"
+    } }\n`,
+  )
+  yield* useServerConfig(providerCfg)
+  const prompt = yield* SessionPrompt.Service
+  const sessions = yield* Session.Service
+  const llm = yield* LLM.Service
+  const chat = yield* sessions.create({ title: "Pinned", permission: [{ permission: "*", pattern: "*", action: "allow" }] })
+  const requests: ModelMessage[][] = []
+  const taken = yield* Deferred.make<void>()
+  let ended = false
+  const stream = spyOn(llm, "stream").mockImplementation(({ tools, messages }) => {
+    requests.push(structuredClone(messages))
+    if (requests.length > 1)
+      return Stream.make(
+        LLMEvent.textStart({ id: "final" }),
+        LLMEvent.textDelta({ id: "final", text: "went on" }),
+        LLMEvent.textEnd({ id: "final" }),
+        LLMEvent.stepFinish({ index: 0, reason: "stop" }),
+      )
+    const ctrl = new AbortController()
+    const { tool, args } = input.call
+    let work: Promise<unknown> | undefined
+    return Stream.fromIterable([
+      LLMEvent.toolInputStart({ id: "call", name: tool }),
+      ...(input.announced ? [LLMEvent.toolCall({ id: "call", name: tool, input: args })] : []),
+    ]).pipe(
+      Stream.concat(Stream.fromEffectDrain(Effect.sync(() => {
+        work = Promise.resolve(tools[tool].execute!(args, { toolCallId: "call", messages: [], abortSignal: ctrl.signal }))
+          .finally(() => (ended = true))
+        work.catch(() => {})
+      }))),
+      Stream.concat(Stream.fromEffectDrain(Deferred.succeed(taken, undefined))),
+      Stream.concat(Stream.never),
+      Stream.ensuring(Effect.promise(async () => {
+        ctrl.abort()
+        if (input.ends === "before") await work?.catch(() => {})
+      })),
+    )
+  })
+  yield* Effect.addFinalizer(() => Effect.sync(() => stream.mockRestore()))
+  yield* user(chat.id, "go")
+  const run = yield* prompt.loop({ sessionID: chat.id }).pipe(Effect.exit, Effect.forkScoped)
+  yield* awaitWithTimeout(Deferred.await(taken), "the step never got to the call", "10 seconds")
+  const release = input.held
+    ? yield* input.held
+    : yield* awaitWithTimeout(Deferred.await(started), "the tool never started", "10 seconds").pipe(Effect.as(Effect.void))
+  const cancel = yield* prompt.cancel(chat.id, { requester: "tui", endsTurn: true }).pipe(Effect.forkScoped)
+  const state = yield* pollWithTimeout(
+    sessions.messages({ sessionID: chat.id }).pipe(Effect.map((all) =>
+      all.flatMap(({ parts }) => parts).flatMap((part) =>
+        part.type === "tool" && part.callID === "call" && !["pending", "running"].includes(part.state.status) ? [part.state] : [])[0])),
+    "the stopped call was never stored",
+    "20 seconds",
+  )
+  expect(ended).toBe(input.ends === "before")
+  yield* release
+  yield* awaitWithTimeout(Fiber.join(cancel), "the Stop never ended", "20 seconds")
+  yield* awaitWithTimeout(Fiber.join(run), "the turn never ended", "20 seconds")
+  yield* user(chat.id, "and now?")
+  yield* awaitWithTimeout(prompt.loop({ sessionID: chat.id }), "the next turn never ended", "20 seconds")
+  const inputs = requests[1].flatMap(({ content }) => (typeof content === "string" ? [] : [...content])).flatMap((part) =>
+    part.type === "tool-call" ? [part.input] : [])
+  return { state, inputs, pairs: pairs(requests[1]) }
+})
+
+for (const announced of [true, false]) for (const [tool, ends] of [["obeys", "before"], ["ignores", "after"]] as const)
+  it.instance(`a Stop leaves the input and the mark of ${announced ? "a" : "an unannounced"} running call that ends ${ends} it is stored`, () =>
+    Effect.gen(function* () {
+      const args = { what: "matters" }
+      const { state, inputs, pairs } = yield* stoppedStep({ call: { tool, args }, announced, ends })
+      expect(state).toMatchObject({
+        status: "error", input: args, error: MessageV2.INTERRUPTED_CALL, metadata: { interrupted: true },
+      })
+      expect(inputs).toEqual([args])
+      expect(pairs).toEqual([["call", MessageV2.INTERRUPTED_CALL]])
+    }),
+    60_000,
+  )
+
+it.instance("a Stop keeps the input of an unannounced call that still waited for its snapshot, and says that it did not run", () =>
+  Effect.gen(function* () {
+    const args = { what: "matters" }
+    const sessions = yield* Session.Service
+    const captured = yield* Deferred.make<void>()
+    const track = spyOn(yield* Snapshot.Service, "track").mockImplementation(() => Deferred.await(captured).pipe(Effect.as(undefined)))
+    yield* Effect.addFinalizer(() => Deferred.succeed(captured, undefined).pipe(Effect.andThen(Effect.sync(() => track.mockRestore()))))
+    const waiting = yield* Deferred.make<void>()
+    const updatePart = sessions.updatePart
+    const seen = spyOn(sessions, "updatePart").mockImplementation((part) =>
+      updatePart(part).pipe(Effect.tap(() =>
+        part.type === "tool" && part.state.status === "pending" && part.state.metadata?.engine?.phase === "waiting-for-snapshot"
+          ? Deferred.succeed(waiting, undefined)
+          : Effect.void)))
+    yield* Effect.addFinalizer(() => Effect.sync(() => seen.mockRestore()))
+    const { state } = yield* stoppedStep({
+      call: { tool: "obeys", args },
+      announced: false,
+      ends: "before",
+      held: awaitWithTimeout(Deferred.await(waiting), "the call never waited for its snapshot", "10 seconds").pipe(
+        Effect.as(Deferred.succeed(captured, undefined))),
+    })
+    expect(state).toMatchObject({ status: "error", input: args, error: "Tool execution aborted", metadata: { interrupted: true } })
+    expect(state.status === "error" && state.metadata?.incomplete).toBeUndefined()
+  }),
+  60_000,
+)
 
 for (const delivers of ["nothing", "its end", "a late result"] as const)
   it.instance(`the turn goes on after a call's limit when the stalled stream still brings ${delivers} of it`, () =>
@@ -7825,10 +7966,11 @@ it.instance("a stalled stream is kept while a call beside it waits for a permiss
   60_000,
 )
 
-for (const [stalls, delivers, noHalf] of [
-  ["with nothing more", "its end", true],
-  ["in the next call", "its end", false],
-  ["before it brings the result", "nothing", false],
+for (const [stalls, delivers, noHalf, inputEnds] of [
+  ["with nothing more", "its end", true, false],
+  ["in the next call", "its end", false, false],
+  ["behind the input of the next call", "its end", false, true],
+  ["before it brings the result", "nothing", false, false],
 ] as const)
   it.instance(`the turn goes on after a call that ended well when the stream then stalls ${stalls}`, () =>
     Effect.gen(function* () {
@@ -7837,6 +7979,7 @@ for (const [stalls, delivers, noHalf] of [
       const { givenUpAfter, requests, executed, settled } = yield* stalledStep({
         delivers,
         noHalf,
+        inputEnds,
         overdue: { tool: "gated", args: {} },
       })
       expect(yield* givenUpAfter).toBeGreaterThanOrEqual(300_000)
@@ -7863,7 +8006,7 @@ unix("the turn goes on after a command moved to the background and the stream st
   60_000,
 )
 
-it.instance("a repeated request may take its time to answer, and is watched like the first one after that", () =>
+it.instance("a repeated request is watched only once a call has ended in it", () =>
   Effect.gen(function* () {
     yield* useServerConfig(providerCfg)
     const prompt = yield* SessionPrompt.Service
@@ -7884,7 +8027,8 @@ it.instance("a repeated request may take its time to answer, and is watched like
       if (requests === 1)
         return Stream.make(hosted("one"), found("one"), hosted("two")).pipe(Stream.concat(Stream.fail(new Error("The stream timed out"))))
       if (requests === 2)
-        return Stream.fromEffectDrain(Deferred.succeed(again, undefined).pipe(Effect.andThen(Deferred.await(answer)))).pipe(
+        return Stream.make(LLMEvent.textStart({ id: "slow" }), LLMEvent.textDelta({ id: "slow", text: "let me see" })).pipe(
+          Stream.concat(Stream.fromEffectDrain(Deferred.succeed(again, undefined).pipe(Effect.andThen(Deferred.await(answer))))),
           Stream.concat(Stream.make(hosted("three"), found("three"))),
           Stream.concat(Stream.fromEffectDrain(Deferred.succeed(thinking, undefined))),
           Stream.concat(Stream.never),

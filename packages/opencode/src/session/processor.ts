@@ -1,3 +1,4 @@
+import type { ToolExecutionOptions } from "ai"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { Busy } from "@/busy"
 import { KeyedMutex } from "@opencode-ai/core/effect/keyed-mutex"
@@ -183,7 +184,10 @@ type EarlyToolResult =
 type FollowedCall = {
   readonly tool: string
   readonly input: Record<string, unknown>
-  /** How it ended: the event with which the stream reports that, and whether it had passed its limit. */
+  /**
+   * How it ended by itself: the event with which the stream reports that, and whether it had passed its limit. One that
+   * failed because the end of the stream aborted it has none, like one that still runs.
+   */
   end?: { readonly event: Extract<LLMEvent, { type: "tool-result" | "tool-error" }>; readonly late: boolean }
 }
 
@@ -447,10 +451,10 @@ const layer = Layer.effect(
       const foreground = new Map<ToolCall["done"], ForegroundPublication>()
       let acceptingToolCalls = true
       const clock = yield* Clock.Clock
-      // The calls whose input the model is still sending, or never finished sending.
+      // The calls whose input the model is still sending, or never finished sending. It is stored with the `tool-call`.
       const receiving = new Set<string>()
-      // When this attempt last heard of the model or of a call that ended.
-      let heardAt: number | undefined
+      // When the step last heard of the model or of a call that ended.
+      let heardAt = 0
       // What runs and what has ended, by the tools themselves: the stream may be behind, or stuck. Only of the calls the
       // provider runs does nobody but the stream know.
       const executing = new Set<string>()
@@ -1069,7 +1073,6 @@ const layer = Layer.effect(
 
           case "tool-input-end": {
             setPhase(undefined)
-            receiving.delete(value.id)
             yield* mutateTool(ensureToolCall(value))
             return
           }
@@ -1431,7 +1434,7 @@ const layer = Layer.effect(
                     metadata: {
                       ...metadata,
                       interrupted: true,
-                      ...(!started && receiving.has(toolCallID) && { incomplete: true }),
+                      ...(!started && receiving.has(toolCallID) && !followed.has(toolCallID) && { incomplete: true }),
                     },
                     time: { start: part.state.status === "running" ? part.state.time.start : end, end },
                   },
@@ -1536,7 +1539,7 @@ const layer = Layer.effect(
       })
 
       /** Follows a call from the start of its tool to its end. */
-      const follow = (tool: string, input: unknown, id: string, work: unknown) => {
+      const follow = (tool: string, input: unknown, { toolCallId: id, abortSignal }: ToolExecutionOptions, work: unknown) => {
         const call: FollowedCall = { tool, input: isRecord(input) ? input : { value: input } }
         executing.add(id)
         followed.set(id, call)
@@ -1548,34 +1551,45 @@ const layer = Layer.effect(
         }
         void Promise.resolve(work).then(
           (value) => end(LLMEvent.toolResult({ id, name: tool, result: ToolResultValue.make(value) }), stoppedAtLimit(tool, value)),
-          (error) => end(LLMEvent.toolError({ id, name: tool, message: errorMessage(error), error }), endedByLimit(error)),
+          (error) => {
+            const late = endedByLimit(error)
+            // Stopped halfway: the clean-up says so, and that it may have run.
+            if (abortSignal?.aborted && !late) return void executing.delete(id)
+            end(LLMEvent.toolError({ id, name: tool, message: errorMessage(error), error }), late)
+          },
         )
       }
 
       /**
        * Stores how a call ended, unless the stream has brought that already. What it still brings of it is ignored. While
-       * the stream lives, that waits for the call's announcement, which gives it its place and checks it.
+       * the stream lives, that waits for the call's announcement, which gives it its place and checks it. Once the stream is
+       * over, a call without an end gets its place and its input too, and the clean-up closes it.
        */
       const storeEnd = Effect.fnUntraced(function* (id: string) {
         const call = followed.get(id)
-        if (!call?.end || settledTools.has(id) || !(announced.has(id) || streamOver)) return
+        if (!call || settledTools.has(id) || !(streamOver || (call.end && announced.has(id)))) return
         const match = yield* ensureToolCall({ id, name: call.tool })
         if (!match) return
         const { part } = match
         // What its announcement would have done. The tool itself may have reported progress before.
-        if (!promotedTools.has(id) && (part.state.status === "pending" || part.state.status === "running"))
+        if (!promotedTools.has(id) && (part.state.status === "pending" || part.state.status === "running")) {
+          // One that still waited for its snapshot has not run, and must not read as if it might have.
+          const waited = !call.end && part.state.status === "pending" && part.state.metadata?.engine?.phase === "waiting-for-snapshot"
           yield* session.updatePart({
             ...part,
             tool: call.tool,
-            state: {
-              status: "running",
-              input: call.input,
-              metadata: part.state.metadata,
-              time: part.state.status === "running" ? part.state.time : { start: Date.now() },
-            },
+            state: waited
+              ? { ...part.state, input: call.input }
+              : {
+                  status: "running",
+                  input: call.input,
+                  metadata: part.state.metadata,
+                  time: part.state.status === "running" ? part.state.time : { start: Date.now() },
+                },
           })
+        }
         promotedTools.add(id)
-        yield* handleEvent(call.end.event)
+        if (call.end) yield* handleEvent(call.end.event)
       }, mutateTool)
 
       const storeOverdue = Effect.suspend(() =>
@@ -1603,7 +1617,7 @@ const layer = Layer.effect(
           Effect.gen(function* () {
             while (true) {
               yield* storeOverdue
-              const silent = heardAt !== undefined && clock.currentTimeMillisUnsafe() - heardAt >= STALLED_STREAM_MS
+              const silent = clock.currentTimeMillisUnsafe() - heardAt >= STALLED_STREAM_MS
               if (silent && executing.size === 0 && !announcing) {
                 streamOver = true
                 return
@@ -1618,7 +1632,7 @@ const layer = Layer.effect(
        * Whichever way the stream ended, stores the ends it did not bring: a call that has run must not read as cut off, and
        * a retry has to know of it. The SDK delivers them all before it closes a stream that ends well, but not when it
        * fails or is interrupted. Calls it never announced get their place now, behind all others and in the order they
-       * started. One that still runs is the clean-up's.
+       * started. One that still runs, or that the end of the stream stopped, gets its input here, and the clean-up closes it.
        */
       const storeEnds = Effect.suspend(() => {
         streamOver = true
@@ -1657,7 +1671,7 @@ const layer = Layer.effect(
               const work = Busy.within("tool.run", { parent: request, session: ctx.sessionID, detail: name }, () =>
                 execute.apply(this, args),
               )
-              follow(name, args[0], args[1].toolCallId, work)
+              follow(name, args[0], args[1], work)
               return work
             })
           if (tool.onInputStart) observed.onInputStart = observeTool(tool.onInputStart)
@@ -1706,7 +1720,7 @@ const layer = Layer.effect(
             // No attempt follows one that ran a tool, so what is left here are calls the provider ran for the last one.
             executing.clear()
             announcing = false
-            heardAt = undefined
+            callEnded.closeUnsafe()
             acceptedNarrative = false
             yield* status.set(ctx.sessionID, { type: "busy" })
             const bash = tools[ShellID.ToolID]
