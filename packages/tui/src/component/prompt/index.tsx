@@ -169,7 +169,8 @@ export type PromptRef = {
     readonly disabled: boolean
     readonly ready: boolean
     readonly busy?: boolean
-    submit?(expected: { input: string; parts: number }): void
+    /** False when nothing was sent, because a newer text may still replace this one. */
+    submit?(expected: { input: string; parts: number }): boolean | void
     presetPromptOptions?(take: TakePromptOptions): void
     caret?(): TuiComposerCaret
     place?(caret: TuiComposerCaret): void
@@ -1316,7 +1317,10 @@ export function Prompt(props: PromptProps) {
           move.creating() ||
           admission.entries().some((entry) => entry.state !== "readback-exhausted") ||
           startupNotice()?.type === "queued",
-        submit(expected: ExpectedPrompt) { void submit({ expected, skipDuplicateGuard: true }) },
+        submit(expected: ExpectedPrompt) {
+          if (startupUnconfirmed()) return false
+          void submit({ expected, skipDuplicateGuard: true })
+        },
         // A composer's preset fills the visible control, where later edits keep it and the person can change it.
         presetPromptOptions(take: TakePromptOptions) {
           const preset = take()
@@ -2045,7 +2049,7 @@ export function Prompt(props: PromptProps) {
     // clears `store.prompt.input`, then awaits its own `session.create` and
     // ultimately reads the now-empty store — sending a phantom empty prompt
     // to a freshly created session.
-    if (submitting) return false
+    if (submitting || startupUnconfirmed()) return false
     submitting = true
     const timeMs = Date.now()
     try {
@@ -2860,7 +2864,17 @@ export function Prompt(props: PromptProps) {
     return true
   }
 
+  // Every way of sending what the box holds asks this first: Vibeterm may still replace the text it handed over with what
+  // was typed there last. A prompt that brings its own text has another draft ID.
+  function startupUnconfirmed() {
+    const request = startupDraft()
+    if (!request || request.draftID !== typing.draftID || !input.plainText.trim() || !awaitsCommit(startupTransfer)) return false
+    setStartupNotice({ type: "unconfirmed" })
+    return true
+  }
+
   function queueStartupEnter() {
+    if (startupUnconfirmed()) return true
     const request = startupDraft()
     // Text the instant screen handed over with an Enter: until it is edited, every Enter is queued like the first while
     // OpenCode loads, so that none skips the agent and model check. Slash text never opened the popup, so there it holds
@@ -2871,12 +2885,8 @@ export function Prompt(props: PromptProps) {
         queueMountedEnter(startupSelection() ?? startupTaken.selection)
       return true
     }
-    if (!request || request.draftID !== typing.draftID || !input.plainText.trim()) return false
-    if (awaitsCommit(startupTransfer)) {
-      setStartupNotice({ type: "unconfirmed" })
-      return true
-    }
-    if (store.mode !== "normal") return false
+    if (!request || store.mode !== "normal" || request.draftID !== typing.draftID || !input.plainText.trim())
+      return false
     if (startupSubmission() === edits() || startupNotice()?.type === "queued") return true
     queueMountedEnter(startupSelection())
     return true
@@ -3770,6 +3780,7 @@ export function Prompt(props: PromptProps) {
         fileStyleId={fileStyleId}
         agentStyleId={agentStyleId}
         promptPartTypeId={() => promptPartTypeId}
+        refusesCommand={startupUnconfirmed}
       />
     </>
   )

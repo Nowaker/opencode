@@ -220,8 +220,9 @@ export function createPromptControl(
       if (!current.ready || !active?.handoff?.submit) return { status: "not-ready", snapshot: current }
       const receipt: TuiComposerResult = { status: "submitted", snapshot: current }
       submissions.set(request.correlationId, { key: requestKey, receipt })
-      active.handoff.submit({ input: active.current.input, parts: active.current.parts.length })
-      return receipt
+      if (active.handoff.submit({ input: active.current.input, parts: active.current.parts.length }) !== false) return receipt
+      submissions.delete(request.correlationId)
+      return { status: "not-ready", snapshot: current }
     },
   }
 }

@@ -113,6 +113,50 @@ test.each([
   })
 })
 
+// Nothing was sent when the next prompt the server hears of is this one.
+async function sentNothingBefore(rig: Rig, text: string) {
+  expect(typed((await rig.post()).sent)?.text).toBe(text)
+  expect(rig.prompts).toHaveLength(1)
+}
+
+test("a composer's submit and the submit command send nothing of a first text, and the composer hears so", async () => {
+  await handedOver({ draft: drafted("an older text") }, async (rig, commit) => {
+    const submit = () => {
+      const { generation, sha256, partsSha256 } = rig.api.prompt.snapshot()
+      return rig.api.prompt.submit({ generation, sha256, partsSha256, correlationId: "from a plugin" }).status
+    }
+    expect(submit()).toBe("not-ready")
+    await shows(rig, TuiLayout.StartupNotice.unconfirmed)
+    rig.api.keymap.dispatchCommand("prompt.submit")
+
+    const text = "an older text, finished"
+    expect(await commit(false, { text, caret: text.length })).toBe("accepted")
+    expect(submit()).toBe("submitted")
+    await sentNothingBefore(rig, text)
+  })
+})
+
+test("a command picked in the menu does not run on a first text, and the text stays", async () => {
+  await handedOver({ draft: drafted("/mode") }, async (rig, commit) => {
+    rig.input.pressKey("l")
+    await shows(rig, "/models")
+    rig.input.pressEnter()
+    await shows(rig, TuiLayout.StartupNotice.unconfirmed)
+    expect(rig.api.prompt.read().input).toBe("/model")
+    expect(await commit(false, { text: "/mode of transport" })).toBe("conflict")
+    rig.input.pressEnter()
+    await shows(rig, "Select model")
+    expect(rig.prompts).toHaveLength(0)
+  })
+})
+
+test("a prompt that brings its own text is sent while a first text is unconfirmed", async () => {
+  await handedOver({ draft: drafted("an older text") }, async (rig) => {
+    rig.submit("from the API")
+    await sentNothingBefore(rig, "from the API")
+  })
+})
+
 test("Enter on a first text stays held in the prompt that follows a permission, until the final one is answered", async () => {
   await handedOver({ draft: drafted("an older text") }, async (rig, commit) => {
     await answerPermission(rig)
