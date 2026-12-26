@@ -96,27 +96,27 @@ test.each([
     await rig.advance(0)
     rig.input.pressEnter()
     await shows(rig, TuiLayout.StartupNotice.unconfirmed)
-    for (let turns = 0; turns < 20; turns++) await rig.advance(0)
-    expect(rig.prompts).toHaveLength(0)
 
     const text = "an older text, finished"
     expect(await commit(submit, { text, caret: text.length })).toBe(status)
     if (!submit) await shows(rig, TuiLayout.StartupNotice.interrupted)
-    if (status === "conflict") await shows(rig, TuiLayout.StartupNotice.unconfirmed)
-    if (!submit || status === "conflict") {
-      for (let turns = 0; turns < 20; turns++) await rig.advance(0)
-      expect(rig.prompts).toHaveLength(0)
-      rig.input.pressEnter()
-    }
-    expect(typed((await rig.post()).sent)?.text).toBe(edit ? draft.text + edit : text)
-    expect(rig.prompts).toHaveLength(1)
+    if (!submit || status === "conflict") rig.input.pressEnter()
+    const post = await sentNothingBefore(rig, edit ? draft.text + edit : text)
+    // Neither the held Enter nor another one sends it again: the server hears of a later prompt next.
+    await post.answer(Response.json(stored(post.sent)))
+    await reaches(rig, "the prompt being free again", () => rig.api.prompt.snapshot().ready && !rig.api.prompt.snapshot().busy)
+    rig.submit("a later prompt")
+    expect(typed((await rig.post()).sent)?.text).toBe("a later prompt")
+    expect(rig.prompts).toHaveLength(2)
   })
 })
 
-// Nothing was sent when the next prompt the server hears of is this one.
+// The server hears of prompts in the order they were sent, so its first one shows that none was sent before.
 async function sentNothingBefore(rig: Rig, text: string) {
-  expect(typed((await rig.post()).sent)?.text).toBe(text)
+  const post = await rig.post()
+  expect(typed(post.sent)?.text).toBe(text)
   expect(rig.prompts).toHaveLength(1)
+  return post
 }
 
 test("a composer's submit and the submit command send nothing of a first text, and the composer hears so", async () => {
@@ -197,7 +197,7 @@ test("Enter on a first text sends it once Vibeterm has given the handover up", a
     expect(rig.prompts).toHaveLength(0)
     await rm(directory, { recursive: true })
     rig.input.pressEnter()
-    expect(typed((await rig.post()).sent)?.text).toBe("all there is")
+    await sentNothingBefore(rig, "all there is")
   })
 })
 
