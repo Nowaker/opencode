@@ -1,5 +1,6 @@
 import { describe, expect } from "bun:test"
 import { Effect, Exit } from "effect"
+import { BackgroundJob } from "@/background/job"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { Database } from "@opencode-ai/core/database/database"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
@@ -10,7 +11,7 @@ import { Session } from "@/session/session"
 import { MessageID, PartID, SessionID } from "@/session/schema"
 import { testEffect } from "../lib/effect"
 
-const it = testEffect(LayerNode.compile(LayerNode.group([Session.node, SessionProjector.node, Database.node])))
+const it = testEffect(LayerNode.compile(LayerNode.group([Session.node, SessionProjector.node, Database.node, BackgroundJob.node])))
 
 const model = { providerID: ProviderV2.ID.make("test"), modelID: ModelV2.ID.make("test") }
 
@@ -235,6 +236,44 @@ describe("session fork", () => {
       expect(step?.type === "step-finish" && step.cost).toBe(0)
       expect(step?.type === "step-finish" && step.tokens).toMatchObject(zero)
       expect((yield* sessions.get(fork.id)).cost ?? 0).toBe(0)
+    }),
+  )
+
+  it.instance("tells the copy not to wait for a call that still runs for the source", () =>
+    Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const jobs = yield* BackgroundJob.Service
+      const source = yield* sessions.create({})
+      const prompt = yield* user(source.id, "index it")
+      const answer = yield* assistant(source.id, prompt.id, true)
+      yield* jobs.start({ id: "job_running", type: "tool", run: Effect.never })
+      yield* jobs.start({ id: "job_ended", type: "tool", run: Effect.succeed("") })
+      yield* jobs.wait({ id: "job_ended" })
+      for (const jobId of ["job_running", "job_ended"])
+        yield* part(source.id, answer, {
+          type: "tool",
+          callID: jobId,
+          tool: "slow",
+          state: {
+            status: "completed",
+            input: {},
+            output: `moved as ${jobId}`,
+            title: "slow",
+            metadata: { background: true, jobId },
+            time: { start: 3, end: 4 },
+          },
+        })
+
+      const outputs = (messages: readonly SessionV1.WithParts[]) =>
+        messages.flatMap((message) =>
+          message.parts.flatMap((item) => (item.type === "tool" && item.state.status === "completed" ? [item.state.output] : [])),
+        )
+      const fork = yield* sessions.fork({ sessionID: source.id })
+      const [running, ended] = outputs(yield* sessions.messages({ sessionID: fork.id }))
+      expect(running).toStartWith("moved as job_running\n")
+      expect(running).toContain("do not wait for it here")
+      expect(ended).toBe("moved as job_ended")
+      expect(outputs(yield* sessions.messages({ sessionID: source.id }))).toEqual(["moved as job_running", "moved as job_ended"])
     }),
   )
 
