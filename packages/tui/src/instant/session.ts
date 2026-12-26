@@ -300,12 +300,13 @@ export function create(init: Init, state?: State, host: Host = {}) {
         { lineDiscard: init.config.lineDiscard },
       )
       draft = { draft: request, revision }
-      if (notice) notice = "interrupted"
+      if (request.phase === "commit") notice = request.text.trim() ? "interrupted" : undefined
       dirty = true
       saveDraft()
       return "accepted" as const
     },
     acknowledge(request: StartupDraft) {
+      // The final text without its Enter waits for one, and says so whether or not one was pressed here before.
       if (request.phase === "commit" && request.submit && editor.text.trim()) {
         notice = undefined
         queued ??= { selection: selection(), inherited: true }

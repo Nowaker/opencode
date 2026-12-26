@@ -118,6 +118,7 @@ export async function whileRunning(
     home?: boolean
     hydrate?: boolean
     height?: number
+    width?: number
     sse?: boolean
     /** Plugins that take a while to start, as real ones do: agents and models are loaded before the prompt mounts. */
     slowPlugins?: boolean
@@ -134,7 +135,7 @@ export async function whileRunning(
 ) {
   await using tmp = await tmpdir()
   await Bun.write(`${tmp.path}/kv.json`, "{}")
-  const setup = await createTestRenderer({ width: 120, height: options.height ?? 24, useThread: false })
+  const setup = await createTestRenderer({ width: options.width ?? 120, height: options.height ?? 24, useThread: false })
   const core = await import("@opentui/core")
   mock.module("@opentui/core", () => ({ ...core, createCliRenderer: async () => setup.renderer }))
   const events = createEventSource()

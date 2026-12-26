@@ -282,7 +282,9 @@ type StashedStartup = {
 }
 type StartupNotice =
   | ({ type: "queued"; mountedEnter?: "early" | "settled" } & InstantSession.Queued)
-  | { type: "changed" | "options" | "commands" | "unknown" | "interrupted" | "elsewhere" | "unavailable" | "unconfirmed" }
+  | { type: "changed" | "options" | "commands" | "unknown" | "elsewhere" | "unavailable" | "unconfirmed" }
+  // `final`: Vibeterm's last text came without its Enter; no Enter pressed here was given up.
+  | { type: "interrupted"; final?: true }
 let undoDepth = PromptUndoDepthDefault
 // Shared by every prompt so that undo survives the remount after a route change, which is what
 // lets undo after a submit bring back what was sent.
@@ -2772,7 +2774,8 @@ export function Prompt(props: PromptProps) {
       baseline = untrack(handoffRevision)
       initialOptions = promptOptions()
       offeredCaret = readCaret().offset
-      if (startupNotice()?.type === "unconfirmed") setStartupNotice({ type: "interrupted" })
+      if (request.phase === "commit" && startupNotice()?.type !== "unavailable")
+        setStartupNotice(request.text.trim() ? { type: "interrupted", final: true } : undefined)
       return "accepted"
     }, (request) => {
       if (request.phase === "commit" && request.submit && input.plainText.trim() && startupNotice()?.type !== "queued")
@@ -2796,7 +2799,8 @@ export function Prompt(props: PromptProps) {
     }
     if (!instant.text) return
     if (instant.expired) startupFrom = instant.expired.sessionID
-    const refused = instant.notice && { type: instant.notice }
+    const refused: StartupNotice | undefined =
+      instant.notice === "interrupted" ? { type: instant.notice, final: true } : instant.notice && { type: instant.notice }
     setStartupNotice(instant.expired
       ? landedNotice(target, instant.queued ? { type: "interrupted" } : refused)
       : instant.queued ? { type: "queued", ...instant.queued } : refused)
@@ -2980,7 +2984,12 @@ export function Prompt(props: PromptProps) {
         <Show
           when={notice().type === "queued"}
           fallback={
-            <StatusMessage title="Startup" text={TuiLayout.StartupNotice[notice().type]} fg={theme.error} />
+            <StatusMessage
+              title="Startup"
+              text={TuiLayout.StartupNotice[notice().type]}
+              short={TuiLayout.startupNoticeShort(TuiLayout.StartupNotice[notice().type])}
+              fg={theme.error}
+            />
           }
         >
           <box flexDirection="row" gap={1}>
@@ -3044,7 +3053,7 @@ export function Prompt(props: PromptProps) {
     const applying = request !== undefined && resolvedProfile !== request
     const profileReady = !request || resolveStartupProfile(request)
     // A waiting Enter says "Not submitted" below; without one, nothing else tells that the choice was not taken.
-    if (!profileReady && !refusalShown && !notice) {
+    if (!profileReady && !refusalShown && (!notice || (notice.type === "interrupted" && notice.final))) {
       refusalShown = true
       return setStartupNotice({ type: "unavailable" })
     }
@@ -3650,7 +3659,13 @@ export function Prompt(props: PromptProps) {
               </box>
             </Match>
             <Match when={!props.sessionID && startupNotice()}>
-              <box flexDirection="row" flexShrink={1} marginLeft={TuiLayout.Prompt.statusInset}>
+              {/* A refused Enter keeps the cells its short form needs; the hints beside it give way. */}
+              <box
+                flexDirection="row"
+                flexShrink={1}
+                minWidth={startupNotice()?.type === "queued" ? undefined : TuiLayout.startupNoticeShort(TuiLayout.StartupNotice.interrupted).length}
+                marginLeft={TuiLayout.Prompt.statusInset}
+              >
                 {startupNoticeView()}
               </box>
             </Match>
