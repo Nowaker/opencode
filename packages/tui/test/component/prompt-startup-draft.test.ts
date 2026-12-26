@@ -176,6 +176,33 @@ test.each([
   })
 })
 
+test.each([false, true])("a final text and its Enter do not go out on an agent and model picked since the draft came, with a permission in between: %p", async (permission) => {
+  await handedOver({ draft: drafted("an older text"), secondAgent: true }, async (rig, commit) => {
+    await shows(rig, "Build · Model")
+    rig.api.keymap.dispatchCommand("agent.cycle")
+    await shows(rig, "Deep · Other")
+    if (permission) await answerPermission(rig)
+    expect(await commit(true, { text: "an older text, finished" })).toBe("conflict")
+    expect(rig.api.prompt.read().input).toBe("an older text")
+    rig.submit("a later prompt")
+    await sentNothingBefore(rig, "a later prompt")
+  })
+})
+
+test("while the session retries, the line about an Enter that was not taken has a row of its own", async () => {
+  await handedOver({ draft: drafted("an older text") }, async (rig) => {
+    await rig.emit({ id: "evt_retry", type: "session.status",
+      properties: { sessionID, status: { type: "retry", attempt: 3, message: "overloaded", next: Date.now() + 3_600_000 } } })
+    await shows(rig, "attempt #3")
+    rig.input.pressEnter()
+    await shows(rig, TuiLayout.StartupNotice.unconfirmed)
+    const rows = (await rig.show()).split("\n")
+    const row = (text: string) => rows.findIndex((line) => line.includes(text))
+    expect(row(TuiLayout.StartupNotice.unconfirmed)).toBeGreaterThan(row("attempt #3"))
+    expect(rig.prompts).toHaveLength(0)
+  })
+})
+
 test("a final text that comes while a permission is in the prompt's place is not taken, and its Enter sends nothing", async () => {
   await handedOver({ draft: drafted("an older text") }, async (rig, commit, { directory }) => {
     await askPermission(rig)

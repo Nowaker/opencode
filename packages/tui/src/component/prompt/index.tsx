@@ -318,6 +318,8 @@ type StashedStartup = {
   // newer one if nobody has changed anything since the draft was handed over.
   transfer?: Transfer
   untouched?: boolean
+  // The agent, model and variant the draft was handed over on, once they were known.
+  selection?: InstantCache.Selection
 }
 type StartupNotice =
   | ({ type: "queued"; mountedEnter?: "early" | "settled" } & InstantSession.Queued)
@@ -3219,8 +3221,8 @@ export function Prompt(props: PromptProps) {
       offeredAt = edits()
       offeredCaret = startupDraft()?.caret
     }
-    // Its choice of agent and model was applied there already, so only a change since counts.
-    const returnedSelection = returned && !startupDraft()?.profile ? untrack(startupSelection) : undefined
+    // Not what the prompt shows now: that may have changed while the draft was in none.
+    const returnedSelection = returned && !startupDraft()?.profile ? saved?.startup?.selection ?? untrack(startupSelection) : undefined
     startupUntouched = () => {
       const current = startupDraft()
       return !!current && edits() === offeredAt && typing.draftID === current.draftID && input.plainText === current.text &&
@@ -3407,6 +3409,7 @@ export function Prompt(props: PromptProps) {
       },
       transfer: draft && awaitsCommit(startupTransfer) ? startupTransfer : undefined,
       untouched: startupUntouched?.(),
+      selection: resolvedProfile === draft ? appliedProfile : undefined,
     }
   }
 
@@ -3629,7 +3632,11 @@ export function Prompt(props: PromptProps) {
     resolvedProfile = request
     refusalShown = false
     const profile = request.profile
-    if (!profile) return (profileConfirmed = true)
+    // A draft that chose nothing was handed over on what the prompt shows, and another choice since is the person's.
+    if (!profile) {
+      appliedProfile = untrack(startupSelection)
+      return (profileConfirmed = true)
+    }
     const result = untrack(() => startupProfile.setProfile({ sessionID: request.sessionID, ...profile }))
     appliedProfile = untrack(startupSelection)
     return (profileConfirmed = result.status === "applied" &&
@@ -4498,6 +4505,12 @@ export function Prompt(props: PromptProps) {
             </box>
           </Show>
         </box>
+        {/* The retry error takes the whole row above, and what became of an Enter must not wait for it to end. */}
+        <Show when={props.sessionID && startupNotice() && status().type === "retry"}>
+          <box flexDirection="row" flexShrink={0} marginLeft={TuiLayout.Prompt.statusInset}>
+            {startupNoticeView()}
+          </box>
+        </Show>
       </box>
       <Autocomplete
         sessionID={props.sessionID}
