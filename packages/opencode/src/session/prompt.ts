@@ -1298,7 +1298,7 @@ const layer = Layer.effect(
               const userMsg: SessionV1.User = {
                 id: input.messageID ?? MessageID.ascending(),
                 sessionID: input.sessionID,
-                time: { created: Date.now() },
+                time: { created: yield* MessageV2.arrivalTime(input.sessionID).pipe(Effect.provideService(Database.Service, database)) },
                 role: "user",
                 agent: input.agent,
                 model: { providerID: model.providerID, modelID: model.modelID },
@@ -1322,7 +1322,7 @@ const layer = Layer.effect(
                 agent: input.agent,
                 cost: 0,
                 path: { cwd: ctx.directory, root: ctx.worktree },
-                time: { created: Date.now() },
+                time: { created: MessageV2.timeAfter(userMsg.time.created) },
                 role: "assistant",
                 tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
                 modelID: model.modelID,
@@ -1365,13 +1365,13 @@ const layer = Layer.effect(
               }
               const completed = Date.now()
               if (!msg.time.completed) {
-                msg.time.completed = completed
+                msg.time.completed = Math.max(completed, msg.time.created)
                 yield* sessions.updateMessage(msg)
               }
               if (part.state.status === "running") {
                 part.state = {
                   status: "completed",
-                  time: { ...part.state.time, end: completed },
+                  time: { ...part.state.time, end: Math.max(completed, part.state.time.start) },
                   input: part.state.input,
                   title: "",
                   metadata: { output },
@@ -2058,6 +2058,9 @@ const layer = Layer.effect(
             const marked = Option.isSome(before) && before.value.info.role === "user" && before.value.info.profileChosen
             if (marked || namesOtherProfile(input, requested, current)) admittedInfo.profileChosen = true
           }
+          // Read here, behind the write lock: another prompt can have come in while this one's files were read.
+          if (!isNotice) admittedInfo.time = { created: yield* MessageV2.arrivalTime(input.sessionID, info.time.created).pipe(
+            Effect.provideService(Database.Service, database)) }
           yield* sessions.createMessage(admittedInfo)
           for (const part of parts) yield* sessions.updatePart(part)
           if (nextTurn?.pending) {
@@ -3921,7 +3924,8 @@ const layer = Layer.effect(
       const error = new NamedError.Unknown({ message: pause.reason ?? "Relaunch the subagent." }).toObject()
       for (const { info } of stranded) {
         if (info.role !== "user") continue
-        yield* errorReply({ sessionID: session.id, parentID: info.id, agent: info.agent, model: info.model, error })
+        yield* errorReply({ sessionID: session.id, parentID: info.id, agent: info.agent, model: info.model, error,
+          created: MessageV2.timeAfter(info.time.created) })
       }
       const answered = new Set<string>(stranded.map(({ info }) => info.id))
       const { held, ...rest } = pause
@@ -5518,7 +5522,7 @@ const layer = Layer.effect(
                 role: "user",
                 agent: session.agent ?? (yield* agents.defaultInfo()).name,
                 model: yield* currentModel(sessionID),
-                time: { created: Date.now() },
+                time: { created: yield* MessageV2.arrivalTime(sessionID) },
               })
               const partID = PartID.ascending()
               const part = yield* sessions.updatePart({ ...input.part, id: partID, sessionID, messageID })
@@ -5527,7 +5531,8 @@ const layer = Layer.effect(
               const pause = yield* pauses.get(sessionID)
               if (pause && ParkedChildRecovery.isFinal(pause)) {
                 yield* errorReply({ sessionID, parentID: messageID, agent: info.agent, model: info.model,
-                  error: new NamedError.Unknown({ message: pause.reason ?? "Relaunch the subagent." }).toObject() })
+                  error: new NamedError.Unknown({ message: pause.reason ?? "Relaunch the subagent." }).toObject(),
+                  created: MessageV2.timeAfter(info.time.created) })
                 return { result: { kind: "stored", messageID, partID } as const, wake: false }
               }
               const held = yield* hold(sessionID, { info, parts: [part] })

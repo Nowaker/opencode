@@ -9628,9 +9628,9 @@ describe("busy stage", () => {
   )
 })
 
-// A session moved here from a machine whose clock runs fast, or one whose clock was set back, holds steps from the future.
-for (const rule of ["next_step", "turn_end"] as const) {
-  it.instance(`a new prompt reaches the model once when the newest step is ahead of the clock, with ${rule}`, () =>
+// A session moved here from a machine whose clock runs fast, or one whose clock was set back, holds rows from the future.
+for (const rule of ["next_step", "turn_end"] as const) for (const ahead of ["the newest step", "every row"] as const) {
+  it.instance(`a new prompt reaches the model once when ${ahead} is ahead of the clock, with ${rule}`, () =>
     Effect.gen(function* () {
       const { llm } = yield* useServerConfig((url) => ({ ...twoModelCfg(url), queued_prompts: rule }))
       const prompt = yield* SessionPrompt.Service
@@ -9641,7 +9641,7 @@ for (const rule of ["next_step", "turn_end"] as const) {
       yield* prompt.prompt(typedInput(sessionID, "the first prompt"))
       const now = Date.now()
       for (const { info } of yield* sessions.messages({ sessionID })) {
-        const created = info.role === "assistant" ? now + 60_000 : now - 600_000
+        const created = info.role === "assistant" ? now + 60_000 : ahead === "every row" ? now + 59_000 : now - 600_000
         yield* sessions.updateMessage({ ...info, time: { ...info.time, created } })
         yield* db.update(MessageTable).set({ time_created: created }).where(eq(MessageTable.id, info.id)).run().pipe(Effect.orDie)
       }
@@ -9731,3 +9731,58 @@ for (const rule of ["next_step", "turn_end"] as const) {
     30_000,
   )
 }
+
+/** Puts every row the session has a minute ahead of this machine's clock. */
+const moveAhead = Effect.fn("test.moveAhead")(function* (sessionID: SessionID) {
+  const sessions = yield* Session.Service
+  const { db } = yield* Database.Service
+  const created = Date.now() + 60_000
+  for (const { info } of yield* sessions.messages({ sessionID })) {
+    yield* sessions.updateMessage({ ...info, time: { ...info.time, created } })
+    yield* db.update(MessageTable).set({ time_created: created }).where(eq(MessageTable.id, info.id)).run().pipe(Effect.orDie)
+  }
+  return created
+})
+
+noLLMServer.instance("a ! command in a session ahead of the clock does not end before it starts", () =>
+  Effect.gen(function* () {
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const { id: sessionID } = yield* sessions.create({ title: "Pinned", permission: allowAll })
+    yield* prompt.prompt(typedInput(sessionID, "the first prompt", { noReply: true }))
+    const ahead = yield* moveAhead(sessionID)
+    const { info, parts } = yield* prompt.shell({ sessionID, agent: "build", model: ref, command: "echo ran" })
+    if (info.role !== "assistant") throw new Error("expected the command's reply")
+    expect(info.time.created).toBeGreaterThan(ahead)
+    expect(info.time.completed).toBeGreaterThanOrEqual(info.time.created)
+    const time = completedTool(parts)?.state.time
+    expect(time?.end).toBeGreaterThanOrEqual(time?.start ?? Infinity)
+  }),
+  { config: cfg },
+)
+
+noLLMServer.instance("a prompt that took long to prepare is stored behind one that came in meanwhile, ahead of the clock", () =>
+  Effect.gen(function* () {
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const { id: sessionID } = yield* sessions.create({ title: "Pinned", permission: allowAll })
+    yield* prompt.prompt(typedInput(sessionID, "the first prompt", { noReply: true }))
+    yield* moveAhead(sessionID)
+    const held = Promise.withResolvers<void>(), release = Promise.withResolvers<void>()
+    const gate = yield* Effect.acquireRelease(
+      Effect.sync(() => Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch() {
+        held.resolve()
+        await release.promise
+        return new Response("go")
+      } })),
+      (server) => Effect.promise(async () => { release.resolve(); await server.stop(true) }),
+    )
+    const slow = yield* prompt.prompt(typedInput(sessionID, `[held] ${gate.url}`, { noReply: true })).pipe(Effect.forkChild)
+    yield* awaitWithTimeout(Effect.promise(() => held.promise), "the slow prompt never reached its hook", "20 seconds")
+    const fast = yield* prompt.prompt(typedInput(sessionID, "the fast prompt", { noReply: true }))
+    release.resolve()
+    const last = yield* awaitWithTimeout(Fiber.join(slow), "the slow prompt was never stored", "20 seconds")
+    expect((yield* sessions.messages({ sessionID })).slice(1).map(({ info }) => info.id)).toEqual([fast.info.id, last.info.id])
+  }),
+  { config: { ...cfg, plugin: [pathToFileURL(path.join(import.meta.dir, "..", "fixture", "held-message-plugin.ts")).href] } },
+)

@@ -1541,11 +1541,24 @@ export function timeAfter(newest = 0) {
 }
 
 /** The same behind everything the session has stored, for a compaction's rows: rare, and stored without a history at hand. */
-export const nextTime = Effect.fnUntraced(function* (sessionID: SessionID) {
+export const nextTime = (sessionID: SessionID) => newestTime(sessionID).pipe(Effect.map(timeAfter))
+
+/**
+ * The time for input that arrives now: when it `arrived` by this machine's clock, unless the session holds a row from the
+ * future. Input stored before a prompt that already has its answer counts as read, and is never answered.
+ */
+export function arrivesAfter(newest = 0, arrived = Date.now()) {
+  return newest > Date.now() ? newest + 1 : arrived
+}
+
+export const arrivalTime = (sessionID: SessionID, arrived?: number) =>
+  newestTime(sessionID).pipe(Effect.map((newest) => arrivesAfter(newest, arrived)))
+
+const newestTime = Effect.fnUntraced(function* (sessionID: SessionID) {
   const { db } = yield* Database.Service
   const row = yield* db.select({ created: MessageTable.time_created }).from(MessageTable).where(eq(MessageTable.session_id, sessionID))
     .orderBy(desc(MessageTable.time_created)).limit(1).get().pipe(Effect.orDie)
-  return timeAfter(row?.created)
+  return row?.created
 })
 
 // The user messages after the newest assistant message: prompts and notes no step has read yet. Notices are left
