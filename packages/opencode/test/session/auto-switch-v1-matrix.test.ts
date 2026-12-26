@@ -993,7 +993,7 @@ for (const { name, home, away, second, homeWire, awayWire } of directions) {
         asked.push(compacted)
         return false
       } })
-      ctx.fixture.enqueue(homeWire, "First answer", made ? "the summary" : { tooLarge: true }, "Second answer")
+      ctx.fixture.enqueue(homeWire, "First answer", ...(made ? ["the summary"] : [{ tooLarge: true }, { tooLarge: true }]), "Second answer")
       yield* ctx.submit(submission(ctx.sessionID, home, "First."))
       yield* awaitFreshAdmission(ctx.sessionID)
       const compaction = yield* SessionCompaction.Service

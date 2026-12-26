@@ -207,6 +207,10 @@ export function parkReason(message: string, code: Refusal["code"] = REFUSAL_CODE
   return `opencode paused this session because Meridian had no account that could run its step; it resumes once one can. ${message}`
 }
 
+/** No step fits the model any more, and every try at compacting the conversation failed. */
+export const COMPACTION_PARK_REASON =
+  "opencode paused this session because its conversation no longer fits the model and compacting it failed, also for its older part alone. Unpausing tries again. Switch to another model first if this one keeps failing, or undo the last prompt."
+
 /** An automatic switch to another provider stopped the step for `cause`. */
 export function switchParkReason(reason: string) {
   const cause = reason === "context-budget" ? "the conversation is too large for it" : reason

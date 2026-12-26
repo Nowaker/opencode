@@ -28,9 +28,10 @@ for (const outcome of ["succeeds", "fails", "finished before settlement"] as con
       const answer = "fixture answer to unread work"
       const draft = "fixture rolled-back summary narrative"
       const finished = outcome === "finished before settlement"
+      const requests = outcome === "succeeds" ? 3 : 4
       const request = () => ({ signal: AbortSignal.timeout(20_000) })
       yield* llm.text("fixture earlier answer")
-      if (outcome === "fails") yield* llm.error(400, { error: { message: "fixture summary failure" } })
+      if (outcome === "fails") for (let i = 0; i < 2; i++) yield* llm.error(400, { error: { message: "fixture summary failure" } })
       if (outcome === "succeeds") yield* llm.text("fixture summary")
       if (finished) {
         yield* llm.textMatch((hit) => JSON.stringify(hit.body.messages).includes(human), answer)
@@ -101,7 +102,7 @@ for (const outcome of ["succeeds", "fails", "finished before settlement"] as con
         ).all(sessionID)).toEqual([{ finish: null }])
         db.run("DROP TRIGGER interrupt_settlement")
       }
-      yield* drain(finished ? 4 : 3)
+      yield* drain(requests)
 
       const restarted = yield* opencode.serve(launch)
       const api = createOpencodeClient({ baseUrl: restarted.url, directory: home })
@@ -110,7 +111,7 @@ for (const outcome of ["succeeds", "fails", "finished before settlement"] as con
       const drained = yield* Effect.promise(() => api.session.sendNow({ sessionID }, request()))
       expect(drained.error).toMatchObject({ reason: "empty" })
       const hits = yield* llm.hits
-      expect(hits).toHaveLength(finished ? 4 : 3)
+      expect(hits).toHaveLength(requests)
       for (const summary of hits.slice(1, -1)) {
         expect(JSON.stringify(summary.body.messages)).toContain("fixture earlier prompt")
         expect(JSON.stringify(summary.body.messages)).not.toContain(human)
