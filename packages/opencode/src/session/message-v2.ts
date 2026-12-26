@@ -1153,15 +1153,14 @@ export function isCompactionNote(part: Part) {
   return part.type === "text" && part.metadata?.compaction_note === true
 }
 
-/** Drops every compaction that failed, its request with its attempt: neither says anything about the conversation. */
+/**
+ * Drops every compaction that failed, its request with its attempt: neither says anything about the conversation. So does
+ * one without a finish, which another engine may still be writing.
+ */
 export function withoutFailedCompactions(msgs: WithParts[]) {
-  const failed = new Set(
-    msgs.flatMap((msg) =>
-      msg.info.role === "assistant" && msg.info.summary && msg.info.error ? [msg.info.id, msg.info.parentID] : [],
-    ),
-  )
-  for (const msg of msgs)
-    if (msg.info.role === "assistant" && msg.info.summary && !msg.info.error) failed.delete(msg.info.parentID)
+  const attempts = msgs.flatMap(({ info }) => (info.role === "assistant" && info.summary ? [info] : []))
+  const failed = new Set(attempts.flatMap((info) => (info.error || !info.finish ? [info.id, info.parentID] : [])))
+  for (const info of attempts) if (info.finish && !info.error) failed.delete(info.parentID)
   return failed.size === 0 ? msgs : msgs.filter((msg) => !failed.has(msg.info.id))
 }
 

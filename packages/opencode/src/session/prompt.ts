@@ -113,6 +113,7 @@ import { NotFoundError } from "@/storage/storage"
 import { SessionTools } from "./tools"
 import { LLMEvent } from "@opencode-ai/llm"
 import { OwnerQuiescence } from "@/owner/quiescence"
+import { Engine } from "@/owner/engine"
 import { Runner } from "@/effect/runner"
 import { BackgroundTask } from "./background-task"
 import type { ApprovedAction, ApprovedActionReceipt } from "@opencode-ai/plugin"
@@ -2644,7 +2645,7 @@ const layer = Layer.effect(
      * the task that launched it would have delivered it.
      */
     const orphaned = Effect.fnUntraced(function* (sessionID: SessionID, pause: SessionPause.Info, inherited: boolean) {
-      if (pause.stoppedAt === undefined || runs.has(sessionID) || waiterElsewhere(pause.waiter)) return false
+      if (pause.stoppedAt === undefined || runs.has(sessionID) || Engine.processElsewhere(pause.waiter)) return false
       if (inherited) return true
       return (yield* sessions.get(sessionID).pipe(Effect.orDie)).parentID !== undefined
     })
@@ -3406,13 +3407,13 @@ const layer = Layer.effect(
     // The engine that wrote this summary died before it stored what follows it. Cut off, the summary leaves its request
     // pending, so the compaction runs once more and leaves out the same prompts. The history was read before the write lock,
     // so another run or machine may have gone on since.
-    const reopenCompaction = Effect.fnUntraced(function* (sessionID: SessionID) {
+    const reopenCompaction = Effect.fnUntraced(function* (sessionID: SessionID, marks: readonly PartID[]) {
       yield* DatabaseTransaction.batch(db, Effect.gen(function* () {
         yield* sessions.requireExecutionHome(sessionID)
         const open = openSummary(yield* MessageV2.filterCompactedEffect(sessionID).pipe(
           Effect.provideService(Database.Service, database),
         ))
-        if (!open) return
+        if (!open || open.marks.some(({ part }) => !marks.includes(part.id))) return
         for (const part of open.request.parts.filter(MessageV2.isCompactionNote))
           yield* sessions.removePart({ sessionID, messageID: open.request.info.id, partID: part.id })
         yield* sessions.updateMessage(MessageV2.cutOffSummary(open.summary))
@@ -3472,8 +3473,11 @@ const layer = Layer.effect(
           const rule = queueRule(yield* config.get())
           const paused = yield* pauses.get(sessionID)
           if (resume !== run?.resume || released !== releasedInput.get(sessionID)) continue
-          if (openSummary(storedHistory)) {
-            yield* reopenCompaction(sessionID)
+          // An engine that lives still stores what follows its summary. The next step asks again about one that may live.
+          const open = openSummary(storedHistory)
+          if (open && !(yield* Effect.filter(open.marks, ({ engine }) =>
+            Engine.livesElsewhere(engine).pipe(Effect.map((lives) => lives !== false)))).length) {
+            yield* reopenCompaction(sessionID, open.marks.map(({ part }) => part.id))
             continue
           }
           const unwithdrawn = storedHistory.filter((msg) => !run.withdrawn.has(msg.info.id))
@@ -5334,18 +5338,3 @@ export const node = LayerNode.make({
 })
 
 export * as SessionPrompt from "./prompt"
-
-/*
- * Whether another living engine on this host waits in the pause: it resumes the turn itself once it sees the pause
- * cleared, so it must not be driven here too.
- */
-function waiterElsewhere(waiter: SessionPause.Info["waiter"]) {
-  if (!waiter || waiter.owner === OwnerQuiescence.status().ownerID) return false
-  if (waiter.host !== os.hostname() || waiter.pid === process.pid) return false
-  try {
-    process.kill(waiter.pid, 0)
-    return true
-  } catch (error) {
-    return error instanceof Error && "code" in error && error.code === "EPERM"
-  }
-}

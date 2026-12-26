@@ -1,7 +1,8 @@
 import { Database } from "@opencode-ai/core/database/database"
 import { DatabaseTransaction } from "@opencode-ai/core/database/transaction"
 import type { SessionV1 } from "@opencode-ai/core/v1/session"
-import { Cause, Effect } from "effect"
+import { Cause, Effect, Schema } from "effect"
+import { Engine } from "@/owner/engine"
 import { isRecord } from "@/util/record"
 import { Agent } from "@/agent/agent"
 import { Plugin } from "@/plugin"
@@ -97,13 +98,16 @@ function canceledStamp(msg: SessionV1.WithParts) {
 export function openPart(input: { sessionID: SessionID; messageID: MessageID }): SessionV1.TextPart {
   return {
     id: PartID.ascending(), messageID: input.messageID, sessionID: input.sessionID,
-    type: "text", text: "", ignored: true, synthetic: true, metadata: { compaction_open: true },
+    type: "text", text: "", ignored: true, synthetic: true, metadata: { compaction_open: Engine.self() },
   }
 }
 
+const isOpenMark = Schema.is(Schema.Struct({ compaction_open: Engine.Identity }))
+
+/** What keeps a compaction's request open, each with the engine that is making the compaction. */
 export function openParts(msg: SessionV1.WithParts) {
-  return msg.parts.filter((part): part is SessionV1.TextPart =>
-    part.type === "text" && part.metadata?.compaction_open === true)
+  return msg.parts.flatMap((part) => part.type === "text" && isOpenMark(part.metadata)
+    ? [{ part, engine: part.metadata.compaction_open }] : [])
 }
 
 /**
@@ -112,11 +116,12 @@ export function openParts(msg: SessionV1.WithParts) {
  */
 export function openSummary(messages: SessionV1.WithParts[]) {
   for (const request of messages) {
-    if (!openParts(request).length) continue
+    const marks = openParts(request)
+    if (!marks.length) continue
     const summary = messages.map((msg) => msg.info).find((info): info is SessionV1.Assistant =>
       info.role === "assistant" && !!info.summary && !!info.finish && !info.error && info.parentID === request.info.id)
     if (summary && !messages.some((msg) => compareMessageTime(msg.info, summary) > 0 &&
-      (msg.info.role === "assistant" || continuationPart(msg)))) return { request, summary }
+      (msg.info.role === "assistant" || continuationPart(msg)))) return { request, summary, marks }
   }
 }
 

@@ -32,6 +32,7 @@ import { canceledPart, isPersonsInput, isQueuedInput, openPart, openParts, settl
 import { compareMessageTime, isMachineInput, queueRule, type Profile } from "./prompt-profile"
 import { LiveEvents } from "./live-events"
 import { SessionPause } from "./pause"
+import { Engine } from "@/owner/engine"
 import { SessionAbort } from "./abort"
 import { SummaryRequest } from "./summary-request"
 
@@ -461,7 +462,12 @@ const layer = Layer.effect(
       // a copy, but reads like one whose engine shut down in good order.
       const cutOff = input.messages.filter(({ info }) =>
         info.role === "assistant" && info.summary && info.parentID === parentID && !info.finish && !info.error)
-      for (const { info } of cutOff) if (info.role === "assistant") yield* session.updateMessage(MessageV2.cutOffSummary(info))
+      // One that is still being written by an engine that lives, or may live, is not this one's to end.
+      const marks = openParts(parent)
+      const living = yield* Effect.filter(marks, ({ engine }) =>
+        Engine.livesElsewhere(engine).pipe(Effect.map((lives) => lives !== false)))
+      if (!living.length) for (const { info } of cutOff)
+        if (info.role === "assistant") yield* session.updateMessage(MessageV2.cutOffSummary(info))
       const all = cutOff.length ? input.messages.filter((msg) => !cutOff.includes(msg)) : input.messages
       let messages = all
       let replay:
@@ -634,8 +640,9 @@ const layer = Layer.effect(
           created: Date.now(),
         },
       }
-      const open = openParts(parent)[0] ??
-        (yield* session.updatePart(openPart({ sessionID: input.sessionID, messageID: parentID })))
+      const open = yield* session.updatePart(openPart({ sessionID: input.sessionID, messageID: parentID }))
+      for (const { part } of marks) if (!living.some((mark) => mark.part === part))
+        yield* session.removePart({ sessionID: input.sessionID, messageID: parentID, partID: part.id })
       yield* session.createMessage(msg)
       const processor = yield* processors.create({
         assistantMessage: msg,
