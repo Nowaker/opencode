@@ -4148,6 +4148,81 @@ const onIdle = Effect.fnUntraced(function* (sessionID: SessionID, idles: Deferre
   return () => off
 })
 
+const heldMessage = Effect.fnUntraced(function* (sessionID: SessionID) {
+  const [held] = (yield* (yield* SessionPause.Service).get(sessionID))!.held!
+  return (yield* (yield* Session.Service).messages({ sessionID })).find((item) => item.info.id === held!.messageID)!
+})
+
+const unqueued = (exit: Exit.Exit<unknown, unknown>) =>
+  Exit.isSuccess(exit) ? "removed" : (Cause.squash(exit.cause) as { _tag?: string; name?: string; reason?: string })
+
+it.instance("a prompt that a pause holds can be taken back at rest, and the pause stays without it", () =>
+  Effect.gen(function* () {
+    const ctx = yield* holdingOne()
+    const sessionID = ctx.chat.id
+    const first = yield* heldMessage(sessionID)
+    const second = text(sessionID, "the second to wait")
+    yield* ctx.prompt.prompt(second)
+    const { held, ...rest } = (yield* ctx.pauses.get(sessionID))!
+    expect(held).toHaveLength(2)
+
+    const taken = yield* ctx.prompt.unqueue({ sessionID, messageID: first.info.id })
+    expect(taken.parts).toEqual(first.parts)
+    expect((yield* ctx.pauses.get(sessionID))?.held).toEqual(held!.slice(1))
+    yield* ctx.prompt.unqueue({ sessionID, messageID: second.messageID! })
+    // Whoever asked for the pause ends it. Nothing is left for it to run then.
+    expect(yield* ctx.pauses.get(sessionID)).toEqual(rest)
+    expect((yield* ctx.sessions.messages({ sessionID })).filter((item) => !MessageV2.isNotice(item))).toEqual([])
+    yield* ctx.prompt.unpause({ sessionID })
+    yield* idle(sessionID)
+    expect(yield* ctx.llm.calls).toBe(0)
+    expect(yield* ctx.pauses.get(sessionID)).toBeUndefined()
+  }),
+)
+
+it.instance("a prompt from before the pause, which it does not hold, is not taken back at rest", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const sessionID = ctx.chat.id
+    const before = text(sessionID, "came before", { noReply: true })
+    yield* ctx.prompt.prompt(before)
+    yield* ctx.prompt.pause({ sessionID, source: { kind: "tui" } })
+    const exit = yield* ctx.prompt.unqueue({ sessionID, messageID: before.messageID! }).pipe(Effect.exit)
+    expect(unqueued(exit)).toMatchObject({ reason: "idle" })
+    expect(JSON.stringify(yield* ctx.sessions.messages({ sessionID }))).toContain("came before")
+  }),
+)
+
+for (const [when, refusal, change] of [
+  ["moved to another machine", "WrongExecutionHome", (sessionID: SessionID) => ({ vibeterm: { transferReplica: {
+    jobId: "move", machineId: "target-machine", sourceMachineId: "source-machine", at: 1, machine: "target", source: "source",
+    sessionId: sessionID,
+  } } })],
+  ["got a protected history", "ProtectedMessageHistoryError", (sessionID: SessionID) => ({ messageHistory: {
+    version: 1, sessionID, revision: 1, generation: "one", boundaryMessageID: "msg_boundary", boundaryCreatedAt: 1,
+    historyFingerprint: "fingerprint",
+  } })],
+] as const)
+  it.instance(`a prompt is not taken back when the session ${when} just before it is deleted`, () =>
+    Effect.gen(function* () {
+      const ctx = yield* holdingOne()
+      const sessionID = ctx.chat.id
+      const { db } = yield* Database.Service
+      const message = yield* heldMessage(sessionID)
+      const pause = yield* storedPause(sessionID)
+      // Every check that is made ahead of the write lock has passed by then.
+      const mutate = ctx.pauses.mutate
+      const spy = spyOn(ctx.pauses, "mutate").mockImplementation((input, work) =>
+        db.update(SessionTable).set({ metadata: { pause, ...change(sessionID) } }).where(eq(SessionTable.id, sessionID)).run().pipe(
+          Effect.orDie, Effect.andThen(mutate(input, work))))
+      yield* Effect.addFinalizer(() => Effect.sync(() => spy.mockRestore()))
+      const exit = yield* ctx.prompt.unqueue({ sessionID, messageID: message.info.id }).pipe(Effect.exit)
+      expect(unqueued(exit)).toMatchObject({ _tag: refusal })
+      expect(yield* ctx.sessions.messages({ sessionID })).toContainEqual(message)
+      expect(yield* storedPause(sessionID)).toEqual(pause)
+    }),
+  )
+
 it.instance("a new pause before the run of an unpause keeps what that unpause still owed", () =>
   Effect.gen(function* () {
     const ctx = yield* holdingOne()
@@ -4671,6 +4746,56 @@ it.instance("an engine is not taken for gone because `ps` failed, nor for ever",
     yield* says("echo 'Thu Jan  1 00:00:00 1970'")
     expect(yield* ctx.pauses.get(sessionID)).toBeUndefined()
     expect(yield* listed).toBe(false)
+  }),
+)
+
+for (const [when, answer] of [
+  ["its run", { reason: "idle" }],
+  ["its run has read anything", "removed"],
+  ["its run has stored anything", { reason: "started" }],
+] as const)
+  it.instance(`the only prompt of a pause that is being lifted, taken back before ${when}, leaves no pause behind`, () =>
+    Effect.gen(function* () {
+      const ctx = yield* holdingOne()
+      const sessionID = ctx.chat.id
+      const { info } = yield* heldMessage(sessionID)
+      yield* ctx.llm.text("answered")
+      const answers: unknown[] = []
+      const takeBack = ctx.prompt.unqueue({ sessionID, messageID: info.id }).pipe(
+        Effect.exit, Effect.map((exit) => { answers.push(unqueued(exit)) }))
+      if (when === "its run") yield* whileLifted(sessionID, takeBack)
+      else if (when === "its run has read anything") {
+        const goOn = yield* unpausedBeforeFirstRow(sessionID)
+        yield* takeBack
+        yield* goOn
+      } else {
+        const taken = ctx.pauses.taken
+        const spy = spyOn(ctx.pauses, "taken").mockImplementation((...args) => takeBack.pipe(Effect.andThen(taken(...args))))
+        yield* Effect.addFinalizer(() => Effect.sync(() => spy.mockRestore()))
+        yield* ctx.prompt.unpause({ sessionID })
+      }
+      yield* pollWithTimeout(
+        storedPause(sessionID).pipe(Effect.map((pause) => (pause === null ? true : undefined))), "the pause stayed", "15 seconds")
+      yield* idle(sessionID)
+      expect(answers).toMatchObject([answer])
+      expect(yield* ctx.llm.calls).toBe(answer === "removed" ? 0 : 1)
+    }),
+  )
+
+it.instance("the only prompt of a pause whose unpause is owed can be taken back, and the repeated unpause ends that pause", () =>
+  Effect.gen(function* () {
+    const ctx = yield* holdingOne()
+    const sessionID = ctx.chat.id
+    const { info } = yield* heldMessage(sessionID)
+    const lifted = { ...otherEngine(), pid: 2 ** 30 }
+    yield* ctx.sessions.setMetadata({ sessionID, metadata: { pause: { ...((yield* storedPause(sessionID)) as object), lifted } } })
+    yield* ctx.prompt.unqueue({ sessionID, messageID: info.id })
+    expect(yield* ctx.pauses.get(sessionID)).not.toHaveProperty("held")
+    expect(yield* ctx.pauses.owed(sessionID)).toBe(true)
+    yield* ctx.prompt.unpause({ sessionID })
+    expect(yield* storedPause(sessionID)).toBeNull()
+    yield* idle(sessionID)
+    expect(yield* ctx.llm.calls).toBe(0)
   }),
 )
 

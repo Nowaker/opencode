@@ -1409,7 +1409,7 @@ describe("session HttpApi", () => {
   )
 
   it.instance(
-    "unqueue answers 404 for an unknown message and 409 when no turn is running",
+    "unqueue answers 404 for an unknown message and 409 when neither a turn nor a pause holds the prompt",
     () =>
       Effect.gen(function* () {
         const test = yield* TestInstance
@@ -1434,6 +1434,24 @@ describe("session HttpApi", () => {
           reason: "idle",
           messageID: message.info.id,
         })
+
+        // One that the session's pause holds needs no turn, and the pause stays.
+        const json = { ...headers, "content-type": "application/json" }
+        yield* request(pathFor(SessionPaths.pause, { sessionID: session.id }), { headers, method: "POST" })
+        const held = MessageID.ascending()
+        const prompt = yield* request(pathFor(SessionPaths.prompt, { sessionID: session.id }), {
+          headers: json, method: "POST",
+          body: JSON.stringify({
+            messageID: held, agent: "build", model: { providerID: "test", modelID: "test" }, parts: [{ type: "text", text: "take me back" }],
+          }),
+        })
+        expect(prompt.status).toBe(200)
+        const taken = yield* request(pathFor(SessionPaths.unqueue, { sessionID: session.id, messageID: held }), { headers, method: "POST" })
+        expect(taken.status).toBe(200)
+        expect(yield* responseJson(taken)).toMatchObject({ info: { id: held }, parts: [{ type: "text", text: "take me back" }] })
+        const { paused } = (yield* requestJson<Record<string, { paused: object }>>(SessionPaths.status, { headers }))[session.id]!
+        expect(paused).toMatchObject({ state: "paused" })
+        expect(paused).not.toHaveProperty("held")
       }),
     { git: true, config: { formatter: false, lsp: false } },
   )

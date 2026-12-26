@@ -125,7 +125,7 @@ export function DialogMessage(props: {
   const unqueueOption = {
     title: "Unqueue",
     value: "session.unqueue",
-    description: "take it back before the running turn reads it",
+    description: "take it back before the model reads it",
     onSelect: async (dialog: DialogContext) => {
       const msg = message()
       const draft = msg && messagePrompt(sync.data.part[msg.id] ?? [])
