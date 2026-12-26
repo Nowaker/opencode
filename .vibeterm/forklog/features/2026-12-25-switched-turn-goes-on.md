@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `switch-own-steps` (after `claude-full-history`)
 - First local commit: `d8d2b8518d`
-- Current local commit(s): `d8d2b8518d`
+- Current local commit(s): `d8d2b8518d`, `7854f99726`
 - Upstream base when introduced: fork only, the automatic switch is ours
 
 ## Original request
@@ -16,6 +16,7 @@ The review of [long sessions can switch](./2026-12-23-switch-long-sessions.md) f
 ## Release note
 
 - After an automatic switch, a session works on with its tools on the other provider instead of pausing at the first one.
+- Claude sessions without a set effort can switch too.
 
 ## Rationale and constraints
 
@@ -24,12 +25,15 @@ The review of [long sessions can switch](./2026-12-23-switch-long-sessions.md) f
 - `cannotCross` keeps only the checks for what can't be sent: hosted tools, unsupported media, structured answers, unfinished calls. It runs before anything is sent.
 - A finished summary and cleared or truncated results cross, so a compacted session can switch.
 - `/global/health` reports `session.auto-switch.continues-after-tool-call.v1`. Vibeterm also searches the compiled binary for that name, so it must not appear in a build without this commit.
+- A Claude session without an effort (none or `default`) counts as medium when the policy picks a target and when Meridian is asked about Claude. Opus 5.5 and 5.6, Sonnet 5.6 and Haiku 5.5 default to it; Fable and Sonnet 5.5 default to high, which is accepted. The session's own setting and requests stay without one.
+- For ChatGPT that isn't possible yet. OpenCode names no effort for GPT-6 then, and Meridian attaches its proof of refusal only to a request that names one.
 
 ## Changes
 
 | Commit | Workday | Change | Stable seam |
 |---|---|---|---|
 | `d8d2b8518d` | 2026-12-25 | One form of history, capability flag | `cannotCross` and `withoutForeignReasoning` in `packages/opencode/src/session/auto-switch-transcript.ts`; `requestMessages` in `runAttempt` in `prompt.ts`; `groups/global.ts` and `handlers/global.ts` |
+| `7854f99726` | 2026-12-25 | Claude without an effort | `requestEffort` and `probe` in `packages/opencode/src/provider/meridian-routing.ts`; `eligiblePair` and the policy's `source` in `auto-switch.ts` |
 
 ## Verification
 
