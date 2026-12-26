@@ -1133,11 +1133,71 @@ it.live("a shell command that somebody runs in the session goes on, from before 
       expect(yield* ctx.pauseAtRest(at, newest)).toBe("over")
       yield* running.release
       yield* Fiber.join(shell)
-      expect(yield* ctx.pauseAtRest(at, yield* ctx.newest)).toBe("paused")
     }),
     { git: true, config },
   ),
 )
+
+it.live("a turn that send now is about to start goes on from before it has read what is queued", () =>
+  provideTmpdirServer(
+    Effect.fnUntraced(function* ({ llm }) {
+      const ctx = yield* setup(llm)
+      const { at } = yield* ended(ctx)
+      yield* ctx.ask("a note", { noReply: true })
+      const note = yield* ctx.newest
+      const calls = yield* llm.calls
+      // It has found no pause by then, and has not read the history yet.
+      const looking = yield* heldCall(yield* SessionStatus.Service, "get")
+      yield* llm.text("hello")
+      const sent = yield* ctx.prompt.sendNow(ctx.sessionID).pipe(Effect.forkChild)
+      yield* looking.reached
+      expect(yield* ctx.pauseAtRest(at, note)).toBe("over")
+      yield* looking.release
+      expect(yield* Fiber.join(sent)).toEqual([note])
+      yield* awaitWithTimeout(llm.wait(calls + 1), "the turn never came", "60 seconds")
+    }),
+    { git: true, config },
+  ),
+)
+
+it.live("a refused send now leaves the session at rest", () =>
+  provideTmpdirServer(
+    Effect.fnUntraced(function* ({ llm }) {
+      const ctx = yield* setup(llm)
+      const { at, last } = yield* ended(ctx)
+      expect(yield* ctx.prompt.sendNow(ctx.sessionID).pipe(Effect.flip)).toMatchObject({ reason: "empty" })
+      expect(yield* ctx.pauseAtRest(at, last)).toBe("paused")
+    }),
+    { git: true, config },
+  ),
+)
+
+for (const later of ["a prompt", "send now", "a shell command"] as const)
+  it.live(`a session is not paused at rest for a turn that another one has followed: ${later}`, () =>
+    provideTmpdirServer(
+      Effect.fnUntraced(function* ({ llm }) {
+        const ctx = yield* setup(llm)
+        const { at } = yield* ended(ctx)
+        const calls = yield* llm.calls
+        if (later === "a shell command")
+          yield* ctx.prompt.shell({ sessionID: ctx.sessionID, agent: "build", command: "true" })
+        else {
+          yield* llm.text("hello")
+          if (later === "send now") {
+            yield* ctx.ask("a note", { noReply: true })
+            yield* ctx.prompt.sendNow(ctx.sessionID)
+          } else yield* ctx.ask("next")
+          yield* awaitWithTimeout(llm.wait(calls + 1), "the later turn never came", "60 seconds")
+        }
+        yield* pollWithTimeout(
+          ctx.status.pipe(Effect.map(({ type }) => (type === "idle" ? true : undefined))), "the later turn never ended", "60 seconds")
+        // The message is the newest one, and nothing runs.
+        expect(yield* ctx.pauseAtRest(at, yield* ctx.newest)).toBe("over")
+        expect(yield* (yield* SessionPause.Service).get(ctx.sessionID)).toBeUndefined()
+      }),
+      { git: true, config },
+    ),
+  )
 
 it.live("a session is at rest from the moment that it says it is idle", () =>
   provideTmpdirServer(

@@ -2149,6 +2149,7 @@ const layer = Layer.effect(
       Effect.flatMap(SessionAbort.Current, (abort) => {
         const run: Run = { seen: new Set(), withdrawn: withdrawn(sessionID), abort }
         runs.set(sessionID, run)
+        windDowns.followed(sessionID)
         return pauses.supersede(sessionID).pipe(
           Effect.andThen(work(run)),
           Effect.catchDefect((defect) => (defect instanceof RunsElsewhere
@@ -2251,7 +2252,8 @@ const layer = Layer.effect(
     })
 
     // Runs over the messages already stored, without adding a user message or replacing queued notes.
-    const sendNow = Effect.fn("SessionPrompt.sendNow")(function* (sessionID: SessionID) {
+    // `work` stays on its way until the run it starts has read it.
+    const sendNow = Effect.fn("SessionPrompt.sendNow")(function* (sessionID: SessionID, work: Coming, taken: Effect.Effect<void>) {
       const session = yield* sessions.requireExecutionHome(sessionID)
       if (session.time.archived !== undefined) return yield* new SendNowRefusedError({ sessionID, reason: "archived" })
       if (yield* pauses.get(sessionID)) return yield* new SendNowRefusedError({ sessionID, reason: "paused" })
@@ -2263,14 +2265,9 @@ const layer = Layer.effect(
       )
       const queued = MessageV2.unread(history).map((msg) => msg.info.id)
       if (queued.length === 0) return yield* new SendNowRefusedError({ sessionID, reason: "empty" })
-      const taken = comes({ sessionID, messageID: queued.at(-1) })
-      const admitted = yield* sessions.recordExecution(sessionID, (row) => Effect.succeed(row.time.archived === undefined)).pipe(
-        Effect.onError(() => taken),
-      )
-      if (!admitted) {
-        yield* taken
-        return yield* new SendNowRefusedError({ sessionID, reason: "archived" })
-      }
+      work.messageID = queued.at(-1)
+      const admitted = yield* sessions.recordExecution(sessionID, (row) => Effect.succeed(row.time.archived === undefined))
+      if (!admitted) return yield* new SendNowRefusedError({ sessionID, reason: "archived" })
       yield* drive(sessionID, queued.at(-1), undefined, true).pipe(
         Effect.catchCause((cause) =>
           Effect.gen(function* () {
@@ -2285,7 +2282,6 @@ const layer = Layer.effect(
         ),
         Effect.ensuring(taken),
         (work) => OwnerQuiescence.fork(work, scope, true),
-        Effect.onError(() => taken),
       )
       return queued
     })
@@ -5033,7 +5029,10 @@ const layer = Layer.effect(
       const session = yield* sessions.requireExecutionHome(input.sessionID)
       yield* SessionArchive.check(session, input)
       const ready = yield* Latch.make()
-      const work = Effect.andThen(taken, shellImpl(input, ready))
+      const work = Effect.sync(() => windDowns.followed(input.sessionID)).pipe(
+        Effect.andThen(taken),
+        Effect.andThen(shellImpl(input, ready)),
+      )
       return yield* state.startShell(input.sessionID, lastAssistant(input.sessionID), work, ready).pipe(
         Effect.catchDefect((error) => error instanceof MachineProvenance.ExecutionHomeChangedAfterAdmission
           ? Effect.fail(error)
@@ -5321,7 +5320,11 @@ const layer = Layer.effect(
       command: (input) => whileComing(input.sessionID, (work) => withWritableHistory(input.sessionID, command(input, work))),
       resolvePromptParts,
       unqueue: (input) => withWritableHistory(input.sessionID, unqueue(input)),
-      sendNow: (sessionID) => withWritableHistory(sessionID, sendNow(sessionID)),
+      sendNow: (sessionID) => Effect.suspend(() => {
+        const work = { sessionID }
+        const taken = comes(work)
+        return withWritableHistory(sessionID, sendNow(sessionID, work, taken)).pipe(Effect.onError(() => taken))
+      }),
       windDown: (input) => withWritableHistory(input.sessionID, windDown(input)),
       cancelWindDown: (input) => withWritableHistory(input.sessionID, cancelWindDown(input)),
       pause: (input) => withWritableHistory(input.sessionID, pauseFor(input)),
