@@ -4,9 +4,9 @@
 
 - Status: active
 - Integration branch: `dev-nowaker`
-- Development branch(es): `tool-timeout` (fork), `tool-call-limit` (upstream PR), `fix/tool-limit-ends-call`
+- Development branch(es): `tool-timeout` (fork), `tool-call-limit` (upstream PR), `fix/tool-limit-ends-call`, `fix/ended-calls-kept`
 - First local commit: `d107564059`
-- Current local commit(s): `d107564059`, `fd28603b98`, `07f983c2ec`, `97ec45c2ab`, `22a073f679`, `65823de856`, `62a633bb03`, `b8db0199a8`, `436618c6f4`
+- Current local commit(s): `d107564059`, `fd28603b98`, `07f983c2ec`, `97ec45c2ab`, `22a073f679`, `65823de856`, `62a633bb03`, `b8db0199a8`, `436618c6f4`, `ae548feca6`, `8e641ea010`
 - Upstream base when introduced: `dfb56f76c7` (upstream `v1`, `v1.19.0`)
 - Last checked against upstream: `dfb56f76c7`
 - Upstream PR: [anomalyco/opencode#54503](https://github.com/anomalyco/opencode/pull/54503)
@@ -58,9 +58,9 @@ The full design (resolution levels, built-in exemptions, bash interaction, a
 - The processor knows what runs and what has ended from the tools' `execute`, not from the stream: the SDK can start a call whose events have not arrived. A call that waits for a permission runs. A call the provider runs itself passes no `execute`, so that one counts from its announcement to its result.
 - Giving up is one step: the check that nothing runs also keeps any further call from starting. Then the stream ends, and after that the results it never brought are stored. The calls it never announced come last, in the order they started.
 - No end is written before the call's announcement while the stream lives: the SDK can run a call before the step has read what stands before it. Written early, a call stood in front of the reasoning it followed, and skipped the check for repeated calls. A person who is asked by that check is waited for like for any other permission.
-- After a limit, five minutes of silence can also cut a model that is still thinking. That was accepted: the step is repeated, nothing that ran is lost, and it is rare.
-- The stream then counts as broken once the model was silent for 5 minutes in the middle of another call, as long as the default `chunkTimeout`, or has not taken up a result for as long, and no call of the step runs any more. It ends as any broken stream after a tool ran, see [the retry in a new step](./2026-12-23-retry-after-tool-ran.md). `chunkTimeout` does not see such a stream while keepalives arrive.
-- Only a call that passed its limit starts that watch, and a command that moves to the background does not. Without one a silent stream is left alone, since a model can take minutes to write one large input that arrives in one piece.
+- Whichever way the stream ends, the ends it did not bring are stored first, in the order the calls started, and only then does the clean-up close what is left. The AI SDK delivers everything it has queued before a normal end, a pause or a compaction, but not when the stream fails or a Stop interrupts it: a result was lost there, and a retry did not know that the call had run. A call that still runs is not waited for.
+- Once any call of a step has ended, also one the provider ran or a command that moved to the background, the stream counts as broken after 5 silent minutes, as long as the default `chunkTimeout`, while no call of the step runs. The time counts from the last thing heard: an event of the stream, the end of a call, or the answer of a person who was asked about a repeated call. It ends as any broken stream after a tool ran, see [the retry in a new step](./2026-12-23-retry-after-tool-ran.md). `chunkTimeout` does not see such a stream while keepalives arrive.
+- Those 5 minutes can also cut a model that is still thinking, or that writes one large input which arrives in one piece. That was accepted: the step is repeated, nothing that ran is lost, and it is rare. Of 102,938 steps that finished well on m4max, 8 had a gap that long. A step in which no call has ended is left alone, and so is the wait for the first answer to a repeated request.
 
 ## Changes
 
@@ -81,11 +81,14 @@ The full design (resolution levels, built-in exemptions, bash interaction, a
 | `62a633bb03` | 2026-12-26 | calls followed at their `execute` | `follow`, `storeEnd`, `stalledStream` in `session/processor.ts` |
 | `b8db0199a8` | 2026-12-26 | calls the provider runs, giving up in one step, one hold for storing an end | `stalledStream`, `giveUp`, `storeEnd`, `HeldToolPermit` in `session/processor.ts` |
 | `436618c6f4` | 2026-12-26 | an end waits for the announcement | `announced`, `handleStreamed`, `storeOverdue` in `session/processor.ts` |
+| `ae548feca6` | 2026-12-26 | a finished call keeps its result however the stream ends | `storeEnds` in `session/processor.ts` |
+| `8e641ea010` | 2026-12-26 | the watch covers every step in which a call has ended | `callEnded`, `heardAt`, `stalledStream` in `session/processor.ts` |
 
 ## Verification
 
 - 2026-12-26, m4max: `shell-drain` has a call whose output never ends, one whose process is gone without an exit event, one whose command cannot be stopped, one whose long output cannot be saved, and a command that never closes. All of them outlive their limit, or keep their place, without the fix. `prompt.test.ts` ("stalled stream") has a stream that brings nothing of the ended call, its error, or a late result, one after a command stopped at its limit, and one beside which a call runs that the stream never announced, or that waits for a permission, or that the provider runs. A late result comes after the end is stored. Calls that end before their announcement stand where the stream puts them, are checked once if they repeat, and come last if they are never announced. They also read the call/result pairs of the next request. Without the fix none of these turns goes on.
 - 2026-12-26, m4max, an engine run from source with the real AI SDK and a scripted provider: a `bash` call past a 4 s limit, then half a call and only keepalives. The call was an error after 8 s, the next request went out after 308 s with that error in it, the half call was "Tool execution aborted", and the command had run once. The same with a command stopped at its own timeout of 4 s: its result was stored after 8 s and the next request, with that result, went out after 307 s.
+- 2026-12-26, m4max, `fix/ended-calls-kept`: 26 tests in `prompt.test.ts` pass. A finished call keeps its result at a normal end, an error, a Stop, a pause and a compaction, announced or not; an error and a Stop lose it without `ae548feca6`. A stream that stalls after a call that ended well, delivered or not, after a command that moved to the background, or after a call the provider ran is given up no earlier than 5 minutes after the last thing heard. With the processor of `ae548feca6` such a turn never goes on. Each of the seven rules of the watch was taken out by itself, and a test failed every time. Not run on this branch: type check, the whole `prompt.test.ts`, the larger suites, a real engine.
 - `bun test test/tool/timeout.test.ts test/session/tools.test.ts test/tool/registry.test.ts test/tool/code-mode.test.ts test/tool/code-mode-integration.test.ts` - 87 pass, on both `dev-nowaker` and upstream `v1`.
 - `bun test test/session/prompt.test.ts -t "limit|tool_timeout"` - 3 pass (hanging `.opencode/tool` ended at its limit with the turn continuing; bash raise; `tool_timeout.bash` cap).
 - `bun typecheck` in core, opencode, plugin, sdk/js - clean.
@@ -99,7 +102,8 @@ The full design (resolution levels, built-in exemptions, bash interaction, a
   10-minute default for read/write/edit/grep/glob, added to PR #54503,
   installs on desktop and m4max.
 - 2026-12-19 [`ses_d721526c6ffeaXmV9lPCDxrq2x`](../sessions/2026-12-19-delivered-prompt-profile.md) - a hung plugin or MCP tool no longer keeps the owner busy after its limit ends the call (`07f983c2ec`); vt-895.
-- 2026-12-26 [`ses_d61397930ffeCRDTK1d1Eim3W8`](https://portal.vibeterm.m4max.ts.nowaker.net/session/ses_d61397930ffeCRDTK1d1Eim3W8) - bash's own timeout and a stalled stream after a limit (`97ec45c2ab`, `22a073f679`), after the first review `65823de856`, `62a633bb03`, after the second `b8db0199a8`, and after the third `436618c6f4`.
+- 2026-12-26 [`ses_d61397930ffeCRDTK1d1Eim3W8`](https://portal.vibeterm.m4max.ts.nowaker.net/session/ses_d61397930ffeCRDTK1d1Eim3W8) - bash's own timeout and a stalled stream after a limit (`97ec45c2ab`, `22a073f679`), after the first review `65823de856`, `62a633bb03`, after the second `b8db0199a8`, and after the third `436618c6f4`. A follow-up keeps finished results (`ae548feca6`).
+- 2026-12-26 [`ses_d4c0733a9ffeX8w47sxaISMSgF`](https://portal.vibeterm.m4max.ts.nowaker.net/session/ses_d4c0733a9ffeX8w47sxaISMSgF) - the watch after any call that ended (`8e641ea010`).
 
 ## Current maintenance notes
 

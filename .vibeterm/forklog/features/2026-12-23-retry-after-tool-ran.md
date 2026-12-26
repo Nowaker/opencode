@@ -4,9 +4,9 @@
 
 - Status: active
 - Integration branch: `dev-nowaker`
-- Development branch(es): `retry-after-tool-ran` (on `45e11b4dfa`), `refusal-after-tool-ran`, `retry-followups`
+- Development branch(es): `retry-after-tool-ran` (on `45e11b4dfa`), `refusal-after-tool-ran`, `retry-followups`, `fix/half-call-left-out`
 - First local commit: `e5fb461f0f`
-- Current local commit(s): `e5fb461f0f`, `fc9603ecf4`, `89c974674c`, `e7328355d4`
+- Current local commit(s): `e5fb461f0f`, `fc9603ecf4`, `89c974674c`, `e7328355d4`, `258cd67444`
 - Upstream base when introduced: `f5019b302d`
 - Last checked against upstream: not checked. The old behavior comes from upstream.
 
@@ -30,6 +30,7 @@ Found while fixing [the history of errored steps](./2026-12-23-errored-step-tool
 - A rejected permission or question ends the turn without a retry. A captured structured answer ends it too, also when Meridian refuses the step after it.
 - A step Meridian refuses for lack of an account after a tool was called is stored the same way instead of being deleted. The session pauses as before, with `cutTurn`, and unpause goes on from the results. So does a newer prompt on another route.
 - A call stopped after it had started is stored as "Tool execution aborted. It may have run: check before repeating it." The start of the text stays, because Vibeterm's statistics look for it. The output an interrupted call had so far is followed by the same note (`interruptedOutput`). Calls stored earlier keep the old text and output, so no prompt cache changes. A `bash` command says that the connection broke when nobody canceled the run.
+- A call whose input was still arriving when the stream broke is left out of the model's history, with the reasoning that led only to it: its input is lost, and the model never made a call without one. It is marked `incomplete` when the step is closed. Calls stored before 2026-12-26 have no mark and are sent as before, so no prompt cache changes. The transcript still shows them.
 - A subagent canceled between two steps (`ended: "cancel"`) is an error for its parent. An abort that does not say a person asked leaves no mark, so there the parent can still read the last text as the result.
 - Attempts of the automatic switch and return that may be sent only once are never retried, as before.
 - A broken step has no token count. The two compaction checks use the last finished step with a count, or a summary.
@@ -42,6 +43,7 @@ Found while fixing [the history of errored steps](./2026-12-23-errored-step-tool
 | `fc9603ecf4` | 2026-12-23 | A refused step whose tool was called stays | `halt`; `park`, `dropRefused` in `prompt.ts` |
 | `89c974674c` | 2026-12-23 | Text of cut-off calls, a canceled subagent | `INTERRUPTED_CALL` in `processor.ts`; `packages/opencode/src/tool/shell.ts`; `outcome` in `background-task.ts` |
 | `e7328355d4` | 2026-12-23 | Note behind the output of interrupted calls, structured answer before a refusal, log and pause texts | `interruptedOutput` in `message-v2.ts`; `switchParkReason` in `pause.ts` |
+| `258cd67444` | 2026-12-26 | A half received call stays out of the model's history | `replayable` in `message-v2.ts`; `cleanup` in `processor.ts` |
 
 ## Verification
 
@@ -49,12 +51,14 @@ Found while fixing [the history of errored steps](./2026-12-23-errored-step-tool
 - `pause.test.ts`: a refusal after a command ran, followed by unpause, a newer prompt on another model, or another model chosen on unpause. The command runs once and its result is in the next request.
 - The result of an old step's call that arrives while the next step runs changes neither step (`late result`).
 - Taking out a rule makes a test for it fail.
+- 2026-12-26, m4max: `message-v2` 97 pass, and the tests around a stalled stream read the next request without the half received call. Without the `incomplete` mark 10 of them fail.
 - "cancel preserves the exact foreground result" asserted a second attempt within the same step. Its retry cases now expect each call in its own step.
 - On m4max: `prompt` and `message-v2` 336 pass, `compaction` and `pause` 162, `retry` and `processor-effect` 80, ten more suites that touch the processor; `bun typecheck` clean. Not tried against a real provider.
 
 ## Timeline
 
 - 2026-12-23 [`ses_d63b75b4fffe55RYk6tGVpL6ds`](https://portal.vibeterm.m4max.ts.nowaker.net/session/ses_d63b75b4fffe55RYk6tGVpL6ds) - written.
+- 2026-12-26 [`ses_d61397930ffeCRDTK1d1Eim3W8`](https://portal.vibeterm.m4max.ts.nowaker.net/session/ses_d61397930ffeCRDTK1d1Eim3W8) - half received calls (`258cd67444`).
 
 ## Current maintenance notes
 
