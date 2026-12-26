@@ -174,6 +174,8 @@ A TUI plugin can take clicks on IDs in the transcript with `api.click.on(handler
 
 A TUI plugin can take a click on the home screen footer's directory with `api.click.onDirectory(handler)`, for example to start the new session in another project. The handler gets `{ directory, location: "home_footer" }`, where `directory` is the absolute path rather than the `~`-abbreviated text shown, and returns `true` to take the click; otherwise the path is copied. Handlers run newest first, synchronously: start any work and return `true`.
 
+An answer can end with a numbered **Questions:** list of what the session still asks you. A TUI plugin can mark what became of them with `api.questions.register({ watch(target, update) })`; Vibeterm does. `watch` gets `{ sessionID, ids }`, the request IDs in the lists on screen, and returns a function that ends the watch. `update` takes `{ [requestID]: { [number]: { state, mark? } } }`, with questions numbered from 1 as in the list. `state` is `open`, `answered`, `denied`, `dismissed` or `withdrawn`: every state but `open` dims the line and puts the word behind it, as in `Which port · answered`. `mark` is a short text in front of the question, such as an emoji, cut to six columns on one line; a narrow symbol such as `↩️` shows as `↩`. What an update leaves out keeps its look, and a question never reported shows as written. Marks are only drawn: copies, exports and Find use the list as written. The newest registration wins, and its marks go when it is disposed.
+
 ---
 
 ## Commands

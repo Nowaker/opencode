@@ -65,3 +65,15 @@ test("switches speech to literal strictly above the trimmed Markdown limit", () 
     { mode: "literal", text: `${atLimit}x` },
   ])
 })
+
+test("indexes a question list line by line, without its numbering", () => {
+  const list = "<!-- vibeterm-questions:begin -->\n- qst_a Port\n- qst_b\n  - Q2 Scope\n<!-- vibeterm-questions:end -->"
+  expect(assistantBodySources(message, [text("answer", `Done.\n\n${list}`)]).map((body) => [
+    body.key, body.ordinal, "leaf" in body ? body.leaf : undefined, body.text,
+  ])).toEqual([
+    ["answer:body", [0, 0], undefined, "Done."],
+    ["answer:questions.0", [0, 1], 0, "qst_a Port"],
+    ["answer:questions.1", [0, 1], 1, "qst_b"],
+    ["answer:questions.2", [0, 1], 2, "Q2 Scope"],
+  ])
+})

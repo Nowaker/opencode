@@ -1,6 +1,7 @@
 import type {
   TuiMessageBlock,
   TuiPluginApi,
+  TuiQuestionsSource,
   TuiSessionOptionsSource,
   TuiPluginInstallOptions,
   TuiPluginInstallResult,
@@ -17,6 +18,7 @@ export function createPluginRuntime() {
   const slots = createSlots()
   const [blocks, setBlocks] = createSignal<ReadonlyArray<TuiMessageBlock>>([])
   const [optionSources, setOptionSources] = createSignal<ReadonlyArray<TuiSessionOptionsSource>>([])
+  const [questionSources, setQuestionSources] = createSignal<ReadonlyArray<TuiQuestionsSource>>([])
 
   return {
     Slot: slots.Slot,
@@ -35,6 +37,12 @@ export function createPluginRuntime() {
       setOptionSources((list) => [...list, entry])
       return () => setOptionSources((list) => list.filter((item) => item !== entry))
     },
+    questions: () => questionSources().at(-1),
+    registerQuestions(source: TuiQuestionsSource) {
+      const entry = { ...source }
+      setQuestionSources((list) => [...list, entry])
+      return () => setQuestionSources((list) => list.filter((item) => item !== entry))
+    },
     update(input: { commands?: PluginRuntimeCommands; status?: ReadonlyArray<TuiPluginStatus> }) {
       if (input.commands) setCommands(input.commands)
       if (input.status) setStatus(input.status)
@@ -44,6 +52,7 @@ export function createPluginRuntime() {
       setStatus([])
       setBlocks([])
       setOptionSources([])
+      setQuestionSources([])
       slots.clear()
     },
     setupSlots(api: TuiPluginApi, sidebar?: TuiConfig.Sidebar): HostSlots {

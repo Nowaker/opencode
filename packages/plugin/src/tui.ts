@@ -751,6 +751,35 @@ export type TuiSessionOptionsApi = {
   register: (source: TuiSessionOptionsSource) => () => void
 }
 
+export type TuiQuestionState = "open" | "answered" | "denied" | "dismissed" | "withdrawn"
+
+/**
+ * By request ID, then by question number, counted from 1 as the list shows it (`Q2`). A request that asked one
+ * question has only number 1. `mark` is a short text, such as an emoji, drawn in front of the question.
+ */
+export type TuiQuestionStates = Readonly<
+  Record<string, Readonly<Record<number, { readonly state: TuiQuestionState; readonly mark?: string }>>>
+>
+
+/** Says what became of the questions listed at the end of answers. Without one, the lists show as written. */
+export type TuiQuestionsSource = {
+  /**
+   * Called while the session on screen shows question lists, with the request IDs in them, and again when they change.
+   * `update` may be called any number of times: an ID or number it leaves out keeps what is shown, and one never
+   * reported stays as written. Must return at once and do no I/O itself. The returned function ends the watch; an
+   * `update` after that is ignored.
+   */
+  watch: (
+    target: { sessionID: string; ids: readonly string[] },
+    update: (states: TuiQuestionStates) => void,
+  ) => () => void
+}
+
+export type TuiQuestionsApi = {
+  /** The newest registration wins; disposing it restores the one before. */
+  register: (source: TuiQuestionsSource) => () => void
+}
+
 export type TuiActivityEvent = {
   readonly kind: "prompt-draft" | "transcript-scroll"
   readonly sessionID: string | null
@@ -782,6 +811,7 @@ export type TuiPluginApi = {
   click: TuiClick
   blocks: TuiMessageBlocks
   sessionOptions: TuiSessionOptionsApi
+  questions: TuiQuestionsApi
   keys: TuiKeys
   keymap: TuiKeymap
   mode: TuiModeApi

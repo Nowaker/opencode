@@ -644,6 +644,11 @@ function pluginApi(runtime: RuntimeState, plugin: PluginEntry, scope: PluginScop
         return scope.track(api.sessionOptions.register(source))
       },
     },
+    questions: {
+      register(source) {
+        return scope.track(api.questions.register(source))
+      },
+    },
     keys: api.keys,
     keymap,
     mode: createScopedMode(api.mode, scope),

@@ -10,7 +10,7 @@ import { userKind } from "./transcript-filter"
 
 type BodySource =
   | { readonly kind: "prompt" | "notice"; readonly mode: "literal"; readonly createdAt?: number }
-  | { readonly kind: "speech"; readonly mode: "markdown" | "literal"; readonly written: string; readonly createdAt: number }
+  | { readonly kind: "speech"; readonly mode: "markdown" | "literal"; readonly written: string; readonly createdAt: number; readonly leaf?: number }
   | { readonly kind: "reasoning-title" | "error"; readonly mode: "literal" }
   | { readonly kind: "reasoning-body"; readonly mode: "markdown-code"; readonly written?: string; readonly createdAt: number }
   | { readonly kind: "tool-input" | "tool-output" | "tool-error"; readonly mode: "literal"; readonly written?: string; readonly leaf?: number }
@@ -71,9 +71,15 @@ export function assistantBodySources(
               written: body,
             } as const]
           : []),
-        ...(questions
-          ? [{ ...speech, key: `${part.id}:questions`, ordinal: [index, 1], mode: "literal", text: questions, written: questions } as const]
-          : []),
+        ...(questions ?? []).map((line, leaf) => ({
+          ...speech,
+          key: `${part.id}:questions.${leaf}`,
+          ordinal: [index, 1],
+          leaf,
+          mode: "literal",
+          text: line.text,
+          written: line.text,
+        }) as const),
       ]
     }
     if (part.type !== "reasoning") return []

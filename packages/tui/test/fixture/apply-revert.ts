@@ -450,6 +450,17 @@ function createRig(input: {
         line.spans.some((span) => span.text.includes(text) && rgb(span.bg).join(",") === expected),
       )
     },
+    /** The cells drawn on `color` on the first line that holds `row`, as [column, width] pairs. */
+    backgroundCells(row: string, color: Parameters<typeof rgb>[0]) {
+      const expected = rgb(color).join(",")
+      const line = input.setup.captureSpans().lines.find((item) => item.spans.map((span) => span.text).join("").includes(row))
+      let column = 0
+      return (line?.spans ?? []).flatMap((span) => {
+        const start = column
+        column += span.width
+        return rgb(span.bg).join(",") === expected ? [[start, span.width]] : []
+      })
+    },
     /** The drawn foreground of the first span holding `text` on the line that also holds `row`, as 0-255 RGB. */
     fg(text: string, row = text) {
       const line = input.setup

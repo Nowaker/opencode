@@ -7,6 +7,7 @@ import {
   createMemo,
   createSignal,
   For,
+  Index,
   Match,
   on,
   onCleanup,
@@ -200,6 +201,7 @@ import { findAffixedDisplay, type FindDisplay } from "./find-preview-render"
 import { findBodyKey, findBodyOrdinal, indexLoadedFindBodies, projectOlderFindBody } from "./find-body-index"
 import { userBodyKey, userBodySources } from "./find-projection"
 import { shownOpenQuestions, splitOpenQuestions } from "../../util/open-questions"
+import { createQuestionMarks } from "./question-marks"
 import { toolBodySources, type ToolBodySource } from "./find-tool-body"
 import { toolCallText } from "./tool-call-text"
 import type { createSessionChatVisibility } from "./session-chat-visibility"
@@ -301,6 +303,7 @@ const [footerOverrides, setFooterOverrides] = createSignal<Record<string, boolea
 
 const context = createContext<{
   find: ReturnType<typeof useSessionFind>
+  questionMarks: ReturnType<typeof createQuestionMarks>
   width: number
   sessionID: string
   textClick: (event: MouseEvent) => boolean
@@ -2023,12 +2026,14 @@ export function Session(props: {
 
   // snap to bottom when session changes
   createEffect(on(() => route.sessionID, toBottom))
+  const questionMarks = createQuestionMarks({ sessionID: () => route.sessionID, source: pluginRuntime.questions })
 
   return (
     <LocationProvider location={location()}>
       <context.Provider
         value={{
           find,
+          questionMarks,
           get width() {
             return contentWidth()
           },
@@ -3192,6 +3197,7 @@ function TextPart(props: { part: TextPart; message: AssistantMessage; id?: strin
     written: () => written().body,
   })
   const ordinal = findBodyOrdinal(props.findOrdinal)
+  ctx.questionMarks.track(() => written().questions?.map((line) => line.request) ?? [])
   return (
     <Show when={text() || written().questions}>
       <box
@@ -3230,13 +3236,32 @@ function TextPart(props: { part: TextPart; message: AssistantMessage; id?: strin
           {(questions) => (
             <box marginTop={text() ? 1 : 0} flexShrink={0}>
               <text fg={theme.textMuted}>Questions:</text>
-              <LocalizedText
-                fg={theme.text}
-                text={questions()}
-                createdAt={props.message.time.created}
-                format={ctx.tui.datetime_format}
-                ref={findTextRef(props.message.id, props.part.id, `${props.part.id}:questions`, findBodyOrdinal(props.findOrdinal, 1))}
-              />
+              <Index each={questions()}>
+                {(line, index) => {
+                  const status = createMemo(() => ctx.questionMarks.read(line()))
+                  const fg = () => (status().word ? theme.textMuted : theme.text)
+                  // The numbering, mark and word are texts of their own: Find indexes only what the answer says.
+                  return (
+                    <box flexDirection="row" flexShrink={0}>
+                      <text fg={fg()} flexShrink={0}>{line().lead}</text>
+                      <Show when={status().mark}>
+                        {(mark) => <text fg={fg()} flexShrink={0} wrapMode="none">{mark() + " "}</text>}
+                      </Show>
+                      <LocalizedText
+                        fg={fg()}
+                        flexShrink={1}
+                        text={line().text}
+                        createdAt={props.message.time.created}
+                        format={ctx.tui.datetime_format}
+                        ref={findTextRef(props.message.id, props.part.id, `${props.part.id}:questions.${index}`, findBodyOrdinal(props.findOrdinal, 1, index))}
+                      />
+                      <Show when={status().word}>
+                        {(word) => <text fg={theme.textMuted} flexShrink={0} wrapMode="none">{" · " + word()}</text>}
+                      </Show>
+                    </box>
+                  )
+                }}
+              </Index>
             </box>
           )}
         </Show>
