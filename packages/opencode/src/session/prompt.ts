@@ -766,13 +766,14 @@ type Reopened = { readonly sessionID: SessionID; readonly waiterID: string; read
 // A run asked for that has not begun yet. `idles`: a pause release showed the session as busy, and whoever is left
 // without a run has to end that. `unpause`: it stands for an unpause, which means nothing to a Stop until that has ended a
 // wait to try a failed step again: `lifted` names it from the moment the pause is gone, and the Stop ends its turn.
-// `driven`: its run has it now. `canceled` stays set when a run that began stopped takes `stopped` off.
+// `stepped`: the run has a step since, and tells of its end there. `driven`: its run has it now. `canceled` stays set when a run that began stopped takes `stopped` off.
 type Start = {
   readonly sessionID: SessionID
   stopped: boolean
   idles: boolean
   readonly unpause?: true
   lifted?: SessionPause.Info
+  stepped?: true
   driven?: true
   canceled?: true
 }
@@ -903,7 +904,7 @@ const layer = Layer.effect(
         return Deferred.succeed(reached, undefined)
       })))
       yield* dropTakingUp(sessionID, pause)
-      yield* endWait(sessionID, options, () => starts.find((start) => start.lifted)?.lifted)
+      yield* endWait(sessionID, options, () => starts.find((start) => start.lifted && !start.stepped)?.lifted)
       // A run stores what the cancel ended as it stops. Before one began, nobody else does.
       if ((run && !run.drained) || (!pause && !starts.some((start) => !start.unpause || start.lifted))) return
       // Its writes share a minute, as the closing writes of a run do. It has logged what it could not store.
@@ -2620,8 +2621,7 @@ const layer = Layer.effect(
     })
 
     // A Stop ends a wait for good: the step is not tried again, and its turn is over. An unpause may have ended the wait
-    // just before (`lifted`), also while this waits for the write lock. A run that got as far as a step since has told of
-    // its end there.
+    // just before (`lifted`), also while this waits for the write lock.
     const endWait: (sessionID: SessionID, options: SessionAbort.CancelOptions | undefined,
       lifted: () => SessionPause.Info | undefined) => Effect.Effect<void> = Effect.fnUntraced(function* (sessionID, options, lifted) {
       const attempt = Effect.gen(function* () {
@@ -2629,8 +2629,6 @@ const layer = Layer.effect(
         const ended = resting ?? lifted()
         if (!ended || !SessionPause.waitsOutFailure(ended)) return true
         const messageID = ended.error?.retryMessageID
-        const step = resting ? Option.none() : yield* sessions.findMessage(sessionID, ({ info }) => info.role === "assistant").pipe(Effect.orDie)
-        if (Option.isSome(step) && step.value.info.time.created >= ended.at) return true
         const line = messageID && (yield* failureLine(sessionID, messageID))
         const expected = resting && { expectedPauseAt: resting.at, expectedPauseSource: resting.source }
         // One write: with the wait gone and no reply stored, the next prompt would take the stopped input up again.
@@ -5054,6 +5052,7 @@ const layer = Layer.effect(
             }
             yield* sessions.createMessage(msg)
             run.continuation = undefined
+            for (const start of starting) if (start.sessionID === sessionID) start.stepped = true
 
             const finalizeInterruptedAssistant = Effect.gen(function* () {
               if (msg.time.completed) return
