@@ -2810,7 +2810,8 @@ const layer = Layer.effect(
               return undefined
             if (!(yield* canInheritPauseChange(id, guarded))) return undefined
             const again = yield* pauses.get(sessionID)
-            if (again) {
+            // A recovery pause is about the input of its own session. Handed on, it would read as final there and hold for good.
+            if (again && !ParkedChildRecovery.isRecovery(again)) {
               if (!lifted) return undefined
               yield* pauses.write(id, SessionPause.handOver(current, { ...again, root: again.root ?? sessionID }))
               return undefined

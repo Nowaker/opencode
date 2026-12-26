@@ -2888,6 +2888,29 @@ for (const [held, scanned] of [["inherited", false], ["inherited", true], ["user
   )
 }
 
+it.instance("a subagent that gets a recovery pause while its own subagents are released does not hand it to them", () =>
+  Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const prompts = yield* SessionPrompt.Service
+    const pauses = yield* SessionPause.Service
+    const parent = yield* sessions.create({ title: "Parent" })
+    const child = yield* sessions.create({ parentID: parent.id, title: "Child" })
+    const grandchild = yield* sessions.create({ parentID: child.id, title: "Grandchild" })
+    const pause: SessionPause.Info = { at: Date.now(), mode: "soft", state: "paused", source: { kind: "tui" } }
+    yield* pauses.write(child.id, pause)
+    yield* pauses.write(grandchild.id, { ...pause, root: child.id })
+
+    const final = ParkedChildRecovery.outcomeUnknownPause(undefined)
+    const inherited = pauses.inherited
+    const spy = spyOn(pauses, "inherited").mockImplementationOnce((sessionID, own) =>
+      pauses.write(child.id, final).pipe(Effect.andThen(inherited(sessionID, own))))
+    yield* Effect.addFinalizer(() => Effect.sync(() => spy.mockRestore()))
+    yield* prompts.unpause({ sessionID: child.id })
+    expect(yield* pauses.get(child.id)).toEqual(final)
+    expect(yield* pauses.get(grandchild.id)).toBeUndefined()
+  }),
+)
+
 // A child recovered as never dispatched on this machine, then taken over: its old home may have sent the input since.
 const takenOverRecovery = Effect.fnUntraced(function* (fixture: ReturnType<typeof createProviderFixture>, operationID: string) {
   const sessions = yield* Session.Service
