@@ -108,7 +108,7 @@ import { LiveEvents } from "./live-events"
 import { ModelV2 } from "@opencode-ai/core/model"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { NonNegativeInt } from "@opencode-ai/core/schema"
-import { and, count, desc, eq, inArray, max, ne, or } from "drizzle-orm"
+import { and, asc, count, desc, eq, gt, inArray, max, ne, or } from "drizzle-orm"
 import { MessageTable, PartTable, SessionTable } from "@opencode-ai/core/session/sql"
 import { SessionReminders } from "./reminders"
 import { NotFoundError } from "@/storage/storage"
@@ -703,6 +703,11 @@ export interface Interface {
   readonly sendNow: (sessionID: SessionID) => Effect.Effect<MessageID[], SendNowRefusedError | FencedRunError>
   /** Asks the running turn to finish: its next request tells the model so, once. */
   readonly windDown: (input: WindDown.Input) => Effect.Effect<WindDown.Result, MessageHistoryState.Error>
+  /** Takes back exactly the wind down `at`, and nothing else: a pause stays as it is. */
+  readonly cancelWindDown: (input: {
+    readonly sessionID: SessionID
+    readonly at: number
+  }) => Effect.Effect<{ readonly canceled: true }, WindDown.RefusedError | FencedRunError>
   readonly pause: (input: PauseInput) => Effect.Effect<PauseResult, WindDown.RefusedError | MessageHistoryState.Error>
   readonly unpause: (input: UnpauseInput) => Effect.Effect<UnpauseResult, SessionPause.ChangedError | FencedRunError>
   readonly discard: (
@@ -847,6 +852,22 @@ const layer = Layer.effect(
     // Admitted prompts whose run has not started yet: Stop finds no run to end for them, so it marks them.
     // `idles`: a pause release showed the session as busy, and whoever is left without a run has to end that.
     const starting = new Set<{ readonly sessionID: SessionID; stopped: boolean; idles: boolean }>()
+
+    // Work on its way to a run, from before anything of it is stored until a run has read its message. An unpause is not
+    // here: with it somebody has let the session go, which a wind down remembers.
+    type Coming = { readonly sessionID: SessionID; messageID?: MessageID }
+    const coming = new Set<Coming>()
+    /** Adds such work at once, and returns what takes it off again. */
+    const comes = (work: Coming) => {
+      coming.add(work)
+      return Effect.sync(() => void coming.delete(work))
+    }
+    const whileComing = <A, E, R>(sessionID: SessionID, use: (work: Coming, taken: Effect.Effect<void>) => Effect.Effect<A, E, R>) =>
+      Effect.suspend(() => {
+        const work = { sessionID }
+        const taken = comes(work)
+        return use(work, taken).pipe(Effect.ensuring(taken))
+      })
 
     const cancel = Effect.fn("SessionPrompt.cancel")(function* (
       sessionID: SessionID,
@@ -2193,6 +2214,7 @@ const layer = Layer.effect(
 
     const pickUp = (run: Run, msgs: SessionV1.WithParts[]) => {
       for (const msg of msgs) if (msg.info.role === "user") run.seen.add(msg.info.id)
+      for (const work of coming) if (work.messageID && run.seen.has(work.messageID)) coming.delete(work)
     }
 
     const claimQueued = (run: Run) => (msgs: SessionV1.WithParts[], commit: boolean) => {
@@ -2241,8 +2263,14 @@ const layer = Layer.effect(
       )
       const queued = MessageV2.unread(history).map((msg) => msg.info.id)
       if (queued.length === 0) return yield* new SendNowRefusedError({ sessionID, reason: "empty" })
-      const admitted = yield* sessions.recordExecution(sessionID, (row) => Effect.succeed(row.time.archived === undefined))
-      if (!admitted) return yield* new SendNowRefusedError({ sessionID, reason: "archived" })
+      const taken = comes({ sessionID, messageID: queued.at(-1) })
+      const admitted = yield* sessions.recordExecution(sessionID, (row) => Effect.succeed(row.time.archived === undefined)).pipe(
+        Effect.onError(() => taken),
+      )
+      if (!admitted) {
+        yield* taken
+        return yield* new SendNowRefusedError({ sessionID, reason: "archived" })
+      }
       yield* drive(sessionID, queued.at(-1), undefined, true).pipe(
         Effect.catchCause((cause) =>
           Effect.gen(function* () {
@@ -2255,7 +2283,9 @@ const layer = Layer.effect(
             })
           }),
         ),
+        Effect.ensuring(taken),
         (work) => OwnerQuiescence.fork(work, scope, true),
+        Effect.onError(() => taken),
       )
       return queued
     })
@@ -2407,6 +2437,55 @@ const layer = Layer.effect(
     const handedState = (sessionID: SessionID, from: SessionPause.Info) =>
       from.state === "paused" ? from.state : pauseState(sessionID)
 
+    /** Whether a turn runs here or is about to. One that only waits for what it left to do, like its snapshots, has ended. */
+    const turnGoesOn = Effect.fnUntraced(function* (sessionID: SessionID) {
+      const free = yield* state.assertNotBusy(sessionID).pipe(Effect.as(true), Effect.catchTag("SessionBusyError", () => Effect.succeed(false)))
+      const run = runs.get(sessionID)
+      if (run ? !run.ending : !free) return true
+      return [...coming].some((work) => work.sessionID === sessionID &&
+        !(work.messageID && withdrawals.get(sessionID)?.has(work.messageID)))
+    })
+
+    /** Whether the message is still there and nothing but notices has come after it. */
+    const isNewest = Effect.fnUntraced(function* (sessionID: SessionID, messageID: MessageID) {
+      const named = yield* db
+        .select({ created: MessageTable.time_created })
+        .from(MessageTable)
+        .where(and(eq(MessageTable.id, messageID), eq(MessageTable.session_id, sessionID)))
+        .get()
+        .pipe(Effect.orDie)
+      if (!named) return false
+      const newer = yield* db
+        .select({ id: MessageTable.id })
+        .from(MessageTable)
+        .where(and(eq(MessageTable.session_id, sessionID), or(
+          gt(MessageTable.time_created, named.created),
+          and(eq(MessageTable.time_created, named.created), gt(MessageTable.id, messageID)),
+        )))
+        .orderBy(asc(MessageTable.time_created), asc(MessageTable.id))
+        .all()
+        .pipe(Effect.orDie)
+      for (const { id } of newer) {
+        const message = yield* MessageV2.get({ sessionID, messageID: id }).pipe(Effect.provideService(Database.Service, database), Effect.orDie)
+        if (message.info.role !== "user" || !MessageV2.isNotice(message)) return false
+      }
+      return true
+    })
+
+    /**
+     * Refuses unless the turn of the wind down `at` ended by itself and the session is at rest since, with `messageID` as
+     * its last message. Asked under the write lock, so whatever is stored later finds the pause.
+     */
+    const restsAfter = Effect.fnUntraced(function* (sessionID: SessionID, at: number, messageID: MessageID) {
+      const session = yield* sessions.requireExecutionHome(sessionID).pipe(Effect.option)
+      const unchanged = Option.isSome(session) && !session.value.revert && !(yield* pauses.lifted(sessionID)) &&
+        (yield* isNewest(sessionID, messageID))
+      const goesOn = yield* turnGoesOn(sessionID)
+      yield* windDowns.ended(sessionID, at)
+      if (!unchanged || goesOn) return yield* new WindDown.RefusedError({ sessionID, reason: "over" })
+      return undefined
+    })
+
     /*
      * A person's pause takes over one a program set, which would otherwise end as soon as that program is done with it
      * (a Meridian or tmux restart, a park). Every new pause takes over one whose unpause is still owed: left as it is, that
@@ -2416,7 +2495,13 @@ const layer = Layer.effect(
     const pauseFor = Effect.fn("SessionPrompt.pause")(function* (input: PauseInput, error?: SessionPause.Refusal, preserved?: boolean) {
       // An idle session is paused at once, so an ended run's snapshot parts are written first, as for a running one.
       if (!runs.has(input.sessionID)) yield* settleForPause(input.sessionID)
-      const windDown = input.windDown === undefined ? undefined : yield* windDowns.named(input.sessionID, input.windDown)
+      const { sessionID, windDown: at, atRestAfter } = input
+      // What the pause was decided on: the turn that was asked to finish still runs, or it has ended and nothing came since.
+      const decidedOn = Effect.suspend(() => {
+        if (at === undefined) return Effect.succeed(undefined)
+        return atRestAfter === undefined ? windDowns.named(sessionID, at) : restsAfter(sessionID, at, atRestAfter)
+      })
+      const windDown = yield* decidedOn
       const source = windDown?.source ?? sourceOf(input.source)
       const reason = windDown ? windDown.reason : input.reason
       const stays = (current: SessionPause.Info) =>
@@ -2425,9 +2510,8 @@ const layer = Layer.effect(
           : Effect.succeed(false)
       const existing = yield* pauses.get(input.sessionID)
       if (existing && (yield* stays(existing))) return { sessionID: input.sessionID, pause: existing, changed: false }
-      const at = Date.now()
       const next: SessionPause.Info = {
-        at,
+        at: Date.now(),
         mode: "soft",
         state: "paused",
         source,
@@ -2439,7 +2523,7 @@ const layer = Layer.effect(
         .mutate({ sessionID: input.sessionID }, (current) => Effect.gen(function* () {
           const keeps = current !== undefined && (yield* stays(current))
           // Asked last: the turn can end or be stopped while this holds the write lock.
-          if (windDown) yield* windDowns.named(input.sessionID, windDown.at)
+          yield* decidedOn
           if (current && keeps) return { pause: current, changed: false, replaced: undefined }
           const pause = current
             ? {
@@ -2454,7 +2538,7 @@ const layer = Layer.effect(
         .pipe(Effect.catchTag("PauseChangedError", Effect.die))
       const { replaced, ...result } = written
       if (!result.changed) return { sessionID: input.sessionID, ...result }
-      const expected = { sessionID: input.sessionID, expectedPauseAt: at, expectedPauseSource: source }
+      const expected = { sessionID: input.sessionID, expectedPauseAt: next.at, expectedPauseSource: source }
       const { error: _, ...inherited } = next
       yield* Effect.gen(function* () {
         for (const { id } of yield* descendants(input.sessionID)) {
@@ -2486,13 +2570,13 @@ const layer = Layer.effect(
         yield* notice(
           input.sessionID,
           input.notice ??
-            SessionPause.noticeText({ action: "pause", source, at, reason, parked: error !== undefined, preserved }),
-          { action: "pause", source, at },
+            SessionPause.noticeText({ action: "pause", source, at: next.at, reason, parked: error !== undefined, preserved }),
+          { action: "pause", source, at: next.at },
         )
       }).pipe(Effect.catchTag("PauseChangedError", () => Effect.void))
       return { sessionID: input.sessionID, ...result }
     })
-    const pause = (input: Omit<PauseInput, "windDown">, error?: SessionPause.Refusal, preserved?: boolean) =>
+    const pause = (input: Omit<PauseInput, "windDown" | "atRestAfter">, error?: SessionPause.Refusal, preserved?: boolean) =>
       pauseFor(input, error, preserved).pipe(Effect.catchTag("WindDownRefusedError", Effect.die))
 
     const windDown = Effect.fn("SessionPrompt.windDown")(function* ({ sessionID, target, fence, ...asked }: WindDown.Input) {
@@ -2510,6 +2594,13 @@ const layer = Layer.effect(
       if (!claim.value) return { kind: "refused", code: "stale" } as const
       yield* windDowns.show(sessionID)
       return { kind: "accepted", ...claim.value } as const
+    })
+
+    const cancelWindDown: Interface["cancelWindDown"] = Effect.fn("SessionPrompt.cancelWindDown")(function* ({ sessionID, at }) {
+      const canceled = yield* live.guard(sessionID, DatabaseTransaction.boundedBatch(db,
+        sessions.requireExecutionHome(sessionID).pipe(Effect.andThen(windDowns.cancel(sessionID, at))),
+      )).pipe(Effect.catchTag("SqlError", Effect.die))
+      return canceled ? { canceled } : yield* windDowns.refuse(sessionID, at)
     })
 
     const applyResumeSelection = Effect.fnUntraced(function* (
@@ -3358,10 +3449,12 @@ const layer = Layer.effect(
       input: PromptInput,
       admission?: Deferred.Deferred<void, AdmissionError>,
       expectedPause?: PauseIdentity,
+      work?: Coming,
     ) => ReturnType<Interface["prompt"]> = Effect.fn("SessionPrompt.prompt")(function* (
       input: PromptInput,
       admission?: Deferred.Deferred<void, AdmissionError>,
       expectedPause?: PauseIdentity,
+      work: Coming = { sessionID: input.sessionID },
     ) {
       const messageID = input.messageID ?? MessageID.ascending()
       const key = `${input.sessionID}/${messageID}`
@@ -3376,7 +3469,7 @@ const layer = Layer.effect(
           if (Exit.isFailure(outcome)) return yield* Effect.failCause(outcome.cause)
         }
         yield* pending.done.await
-        const retry = prompt(input, admission, expectedPause)
+        const retry = prompt(input, admission, expectedPause, work)
         if (!admission) return yield* retry
         return yield* retry.pipe(Effect.mapError((error) => MachineProvenance.isExecutionError(error)
           ? MachineProvenance.afterAdmission(error)
@@ -3385,6 +3478,7 @@ const layer = Layer.effect(
       const done = Latch.makeUnsafe(false)
       const accepted = admission ?? (yield* Deferred.make<void, AdmissionError>())
       admitting.set(key, { done, admission: accepted })
+      const taken = input.noReply === true ? Effect.void : comes(Object.assign(work, { messageID }))
       return yield* Effect.gen(function* () {
         // A stored exact-ID reply does not authorize execution, or bypass protected history.
         const session = yield* sessions.requireExecutionHome(input.sessionID)
@@ -3443,6 +3537,7 @@ const layer = Layer.effect(
             )
           }),
         ),
+        Effect.ensuring(taken),
         Effect.ensuring(
           Effect.suspend(() => {
             admitting.delete(key)
@@ -4807,13 +4902,15 @@ const layer = Layer.effect(
       },
     )
 
-    const loop: Interface["loop"] = Effect.fn("SessionPrompt.loop")(function* (
+    const loop = Effect.fn("SessionPrompt.loop")(function* (
       input: LoopInput,
+      work: Coming,
     ) {
       yield* sessions.requireExecutionHome(input.sessionID)
       // A caller that stored its own input first, like a compaction request, needs it answered like a prompt.
       const newest = yield* sessions.findMessage(input.sessionID, (msg) => msg.info.role === "user").pipe(Effect.orDie)
-      return yield* drive(input.sessionID, Option.isSome(newest) ? newest.value.info.id : undefined)
+      work.messageID = Option.isSome(newest) ? newest.value.info.id : undefined
+      return yield* drive(input.sessionID, work.messageID)
     })
 
     /*
@@ -4882,6 +4979,7 @@ const layer = Layer.effect(
         const input = ApprovedActionReceiptPart.canonical(receipt)
         if (!input) return ApprovedActionReceiptPart.refuse("invalid-binding")
         const { sessionID, messageID } = input
+        const taken = comes({ sessionID, messageID })
         const settled = yield* live.guard(
           sessionID,
           DatabaseTransaction.batch(
@@ -4915,15 +5013,19 @@ const layer = Layer.effect(
           ),
         ).pipe(Effect.catch((error) => MachineProvenance.isExecutionError(error)
           ? Effect.succeed({ result: ApprovedActionReceiptPart.refuse("stale-owner"), wake: false })
-          : Effect.die(error)))
+          : Effect.die(error)), Effect.onError(() => taken))
 
-        if (settled.wake) yield* OwnerQuiescence.fork(drive(sessionID, messageID).pipe(Effect.interruptible), scope)
+        yield* settled.wake
+          ? OwnerQuiescence.fork(drive(sessionID, messageID).pipe(Effect.interruptible, Effect.ensuring(taken)), scope).pipe(
+              Effect.onError(() => taken),
+            )
+          : taken
         return settled.result
       },
       Effect.uninterruptible,
     )
 
-    const shell = Effect.fn("SessionPrompt.shell")(function* (input: ShellInput) {
+    const shell = Effect.fn("SessionPrompt.shell")(function* (input: ShellInput, taken: Effect.Effect<void>) {
       if (input.messageID) {
         yield* assertReferencedHistoryWritable({ sessionID: input.sessionID, messageIDs: [input.messageID] })
         yield* rejectReceiptOverwrite(input.messageID)
@@ -4931,14 +5033,15 @@ const layer = Layer.effect(
       const session = yield* sessions.requireExecutionHome(input.sessionID)
       yield* SessionArchive.check(session, input)
       const ready = yield* Latch.make()
-      return yield* state.startShell(input.sessionID, lastAssistant(input.sessionID), shellImpl(input, ready), ready).pipe(
+      const work = Effect.andThen(taken, shellImpl(input, ready))
+      return yield* state.startShell(input.sessionID, lastAssistant(input.sessionID), work, ready).pipe(
         Effect.catchDefect((error) => error instanceof MachineProvenance.ExecutionHomeChangedAfterAdmission
           ? Effect.fail(error)
           : Effect.die(error)),
       )
     })
 
-    const command = Effect.fn("SessionPrompt.command")(function* (input: CommandInput) {
+    const command = Effect.fn("SessionPrompt.command")(function* (input: CommandInput, work: Coming) {
       yield* assertReferencedHistoryWritable({
         sessionID: input.sessionID,
         messageIDs: input.messageID ? [input.messageID] : [],
@@ -5196,7 +5299,7 @@ const layer = Layer.effect(
         noReply: cmd.native,
         unpause: input.unpause,
         unarchive: input.unarchive,
-      }).pipe(Effect.mapError((error) => shellMatches.length > 0 && MachineProvenance.isExecutionError(error)
+      }, undefined, undefined, work).pipe(Effect.mapError((error) => shellMatches.length > 0 && MachineProvenance.isExecutionError(error)
         ? MachineProvenance.afterAdmission(error)
         : error))
       yield* events.publish(Command.Event.Executed, {
@@ -5213,13 +5316,14 @@ const layer = Layer.effect(
       prompt,
       settleApprovedAction: (input) => OwnerQuiescence.activity(settleApprovedAction(input)),
       receiptApprovedAction,
-      loop: (input) => withWritableHistory(input.sessionID, loop(input)),
-      shell: (input) => withWritableHistory(input.sessionID, shell(input)),
-      command: (input) => withWritableHistory(input.sessionID, command(input)),
+      loop: (input) => whileComing(input.sessionID, (work) => withWritableHistory(input.sessionID, loop(input, work))),
+      shell: (input) => whileComing(input.sessionID, (_, taken) => withWritableHistory(input.sessionID, shell(input, taken))),
+      command: (input) => whileComing(input.sessionID, (work) => withWritableHistory(input.sessionID, command(input, work))),
       resolvePromptParts,
       unqueue: (input) => withWritableHistory(input.sessionID, unqueue(input)),
       sendNow: (sessionID) => withWritableHistory(sessionID, sendNow(sessionID)),
       windDown: (input) => withWritableHistory(input.sessionID, windDown(input)),
+      cancelWindDown: (input) => withWritableHistory(input.sessionID, cancelWindDown(input)),
       pause: (input) => withWritableHistory(input.sessionID, pauseFor(input)),
       unpause: (input) => withWritableHistory(input.sessionID, unpause(input)),
       discard: (input) => withWritableHistory(input.sessionID, discard(input)),
@@ -5270,6 +5374,10 @@ export const PauseInput = Schema.Struct({
   windDown: Schema.optional(NonNegativeInt).annotate({
     description:
       "The `at` of the wind down this pause is for, whose source and reason it gets. Returns 409 WindDownRefusedError without pausing unless that one is still in place.",
+  }),
+  atRestAfter: Schema.optional(MessageID).annotate({
+    description:
+      "Only with `windDown`: pause the session at rest, after the turn of that wind down has ended by itself with this as the last message. The pause then has the source and reason given here. Returns 409 WindDownRefusedError without pausing when anything newer than a notice has come, a turn runs or is about to, or somebody has canceled the wind down or lifted a pause since.",
   }),
   source: Schema.optional(SessionPause.Source),
   reason: Schema.optional(Schema.String),

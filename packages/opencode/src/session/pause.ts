@@ -348,6 +348,8 @@ export interface Interface {
    * that took it over, and runs the session. Never for a subagent's loop that waited here.
    */
   readonly taken: (sessionID: SessionID, pause: Info) => Effect.Effect<boolean>
+  /** Whether a pause is still stored whose end somebody has asked for: the run that follows it has stored nothing yet. */
+  readonly lifted: (sessionID: SessionID) => Effect.Effect<boolean>
   /** Whether the pause holds only because the engine that lifted it is gone: somebody has already asked for its end. */
   readonly owed: (sessionID: SessionID) => Effect.Effect<boolean>
   /** Held prompts were stored again under new IDs. The stored pause names them by those, also a lifted one. */
@@ -454,9 +456,13 @@ const layer = Layer.effect(
       return !current || (engine !== undefined && !mine(engine)) || !carries(current, pause)
     })
 
-    const owed = Effect.fn("SessionPause.owed")(function* (sessionID: SessionID) {
+    const lifted = Effect.fn("SessionPause.lifted")(function* (sessionID: SessionID) {
       const { metadata } = yield* sessions.get(sessionID).pipe(Effect.orDie)
-      return liftedBy(metadata) !== undefined && (yield* get(sessionID)) !== undefined
+      return liftedBy(metadata) !== undefined
+    })
+
+    const owed = Effect.fn("SessionPause.owed")(function* (sessionID: SessionID) {
+      return (yield* lifted(sessionID)) && (yield* get(sessionID)) !== undefined
     })
 
     const unsettled = new Map<SessionID, { readonly pause: Info; outcome: Outcome }>()
@@ -593,7 +599,7 @@ const layer = Layer.effect(
       return rows.map((row) => SessionID.make(row.id))
     })
 
-    return Service.of({ get, write, lift, settle, supersede, begun, taken, owed, follow, mutate, list, inherited })
+    return Service.of({ get, write, lift, settle, supersede, begun, taken, lifted, owed, follow, mutate, list, inherited })
   }),
 )
 

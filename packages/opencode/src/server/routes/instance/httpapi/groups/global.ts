@@ -31,9 +31,9 @@ const GlobalHealth = Schema.Struct({
     description:
       "Serves `GET /mcp/{name}/tools`. A server without it answers that path with the web UI, or forwards it there",
   }),
-  windDown: Schema.optionalKey(Schema.Literal(1)).annotate({
+  windDown: Schema.optionalKey(Schema.Literal(2)).annotate({
     description:
-      "Serves `POST /session/{sessionID}/wind-down` and `windDown` on pause. A server without it answers that path with the web UI, or forwards it there, and pauses without looking at the field",
+      "Serves `POST /session/{sessionID}/wind-down`, its `/cancel`, and `windDown` and `atRestAfter` on pause. A server without it answers that path with the web UI, or forwards it there, and pauses without looking at the fields",
   }),
   "inbox.admission.unpaused-guard.v1": Schema.optionalKey(Schema.Literal(true)),
   "session.unpause.archived-guard.v2": Schema.optionalKey(Schema.Literal(true)),

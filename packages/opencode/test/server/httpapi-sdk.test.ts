@@ -342,7 +342,7 @@ describe("HttpApi SDK", () => {
       const log = yield* call(() => sdk.app.log({ service: "httpapi-sdk-test", level: "info", message: "hello" }))
 
       expect(health.response.status).toBe(200)
-      expect(health.data).toMatchObject({ healthy: true, sessionUnpauseSelection: true, mcpTools: 1, windDown: 1 })
+      expect(health.data).toMatchObject({ healthy: true, sessionUnpauseSelection: true, mcpTools: 1, windDown: 2 })
       expect(yield* firstEvent((signal) => sdk.global.event({ signal }))).toMatchObject({
         payload: { type: "server.connected" },
       })

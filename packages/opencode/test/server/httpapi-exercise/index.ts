@@ -1477,6 +1477,19 @@ const scenarios: Scenario[] = [
       check(body.kind === "refused" && body.code === "unverified", "nothing proves here who runs the session")
     }),
   http.protected
+    .post("/session/{sessionID}/wind-down/cancel", "session.windDownCancel")
+    .preserveDatabase()
+    .seeded((ctx) => ctx.session({ title: "Wind down session" }))
+    .at((ctx) => ({
+      path: route("/session/{sessionID}/wind-down/cancel", { sessionID: ctx.state.id }),
+      headers: ctx.headers(),
+      body: { at: 1 },
+    }))
+    .json(409, (body) => {
+      object(body)
+      check(body._tag === "WindDownRefusedError" && body.reason === "unknown", "there is no such wind down to take back")
+    }),
+  http.protected
     .post("/session/{sessionID}/init", "session.init")
     .preserveDatabase()
     .withLlm()

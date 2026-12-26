@@ -125,8 +125,8 @@ export function mapWindDownRefused<A, E, R>(self: Effect.Effect<A, WindDown.Refu
             sessionID: error.sessionID,
             reason: error.reason,
             message: error.reason === "over"
-              ? "The wind down is over: its turn ended or was stopped, or it was canceled or replaced. The session was not paused"
-              : "This engine knows of no such wind down. The session was not paused",
+              ? "The wind down is over: its turn ended or was stopped, it was canceled or replaced, or the session went on since. Nothing was changed"
+              : "This engine knows of no such wind down. Nothing was changed",
           })
         : error,
     ),

@@ -173,6 +173,9 @@ const WindDownResult = Schema.Union([
     code: Schema.Literal("unsupported").annotate({ description: "This server runs its models through the native LLM runtime." }),
   }),
 ])
+export const WindDownCancelPayload = Schema.Struct({
+  at: WindDown.Info.fields.at.annotate({ description: "The `at` of the wind down to take back." }),
+})
 export const PausePayload = Schema.Struct(Struct.omit(SessionPrompt.PauseInput.fields, ["sessionID"]))
 export const UnpausePayload = Schema.Struct(Struct.omit(SessionPrompt.UnpauseInput.fields, ["sessionID"]))
 export const DiscardPayload = Schema.Struct(Struct.omit(SessionPrompt.DiscardInput.fields, ["sessionID"]))
@@ -213,6 +216,7 @@ export const SessionPaths = {
   unqueue: `${root}/:sessionID/message/:messageID/unqueue`,
   sendNow: `${root}/:sessionID/send-now`,
   windDown: `${root}/:sessionID/wind-down`,
+  windDownCancel: `${root}/:sessionID/wind-down/cancel`,
   pause: `${root}/:sessionID/pause`,
   unpause: `${root}/:sessionID/unpause`,
   discard: `${root}/:sessionID/discard`,
@@ -766,6 +770,28 @@ export const SessionApi = HttpApi.make("session")
               "Tell the model in the running turn's next request, once, that it should finish and end its turn. It names the turn and proves who owns the session as an exact abort does, with the target that GET exact-abort returns. Nothing is stored, held or stopped: a caller that cannot wait longer pauses the session and names this wind down, which is refused once it is over. A prompt with unpause: true and an unpause cancel it, and a model that was told is then told to carry on. A wind down already in place is returned unchanged. It ends with the turn and with the engine.",
           }),
         ),
+        HttpApiEndpoint.post("windDownCancel", SessionPaths.windDownCancel, {
+          params: { sessionID: SessionID },
+          query: WorkspaceRoutingQuery,
+          payload: WindDownCancelPayload,
+          success: described(Schema.Struct({ canceled: Schema.Literal(true) }), "The wind down was taken back"),
+          error: [
+            HttpApiError.BadRequest,
+            ApiNotFoundError,
+            WindDownRefusedError,
+            OwnerSealedError,
+            ProtectedMessageHistoryError,
+            ConflictError,
+            ...executionHomeRefusals,
+          ],
+        }).annotateMerge(
+          OpenApi.annotations({
+            identifier: "session.windDownCancel",
+            summary: "Take a wind down back",
+            description:
+              "Take back exactly the wind down with this `at`. A model that has read the request to finish is told once to carry on. A pause is never touched, whoever set it. Fails with 409 WindDownRefusedError when that wind down is over or this server doesn't know it.",
+          }),
+        ),
         HttpApiEndpoint.post("pause", SessionPaths.pause, {
           params: { sessionID: SessionID },
           query: WorkspaceRoutingQuery,
@@ -783,7 +809,7 @@ export const SessionApi = HttpApi.make("session")
             identifier: "session.pause",
             summary: "Pause after this step",
             description:
-              "Let the running tool and the current model response finish, record the tool calls the model asks for afterwards without running them, and stop at the step boundary. The session holds every prompt that does not ask to unpause, survives a restart, and pauses its subagent sessions too. A pause already in place is returned unchanged, except that a person's pause takes over one a program set; a pause never aborts.",
+              "Let the running tool and the current model response finish, record the tool calls the model asks for afterwards without running them, and stop at the step boundary. The session holds every prompt that does not ask to unpause, survives a restart, and pauses its subagent sessions too. A pause already in place is returned unchanged, except that a person's pause takes over one a program set; a pause never aborts. With windDown it is refused with 409 WindDownRefusedError unless that wind down is still in place, and with atRestAfter as well unless its turn has ended by itself and nothing has come since. atRestAfter without windDown is a 400.",
           }),
         ),
         HttpApiEndpoint.post("unpause", SessionPaths.unpause, {

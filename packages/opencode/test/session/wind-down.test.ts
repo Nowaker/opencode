@@ -7,18 +7,23 @@ import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { ModelV2 } from "@opencode-ai/core/model"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
+import { SessionTable } from "@opencode-ai/core/session/sql"
+import { eq } from "drizzle-orm"
 import { Cause, Context, Deferred, Effect, Exit, Fiber, Logger } from "effect"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { EventV2Bridge } from "@/event-v2-bridge"
+import { Engine } from "@/owner/engine"
+import { OwnerQuiescence } from "@/owner/quiescence"
 import { MeridianRouting } from "@/provider/meridian-routing"
 import { Provider } from "@/provider/provider"
 import { AutoSwitch } from "@/session/auto-switch"
 import type { Runner } from "@/effect/runner"
-import { SessionID } from "@/session/schema"
+import { MessageID, SessionID } from "@/session/schema"
 import { SessionPause } from "@/session/pause"
 import { Plugin } from "@/plugin"
 import { SessionProcessor } from "@/session/processor"
 import { SessionPrompt } from "@/session/prompt"
+import { SessionRevert } from "@/session/revert"
 import { SessionRunState } from "@/session/run-state"
 import { Session } from "@/session/session"
 import { SessionStatus } from "@/session/status"
@@ -36,6 +41,7 @@ const layer = (flags: Parameters<typeof RuntimeFlags.layer>[0] = {}) =>
       SessionPause.node,
       SessionProcessor.node,
       SessionRunState.node,
+      SessionRevert.node,
       Plugin.node,
       SessionStatus.node,
       Session.node,
@@ -111,6 +117,46 @@ const setup = Effect.fnUntraced(function* (llm: Context.Service.Shape<typeof Tes
         Effect.as("paused"),
         Effect.catchTag("WindDownRefusedError", (error) => Effect.succeed(error.reason)),
       ),
+    takeBack: (at: number) =>
+      prompt.cancelWindDown({ sessionID, at }).pipe(
+        Effect.as("canceled"),
+        Effect.catchTag("WindDownRefusedError", (error) => Effect.succeed(error.reason)),
+      ),
+    // The last message of the session, as whoever decides on a pause at rest sees it.
+    newest: sessions.messages({ sessionID }).pipe(Effect.orDie, Effect.map((messages) => messages.at(-1)!.info.id)),
+    // The pause of a session at rest, once the turn of the wind down `at` has ended.
+    pauseAtRest: (at: number, atRestAfter: MessageID) =>
+      prompt.pause({ sessionID, windDown: at, atRestAfter, source: { kind: "tool", tool: "rest" }, reason: "open todos" }).pipe(
+        Effect.as("paused"),
+        Effect.catchTag("WindDownRefusedError", (error) => Effect.succeed(error.reason)),
+      ),
+  }
+})
+
+// A turn that was asked to finish and has ended by itself.
+const ended = Effect.fnUntraced(function* (ctx: Effect.Success<ReturnType<typeof setup>>) {
+  const { turn, asked, release } = yield* askedInFirstStep(ctx)
+  yield* ctx.llm.text("done")
+  yield* release
+  yield* Fiber.join(turn)
+  return { at: asked.windDown.at, last: yield* ctx.newest }
+})
+
+// Holds the first call of `method` until `release`, and says when it has come.
+const heldCall = Effect.fnUntraced(function* <T extends object, K extends keyof T>(service: T, method: K) {
+  const reached = yield* Deferred.make<void>()
+  const gate = yield* Deferred.make<void>()
+  const call = service[method] as (...args: unknown[]) => Effect.Effect<unknown>
+  let once = true
+  const spy = spyOn(service as Record<K, (...args: unknown[]) => unknown>, method).mockImplementation((...args) => {
+    if (!once) return call(...args)
+    once = false
+    return Deferred.succeed(reached, undefined).pipe(Effect.andThen(Deferred.await(gate)), Effect.andThen(Effect.suspend(() => call(...args))))
+  })
+  yield* Effect.addFinalizer(() => Deferred.succeed(gate, undefined).pipe(Effect.andThen(Effect.sync(() => spy.mockRestore()))))
+  return {
+    reached: awaitWithTimeout(Deferred.await(reached), `${String(method)} was never called`, "60 seconds"),
+    release: Deferred.succeed(gate, undefined),
   }
 })
 
@@ -766,6 +812,404 @@ it.live("a rolled-back cancel does not bring back a wind down that another one h
     })).pipe(Effect.exit)
     expect(Exit.isFailure(refused) && Cause.squash(refused.cause)).toBe("refused")
     expect(yield* windDowns.named(sessionID, first.at).pipe(Effect.flip)).toMatchObject({ reason: "over" })
+  }), { git: true, config }),
+)
+
+// As `heldCall`, for the plugin hook `name`.
+const heldHook = Effect.fnUntraced(function* (name: string) {
+  const plugin = yield* Plugin.Service
+  const trigger = plugin.trigger
+  const reached = yield* Deferred.make<void>()
+  const gate = yield* Deferred.make<void>()
+  const spy = spyOn(plugin, "trigger").mockImplementation((hook, about, output) =>
+    hook === name
+      ? Deferred.succeed(reached, undefined).pipe(Effect.andThen(Deferred.await(gate)), Effect.andThen(trigger(hook, about, output)))
+      : trigger(hook, about, output))
+  yield* Effect.addFinalizer(() => Deferred.succeed(gate, undefined).pipe(Effect.andThen(Effect.sync(() => spy.mockRestore()))))
+  return { reached: awaitWithTimeout(Deferred.await(reached), `${name} was never called`, "60 seconds"), release: Deferred.succeed(gate, undefined) }
+})
+
+it.live("one taken back by its number tells the model to carry on, and leaves a pause that somebody set meanwhile", () =>
+  provideTmpdirServer(
+    Effect.fnUntraced(function* ({ llm }) {
+      const ctx = yield* setup(llm)
+      const { turn, asked, release } = yield* askedInFirstStep(ctx)
+      const second = held()
+      yield* llm.push(reply().wait(second.wait).tool("bash", command))
+      yield* release
+      yield* awaitWithTimeout(llm.wait(2), "the second step never reached the model", "60 seconds")
+      expect(yield* ctx.takeBack(asked.windDown.at - 1)).toBe("over")
+      expect(yield* ctx.takeBack(asked.windDown.at + 1)).toBe("unknown")
+      expect(yield* ctx.status).toMatchObject({ windDown: asked.windDown })
+
+      yield* ctx.prompt.pause({ sessionID: ctx.sessionID, source: { kind: "tui" } })
+      expect(yield* ctx.takeBack(asked.windDown.at)).toBe("canceled")
+      expect(yield* ctx.status).toMatchObject({ paused: { source: { kind: "tui" } } })
+      expect(yield* ctx.status).not.toHaveProperty("windDown")
+      expect(yield* ctx.takeBack(asked.windDown.at)).toBe("over")
+      expect(yield* ctx.pauseFor(asked.windDown.at)).toBe("over")
+      yield* second.release
+      yield* Fiber.join(turn)
+
+      yield* llm.tool("bash", command)
+      yield* llm.text("done")
+      yield* ctx.prompt.unpause({ sessionID: ctx.sessionID })
+      yield* awaitWithTimeout(llm.wait(4), "the turn never went on", "60 seconds")
+      expect(yield* ctx.told).toEqual([[], [FINISH], [CARRY_ON], []])
+    }),
+    { git: true, config },
+  ),
+)
+
+it.live("one taken back before the model was told adds nothing to the requests", () =>
+  provideTmpdirServer(
+    Effect.fnUntraced(function* ({ llm }) {
+      const ctx = yield* setup(llm)
+      const { turn, asked, release } = yield* askedInFirstStep(ctx)
+      expect(yield* ctx.takeBack(asked.windDown.at)).toBe("canceled")
+      yield* llm.text("done")
+      yield* release
+      yield* Fiber.join(turn)
+      expect(yield* ctx.told).toEqual([[], []])
+      expect(yield* ctx.pauseAtRest(asked.windDown.at, yield* ctx.newest)).toBe("over")
+    }),
+    { git: true, config },
+  ),
+)
+
+it.live("one can only be taken back where the session lives, in a history and an engine that take writes", () =>
+  provideTmpdirServer(
+    Effect.fnUntraced(function* ({ llm }) {
+      const ctx = yield* setup(llm)
+      const sessions = yield* Session.Service
+      const { turn, asked, release } = yield* askedInFirstStep(ctx)
+      const attempt = ctx.prompt.cancelWindDown({ sessionID: ctx.sessionID, at: asked.windDown.at }).pipe(
+        Effect.exit,
+        Effect.map((exit) => (Exit.isFailure(exit) ? (Cause.squash(exit.cause) as { _tag?: string })._tag : "canceled")),
+      )
+      const before = (yield* sessions.get(ctx.sessionID)).metadata ?? {}
+      const { db } = yield* Database.Service
+      // An ordinary metadata write leaves these records alone.
+      const store = (metadata: Record<string, unknown>) =>
+        db.update(SessionTable).set({ metadata }).where(eq(SessionTable.id, ctx.sessionID)).run().pipe(Effect.orDie)
+      const attemptWith = (metadata: Record<string, unknown>) =>
+        store({ ...before, ...metadata }).pipe(Effect.andThen(attempt), Effect.ensuring(store(before)))
+      const transferHome = {
+        sessionId: ctx.sessionID, jobId: "job", machineId: "another", sourceMachineId: machineId, machine: "another", source: "here", at: 1,
+      }
+      expect(yield* attemptWith({ vibeterm: { ...(before.vibeterm as object), transferHome } })).toBe("WrongExecutionHome")
+      expect(yield* attemptWith({ messageHistory: "protected" })).toBe("ProtectedMessageHistoryError")
+      expect(yield* ctx.status).toMatchObject({ windDown: asked.windDown })
+      expect(yield* attempt).toBe("canceled")
+      yield* llm.text("done")
+      yield* release
+      yield* Fiber.join(turn)
+      yield* Effect.acquireUseRelease(
+        // What the turn left to do in the background still counts as work for a moment.
+        pollWithTimeout(
+          Effect.try({ try: () => OwnerQuiescence.acquire(), catch: (error) => error }).pipe(
+            Effect.catchIf((error) => error instanceof OwnerQuiescence.Busy, () => Effect.succeed(undefined)),
+            Effect.orDie,
+          ),
+          "the engine never came to rest",
+          "60 seconds",
+        ),
+        () => Effect.map(attempt, (outcome) => expect(outcome).toBe("OwnerSealed")),
+        (seal) => Effect.sync(() => OwnerQuiescence.release(seal)),
+      )
+    }),
+    { git: true, config },
+  ),
+)
+
+it.live("a session whose turn ended as asked can be paused at rest, and that starts and stops nothing", () =>
+  provideTmpdirServer(
+    Effect.fnUntraced(function* ({ llm }) {
+      const ctx = yield* setup(llm)
+      const { at, last } = yield* ended(ctx)
+      const calls = yield* llm.calls
+      // A notice for the reader is nothing new.
+      yield* ctx.ask("for the reader", { noReply: true, parts: [{ type: "text", text: "for the reader", ignored: true }] })
+      expect(yield* ctx.pauseAtRest(at + 1, last)).toBe("unknown")
+      expect(yield* ctx.pauseAtRest(at, last)).toBe("paused")
+      expect(yield* ctx.status).toMatchObject({
+        type: "idle", paused: { state: "paused", source: { kind: "tool", tool: "rest" }, reason: "open todos" },
+      })
+      expect((yield* (yield* SessionPause.Service).get(ctx.sessionID))?.cutTurn).toBeUndefined()
+      expect(yield* llm.calls).toBe(calls)
+      // Whoever lifts it lets the session go.
+      yield* ctx.prompt.unpause({ sessionID: ctx.sessionID })
+      expect(yield* ctx.pauseAtRest(at, yield* ctx.newest)).toBe("over")
+    }),
+    { git: true, config },
+  ),
+)
+
+it.live("a turn that only finishes its snapshots has ended, so its session is at rest", () =>
+  provideTmpdirServer(
+    Effect.fnUntraced(function* ({ llm }) {
+      const ctx = yield* setup(llm)
+      const { turn, asked, release } = yield* askedInFirstStep(ctx)
+      const settling = yield* heldCall(yield* SessionProcessor.Service, "settle")
+      yield* llm.text("done")
+      expect(yield* ctx.pauseAtRest(asked.windDown.at, yield* ctx.newest)).toBe("over")
+      yield* release
+      yield* settling.reached
+      expect(yield* ctx.pauseAtRest(asked.windDown.at, yield* ctx.newest)).toBe("paused")
+      yield* settling.release
+      yield* Fiber.join(turn)
+      expect(yield* ctx.status).toMatchObject({ type: "idle", paused: { state: "paused" } })
+    }),
+    { git: true, config },
+  ),
+)
+
+for (const [how, letGo] of [
+  ["an unpause while the turn ran", "during"],
+  ["an unpause after the turn", "after"],
+  ["a Stop", "stop"],
+  ["an exact abort", "abort"],
+] as const)
+  it.live(`a session let go or stopped by ${how} is not paused at rest`, () =>
+    provideTmpdirServer(
+      Effect.fnUntraced(function* ({ llm }) {
+        const ctx = yield* setup(llm)
+        const { turn, asked, release } = yield* askedInFirstStep(ctx)
+        if (letGo === "during") yield* ctx.prompt.unpause({ sessionID: ctx.sessionID })
+        if (letGo === "stop") yield* ctx.prompt.cancel(ctx.sessionID)
+        if (letGo === "abort") yield* (yield* SessionRunState.Service).exactAbort(ctx.sessionID, (yield* ctx.target)!, fence)
+        if (letGo === "during" || letGo === "after") yield* llm.text("done")
+        yield* release
+        yield* Fiber.await(turn)
+        if (letGo === "after") yield* ctx.prompt.unpause({ sessionID: ctx.sessionID })
+        expect(yield* ctx.pauseAtRest(asked.windDown.at, yield* ctx.newest)).toBe("over")
+        expect(yield* (yield* SessionPause.Service).get(ctx.sessionID)).toBeUndefined()
+      }),
+      { git: true, config },
+    ),
+  )
+
+for (const change of ["a queued note", "a finished turn", "an undo", "the message was deleted"] as const)
+  it.live(`a session is no longer at rest after a message once there is something newer or it is gone: ${change}`, () =>
+    provideTmpdirServer(
+      Effect.fnUntraced(function* ({ llm }) {
+        const ctx = yield* setup(llm)
+        const { at, last } = yield* ended(ctx)
+        const sessions = yield* Session.Service
+        if (change === "a queued note") yield* ctx.ask("a note", { noReply: true })
+        if (change === "a finished turn") {
+          yield* llm.text("hello")
+          yield* ctx.ask("next")
+        }
+        if (change === "an undo") {
+          const first = (yield* sessions.messages({ sessionID: ctx.sessionID }))[0]!.info.id
+          yield* (yield* SessionRevert.Service).revert({ sessionID: ctx.sessionID, messageID: first, files: false })
+        }
+        if (change === "the message was deleted") yield* sessions.removeMessage({ sessionID: ctx.sessionID, messageID: last })
+        expect(yield* ctx.pauseAtRest(at, last)).toBe("over")
+        expect(yield* (yield* SessionPause.Service).get(ctx.sessionID)).toBeUndefined()
+      }),
+      { git: true, config },
+    ),
+  )
+
+it.live("a prompt that is admitted but not stored yet is a turn that goes on", () =>
+  provideTmpdirServer(
+    Effect.fnUntraced(function* ({ llm }) {
+      const ctx = yield* setup(llm)
+      const { at, last } = yield* ended(ctx)
+      const admission = yield* heldHook("chat.message")
+      yield* llm.text("hello")
+      const next = yield* ctx.ask("next").pipe(Effect.forkChild)
+      yield* admission.reached
+      expect(yield* ctx.newest).toBe(last)
+      expect(yield* ctx.pauseAtRest(at, last)).toBe("over")
+      yield* admission.release
+      yield* Fiber.join(next)
+      expect(yield* ctx.status).toEqual({ type: "idle" })
+    }),
+    { git: true, config },
+  ),
+)
+
+it.live("a command that is still being prepared goes on, also while the ended turn finishes its snapshots", () =>
+  provideTmpdirServer(
+    Effect.fnUntraced(function* ({ llm }) {
+      const ctx = yield* setup(llm)
+      const { turn, asked, release } = yield* askedInFirstStep(ctx)
+      const settling = yield* heldCall(yield* SessionProcessor.Service, "settle")
+      yield* llm.text("done")
+      yield* release
+      yield* settling.reached
+      const preparing = yield* heldHook("command.execute.before")
+      yield* llm.text("hello")
+      const next = yield* ctx.prompt.command({ sessionID: ctx.sessionID, command: "greet", arguments: "" }).pipe(Effect.forkChild)
+      yield* preparing.reached
+      expect(yield* ctx.pauseAtRest(asked.windDown.at, yield* ctx.newest)).toBe("over")
+      yield* preparing.release
+      yield* settling.release
+      yield* Fiber.join(turn)
+      yield* Fiber.join(next)
+      expect(yield* ctx.status).toEqual({ type: "idle" })
+    }),
+    { git: true, config: (url) => ({ ...config(url), command: { greet: { template: "say hello" } } }) },
+  ),
+)
+
+it.live("a turn for a message that is stored already goes on, also while the ended one finishes its snapshots", () =>
+  provideTmpdirServer(
+    Effect.fnUntraced(function* ({ llm }) {
+      const ctx = yield* setup(llm)
+      const { turn, asked, release } = yield* askedInFirstStep(ctx)
+      const settling = yield* heldCall(yield* SessionProcessor.Service, "settle")
+      yield* llm.text("done")
+      yield* release
+      yield* settling.reached
+      yield* ctx.ask("a note", { noReply: true })
+      const looking = yield* heldCall(yield* Session.Service, "findMessage")
+      yield* llm.text("hello")
+      const next = yield* ctx.prompt.loop({ sessionID: ctx.sessionID }).pipe(Effect.forkChild)
+      yield* looking.reached
+      expect(yield* ctx.pauseAtRest(asked.windDown.at, yield* ctx.newest)).toBe("over")
+      yield* looking.release
+      yield* settling.release
+      yield* Fiber.join(turn)
+      yield* Fiber.join(next)
+      expect(yield* ctx.status).toEqual({ type: "idle" })
+    }),
+    { git: true, config },
+  ),
+)
+
+it.live("a shell command that somebody runs in the session goes on, from before it is stored until it is over", () =>
+  provideTmpdirServer(
+    Effect.fnUntraced(function* ({ llm }) {
+      const ctx = yield* setup(llm)
+      const { at, last } = yield* ended(ctx)
+      const admission = yield* heldCall(yield* Session.Service, "requireExecutionHome")
+      const running = yield* heldHook("shell.env")
+      const shell = yield* ctx.prompt.shell({ sessionID: ctx.sessionID, agent: "build", command: "true" }).pipe(Effect.forkChild)
+      yield* admission.reached
+      expect(yield* ctx.newest).toBe(last)
+      expect(yield* ctx.pauseAtRest(at, last)).toBe("over")
+      yield* admission.release
+      yield* running.reached
+      const newest = yield* ctx.newest
+      expect(newest).not.toBe(last)
+      expect(yield* ctx.pauseAtRest(at, newest)).toBe("over")
+      yield* running.release
+      yield* Fiber.join(shell)
+      expect(yield* ctx.pauseAtRest(at, yield* ctx.newest)).toBe("paused")
+    }),
+    { git: true, config },
+  ),
+)
+
+it.live("a session is at rest from the moment that it says it is idle", () =>
+  provideTmpdirServer(
+    Effect.fnUntraced(function* ({ llm }) {
+      const ctx = yield* setup(llm)
+      const { turn, asked, release } = yield* askedInFirstStep(ctx)
+      const status = yield* SessionStatus.Service
+      const set = status.set
+      const outcomes: string[] = []
+      // Whoever sent the prompt has not heard of its answer yet.
+      const spy = spyOn(status, "set").mockImplementation((sessionID, info) =>
+        Effect.gen(function* () {
+          yield* set(sessionID, info)
+          if (info.type !== "idle" || outcomes.length) return
+          outcomes.push("idle")
+          outcomes.push(yield* ctx.pauseAtRest(asked.windDown.at, yield* ctx.newest).pipe(Effect.orDie))
+        }))
+      yield* Effect.addFinalizer(() => Effect.sync(() => spy.mockRestore()))
+      yield* llm.text("done")
+      yield* release
+      yield* Fiber.join(turn)
+      expect(outcomes).toEqual(["idle", "paused"])
+    }),
+    { git: true, config },
+  ),
+)
+
+for (const how of ["a prompt", "send now"] as const)
+  it.live(`a turn that waits for its first row goes on, whatever message is named: ${how}`, () =>
+    provideTmpdirServer(
+      Effect.fnUntraced(function* ({ llm }) {
+        const ctx = yield* setup(llm)
+        const { at } = yield* ended(ctx)
+        if (how === "send now") yield* ctx.ask("a note", { noReply: true })
+        const recording = yield* heldCall(yield* Session.Service, "recordExecution")
+        const calls = yield* llm.calls
+        yield* llm.text("hello")
+        const next = yield* (how === "send now" ? ctx.prompt.sendNow(ctx.sessionID) : ctx.ask("next")).pipe(Effect.forkChild)
+        yield* recording.reached
+        // Its own message is the newest one, so only the turn itself can tell.
+        expect(yield* ctx.pauseAtRest(at, yield* ctx.newest)).toBe("over")
+        yield* recording.release
+        yield* Fiber.join(next)
+        yield* awaitWithTimeout(llm.wait(calls + 1), "the turn never came", "60 seconds")
+      }),
+      { git: true, config },
+    ),
+  )
+
+for (const moment of ["is still owed", "waits for its run"] as const)
+  it.live(`a turn that is resumed after a crash goes on while its unpause ${moment}`, () =>
+    provideTmpdirServer(
+      Effect.fnUntraced(function* ({ llm }) {
+        const ctx = yield* setup(llm)
+        const { at } = yield* ended(ctx)
+        const sessions = yield* Session.Service
+        // Another engine has lifted a pause that cut a turn, and died before the turn went on.
+        const messageID = (yield* ctx.ask("what was cut", { noReply: true })).info.id
+        const pause = { at: 1, mode: "soft", state: "paused", source: { kind: "tui" }, stoppedAt: 1, held: [{ messageID, at: 1 }] }
+        yield* sessions.setMetadata({
+          sessionID: ctx.sessionID,
+          metadata: {
+            ...(yield* sessions.get(ctx.sessionID)).metadata,
+            pause: { ...pause, lifted: { ...Engine.self(), owner: crypto.randomUUID(), pid: 2 ** 30 } },
+          },
+        })
+        const pauses = yield* SessionPause.Service
+        expect(yield* pauses.owed(ctx.sessionID)).toBe(true)
+        const calls = yield* llm.calls
+        yield* llm.text("hello")
+        if (moment === "is still owed") {
+          expect(yield* ctx.pauseAtRest(at, yield* ctx.newest)).toBe("over")
+          expect(yield* pauses.owed(ctx.sessionID)).toBe(true)
+          return
+        }
+        const recording = yield* heldCall(sessions, "recordExecution")
+        yield* ctx.prompt.unpause({ sessionID: ctx.sessionID })
+        yield* recording.reached
+        expect(yield* ctx.pauseAtRest(at, yield* ctx.newest)).toBe("over")
+        expect(yield* pauses.get(ctx.sessionID)).toBeUndefined()
+        yield* recording.release
+        yield* awaitWithTimeout(llm.wait(calls + 1), "the turn never went on", "60 seconds")
+      }),
+      { git: true, config },
+    ),
+  )
+
+it.live("one canceled after its turn counts again if the cancel is rolled back", () =>
+  provideTmpdirServer(Effect.fnUntraced(function* () {
+    const { db } = yield* Database.Service
+    const sessionID = SessionID.descending()
+    const running = new Map<SessionID, object>([[sessionID, {}]])
+    const windDowns = WindDown.make(yield* SessionStatus.Service, (id) => running.get(id))
+    const { windDown } = windDowns.start(sessionID, { source: { kind: "api" } })!
+    expect(yield* windDowns.ended(sessionID, windDown.at).pipe(Effect.flip)).toMatchObject({ reason: "over" })
+    yield* windDowns.runEnded(sessionID, running.get(sessionID)!, false)
+    running.delete(sessionID)
+    yield* windDowns.ended(sessionID, windDown.at)
+    yield* DatabaseTransaction.batch(db, Effect.gen(function* () {
+      expect(yield* windDowns.cancel(sessionID)).toBe(false)
+      expect(yield* windDowns.ended(sessionID, windDown.at).pipe(Effect.flip)).toMatchObject({ reason: "over" })
+      return yield* Effect.die("refused")
+    })).pipe(Effect.exit)
+    yield* windDowns.ended(sessionID, windDown.at)
+    yield* DatabaseTransaction.batch(db, windDowns.cancel(sessionID))
+    expect(yield* windDowns.ended(sessionID, windDown.at).pipe(Effect.flip)).toMatchObject({ reason: "over" })
   }), { git: true, config }),
 )
 
