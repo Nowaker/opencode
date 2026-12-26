@@ -766,14 +766,15 @@ type Reopened = { readonly sessionID: SessionID; readonly waiterID: string; read
 // A run asked for that has not begun yet. `idles`: a pause release showed the session as busy, and whoever is left
 // without a run has to end that. `unpause`: it stands for an unpause, which means nothing to a Stop until that has ended a
 // wait to try a failed step again: `lifted` names it from the moment the pause is gone, and the Stop ends its turn.
-// `stepped`: the run has a step since, and tells of its end there. `driven`: its run has it now. `canceled` stays set when a run that began stopped takes `stopped` off.
+// `stepped`: the run has a step since, and tells of its end there. `driven`: its run has it now. `canceled` stays set when
+// a run that began stopped takes `stopped` off.
 type Start = {
   readonly sessionID: SessionID
   stopped: boolean
   idles: boolean
   readonly unpause?: true
   lifted?: SessionPause.Info
-  stepped?: true
+  stepped?: boolean
   driven?: true
   canceled?: true
 }
@@ -5447,6 +5448,7 @@ const layer = Layer.effect(
             yield* processor.settle(sessionID)
             if (handle.toolCalled) brokenSteps++
             else {
+              for (const start of starting) if (start.sessionID === sessionID) start.stepped = false
               yield* sessions.removeMessage({ sessionID, messageID: handle.message.id })
               step--
             }
