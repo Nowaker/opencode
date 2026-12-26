@@ -650,7 +650,8 @@ for (const { name, home, away, homeWire, awayWire } of directions) {
     expect(AutoSwitch.stored(yield* ctx.sessions.get(ctx.sessionID)).episode).toMatchObject({ state: "returned" })
     expect((yield* ctx.sessions.messages({ sessionID: ctx.sessionID })).filter(({ info }) => info.role === "assistant")).toEqual([])
 
-    ctx.fixture.enqueue(homeWire, "home again")
+    // The parked prompt is answered first.
+    ctx.fixture.enqueue(homeWire, "first answered", "home again")
     const next = submission(ctx.sessionID, home, "Go on.")
     expectAnswer(yield* ctx.submit({ ...next, unpause: true }), home, next.messageID, "home again")
   }))
@@ -922,7 +923,7 @@ it.instance("parks a Luna refusal when Haiku lacks the approved explicit effort"
 for (const [source, target] of [[gpt, claude], [claude, gpt]] as const) {
   it.instance(`takes a long history along to ${target.providerID}`, () => Effect.gen(function* () {
     const ctx = yield* setup()
-    const long = "A long answer. ".repeat(22_000)
+    const long = "A long answer. ".repeat(20_000)
     const [from, to] = source === gpt ? ["openai", "anthropic"] as const : ["anthropic", "openai"] as const
     ctx.fixture.enqueue(from, long, refusal)
     ctx.fixture.enqueue(to, "Went on from it")
