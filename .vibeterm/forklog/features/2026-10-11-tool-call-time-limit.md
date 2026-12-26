@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `tool-timeout` (fork), `tool-call-limit` (upstream PR), `fix/tool-limit-ends-call`
 - First local commit: `d107564059`
-- Current local commit(s): `d107564059`, `fd28603b98`, `07f983c2ec`, `97ec45c2ab`, `22a073f679`
+- Current local commit(s): `d107564059`, `fd28603b98`, `07f983c2ec`, `97ec45c2ab`, `22a073f679`, `65823de856`, `62a633bb03`
 - Upstream base when introduced: `dfb56f76c7` (upstream `v1`, `v1.19.0`)
 - Last checked against upstream: `dfb56f76c7`
 - Upstream PR: [anomalyco/opencode#54503](https://github.com/anomalyco/opencode/pull/54503)
@@ -53,10 +53,11 @@ The full design (resolution levels, built-in exemptions, bash interaction, a
 - The error rejects without waiting for the tool to notice the abort, so a
   tool that ignores `context.abort` still ends on time.
 - On 2026-12-26 a `bash` call with a 30 s timeout held up a release session for 34 minutes (`ses_e4b73636bffe`). Its process was gone, the call did not return at its own timeout, and the error of the 30-minute limit never reached the turn, because the model's stream stood still in the middle of the next call. Which of bash's waits it hung in is not known.
-- bash's own `timeout` ends the call and not only the first wait. After it, reading the rest of the output, waiting for the exit and stopping the command have 5 s together (`FOREGROUND_RESULT_LIMIT_MS`). Then the call fails with the reason and the output so far, and the job registry cleans up. A process whose exit event is missing is looked up by its pid. A command that still runs moves to the background as before, and one the user moved is not touched. Announcing such a move is not bounded.
-- A call ended at its limit is written as an error directly, not only when the stream brings it. The first of the two wins, and nothing that comes later changes it.
-- The stream then counts as broken once the model was silent for 5 minutes in the middle of another call, as long as the default `chunkTimeout`, and no call of the step runs any more. It ends as any broken stream after a tool ran, see [the retry in a new step](./2026-12-23-retry-after-tool-ran.md). `chunkTimeout` does not see such a stream while keepalives arrive.
-- Only a call that passed its limit starts that watch. Without one a silent stream is left alone, since a model can take minutes to write one large input that arrives in one piece.
+- bash's own `timeout` ends the call and not only the first wait. After it, reading the rest of the output, waiting for the exit, stopping the command and saving long output have 5 s together (`FOREGROUND_RESULT_LIMIT_MS`). Then the call fails with the reason and the output so far, and the job registry cleans up. A command that ended, but whose output never did, keeps its exit code and reports the output as lost: an error would read as if it had to run again. Closing the process is bounded as well, or the job would keep its place and hold up a restart. A process whose exit event is missing is looked up by its pid. A command that still runs moves to the background as before, and one the user moved is not touched. Announcing such a move is not bounded.
+- A call that passed its limit is written directly, with its error, or with its result if the command was stopped (`timedOut`), and not only when the stream brings it. The first of the two wins, and nothing that comes later changes it. Its error says that it may have taken effect.
+- The processor knows what runs and what has ended from the tools' `execute`, not from the stream: the SDK can start a call whose events have not arrived. A call that waits for a permission runs.
+- The stream then counts as broken once the model was silent for 5 minutes in the middle of another call, as long as the default `chunkTimeout`, or has not taken up a result for as long, and no call of the step runs any more. Results the stream never brought are stored first. It ends as any broken stream after a tool ran, see [the retry in a new step](./2026-12-23-retry-after-tool-ran.md). `chunkTimeout` does not see such a stream while keepalives arrive.
+- Only a call that passed its limit starts that watch, and a command that moves to the background does not. Without one a silent stream is left alone, since a model can take minutes to write one large input that arrives in one piece.
 
 ## Changes
 
@@ -72,12 +73,14 @@ The full design (resolution levels, built-in exemptions, bash interaction, a
 | `d107564059` | 2026-10-11 | Docs and SDK | `config.mdx#tool-time-limits`, `custom-tools.mdx#time-limit`, `mcp-servers.mdx`, `plugins.mdx`, `tools.mdx`, v2 `types.gen.ts` |
 | `07f983c2ec` | 2026-12-19 | a call its limit ends releases its owner admission even if the tool's promise never settles, and logs "owner admission released for a tool call still running after it was ended" | `OwnerQuiescence.toolCall` in `packages/opencode/src/owner/quiescence.ts`, used by `fromPlugin` in `tool/registry.ts` and the MCP path in `session/tools.ts`; `OwnerQuiescence.promise` deliberately unchanged (preparation keeps holding); test "a plugin tool that never finishes ..." in `test/session/prompt.test.ts` |
 | `97ec45c2ab` | 2026-12-26 | bash's own timeout ends the call | `withinGrace`, `failUnsettled`, `isExitUnnoticed` in `packages/opencode/src/tool/shell.ts` |
-| `22a073f679` | 2026-12-26 | the limit's error is recorded without the stream, and a stalled stream is given up after it | `ToolTimeout.ExceededError`; `guard` in `session/tools.ts`; `endToolCall`, `stalledStream` in `session/processor.ts` |
+| `22a073f679` | 2026-12-26 | the limit's error is recorded without the stream, and a stalled stream is given up after it | `ToolTimeout.ExceededError`; `stalledStream` in `session/processor.ts` |
+| `65823de856` | 2026-12-26 | saving, teardown and lost output within the grace; `timedOut` | `save`, `outputLost` in `tool/shell.ts`; `forceKillAfter` in its `cmd` |
+| `62a633bb03` | 2026-12-26 | calls followed at their `execute` | `follow`, `storeEnd`, `stalledStream` in `session/processor.ts` |
 
 ## Verification
 
-- 2026-12-26, m4max: `shell-drain` has a call whose output never ends, one whose process is gone without an exit event, and one whose command cannot be stopped; all three outlive their limit without the fix. `prompt.test.ts` ("stalled stream") has a stream that brings nothing of the ended call, its error, or a late result, and one beside which another call still runs. Without the fix none of the four turns goes on.
-- 2026-12-26, m4max, an engine run from source with the real AI SDK and a scripted provider: a `bash` call past a 4 s limit, then half a call and only keepalives. The call was an error after 8 s, the next request went out after 308 s with that error in it, the half call was "Tool execution aborted", and the command had run once.
+- 2026-12-26, m4max: `shell-drain` has a call whose output never ends, one whose process is gone without an exit event, one whose command cannot be stopped, one whose long output cannot be saved, and a command that never closes. All of them outlive their limit, or keep their place, without the fix. `prompt.test.ts` ("stalled stream") has a stream that brings nothing of the ended call, its error, or a late result, one after a command stopped at its limit, and one beside which a call runs that the stream never announced, or that waits for a permission. They also read the call/result pairs of the next request. Without the fix none of these turns goes on.
+- 2026-12-26, m4max, an engine run from source with the real AI SDK and a scripted provider: a `bash` call past a 4 s limit, then half a call and only keepalives. The call was an error after 8 s, the next request went out after 308 s with that error in it, the half call was "Tool execution aborted", and the command had run once. The same with a command stopped at its own timeout of 4 s: its result was stored after 8 s and the next request, with that result, went out after 307 s.
 - `bun test test/tool/timeout.test.ts test/session/tools.test.ts test/tool/registry.test.ts test/tool/code-mode.test.ts test/tool/code-mode-integration.test.ts` - 87 pass, on both `dev-nowaker` and upstream `v1`.
 - `bun test test/session/prompt.test.ts -t "limit|tool_timeout"` - 3 pass (hanging `.opencode/tool` ended at its limit with the turn continuing; bash raise; `tool_timeout.bash` cap).
 - `bun typecheck` in core, opencode, plugin, sdk/js - clean.
@@ -91,7 +94,7 @@ The full design (resolution levels, built-in exemptions, bash interaction, a
   10-minute default for read/write/edit/grep/glob, added to PR #54503,
   installs on desktop and m4max.
 - 2026-12-19 [`ses_d721526c6ffeaXmV9lPCDxrq2x`](../sessions/2026-12-19-delivered-prompt-profile.md) - a hung plugin or MCP tool no longer keeps the owner busy after its limit ends the call (`07f983c2ec`); vt-895.
-- 2026-12-26 [`ses_d61397930ffeCRDTK1d1Eim3W8`](https://portal.vibeterm.m4max.ts.nowaker.net/session/ses_d61397930ffeCRDTK1d1Eim3W8) - bash's own timeout and a stalled stream after a limit (`97ec45c2ab`, `22a073f679`).
+- 2026-12-26 [`ses_d61397930ffeCRDTK1d1Eim3W8`](https://portal.vibeterm.m4max.ts.nowaker.net/session/ses_d61397930ffeCRDTK1d1Eim3W8) - bash's own timeout and a stalled stream after a limit (`97ec45c2ab`, `22a073f679`), and after the first review `65823de856`, `62a633bb03`.
 
 ## Current maintenance notes
 
