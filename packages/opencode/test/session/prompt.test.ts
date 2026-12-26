@@ -10596,6 +10596,10 @@ describe.skipIf(process.platform === "win32")("tool_background", () => {
     on_message?: OnMessage
     times?: Pick<Settings, "after_message" | "after">
     on_timeout?: "kill"
+    /** The longest a command may run in the background. */
+    limit?: number
+    /** What the commands do before they wait for `release`. */
+    first?: string
     config?: Partial<ConfigV1.Info>
     commands?: number
     timeout?: number
@@ -10607,7 +10611,7 @@ describe.skipIf(process.platform === "win32")("tool_background", () => {
       const { dir, llm } = yield* useServerConfig((url) => ({
         ...twoModelCfg(url),
         ...input.config,
-        bash_background: { on_timeout: input.on_timeout },
+        bash_background: { on_timeout: input.on_timeout, timeout: input.limit },
         tool_background: { after_message: 0, after: false, ...input.times, on_message: input.on_message },
       }))
       const count = input.commands ?? 1
@@ -10639,7 +10643,7 @@ describe.skipIf(process.platform === "win32")("tool_background", () => {
         running.reduce(
           (step, file) =>
             step.tool("bash", {
-              command: `: > '${file}'; while [ -e '${file}' ] && [ ! -e release ]; do sleep 0.02; done; echo finished`,
+              command: `${input.first ?? ""}: > '${file}'; while [ -e '${file}' ] && [ ! -e release ]; do sleep 0.02; done; echo finished`,
               timeout: input.timeout ?? 30_000,
               workdir: dir,
             }),
@@ -11214,6 +11218,24 @@ describe.skipIf(process.platform === "win32")("tool_background", () => {
         expect(tool.state).toMatchObject({ metadata: { movedBy: "time" } })
         yield* run.release
         expect(yield* run.exited).toMatchObject([{ status: "completed", output: "finished\n" }])
+      }),
+    { git: true },
+    30_000,
+  )
+
+  it.instance(
+    "a moved command that ignores the stop still ends at its limit, and is reported once",
+    () =>
+      Effect.gen(function* () {
+        const run = yield* sendDuringBash({ times: { after: 200 }, limit: 2_000, first: "trap '' TERM; ", send: () => Effect.void })
+        const [started] = yield* run.moved
+        expect(started).toMatchObject({ reason: "time", timeoutMs: 2_000 })
+        yield* run.turn
+        expect(yield* run.exited).toMatchObject([{ id: started.id, status: "timeout" }])
+        yield* pollWithTimeout(
+          Effect.sync(() => (OwnerQuiescence.status().active === 0 ? true : undefined)),
+          "the ended command kept its owner busy",
+        )
       }),
     { git: true },
     30_000,
