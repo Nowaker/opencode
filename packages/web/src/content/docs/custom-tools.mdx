@@ -178,6 +178,30 @@ The declared default replaces `tool_timeout.default`, whether higher or lower. A
 
 ---
 
+### Long calls
+
+With [`tool_background`](/docs/config#long-tool-calls) set, a call that takes long moves to the background and the model goes on without its result. A tool can say how its calls take part:
+
+```ts title=".opencode/tools/approve.ts" {5,8}
+import { tool } from "@opencode-ai/plugin"
+
+export default tool({
+  description: "Release once a person approves",
+  background: false,
+  args: {},
+  async execute(args, context) {
+    const approved = await context.waitForPerson(() => askForApproval(context.abort))
+    return approved ? await release() : "not approved"
+  },
+})
+```
+
+- `background: false` keeps the tool's calls in the foreground, however long they take. Use it when the model must have the result before it goes on.
+- `readOnly: true` says that the tool only looks something up and changes nothing. A person who stops the turn then stops the call too, and it does not wait for the project's file snapshot. Any other call that is already executing finishes in the background.
+- `context.waitForPerson(work)` runs what waits for a person, such as a password prompt. Meanwhile the call does not move and its time limit stands still.
+
+---
+
 ## Examples
 
 ### Write a tool in Python

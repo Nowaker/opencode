@@ -1,7 +1,6 @@
 import { Context, Effect } from "effect"
 import type { SessionV1 } from "@opencode-ai/core/v1/session"
 import type { DisposeReason } from "@/effect/instance-registry"
-import type { MessageID } from "./schema"
 
 export interface CancelOptions {
   readonly requester?: typeof SessionV1.AbortRequester.Type
@@ -20,8 +19,6 @@ export interface State {
   metadata?: Metadata
   /** The cancel behind `metadata`, which is copied into the stored error and so keeps only what belongs there. */
   canceled?: { readonly at: number; readonly endsTurn: boolean }
-  /** The background commands a message moved there during the run, each with its call. A cancel that ends the turn ends them. */
-  moved?: Map<string, { readonly messageID: MessageID; readonly callID: string }>
 }
 
 /** Records a cancel, unless something stopped the run before it. */
