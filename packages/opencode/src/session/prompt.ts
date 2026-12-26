@@ -903,9 +903,11 @@ const layer = Layer.effect(
         return Deferred.succeed(reached, undefined)
       })))
       yield* dropTakingUp(sessionID, pause)
+      const ran = run !== undefined && !run.drained
       yield* endWait(sessionID, options, {
-        lifted: () => starts.find((start) => start.lifted)?.lifted,
-        ran: run !== undefined && !run.drained,
+        // The run of a prompt that ended the wait answers that prompt, and may do so without a step for the input that waited.
+        lifted: () => starts.find((start) => start.lifted && (start.unpause || !ran))?.lifted,
+        ran,
       })
       // A run stores what the cancel ended as it stops. Before one began, nobody else does.
       if ((run && !run.drained) || (!pause && !starts.some((start) => !start.unpause || start.lifted))) return
@@ -4010,7 +4012,8 @@ const layer = Layer.effect(
         yield* Deferred.succeed(admission, undefined)
         return message
       }
-      const start = { sessionID: input.sessionID, stopped: false, idles: cleared !== undefined }
+      const start: Start = { sessionID: input.sessionID, stopped: false, idles: cleared !== undefined,
+        ...(cleared && SessionPause.waitsOutFailure(cleared) && { lifted: cleared }) }
       starting.add(start)
       yield* Deferred.succeed(admission, undefined)
       let driven = false

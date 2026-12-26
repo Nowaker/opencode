@@ -400,10 +400,11 @@ it.instance("a Stop ends the wait and its turn, and the next prompt is answered 
     expect(replies(yield* ctx.sessions.messages({ sessionID })).at(-1)).toMatchObject({ text: "the next answer", info: { parentID: next.messageID } })
   }), { git: true }, 30_000)
 
-for (const [when, byTimer, gate] of [
-  ["a wait's time came, before its run is there", true, "run"],
-  ["an unpause ended a wait, before its run is there", false, "run"],
-  ["an unpause ended a wait, before a run is asked for", false, "release"],
+for (const [when, by, gate] of [
+  ["a wait's time came, before its run is there", "time", "run"],
+  ["an unpause ended a wait, before its run is there", "unpause", "run"],
+  ["an unpause ended a wait, before a run is asked for", "unpause", "release"],
+  ["another prompt ended a wait, before a run is asked for", "prompt", "release"],
 ] as const) {
   it.instance(`a Stop just after ${when}, still ends the turn`, () =>
     Effect.gen(function* () {
@@ -416,21 +417,22 @@ for (const [when, byTimer, gate] of [
         else release.ready = held
       }
       plugin.decide = () => {
-        if (byTimer) hold()
-        return { kind: "wait", until: Date.now() + (byTimer ? 40 : HOUR), reason: REASON }
+        if (by === "time") hold()
+        return { kind: "wait", until: Date.now() + (by === "time" ? 40 : HOUR), reason: REASON }
       }
       yield* ctx.llm.push(broken(), reply().text("the next answer").stop())
       const stopped = ask(sessionID)
       yield* ctx.prompt.prompt(stopped)
-      const lifting = yield* (byTimer ? Effect.void : Effect.sync(hold).pipe(Effect.andThen(ctx.prompt.unpause({ sessionID, source: { kind: "tui" } })),
-        Effect.asVoid)).pipe(Effect.forkChild)
+      if (by !== "time") hold()
+      const lifting = yield* (by === "time" ? Effect.void : by === "unpause" ? Effect.asVoid(ctx.prompt.unpause({ sessionID, source: { kind: "tui" } }))
+        : Effect.asVoid(ctx.prompt.prompt(ask(sessionID, "go on", { unpause: true })))).pipe(Effect.forkChild)
       yield* awaitWithTimeout(Deferred.await(asked), "the wait never ended", "10 seconds")
       expect(yield* ctx.pauses.get(sessionID)).toBeUndefined()
       yield* ctx.prompt.cancel(sessionID, { requester: "tui", endsTurn: true })
       const ended = [{ info: { parentID: stopped.messageID, error: { name: "MessageAbortedError" } } }]
       expect(replies(yield* ctx.sessions.messages({ sessionID }))).toMatchObject(ended)
       // Nor does the same prompt bring it back when its sender sends it twice.
-      if (gate === "release") {
+      if (by === "unpause" && gate === "release") {
         yield* ctx.prompt.prompt(stopped)
         expect(yield* steps(ctx.llm)).toHaveLength(1)
       }
