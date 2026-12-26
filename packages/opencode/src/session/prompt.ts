@@ -765,15 +765,16 @@ type WaitTimer = { readonly pause: SessionPause.Info; fiber?: Fiber.Fiber<void>;
 type Reopened = { readonly sessionID: SessionID; readonly waiterID: string; readonly waited: boolean }
 // A run asked for that has not begun yet. `idles`: a pause release showed the session as busy, and whoever is left
 // without a run has to end that. `unpause`: it stands for an unpause, which means nothing to a Stop until that has ended a
-// wait to try a failed step again and asked for its run (`lifted`): from then on a Stop ends the turn, and before that the
-// unpause does. `canceled` stays set when a run that began stopped takes `stopped` off.
+// wait to try a failed step again: `lifted` names it from the moment the pause is gone, and the Stop ends its turn.
+// `driven`: its run has it now. `canceled` stays set when a run that began stopped takes `stopped` off.
 type Start = {
   readonly sessionID: SessionID
   stopped: boolean
   idles: boolean
   readonly unpause?: true
   lifted?: SessionPause.Info
-  canceled?: SessionAbort.CancelOptions
+  driven?: true
+  canceled?: true
 }
 // The receipts the current unpause or admission reopened and has not passed on to a run it started.
 const Reopenings = Context.Reference<Set<Reopened> | undefined>("opencode/Reopenings", { defaultValue: () => undefined })
@@ -886,7 +887,7 @@ const layer = Layer.effect(
       // The run this ends may not have taken its entry yet, and whoever started it may be gone.
       const pause = takingUp.get(sessionID)
       const starts = [...starting].filter((start) => start.sessionID === sessionID)
-      for (const start of starts) Object.assign(start, { stopped: true, canceled: options ?? {} })
+      for (const start of starts) Object.assign(start, { stopped: true, canceled: true })
       const run = runs.get(sessionID)
       const canceled = { at: Date.now(), endsTurn: options?.endsTurn === true }
       const reached = yield* Deferred.make<void>()
@@ -902,11 +903,10 @@ const layer = Layer.effect(
         return Deferred.succeed(reached, undefined)
       })))
       yield* dropTakingUp(sessionID, pause)
-      const lifted = starts.find((start) => start.lifted)?.lifted
-      const retried = lifted?.error?.retryMessageID
-      // A run that got as far as a step has told of its end there.
-      const told = run && !run.drained && retried !== undefined && Option.isSome(yield* reply(sessionID, retried))
-      yield* endWait(sessionID, options, told ? undefined : lifted)
+      yield* endWait(sessionID, options, {
+        lifted: () => starts.find((start) => start.lifted)?.lifted,
+        ran: run !== undefined && !run.drained,
+      })
       // A run stores what the cancel ended as it stops. Before one began, nobody else does.
       if ((run && !run.drained) || (!pause && !starts.some((start) => !start.unpause || start.lifted))) return
       // Its writes share a minute, as the closing writes of a run do. It has logged what it could not store.
@@ -2622,18 +2622,23 @@ const layer = Layer.effect(
       )
     })
 
-    // A Stop ends a wait for good: the step is not tried again, and its turn is over. `lifted` is a wait whose time came
-    // just before the Stop, with its pause gone and the run it asked for not begun.
-    const endWait: (sessionID: SessionID, options?: SessionAbort.CancelOptions, lifted?: SessionPause.Info) => Effect.Effect<void> =
-      Effect.fnUntraced(function* (sessionID, options, lifted) {
+    // A Stop ends a wait for good: the step is not tried again, and its turn is over. An unpause may have ended the wait
+    // just before (`lifted`), also while this waits for the write lock. A run that got as far as a step (`ran`) has told of
+    // its end there.
+    const endWait: (sessionID: SessionID, options: SessionAbort.CancelOptions | undefined, unpaused: {
+      readonly lifted: () => SessionPause.Info | undefined
+      readonly ran: boolean
+    }) => Effect.Effect<void> = Effect.fnUntraced(function* (sessionID, options, { lifted, ran }) {
+      const attempt = Effect.gen(function* () {
         const resting = yield* pauses.get(sessionID)
-        const ended = resting ?? lifted
-        if (!ended || !SessionPause.waitsOutFailure(ended)) return
+        const ended = resting ?? lifted()
+        if (!ended || !SessionPause.waitsOutFailure(ended)) return true
         const messageID = ended.error?.retryMessageID
+        if (!resting && ran && messageID && Option.isSome(yield* reply(sessionID, messageID))) return true
         const line = messageID && (yield* failureLine(sessionID, messageID))
         const expected = resting && { expectedPauseAt: resting.at, expectedPauseSource: resting.source }
         // One write: with the wait gone and no reply stored, the next prompt would take the stopped input up again.
-        yield* pauses.mutate({ sessionID, ...expected }, (current) => Effect.gen(function* () {
+        const written = yield* pauses.mutate({ sessionID, ...expected }, (current) => Effect.gen(function* () {
           if (!resting && current) return
           if (resting) yield* pauses.write(sessionID, undefined)
           const asked = messageID
@@ -2650,9 +2655,13 @@ const layer = Layer.effect(
           })
           yield* errorReply({ sessionID, parentID, agent, model, error,
             created: yield* MessageV2.nextTime(sessionID).pipe(Effect.provideService(Database.Service, database)) })
-        })).pipe(Effect.catchTag("PauseChangedError", () => Effect.void))
-        if (waitedOut.get(sessionID) === messageID) waitedOut.delete(sessionID)
-      }, Effect.catchCause((cause) => Effect.logWarning("a stopped wait was not marked", { cause: Cause.pretty(cause) })))
+        })).pipe(Effect.as(true), Effect.catchTag("PauseChangedError", () => Effect.succeed(false)))
+        if (written && waitedOut.get(sessionID) === messageID) waitedOut.delete(sessionID)
+        return written
+      })
+      // Again when the pause changed under it: an unpause has ended it, or somebody paused the session.
+      if (!(yield* attempt)) yield* attempt
+    }, Effect.catchCause((cause) => Effect.logWarning("a stopped wait was not marked", { cause: Cause.pretty(cause) })))
 
     const descendants = (sessionID: SessionID): Effect.Effect<Session.Info[]> =>
       Effect.gen(function* () {
@@ -2889,8 +2898,10 @@ const layer = Layer.effect(
       ParkedChildRecovery.retireUnsendable(sessionID, { sessions, pauses, answerStranded }).pipe(Effect.provideService(Database.Service, database))
 
     // Ends a session's pause in the open transaction. A loop still on its turn, or waiting in it, needs no new run.
-    const endPause = Effect.fnUntraced(function* (sessionID: SessionID, pause: SessionPause.Info) {
+    const endPause = Effect.fnUntraced(function* (sessionID: SessionID, pause: SessionPause.Info, start?: Start) {
       yield* pauses.write(sessionID, undefined)
+      if (start && SessionPause.waitsOutFailure(pause))
+        yield* DatabaseTransaction.afterCommit(Effect.sync(() => { start.lifted = pause }))
       const run = runs.get(sessionID)
       if (waiting.has(sessionID) || (pause.stoppedAt === undefined && (!pause.held?.length || (run && !run.drained)))) return
       yield* DatabaseTransaction.afterCommit(Effect.sync(() => takingUp.set(sessionID, pause)))
@@ -2907,6 +2918,7 @@ const layer = Layer.effect(
             readonly observed: Effect.Success<ReturnType<typeof observeHistory>>
           }
         | { readonly kind: "escape"; readonly messageID: MessageID },
+      start?: Start,
     ) {
       return yield* pauses.mutate(input, (current) =>
         Effect.gen(function* () {
@@ -2965,7 +2977,7 @@ const layer = Layer.effect(
               releasedInput.set(input.sessionID, messageID)
             }))
           }
-          yield* endPause(input.sessionID, current)
+          yield* endPause(input.sessionID, current, start)
           return current
         }),
       )
@@ -3102,9 +3114,9 @@ const layer = Layer.effect(
       return { orphans, changed: cleared.length > 0, ...(skipped && { skipped }) }
     })
 
-    const release = Effect.fnUntraced(function* (input: UnpauseInput) {
+    const release = Effect.fnUntraced(function* (input: UnpauseInput, start: Start) {
       yield* sessions.requireExecutionHome(input.sessionID)
-      if (!input.selection) return yield* clearPause(input)
+      if (!input.selection) return yield* clearPause(input, undefined, start)
       const selection = { ...input.selection, agent: yield* effectivePrimaryAgent(input.selection) }
       const rule = queueRule(yield* config.get())
       // The last attempt reads a moved history under the lock, so a session written to constantly still unpauses.
@@ -3113,7 +3125,7 @@ const layer = Layer.effect(
         const committed = yield* Deferred.make<boolean>()
         const cleared = yield* live.guard(
           input.sessionID,
-          DatabaseTransaction.boundedBatch(db, clearPause({ ...input, selection }, { kind: "selection", committed, rule, observed })).pipe(
+          DatabaseTransaction.boundedBatch(db, clearPause({ ...input, selection }, { kind: "selection", committed, rule, observed }, start)).pipe(
             Effect.catchTag("SqlError", Effect.die),
             Effect.onExit((exit) => Deferred.succeed(committed, Exit.isSuccess(exit))),
           ),
@@ -3213,7 +3225,7 @@ const layer = Layer.effect(
       deferred > 0 || (pause.held?.length ?? 0) > 0 || pause.stoppedAt !== undefined ||
       pause.error?.retryMessageID !== undefined
 
-    const releaseGuarded = Effect.fnUntraced(function* (input: UnpauseInput) {
+    const releaseGuarded = Effect.fnUntraced(function* (input: UnpauseInput, start: Start) {
       const { sessionID } = input
       const rule = queueRule(yield* config.get())
       const sequence = yield* EventV2.latestSequence(db, sessionID)
@@ -3271,7 +3283,7 @@ const layer = Layer.effect(
           } else if (selection && user?.role === "user") yield* applyResumeSelection(user, selection, true)
           const recorded = yield* sessions.recordExecution(sessionID, (row) => Effect.succeed(row.time.archived === undefined))
           if (!recorded) return yield* new SessionPause.ChangedError({ sessionID })
-          yield* endPause(sessionID, current)
+          yield* endPause(sessionID, current, start)
           return { pause: current, deferred }
         }),
       )).pipe(Effect.ensuring(resume ? Deferred.succeed(resume.committed, false) : Effect.void))
@@ -3282,17 +3294,17 @@ const layer = Layer.effect(
       const start: Start = { sessionID: request.sessionID, stopped: false, idles: false, unpause: true }
       starting.add(start)
       return yield* liftPause(request, start).pipe(Effect.onExit((exit) => Effect.sync(() => {
-        if (Exit.isFailure(exit) || !start.lifted) starting.delete(start)
+        if (Exit.isFailure(exit) || !start.driven) starting.delete(start)
       })))
       // A caller that goes away halfway, as Portal on a phone does, would leave subagents paused and their work idle.
     }, handingOver, Effect.uninterruptible)
 
-    const liftPause = Effect.fnUntraced(function* (request: UnpauseInput, asked: Start) {
+    const liftPause = Effect.fnUntraced(function* (request: UnpauseInput, start: Start) {
       yield* retireUnsendable(request.sessionID)
       // The TUI sends its current model with every unpause; a linked turn stays on the route its parent chose.
       const input = request.selection && (yield* storedLinkedTurn(request.sessionID)) ? { ...request, selection: undefined } : request
-      const guarded = hasPauseExpectation(input) ? yield* releaseGuarded(input) : undefined
-      const current = guarded ? guarded.pause : yield* release(input)
+      const guarded = hasPauseExpectation(input) ? yield* releaseGuarded(input, start) : undefined
+      const current = guarded ? guarded.pause : yield* release(input, start)
       const reopened = reopening.has(input.sessionID)
       const { orphans, ...result } = yield* finishRelease(input, current).pipe(
         Effect.onError(() => dropTakingUp(input.sessionID, current)),
@@ -3317,10 +3329,8 @@ const layer = Layer.effect(
         !run?.seen.has(MessageID.make(messageID)) && !run?.withdrawn.has(MessageID.make(messageID)))
       // Another engine's loop waits in this pause and takes its turn up itself.
       const elsewhere = !reopened && !run && waiterElsewhere(current.waiter)
-      const start = SessionPause.waitsOutFailure(current) ? asked : undefined
-      const canceled = start?.canceled
+      const canceled = start.lifted !== undefined && start.canceled === true
       if (elsewhere || canceled) releasedInput.delete(input.sessionID)
-      if (canceled) yield* endWait(input.sessionID, canceled, current)
       if (
         !elsewhere &&
         !canceled &&
@@ -3329,13 +3339,14 @@ const layer = Layer.effect(
         !(reopened && !reopening.has(input.sessionID) && !run) &&
         (over || !!current.held?.length)
       ) {
-        if (start) start.lifted = current
+        start.driven = true
+        const waited = start.lifted ? start : undefined
         yield* startReleased(
           input.sessionID,
-          drive(input.sessionID, undefined, over ? () => !start?.canceled : unreadHeld, guarded !== undefined, start).pipe(
+          drive(input.sessionID, undefined, over ? () => !waited?.canceled : unreadHeld, guarded !== undefined, waited).pipe(
             Effect.ignore,
             Effect.ensuring(dropTakingUp(input.sessionID, current)),
-            Effect.ensuring(Effect.sync(() => { if (start) starting.delete(start) })),
+            Effect.ensuring(Effect.sync(() => starting.delete(start))),
           ),
           (run) => OwnerQuiescence.fork(run, scope),
         )

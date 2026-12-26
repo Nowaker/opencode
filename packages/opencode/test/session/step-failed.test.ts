@@ -403,7 +403,7 @@ it.instance("a Stop ends the wait and its turn, and the next prompt is answered 
 for (const [when, byTimer, gate] of [
   ["a wait's time came, before its run is there", true, "run"],
   ["an unpause ended a wait, before its run is there", false, "run"],
-  ["an unpause ended a wait, before a run is asked for", false, "notice"],
+  ["an unpause ended a wait, before a run is asked for", false, "release"],
 ] as const) {
   it.instance(`a Stop just after ${when}, still ends the turn`, () =>
     Effect.gen(function* () {
@@ -413,7 +413,7 @@ for (const [when, byTimer, gate] of [
       const hold = () => {
         const held = Deferred.succeed(asked, undefined).pipe(Effect.andThen(Deferred.await(ready)))
         if (gate === "run") runner.ready = held
-        else plugin.message = held
+        else release.ready = held
       }
       plugin.decide = () => {
         if (byTimer) hold()
@@ -427,10 +427,16 @@ for (const [when, byTimer, gate] of [
       yield* awaitWithTimeout(Deferred.await(asked), "the wait never ended", "10 seconds")
       expect(yield* ctx.pauses.get(sessionID)).toBeUndefined()
       yield* ctx.prompt.cancel(sessionID, { requester: "tui", endsTurn: true })
+      const ended = [{ info: { parentID: stopped.messageID, error: { name: "MessageAbortedError" } } }]
+      expect(replies(yield* ctx.sessions.messages({ sessionID }))).toMatchObject(ended)
+      // Nor does the same prompt bring it back when its sender sends it twice.
+      if (gate === "release") {
+        yield* ctx.prompt.prompt(stopped)
+        expect(yield* steps(ctx.llm)).toHaveLength(1)
+      }
       yield* Deferred.succeed(ready, undefined)
       yield* Fiber.join(lifting)
-      expect(replies(yield* ctx.sessions.messages({ sessionID }))).toMatchObject([
-        { info: { parentID: stopped.messageID, error: { name: "MessageAbortedError" } } }])
+      expect(replies(yield* ctx.sessions.messages({ sessionID }))).toMatchObject(ended)
 
       const next = ask(sessionID, "something else")
       yield* ctx.prompt.prompt(next)
