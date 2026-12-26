@@ -249,7 +249,8 @@ export type TuiPromptRef = {
     readonly popup?: boolean
     /** Work already started can still change the prompt; a provider without it cannot be sealed. */
     readonly busy?: boolean
-    submit?(expected: { input: string; parts: number }, typed?: boolean): void
+    /** False when nothing was sent, because a newer text may still replace this one. */
+    submit?(expected: { input: string; parts: number }, typed?: boolean): boolean | void
     /** The home prompt shows the title field, so `set()` honors `title` and `titleModel`. */
     readonly acceptsTitle?: boolean
     presetPromptOptions?(take: () => NonNullable<Parameters<TuiComposerApi["replace"]>[0]["promptOptions"]> | undefined): void

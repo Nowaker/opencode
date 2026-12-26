@@ -74,6 +74,8 @@ export type AutocompleteOption = {
   disabled?: boolean
   description?: string
   isDirectory?: boolean
+  // Selecting it runs a command and empties the box, instead of only completing the text.
+  runs?: true
   onSelect?: () => void
   path?: string
 }
@@ -94,6 +96,8 @@ export function Autocomplete(props: {
    * best match for it so far.
    */
   holdCommand: (name: string, first: string | undefined) => boolean
+  // Whether a command must not run on the text now; it says why itself.
+  refusesCommand?: () => boolean
 }) {
   const editor = useEditorContext()
   const sdk = useSDK()
@@ -458,7 +462,7 @@ export function Autocomplete(props: {
   )
 
   const commands = createMemo((): AutocompleteOption[] => {
-    const results: AutocompleteOption[] = [...slashes()]
+    const results = slashes().map((command): AutocompleteOption => ({ ...command, runs: true }))
 
     for (const serverCommand of sync.data.command) {
       if (serverCommand.source === "skill") continue
@@ -566,7 +570,7 @@ export function Autocomplete(props: {
   }
 
   function select(selected = options()[store.selected]) {
-    if (!selected) return
+    if (!selected || (selected.runs && props.refusesCommand?.())) return
     hide()
     selected.onSelect?.()
   }

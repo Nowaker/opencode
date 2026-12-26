@@ -196,7 +196,8 @@ export type PromptRef = {
     /** Everything is loaded, but the autocomplete is open. */
     readonly popup?: boolean
     readonly busy?: boolean
-    submit?(expected: { input: string; parts: number }, typed?: boolean): void
+    /** False when nothing was sent, because a newer text may still replace this one. */
+    submit?(expected: { input: string; parts: number }, typed?: boolean): boolean | void
     readonly acceptsTitle?: boolean
     presetPromptOptions?(take: TakePromptOptions): void
     caret?(): TuiComposerCaret
@@ -1692,6 +1693,7 @@ export function Prompt(props: PromptProps) {
           admission.entries().some((entry) => entry.state !== "readback-exhausted") ||
           startupNotice()?.type === "queued",
         submit(expected: ExpectedPrompt, typed = false) {
+          if (startupUnconfirmed()) return false
           auto()?.close()
           // A person's Enter handed over runs a command as if picked in the popup, once the server's commands are known,
           // and a name nothing has is not sent to the model: the same as for an Enter pressed while OpenCode loaded.
@@ -2478,6 +2480,7 @@ export function Prompt(props: PromptProps) {
       if (options.typed) enteredMeanwhile = { input: input.plainText, parts: store.prompt.parts.length }
       return false
     }
+    if (startupUnconfirmed()) return false
     submitting = true
     enteredMeanwhile = undefined
     const timeMs = Date.now()
@@ -3395,7 +3398,17 @@ export function Prompt(props: PromptProps) {
     return true
   }
 
+  // Every way of sending what the box holds asks this first: Vibeterm may still replace the text it handed over with what
+  // was typed there last. A prompt that brings its own text has another draft ID.
+  function startupUnconfirmed() {
+    const request = startupDraft()
+    if (!request || request.draftID !== typing.draftID || !input.plainText.trim() || !awaitsCommit(startupTransfer)) return false
+    setStartupNotice({ type: "unconfirmed" })
+    return true
+  }
+
   function queueStartupEnter() {
+    if (startupUnconfirmed()) return true
     const request = startupDraft()
     // Text the instant screen handed over with an Enter: until it is edited, every Enter is queued like the first while
     // OpenCode loads, so that none skips the agent and model check. Slash text never opened the popup, so there it holds
@@ -3407,12 +3420,8 @@ export function Prompt(props: PromptProps) {
         queueMountedEnter(startupSelection() ?? startupTaken?.selection)
       return true
     }
-    if (!request || request.draftID !== typing.draftID || !input.plainText.trim()) return false
-    if (awaitsCommit(startupTransfer)) {
-      setStartupNotice({ type: "unconfirmed" })
-      return true
-    }
-    if (store.mode !== "normal") return false
+    if (!request || store.mode !== "normal" || request.draftID !== typing.draftID || !input.plainText.trim())
+      return false
     if (startupSubmission() === edits() || startupNotice()?.type === "queued") return true
     queueMountedEnter(startupSelection())
     return true
@@ -3422,6 +3431,7 @@ export function Prompt(props: PromptProps) {
   // TUI would run instead. The popup closes and the Enter waits, like one pressed while OpenCode loaded.
   function holdCommand(name: string, first: string | undefined) {
     if (store.mode !== "normal" || sync.data.command.length || sync.data.command_status === "ready") return false
+    if (startupUnconfirmed()) return true
     void whilePending(async () => {
       // The last keys reach the prompt a moment after they are typed, and would count as an edit.
       await Bun.sleep(0)
@@ -4477,6 +4487,7 @@ export function Prompt(props: PromptProps) {
         agentStyleId={agentStyleId}
         promptPartTypeId={() => promptPartTypeId}
         holdCommand={holdCommand}
+        refusesCommand={startupUnconfirmed}
       />
     </>
   )
