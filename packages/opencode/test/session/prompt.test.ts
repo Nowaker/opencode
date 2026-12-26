@@ -9627,3 +9627,35 @@ describe("busy stage", () => {
     30_000,
   )
 })
+
+// A session moved here from a machine whose clock runs fast, or one whose clock was set back, holds steps from the future.
+for (const rule of ["next_step", "turn_end"] as const) {
+  it.instance(`a new prompt reaches the model once when the newest step is ahead of the clock, with ${rule}`, () =>
+    Effect.gen(function* () {
+      const { llm } = yield* useServerConfig((url) => ({ ...twoModelCfg(url), queued_prompts: rule }))
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const { db } = yield* Database.Service
+      const { id: sessionID } = yield* sessions.create({ title: "Pinned", permission: allowAll })
+      yield* llm.text("the first answer")
+      yield* prompt.prompt(typedInput(sessionID, "the first prompt"))
+      const now = Date.now()
+      for (const { info } of yield* sessions.messages({ sessionID })) {
+        const created = info.role === "assistant" ? now + 60_000 : now - 600_000
+        yield* sessions.updateMessage({ ...info, time: { ...info.time, created } })
+        yield* db.update(MessageTable).set({ time_created: created }).where(eq(MessageTable.id, info.id)).run().pipe(Effect.orDie)
+      }
+      for (const text of ["the second", "the third"]) {
+        const before = yield* llm.calls
+        for (const answer of [`${text} answer`, "asked again", "and again"]) yield* llm.text(answer)
+        const last = yield* prompt.prompt(typedInput(sessionID, `${text} prompt`))
+        expect((yield* llm.calls) - before).toBe(1)
+        expect(JSON.stringify((yield* llm.inputs).at(-1))).toContain(`${text} prompt`)
+        expect(last.parts.some((part) => part.type === "text" && part.text === `${text} answer`)).toBe(true)
+        yield* llm.reset
+      }
+    }),
+    { git: true },
+    30_000,
+  )
+}
