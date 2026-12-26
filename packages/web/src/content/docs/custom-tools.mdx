@@ -178,6 +178,27 @@ The declared default replaces `tool_timeout.default`, whether higher or lower. A
 
 ---
 
+### End the turn
+
+A tool that finishes the work can end the turn with its result. Return an object with `endTurn: true`: opencode stores the result, doesn't call the model again and marks the turn as completed, not aborted.
+
+```ts title=".opencode/tools/hand-over.ts" {8}
+import { tool } from "@opencode-ai/plugin"
+
+export default tool({
+  description: "Hand the work over and stop",
+  args: { summary: tool.schema.string() },
+  async execute(args) {
+    await Bun.write("HANDOVER.md", args.summary)
+    return { output: "Handed over.", endTurn: true }
+  },
+})
+```
+
+It only counts when the call is the only one the model made in that step. Next to another call it is ignored and the turn goes on, so that the model sees the other result. It is also ignored in a turn that has to return structured output. A prompt that arrived in the meantime starts its own turn as usual.
+
+---
+
 ## Examples
 
 ### Write a tool in Python

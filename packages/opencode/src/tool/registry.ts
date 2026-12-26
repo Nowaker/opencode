@@ -199,6 +199,7 @@ const layer = Layer.effect(
                   title: typeof result === "string" ? "" : (result.title ?? ""),
                   output: out.truncated ? out.content : output,
                   attachments,
+                  ...(typeof result !== "string" && result.endTurn === true && { endTurn: true }),
                   metadata: {
                     ...metadata,
                     truncated: out.truncated,

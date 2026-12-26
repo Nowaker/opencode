@@ -36,6 +36,7 @@ import { DatabaseTransaction } from "@opencode-ai/core/database/transaction"
 import { TransactionDiagnostic } from "@opencode-ai/core/database/transaction-diagnostic"
 import { Usage, type LLMEvent } from "@opencode-ai/llm"
 import { textStop } from "./text-stop"
+import { TurnEnd } from "./turn-end"
 import { LiveEvents } from "./live-events"
 
 const DOOM_LOOP_THRESHOLD = 3
@@ -110,6 +111,7 @@ export interface Handle {
       metadata: Record<string, any>
       output: string
       attachments?: SessionV1.FilePart[]
+      endTurn?: boolean
     },
   ) => Effect.Effect<void>
   readonly foregroundResult?: (dispatch: {
@@ -277,6 +279,8 @@ const layer = Layer.effect(
       let draft = false
       let overflow: string | undefined
       let hasEffects = false
+      // Whether a result asked to end the turn.
+      let endRequested = false
       let dispatchBlocked = false
       let routeRefusal: MeridianRouting.Refusal | undefined
       let tierRefusedBeforeInference = false
@@ -685,12 +689,13 @@ const layer = Layer.effect(
             status: "completed",
             input: execution.input,
             output: output.output,
-            metadata: engine === undefined ? output.metadata : { ...output.metadata, engine },
+            metadata: TurnEnd.resultMetadata(output, engine),
             title: output.title,
             time: { start: execution.startedAt, end: Date.now() },
             attachments: output.attachments,
           },
         })
+        if (output.endTurn) endRequested = true
         yield* settleToolCall(toolCallID)
       })
       const completeToolCall = Effect.fn("SessionProcessor.completeToolCall")(
@@ -932,7 +937,7 @@ const layer = Layer.effect(
 
       const toolResultOutput = (
         value: Extract<StreamEvent, { type: "tool-result" }>,
-      ): { title: string; metadata: Record<string, any>; output: string; attachments?: SessionV1.FilePart[] } => {
+      ): ToolOutput => {
         if (isRecord(value.result.value) && typeof value.result.value.output === "string") {
           return {
             title: typeof value.result.value.title === "string" ? value.result.value.title : value.name,
@@ -941,6 +946,7 @@ const layer = Layer.effect(
             attachments: Array.isArray(value.result.value.attachments)
               ? value.result.value.attachments.filter(isFilePart)
               : undefined,
+            ...(value.result.value.endTurn === true && { endTurn: true }),
           }
         }
         return {
@@ -1499,6 +1505,7 @@ const layer = Layer.effect(
         toolCalled = false
         dispatchBlocked = false
         attempts = 0
+        endRequested = false
         singleDispatch = !!streamInput.beforeDispatch && streamInput.retries === 0
         const replacement = singleDispatch && !streamInput.preferredReturn
         ctx.shouldBreak = (yield* config.get()).experimental?.continue_loop_on_deny !== true
@@ -1655,6 +1662,23 @@ const layer = Layer.effect(
             })),
           )
 
+          // Ahead of what would ask the model again: the compaction a full step needs, which the next prompt gets anyway,
+          // and the retry or the pause of a step whose stream broke or was refused once the tool had run.
+          const ending =
+            endRequested && !ctx.blocked && !ctx.assistantMessage.error && streamInput.user.format?.type !== "json_schema"
+              ? TurnEnd.requested(yield* MessageV2.parts(ctx.assistantMessage.id).pipe(Effect.provideService(Database.Service, database)))
+              : undefined
+          if (ending) {
+            yield* TurnEnd.settle({ sessions: session, message: ctx.assistantMessage, call: ending }).pipe(
+              Effect.provideService(Database.Service, database),
+              Effect.provideService(LiveEvents.Service, live),
+            )
+            ctx.assistantMessage.finish = "stop"
+            ctx.retry = undefined
+            ctx.refusal = undefined
+            routeRefusal = undefined
+            return "continue"
+          }
           if (ctx.refusal || dispatchBlocked) return "stop"
           // A rejection ends the turn. A compaction would go on with it afterwards, and the next prompt gets one anyway.
           if (ctx.blocked) return "stop"

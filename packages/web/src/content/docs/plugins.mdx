@@ -329,6 +329,8 @@ The `tool` helper creates a custom tool that opencode can call. It takes a Zod s
 - `execute`: Function that runs when the tool is called
 - `timeout`: Optional default time limit for a call, in milliseconds, or `false` for none. See [time limit](/docs/custom-tools#time-limit).
 
+`execute` returns the output as a string, or an object with `output` and optionally `title`, `metadata`, `attachments` and `endTurn`. With `endTurn: true` the result [ends the turn](/docs/custom-tools#end-the-turn).
+
 Your custom tools will be available to opencode alongside built-in tools.
 
 :::note

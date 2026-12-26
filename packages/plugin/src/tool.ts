@@ -42,6 +42,14 @@ export type ToolResult =
       output: string
       metadata?: { [key: string]: any }
       attachments?: ToolAttachment[]
+      /**
+       * End the turn with this result, as if the model had given its final
+       * answer: it is stored, the model isn't called again and the turn counts
+       * as completed, not aborted. Only honored when this is the only tool call
+       * the model made in its step; otherwise the turn goes on as usual. Also
+       * ignored in a turn that has to return structured output.
+       */
+      endTurn?: boolean
     }
 
 export function tool<Args extends z.ZodRawShape>(input: {

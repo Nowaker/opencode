@@ -53,6 +53,8 @@ export interface ExecuteResult<M extends Metadata = Metadata> {
   metadata: M
   output: string
   attachments?: Omit<SessionV1.FilePart, "id" | "sessionID" | "messageID">[]
+  /** Ends the turn with this result when it is the step's only call; see `TurnEnd`. */
+  endTurn?: boolean
 }
 
 export interface Def<

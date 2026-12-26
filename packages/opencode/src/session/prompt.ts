@@ -75,6 +75,7 @@ import { SessionTitle } from "./title"
 import { NamedError } from "@opencode-ai/core/util/error"
 import { SessionProcessor } from "./processor"
 import { SessionRetry } from "./retry"
+import { TurnEnd } from "./turn-end"
 import { Tool } from "@/tool/tool"
 import { Permission } from "@/permission"
 import { SessionStatus } from "./status"
@@ -214,9 +215,22 @@ function hasOutstandingTurn(msg: SessionV1.WithParts) {
   return (
     msg.info.role === "assistant" && !endsTurn(msg.info) &&
     (!msg.info.finish || ["tool-calls", "unknown"].includes(msg.info.finish) || msg.parts.some(
-      (part) => part.type === "tool" && !part.metadata?.providerExecuted && !isOrphanedInterruptedTool(part),
+      (part) =>
+        part.type === "tool" &&
+        !part.metadata?.providerExecuted &&
+        !isOrphanedInterruptedTool(part) &&
+        !TurnEnd.ended(part),
     ))
   )
+}
+
+/** The step and its call that asked to end the turn, when that is still to be done. */
+function turnEndedBy({ info, parts }: SessionV1.WithParts, msgs: SessionV1.WithParts[]) {
+  if (info.role !== "assistant" || info.error || endsTurn(info)) return undefined
+  const call = TurnEnd.requested(parts)
+  const asked = call && msgs.find((msg) => msg.info.id === info.parentID)?.info
+  // A turn that owes structured output goes on until it has it.
+  return call && !(asked?.role === "user" && asked.format?.type === "json_schema") ? { message: info, call } : undefined
 }
 
 function isLoopTask(msg: SessionV1.WithParts) {
@@ -618,7 +632,11 @@ function turnAt(msgs: SessionV1.WithParts[]) {
   // A stop with tool calls still needs to send their results back to the model.
   const hasToolCalls =
     assistantMessage?.parts.some(
-      (part) => part.type === "tool" && !part.metadata?.providerExecuted && !isOrphanedInterruptedTool(part),
+      (part) =>
+        part.type === "tool" &&
+        !part.metadata?.providerExecuted &&
+        !isOrphanedInterruptedTool(part) &&
+        !TurnEnd.ended(part),
     ) ?? false
   const finished =
     !!latest.assistant?.finish &&
@@ -1180,7 +1198,7 @@ const layer = Layer.effect(
             status: "completed",
             input: part.state.input,
             title: result.title,
-            metadata: result.metadata,
+            metadata: TurnEnd.toolMetadata(result.metadata),
             output: result.output,
             attachments,
             time: { ...part.state.time, end: Date.now() },
@@ -3170,11 +3188,7 @@ const layer = Layer.effect(
             input: part.state.input,
             output: output.output,
             title: output.title,
-            metadata: {
-              ...output.metadata,
-              deferred: part.state.metadata?.deferred,
-              ...(engine !== undefined && { engine }),
-            },
+            metadata: { ...TurnEnd.resultMetadata(output, engine), deferred: part.state.metadata?.deferred },
             time: { start: part.state.time.start, end: Date.now() },
             attachments: output.attachments,
           },
@@ -3612,6 +3626,16 @@ const layer = Layer.effect(
           // All that the pause held was taken back or deleted, in a session that had nothing before.
           if (!lastUser && takesUp) break
           if (!lastUser) throw new Error("No user message found in stream. This should never happen.")
+
+          // A deferred call asked to end the turn, or an engine died before it could end it.
+          const ending = lastAssistantMsg && turnEndedBy(lastAssistantMsg, msgs)
+          if (ending) {
+            yield* TurnEnd.settle({ sessions, ...ending }).pipe(
+              Effect.provideService(Database.Service, database),
+              Effect.provideService(LiveEvents.Service, live),
+            )
+            continue
+          }
 
           if (turn.finished) {
             if (released) releasedInput.delete(sessionID)
@@ -5329,6 +5353,7 @@ type ToolOutput = {
   metadata: Record<string, any>
   output: string
   attachments?: SessionV1.FilePart[]
+  endTurn?: boolean
 }
 
 // The stored result of a deferred call, read the way the processor reads a streamed tool result.
@@ -5341,6 +5366,7 @@ function toolOutput(tool: string, value: unknown): ToolOutput {
       attachments: Array.isArray(value.attachments)
         ? value.attachments.filter((item): item is SessionV1.FilePart => Schema.is(SessionV1.FilePart)(item))
         : undefined,
+      ...(value.endTurn === true && { endTurn: true }),
     }
   return { title: tool, metadata: {}, output: typeof value === "string" ? value : (JSON.stringify(value) ?? "") }
 }

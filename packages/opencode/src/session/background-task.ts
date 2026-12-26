@@ -5,6 +5,7 @@ import { DatabaseTransaction } from "@opencode-ai/core/database/transaction"
 import { PartTable } from "@opencode-ai/core/session/sql"
 import type { Database } from "@opencode-ai/core/database/database"
 import type { Session } from "./session"
+import { TurnEnd } from "./turn-end"
 import type { MessageID, SessionID } from "./schema"
 
 /*
@@ -113,7 +114,11 @@ export function outcome(result: SessionV1.WithParts): { state: "completed" | "er
     return { state: "error", text: "Stopped after its conversation was compacted, before it was finished" }
   const failed = result.parts.findLast((item) => item.type === "tool" && item.state.status === "error")
   if (failed?.type === "tool" && failed.state.status === "error") return { state: "error", text: failed.state.error }
-  return { state: "completed", text: result.parts.findLast((item) => item.type === "text")?.text ?? "" }
+  const text = result.parts.findLast((item) => item.type === "text")?.text ?? ""
+  if (text.trim()) return { state: "completed", text }
+  // A turn that a tool result ended often has no text of its own; that result is its answer.
+  const ending = result.parts.find((item) => item.type === "tool" && TurnEnd.ended(item))
+  return { state: "completed", text: ending?.type === "tool" && ending.state.status === "completed" ? ending.state.output : text }
 }
 
 export * as BackgroundTask from "./background-task"
