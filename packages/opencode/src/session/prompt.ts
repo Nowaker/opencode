@@ -3391,6 +3391,16 @@ const layer = Layer.effect(
       throw new Error("Impossible")
     })
 
+    // A compaction asked for during a turn's last step runs behind it, so the summary is the newest message. What the
+    // turn came to is that step, unless it had more to do or input came in that it had not read.
+    const turnResult = Effect.fnUntraced(function* (sessionID: SessionID, last: SessionV1.WithParts) {
+      if (last.info.role !== "assistant" || !last.info.summary) return last
+      const before = Option.getOrUndefined(yield* sessions.findMessage(sessionID, (msg) =>
+        !(msg.info.role === "assistant" ? msg.info.summary : isLoopTask(msg) || MessageV2.isNotice(msg))).pipe(Effect.orDie))
+      return before?.info.role === "assistant" && !before.info.error && before.info.ended !== "cancel" && !hasOutstandingTurn(before)
+        ? before : last
+    })
+
     // The step is over and stored by now, so an interrupt, a pause or a killed engine finds the turn between two steps.
     const waitForRetry = (sessionID: SessionID, { attempt, message, action, wait }: SessionRetry.Retry) =>
       status.set(sessionID, { type: "retry", attempt, message, action, next: Date.now() + wait }).pipe(
@@ -3838,7 +3848,7 @@ const layer = Layer.effect(
               // What the work ran on: a summary since then may have run on another model, and a pause or a restart
               // leaves it to a new run.
               turn: inflight || task.auto || resume ? behind ?? interrupted : undefined,
-              asked: behind ?? (last && !stopped && history.some((msg) => msg.info.id === last.id && hasOutstandingTurn(msg))
+              asked: behind ?? (last && !last.error && !stopped && history.some((msg) => msg.info.id === last.id && hasOutstandingTurn(msg))
                 ? userOf(history, last) : undefined),
               resume: resume || meanwhile !== undefined,
               needed: task.overflow === true,
@@ -4640,7 +4650,7 @@ const layer = Layer.effect(
             AutoSwitch.noteCleanEnd(sessionID)
           }
         }
-        return result
+        return yield* turnResult(sessionID, result)
       },
     )
 
