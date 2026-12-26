@@ -1608,6 +1608,18 @@ describe("session HttpApi", () => {
         const paused = yield* post(SessionPaths.pause, { windDown: 1 })
         expect(paused.status).toBe(409)
         expect(yield* paused.json).toMatchObject({ _tag: "WindDownRefusedError", sessionID: session.id, reason: "unknown" })
+        const canceled = yield* post(SessionPaths.windDownCancel, { at: 1 })
+        expect(canceled.status).toBe(409)
+        expect(yield* canceled.json).toMatchObject({ _tag: "WindDownRefusedError", sessionID: session.id, reason: "unknown" })
+        expect((yield* post(SessionPaths.windDownCancel, {})).status).toBe(400)
+        expect((yield* post(SessionPaths.windDownCancel, { at: 1 }, SessionID.descending())).status).toBe(404)
+
+        // A pause at rest names the wind down as well, or it says nothing of who asked for the turn's end.
+        const atRestAfter = MessageID.ascending()
+        expect((yield* post(SessionPaths.pause, { atRestAfter })).status).toBe(400)
+        const rested = yield* post(SessionPaths.pause, { atRestAfter, windDown: 1 })
+        expect(rested.status).toBe(409)
+        expect(yield* rested.json).toMatchObject({ _tag: "WindDownRefusedError", reason: "unknown" })
         expect((yield* requestJson<Record<string, unknown>>(SessionPaths.status, { headers }))[session.id]).toBeUndefined()
       }),
     { git: true, config: { formatter: false, lsp: false } },

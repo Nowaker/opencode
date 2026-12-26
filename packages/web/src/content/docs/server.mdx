@@ -107,7 +107,7 @@ The opencode server exposes the following APIs.
 
 | Method | Path             | Description                    | Response                             |
 | ------ | ---------------- | ------------------------------ | ------------------------------------ |
-| `GET`  | `/global/health` | Get server health and version  | `{ healthy: true, version: string, sessionUnpauseSelection: true, mcpTools?: 1, windDown?: 1 }` |
+| `GET`  | `/global/health` | Get server health and version  | `{ healthy: true, version: string, sessionUnpauseSelection: true, mcpTools?: 1, windDown?: 2 }` |
 | `GET`  | `/global/event`  | Get global events (SSE stream) | Event stream                         |
 
 When the owning engine's `GET /global/health` reports `"inbox.admission.unpaused-guard.v1": true`, trusted `chat.message` hooks can opt their inbox receipt into `metadata.vibetermInboxRouteGuard.expected: { kind: "unpaused" }`. The receipt must bind the session ID, message ID, and linked input parts. The guard admits only when `metadata.pause` is absent or `null`, checked in the same transaction as the message write. Otherwise `/session/:sessionID/prompt_async` returns HTTP 400 `PromptAdmissionError` with `data.message: "Session paused before admission"` and `data.possiblyAccepted: false`; it does not write the prompt, lift the pause, or start a turn. Request-supplied guard metadata is stripped before hooks run. Unguarded prompts retain their existing behavior.
@@ -251,7 +251,8 @@ or the separately generated SDK v2 for the HTTP surface.
 | `POST`   | `/session/:id/unrevert`                  | Restore all reverted messages         | Returns `boolean`                                                                  |
 | `POST`   | `/session/:id/message/:messageID/unqueue` | Take back a prompt queued behind the running turn | Returns the removed message; `409` when no turn is running or the turn has already read it |
 | `POST`   | `/session/:id/wind-down`                 | Ask the running turn to finish        | body: that of `exact-abort` with `source?` and `reason?`, returns `{ kind: "accepted", windDown, changed }` or `{ kind: "refused", code }` |
-| `POST`   | `/session/:id/pause`                     | Pause after the current step          | body: `{ source?, reason?, notice?, windDown? }`, returns `{ sessionID, pause, changed }`. Never aborts; a second pause returns `changed: false`; `409 WindDownRefusedError` when the wind down named by `windDown` is no longer in place |
+| `POST`   | `/session/:id/wind-down/cancel`          | Take a wind down back                 | body: `{ at }`, returns `{ canceled: true }`; `409 WindDownRefusedError` when it is over or this server doesn't know it. Never touches a pause |
+| `POST`   | `/session/:id/pause`                     | Pause after the current step          | body: `{ source?, reason?, notice?, windDown?, atRestAfter? }`, returns `{ sessionID, pause, changed }`. Never aborts; a second pause returns `changed: false`; `409 WindDownRefusedError` when the wind down named by `windDown` is no longer in place, or the session did not stay at rest after `atRestAfter` |
 | `POST`   | `/session/:id/unpause`                   | Run the deferred tool calls and continue | body: `{ source?, notice?, expectedPauseAt?, expectedPauseSource?, selection? }`, returns `{ sessionID, changed, deferred }`; `409 PauseChangedError` if a supplied expectation does not match or the session is archived before guarded admission |
 | `POST`   | `/session/:id/discard`                   | Give the deferred tool calls a "not run" result | body: `{ source?, notice?, expectedPauseAt?, expectedPauseSource? }`, returns `{ sessionID, discarded }`; `409` while the paused step still runs or `409 PauseChangedError` when a supplied expectation does not match |
 | `POST`   | `/session/:id/send-now`                   | Send now: start a turn that reads every queued note | Returns `{ sessionID, messageIDs }` and runs the turn in the background; `409` `SendNowRefusedError` with `reason` `busy`, `empty`, `paused`, or `archived` |
@@ -273,9 +274,13 @@ The body names the turn and proves who owns the session, exactly as for an exact
 
 A prompt or command with `unpause: true` and `POST /session/:id/unpause` cancel it. If the model had read the reminder, the next request tells it once to carry on. The same happens when a paused turn goes on after the unpause.
 
+`POST /session/:id/wind-down/cancel` with `{ at }` takes back exactly that wind down and returns `{ canceled: true }`. It touches no pause, whoever set it. The model is told to carry on only if it had read the reminder. When the wind down is over, or this server doesn't know it, the answer is the `409` described below.
+
 A caller with a deadline pauses the session when the time is up and sends `windDown: <at>` with the pause. That pause gets the source and the reason of the wind down, whatever else the body says. Unless that wind down is still in place, nothing is paused and the answer is `409` with `{ _tag: "WindDownRefusedError", sessionID, reason, message }`. `reason` is `over` when its turn has ended or was stopped, or when it was canceled or replaced, and `unknown` when this server doesn't know it, for example because it was started since. An unknown one says nothing about the turn: it may still be running. A wind down lives in memory only and ends with the turn.
 
-`windDown: 1` on `/global/health` means that the server has all this. One without it answers the route with the web UI, or forwards it there, and pauses without looking at `windDown`.
+When the turn has ended by itself, a caller that still wants the session paused, for example because its todos are open, sends both `windDown: <at>` and `atRestAfter: <messageID>`, the last message it saw. That pause has the source and the reason in the body. It is refused as `over` if anything but a notice has been stored after that message or the message is gone, if a turn runs or is about to, if the turn was stopped, or if the wind down was canceled or replaced or a pause was lifted since, also after the turn's end. So neither a new turn nor a session that somebody let go is paused by mistake. `atRestAfter` without `windDown` is a `400`.
+
+`windDown: 2` on `/global/health` means that the server has all this. One without it answers the routes with the web UI, or forwards them there, and pauses without looking at `windDown` and `atRestAfter`.
 
 ---
 

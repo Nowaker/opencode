@@ -67,10 +67,12 @@ const REMEMBERED = 1_000
 export function make(status: SessionStatus.Interface, running: (sessionID: SessionID) => Run | undefined) {
   const entries = new Map<SessionID, Entry>()
   /**
-   * What outlives a wind down: the number of the session's last one, to tell one that is over from one never heard of, and
-   * whether the model has read that it should finish and nothing has taken that back.
+   * What outlives a wind down: the number of the session's last one, to tell one that is over from one never heard of,
+   * whether the model has read that it should finish and nothing has taken that back, and whether somebody has let the
+   * session go or cut its turn, so that it did not end because it was asked to. A Stop puts a new entry here, which a
+   * cancel that is rolled back does not touch.
    */
-  const remembered = new Map<SessionID, { readonly last: number; told: boolean }>()
+  const remembered = new Map<SessionID, { readonly last: number; told: boolean; canceled: boolean }>()
   let last = 0
 
   const goesOn = (run: Run | undefined): run is Run => !!run && !run.ending && run.abort?.metadata === undefined
@@ -90,8 +92,18 @@ export function make(status: SessionStatus.Interface, running: (sessionID: Sessi
   const named = (sessionID: SessionID, at: number) =>
     Effect.suspend(() => {
       const entry = live(sessionID, at)
-      if (entry) return Effect.succeed(entry.info)
-      return Effect.fail(new RefusedError({ sessionID, reason: at <= (remembered.get(sessionID)?.last ?? -1) ? "over" : "unknown" }))
+      return entry ? Effect.succeed(entry.info) : refuse(sessionID, at)
+    })
+
+  const refuse = (sessionID: SessionID, at: number) =>
+    Effect.fail(new RefusedError({ sessionID, reason: at <= (remembered.get(sessionID)?.last ?? -1) ? "over" : "unknown" }))
+
+  /** Succeeds if the turn of the wind down `at` has ended by itself, and nobody has let the session go, also not since. */
+  const ended = (sessionID: SessionID, at: number) =>
+    Effect.suspend(() => {
+      const known = remembered.get(sessionID)
+      const cut = entries.get(sessionID)?.run.abort?.metadata !== undefined
+      return known?.last === at && !known.canceled && !cut && !live(sessionID) ? Effect.void : refuse(sessionID, at)
     })
 
   const show = (sessionID: SessionID) => Effect.suspend(() => status.setWindDown(sessionID, live(sessionID)?.info))
@@ -107,7 +119,7 @@ export function make(status: SessionStatus.Interface, running: (sessionID: Sessi
     entries.set(sessionID, { info: windDown, run, said: false })
     const told = remembered.get(sessionID)?.told ?? false
     remembered.delete(sessionID)
-    remembered.set(sessionID, { last, told })
+    remembered.set(sessionID, { last, told, canceled: false })
     for (const [oldest, { told }] of remembered) {
       if (remembered.size <= REMEMBERED) break
       if (!told && !entries.has(oldest)) remembered.delete(oldest)
@@ -116,12 +128,18 @@ export function make(status: SessionStatus.Interface, running: (sessionID: Sessi
   }
 
   /**
-   * Called under the write lock. Answers whether a turn was still asked to finish. It counts no more from here on, or
-   * again if the transaction is rolled back, unless its turn has ended or another one has come since.
+   * Called under the write lock. Answers whether a turn was still asked to finish, by the wind down of `at` if that is
+   * given. It counts no more from here on, or again if the transaction is rolled back, unless its turn has ended or another
+   * one has come since. One whose turn has ended is noted as canceled too: no pause may name it any more.
    */
-  const cancel = (sessionID: SessionID) =>
+  const cancel = (sessionID: SessionID, at?: number) =>
     Effect.gen(function* () {
-      const entry = live(sessionID)
+      const known = remembered.get(sessionID)
+      if (known && !known.canceled && (at === undefined || at === known.last)) {
+        known.canceled = true
+        yield* DatabaseTransaction.onRollback(() => void (known.canceled = false))
+      }
+      const entry = live(sessionID, at)
       if (!entry) return false
       entries.delete(sessionID)
       yield* DatabaseTransaction.onRollback(() => {
@@ -134,6 +152,8 @@ export function make(status: SessionStatus.Interface, running: (sessionID: Sessi
   /** Its turn is being stopped, or, given `at`, nobody knows whether that one was really asked for. */
   const stop = (sessionID: SessionID, at?: number) =>
     Effect.suspend(() => {
+      const known = remembered.get(sessionID)
+      if (known && (at === undefined || at === known.last)) remembered.set(sessionID, { ...known, canceled: true })
       const entry = entries.get(sessionID)
       if (!entry || (at !== undefined && at !== entry.info.at)) return Effect.void
       entries.delete(sessionID)
@@ -144,8 +164,14 @@ export function make(status: SessionStatus.Interface, running: (sessionID: Sessi
   const runEnded = (sessionID: SessionID, run: Run, paused: boolean) =>
     Effect.suspend(() => {
       const known = remembered.get(sessionID)
-      if (known && !paused) known.told = false
-      if (entries.get(sessionID)?.run === run) entries.delete(sessionID)
+      const asked = entries.get(sessionID)?.run === run
+      if (known)
+        remembered.set(sessionID, {
+          ...known,
+          told: known.told && paused,
+          canceled: known.canceled || (asked && (paused || run.abort?.metadata !== undefined)),
+        })
+      if (asked) entries.delete(sessionID)
       return show(sessionID)
     })
 
@@ -167,7 +193,7 @@ export function make(status: SessionStatus.Interface, running: (sessionID: Sessi
     return { take, answered: () => taken?.answered(), kept: () => taken?.kept() }
   }
 
-  return { named, show, start, cancel, stop, runEnded, reminder }
+  return { named, refuse, ended, show, start, cancel, stop, runEnded, reminder }
 }
 
 const wrap = (text: string) => `<system-reminder>\n${text}\n</system-reminder>`

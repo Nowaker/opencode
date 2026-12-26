@@ -43,6 +43,7 @@ import {
   ListQuery,
   MessagesQuery,
   PausePayload,
+  WindDownCancelPayload,
   WindDownPayload,
   PermissionResponsePayload,
   PromptPayload,
@@ -716,6 +717,7 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       request: HttpServerRequest.HttpServerRequest
     }) {
       const payload = yield* pauseBody(ctx.request)
+      if (payload?.atRestAfter !== undefined && payload.windDown === undefined) return yield* new HttpApiError.BadRequest({})
       yield* requireSession(ctx.params.sessionID)
       return yield* promptSvc.pause({ ...payload, sessionID: ctx.params.sessionID }).pipe(
         SessionError.mapWindDownRefused,
@@ -732,6 +734,18 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       const { version: _, fence, source, reason, ...target } = ctx.payload
       return yield* promptSvc.windDown({ sessionID: ctx.params.sessionID, target, fence, source, reason }).pipe(
         SessionError.mapProtectedHistory,
+      )
+    })
+
+    const windDownCancel = Effect.fn("SessionHttpApi.windDownCancel")(function* (ctx: {
+      params: { sessionID: SessionID }
+      payload: typeof WindDownCancelPayload.Type
+    }) {
+      yield* requireSession(ctx.params.sessionID)
+      return yield* promptSvc.cancelWindDown({ sessionID: ctx.params.sessionID, at: ctx.payload.at }).pipe(
+        SessionError.mapWindDownRefused,
+        SessionError.mapProtectedHistory,
+        SessionError.mapExecutionHome,
       )
     })
 
@@ -850,6 +864,7 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       .handle("unqueue", unqueue)
       .handle("sendNow", sendNow)
       .handle("windDown", windDown)
+      .handle("windDownCancel", windDownCancel)
       .handleRaw("pause", pause)
       .handleRaw("unpause", unpause)
       .handleRaw("discard", discard)
