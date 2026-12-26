@@ -602,6 +602,33 @@ for (const { name, home, away, homeWire, awayWire } of directions) {
   }))
 }
 
+for (const { name, home, homeWire, awayWire } of directions) {
+  it.instance(`Claude gets the whole history again after steps of the other provider, with a ${name} session`, () => Effect.gen(function* () {
+    const ctx = yield* setup()
+    ctx.fixture.enqueue(homeWire, "one", refusal, { tool: todo }, "three", refusal)
+    ctx.fixture.enqueue(awayWire, "two", "four")
+    for (const text of ["First.", "Second.", "Third.", "Fourth."]) {
+      yield* ctx.submit(submission(ctx.sessionID, home, text))
+      yield* awaitFreshAdmission(ctx.sessionID)
+    }
+    const resets = (wire: string) => ctx.fixture.captured.filter((request) => request.wire === wire)
+      .map((request) => request.headers["x-meridian-system-prompt-reset"])
+    // Only the first request to Claude behind a step of GPT asks for it: Meridian would answer from its own copy, which
+    // lacks that step.
+    expect(resets("anthropic")).toEqual(home === claude ? [undefined, undefined, "1", undefined, undefined] : ["1", "1"])
+    expect(resets("openai").filter(Boolean)).toEqual([])
+  }))
+}
+
+it.instance("Claude gets the whole history again when a person comes back to it from GPT", () => Effect.gen(function* () {
+  const ctx = yield* setup()
+  ctx.fixture.enqueue("anthropic", "one", "three", "four")
+  ctx.fixture.enqueue("openai", "two")
+  for (const model of [claude, gpt, claude, claude]) yield* ctx.submit(submission(ctx.sessionID, model, "Go on."))
+  expect(expectPosts(ctx.fixture, ["/v1/messages", "/v1/responses", "/v1/messages", "/v1/messages"])
+    .map((request) => request?.headers["x-meridian-system-prompt-reset"])).toEqual([undefined, undefined, "1", undefined])
+}))
+
 it.instance("a Claude session with manual thinking leaves it out until the turn that ran a tool away is over", () => Effect.gen(function* () {
   const older = { ...claude, modelID: ModelV2.ID.make("claude-opus-4-5") }
   const ctx = yield* setup({ manualThinking: true, oneStepAway: true, routes: { source: gpt, target: older } })

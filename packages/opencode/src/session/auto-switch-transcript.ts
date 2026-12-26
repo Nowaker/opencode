@@ -54,6 +54,16 @@ export function withoutForeignReasoning(messages: SessionV1.WithParts[], model: 
 }
 
 /**
+ * Whether this is the first request to Claude behind a step of the other provider. Meridian goes on from its own copy
+ * of a session it knows and sends only what the user added, so it has to be told to take the whole history.
+ */
+export function claudeMissesStep(messages: SessionV1.WithParts[], model: ProjectionInput["model"]) {
+  if (MeridianRouting.routeProvider(model.providerID) !== "claude") return false
+  const last = messages.findLast((message) => message.info.role === "assistant" && MessageV2.replayable(message).length > 0)
+  return last?.info.role === "assistant" && MeridianRouting.routeProvider(last.info.providerID) === "chatgpt"
+}
+
+/**
  * Whether the turn goes on from tool calls that the other provider began and that no reasoning has followed since. A
  * model with manual thinking refuses to think on from there.
  */

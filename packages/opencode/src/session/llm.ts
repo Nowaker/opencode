@@ -67,6 +67,8 @@ export type StreamInput = {
   readonly validateRequest?: (request: PreparedRequest) => Effect.Effect<boolean>
   readonly beforeDispatch?: () => Effect.Effect<boolean>
   readonly preferredReturn?: true
+  /** Have Meridian replay the whole history instead of going on from its own copy of the session. */
+  readonly replayHistory?: boolean
   /** Leave thinking with a fixed budget out of this request. Adaptive thinking stays. */
   readonly withoutManualThinking?: boolean
   readonly autoSwitch?: AutoSwitchContext
@@ -213,8 +215,13 @@ const live: Layer.Layer<
       const base = item.options.baseURL ?? input.model.api.url
       const meridian = source || fenced || MeridianAttribution.matchesBase(base, input.model.api.npm) ||
         MeridianAttribution.matchesPreservationBase(base, input.model.api.npm)
-      const headers = meridian && !Object.keys(prepared.headers).some((key) => key.toLowerCase() === "x-request-id")
-        ? { ...prepared.headers, "x-request-id": input.requestID ?? crypto.randomUUID() }
+      const named = Object.keys(prepared.headers).some((key) => key.toLowerCase() === "x-request-id")
+      const headers = meridian
+        ? {
+            ...prepared.headers,
+            ...(!named && { "x-request-id": input.requestID ?? crypto.randomUUID() }),
+            ...(input.replayHistory && { "x-meridian-system-prompt-reset": "1" }),
+          }
         : prepared.headers
       if (language instanceof GitLabWorkflowLanguageModel) {
         const workflowModel = language as GitLabWorkflowLanguageModel & {
