@@ -550,6 +550,8 @@ export const NEVER_RUN_COMPACTION = "Not run: an older OpenCode dropped this com
 
 function stillRunning(metadata: Record<string, any> | undefined) {
   if (metadata?.background !== true || typeof metadata.jobId !== "string") return
+  // A subagent's job is named after its session, and ends with the turn that is stopped.
+  if (!/^(bash|job)_/.test(metadata.jobId)) return
   const output = typeof metadata.outputPath === "string" ? ` Output is being written to: ${metadata.outputPath}` : ""
   return `Tool execution aborted, but its work is still running in the background as ${metadata.jobId}: do not start it again. You will be notified when it ends.${output}`
 }

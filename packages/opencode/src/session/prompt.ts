@@ -887,7 +887,10 @@ const layer = Layer.effect(
       // Nor does a selection outlive a Stop, which can come before the run it was handed to has read what it is for.
       LeftSelection.drop(sessionID)
       if (run) run.resume = undefined
+      // Before, so that a call that ends meanwhile starts no turn. After, for one that moved as the stop came.
+      if (canceled.endsTurn) ToolBackground.stopTurn(sessionID)
       yield* state.cancel(sessionID, options)
+      if (canceled.endsTurn) ToolBackground.stopTurn(sessionID)
       yield* dropTakingUp(sessionID, pause)
       // A run stores what the cancel ended as it stops. Before one began, nobody else does.
       if ((run && !run.drained) || (!pause && !starts.length)) return
@@ -3712,6 +3715,8 @@ const layer = Layer.effect(
       function* (sessionID: SessionID, run: Run) {
         const takesUp = takingUp.get(sessionID)
         takingUp.delete(sessionID)
+        // A lifted pause goes on with the turn its calls moved in.
+        if (!takesUp) ToolBackground.beginTurn(sessionID)
         const ctx = yield* InstanceState.context
         const input = yield* Runner.CurrentInput
         let structured: unknown

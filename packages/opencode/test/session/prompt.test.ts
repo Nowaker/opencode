@@ -54,6 +54,8 @@ import { SessionRevert } from "../../src/session/revert"
 import { SessionRunState } from "../../src/session/run-state"
 import { MessageID, PartID, SessionID } from "../../src/session/schema"
 import { SessionStatus } from "../../src/session/status"
+import { ToolBackground } from "../../src/tool/background"
+import { TuiEvent } from "../../src/server/tui-event"
 import { SessionV2 } from "@opencode-ai/core/session"
 import { ShellBackgroundEvent } from "@opencode-ai/schema/shell-background-event"
 import { SessionExecution } from "@opencode-ai/core/session/execution"
@@ -11484,12 +11486,128 @@ describe.skipIf(process.platform === "win32")("tool_background", () => {
         expect(look.context.abort.aborted).toBe(false)
         look.finish("found")
         const [ended] = yield* held.ended()
-        expect(ended).toMatchObject({ status: "completed", output: "found" })
-        expect(ended.turnStopped).toBeUndefined()
+        expect(ended).toMatchObject({ status: "completed", output: "found", turnStopped: true })
         yield* Deferred.succeed(answer, undefined)
       }),
     { git: true },
     30_000,
+  )
+
+  it.instance(
+    "once the next turn has begun, a call the stopped one left running wakes the session again as it ends",
+    () =>
+      Effect.gen(function* () {
+        const held = yield* heldTools({ after: 0 })
+        const answer = yield* Deferred.make<void>()
+        yield* held.llm.push(
+          reply().tool("held_change", { name: "a" }),
+          reply().wait(deferredAsPromise(answer)).text("no").stop(),
+          reply().text("the next answer").stop(),
+        )
+        const { prompt, sessionID, turn } = yield* work()
+        const call = yield* held.call("a")
+        yield* held.llm.wait(2)
+        yield* prompt.cancel(sessionID, { requester: "tui", endsTurn: true })
+        yield* turn
+        yield* Deferred.succeed(answer, undefined)
+        const jobs = yield* BackgroundJob.Service
+        expect(yield* ToolBackground.running(jobs, sessionID)).toMatchObject([{ tool: "held_change", command: "a", leftByStop: true }])
+
+        yield* prompt.prompt(queuedPrompt(sessionID, MessageID.ascending(), "go on"))
+        expect(yield* ToolBackground.running(jobs, sessionID)).toMatchObject([{ command: "a", leftByStop: false }])
+        expect(yield* ToolBackground.stopLeft(jobs, sessionID)).toEqual([])
+        call.finish("changed")
+        expect((yield* held.ended())[0].turnStopped).toBeUndefined()
+      }),
+    { git: true },
+    30_000,
+  )
+
+  it.instance(
+    "a second stop ends exactly the calls that moved by themselves in the stopped turn",
+    () =>
+      Effect.gen(function* () {
+        const held = yield* heldTools({ after: 0 })
+        const jobs = yield* BackgroundJob.Service
+        const answer = yield* Deferred.make<void>()
+        yield* held.llm.push(
+          reply().tool("held_change", { name: "a" }),
+          reply().wait(deferredAsPromise(answer)).text("no").stop(),
+        )
+        const { prompt, sessionID, turn } = yield* work()
+        const call = yield* held.call("a")
+        const [started] = yield* held.moved()
+        yield* jobs.start({
+          id: "bash_on_purpose",
+          type: "bash",
+          metadata: { background: true, parentSessionId: sessionID, command: "npm run dev" },
+          run: Effect.never,
+        })
+        yield* held.llm.wait(2)
+        yield* prompt.cancel(sessionID, { requester: "tui", endsTurn: true })
+        yield* turn
+        yield* Deferred.succeed(answer, undefined)
+
+        expect((yield* ToolBackground.stopLeft(jobs, sessionID)).map((item) => item.id)).toEqual([started.id])
+        expect(call.context.abort.aborted).toBe(true)
+        expect(yield* held.ended()).toMatchObject([{ id: started.id, status: "cancelled", turnStopped: true }])
+        expect((yield* ToolBackground.running(jobs, sessionID)).map((item) => item.id)).toEqual(["bash_on_purpose"])
+        expect(yield* held.llm.calls).toBe(2)
+      }),
+    { git: true },
+    30_000,
+  )
+
+  it.instance(
+    "undo ends a moved command that keeps writing before it puts the files back, and leaves one started on purpose",
+    () =>
+      Effect.gen(function* () {
+        const { dir, llm } = yield* useServerConfig((url) => ({ ...twoModelCfg(url), tool_background: { after: 200 } }))
+        const file = path.join(dir, "kept.txt")
+        yield* writeText(file, "before\n")
+        const events = yield* EventV2Bridge.Service
+        const jobs = yield* BackgroundJob.Service
+        const exited: Exited[] = []
+        const notices: string[] = []
+        const off = yield* events.listen((event) =>
+          Effect.sync(() => {
+            if (event.type === ShellBackgroundEvent.Exited.type) exited.push(event.data as Exited)
+            if (event.type === TuiEvent.ToastShow.type) notices.push((event.data as { message: string }).message)
+          }),
+        )
+        yield* Effect.addFinalizer(() => off)
+        yield* llm.push(
+          reply().tool("bash", { command: "while [ -e kept.txt ]; do echo written > kept.txt; sleep 0.02; done", workdir: dir }),
+          reply().text("the answer").stop(),
+        )
+        const prompt = yield* SessionPrompt.Service
+        const chat = yield* (yield* Session.Service).create({ title: "Pinned", permission: allowAll })
+        const asked = MessageID.ascending()
+        yield* prompt.prompt(queuedPrompt(chat.id, asked, "do the work"))
+        const [command] = yield* ToolBackground.running(jobs, chat.id)
+        expect(command).toMatchObject({ tool: "bash" })
+        yield* jobs.start({
+          id: "bash_on_purpose",
+          type: "bash",
+          metadata: { background: true, parentSessionId: chat.id, command: "npm run dev" },
+          run: Effect.never,
+        })
+        yield* pollWithTimeout(
+          Effect.promise(() => Bun.file(file).text()).pipe(Effect.map((text) => (text === "written\n" ? true : undefined))),
+          "the command never wrote",
+          "10 seconds",
+        )
+
+        yield* (yield* SessionRevert.Service).revert({ sessionID: chat.id, messageID: asked })
+        // The process is gone by now, so nothing can write the file again.
+        expect(exited).toMatchObject([{ id: command.id, status: "cancelled", turnStopped: true }])
+        expect(yield* Effect.promise(() => Bun.file(file).text())).toBe("before\n")
+        expect((yield* ToolBackground.running(jobs, chat.id)).map((item) => item.id)).toEqual(["bash_on_purpose"])
+        expect(notices.join("\n")).toContain("Undo stopped in the background: while [ -e kept.txt ]")
+        expect(notices.join("\n")).toContain("Still running in the background: npm run dev")
+      }),
+    { git: true },
+    60_000,
   )
 
   it.instance(

@@ -1906,6 +1906,27 @@ describe("session.message-v2.toModelMessage", () => {
   })
 })
 
+describe("session.message-v2.interruptedCall", () => {
+  const cutOff = (tool: string, jobId: string) => {
+    const part = {
+      id: "prt_cut",
+      sessionID: "ses_cut",
+      messageID: "msg_cut",
+      type: "tool",
+      callID: "call_cut",
+      tool,
+      state: { status: "running", input: {}, metadata: { background: true, jobId }, time: { start: 0 } },
+    } as unknown as SessionV1.ToolPart
+    return Effect.runSync(MessageV2.interruptedCall(part))
+  }
+
+  test("a moved command or call goes on, while a promoted subagent has ended with the turn", () => {
+    expect(cutOff("bash", "bash_1")).toContain("still running in the background as bash_1")
+    expect(cutOff("task", "job_1")).toContain("still running in the background as job_1")
+    expect(cutOff("task", "ses_child")).toBe(MessageV2.INTERRUPTED_CALL)
+  })
+})
+
 describe("session.message-v2.boundImages", () => {
   const image = (mib: number, filename: string): ModelMessage => ({
     role: "user",

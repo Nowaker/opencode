@@ -615,6 +615,7 @@ export const ShellTool = Tool.define(
           const job = yield* background.get(id)
           if (job?.metadata?.background !== true) return
           yield* Deferred.await(announced)
+          const turnStopped = ToolBackground.noteEnded(id)
           const status = capped
             ? "timeout"
             : exited.code !== null
@@ -634,6 +635,7 @@ export const ShellTool = Tool.define(
             ...(status === "cancelled" && job.cancelReportedBy === "background_cancel"
               ? { reportedBy: "background_cancel" as const }
               : {}),
+            ...(turnStopped && { turnStopped: true }),
             ...(exited.code === null ? {} : { exitCode: exited.code }),
             durationMs: Math.max(0, (exited.at ?? Date.now()) - (exited.spawnedAt ?? startedAt)),
             outputPath: file,
@@ -793,6 +795,8 @@ export const ShellTool = Tool.define(
       const announce = Effect.fnUntraced(function* (reason: Started["reason"]) {
         const outputPath = yield* outputFile()
         releaseJob()
+        if (reason !== "requested" && reason !== "user")
+          ToolBackground.noteMoved(id, ctx.sessionID, yield* SessionAbort.Current)
         // Stored before anything can cut the call off, or its end would read as if the command might have ended too.
         yield* ctx.metadata({ metadata: { background: true, jobId: id, outputPath } })
         yield* events.publish(ShellBackgroundEvent.Started, {
