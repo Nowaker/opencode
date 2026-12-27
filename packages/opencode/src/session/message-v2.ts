@@ -554,10 +554,13 @@ export function interruptedOutput(state: SessionV1.ToolStateError) {
   return state.error === INTERRUPTED_CALL ? `${output}\n\n${INTERRUPTED_CALL}` : output
 }
 
-/** Whether the step ended before the model had finished it. */
+/** Whether the step ended before the model had finished it: the step itself, or a call that it never finished sending. */
 export function brokeOff({ info, parts }: WithParts) {
-  return info.role === "assistant" && (!info.finish || !!info.error || isRetried({ info, parts }))
+  return info.role === "assistant" && (!info.finish || !!info.error || isRetried({ info, parts }) || parts.some(isHalfReceived))
 }
+
+const isHalfReceived = (part: Part) =>
+  part.type === "tool" && part.state.status === "error" && part.state.metadata?.incomplete === true
 
 /** Whether the step's stream broke after a tool was called, so that a new step went on instead of a second request. */
 export function isRetried({ parts }: WithParts) {
@@ -572,7 +575,8 @@ export function isRetried({ parts }: WithParts) {
  * whose stream broke after its tools were called.
  *
  * A call the model had not finished sending stays out. Its input is lost, so it would read as a call without one, which
- * the model never made. Those stored before 2026-12-26 are not marked and are sent as before.
+ * the model never made. That can also happen to a step that otherwise ended well. Calls stored before 2026-12-26 are not
+ * marked and are sent as before.
  *
  * Reasoning with nothing after it was cut off or lost what it led to. Claude refuses it as the end of a message, and
  * OpenAI refuses it without the item that followed.
@@ -581,7 +585,7 @@ export function replayable({ info, parts }: WithParts) {
   if (info.role !== "assistant" || !brokeOff({ info, parts })) return parts
   const refused = info.error && !AbortedError.isInstance(info.error)
   if (refused && !parts.some(mayHaveRun)) return []
-  const whole = parts.filter((part) => !(part.type === "tool" && part.state.status === "error" && part.state.metadata?.incomplete === true))
+  const whole = parts.filter((part) => !isHalfReceived(part))
   const end = whole.findLastIndex((part) => part.type === "tool" || (part.type === "text" && part.text.trim() !== ""))
   return whole.slice(0, end + 1)
 }

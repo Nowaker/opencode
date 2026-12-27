@@ -8086,6 +8086,48 @@ unix("the turn goes on after a command moved to the background and the stream st
   60_000,
 )
 
+for (const reason of ["tool-calls", "stop"] as const)
+  it.instance(`the model does not read a call it never finished sending when its step ends with ${reason}`, () =>
+    Effect.gen(function* () {
+      yield* useServerConfig(providerCfg)
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const llm = yield* LLM.Service
+      const chat = yield* sessions.create({ title: "Pinned" })
+      const requests: ModelMessage[][] = []
+      const stream = spyOn(llm, "stream").mockImplementation(({ messages }) => {
+        requests.push(structuredClone(messages))
+        const answer = [
+          LLMEvent.textStart({ id: "text" }),
+          LLMEvent.textDelta({ id: "text", text: "I will look" }),
+          LLMEvent.textEnd({ id: "text" }),
+        ]
+        return requests.length === 1
+          ? Stream.fromIterable([
+              ...answer,
+              LLMEvent.toolInputStart({ id: "half", name: "read" }),
+              LLMEvent.toolInputDelta({ id: "half", name: "read", text: '{"filePath":' }),
+              LLMEvent.stepFinish({ index: 0, reason }),
+            ])
+          : Stream.fromIterable([...answer, LLMEvent.stepFinish({ index: 0, reason: "stop" })])
+      })
+      yield* Effect.addFinalizer(() => Effect.sync(() => stream.mockRestore()))
+      yield* user(chat.id, "go")
+      yield* awaitWithTimeout(prompt.loop({ sessionID: chat.id }), "the turn never ended", "20 seconds")
+      if (reason === "stop") {
+        expect(requests).toHaveLength(1)
+        yield* user(chat.id, "and now?")
+        yield* awaitWithTimeout(prompt.loop({ sessionID: chat.id }), "the next turn never ended", "20 seconds")
+      }
+      expect(requests).toHaveLength(2)
+      expect(pairs(requests[1])).toEqual([])
+      // Without the call, the text of the step would end the request, which newer models refuse.
+      expect(requests[1].at(-1)?.role).toBe("user")
+      expect(JSON.stringify(requests[1]).includes("I will look")).toBe(reason === "stop")
+    }),
+    60_000,
+  )
+
 const hosted = (id: string) => LLMEvent.toolCall({ id, name: "hosted_search", providerExecuted: true, input: {} })
 const found = (id: string) =>
   LLMEvent.toolResult({ id, name: "hosted_search", providerExecuted: true, result: { type: "text", value: "found" } })

@@ -1444,19 +1444,22 @@ describe("session.message-v2.toModelMessage", () => {
       const unfinished = (metadata: Record<string, unknown>) => tool("call-half", {
         status: "error", input: {}, error: "Tool execution aborted", metadata: { interrupted: true, ...metadata }, time: { start: 7, end: 7 },
       })
-      const read = async (metadata: Record<string, unknown>) =>
+      const read = async (metadata: Record<string, unknown>, info?: Partial<SessionV1.Assistant>) =>
         (await MessageV2.toModelMessages([step([
           { type: "step-start" },
           completed,
           { type: "reasoning", text: "next I will", time: { start: 2, end: 3 } },
           unfinished(metadata),
-        ])], model)).flatMap((message) => (typeof message.content === "string" ? [] : message.content.map((part) =>
+        ], info)], model)).flatMap((message) => (typeof message.content === "string" ? [] : message.content.map((part) =>
           "toolCallId" in part ? `${part.type} ${part.toolCallId}` : part.type)))
-      expect(await read({ incomplete: true })).toEqual(["tool-call call-done", "tool-result call-done"])
-      // One stored before calls were marked keeps its place, and the provider's cache with it.
-      expect(await read({})).toEqual([
-        "tool-call call-done", "reasoning", "tool-call call-half", "tool-result call-done", "tool-result call-half",
-      ])
+      // The step may also have ended well.
+      for (const info of [undefined, { error: undefined, finish: "tool-calls" }, { error: undefined, finish: "stop" }]) {
+        expect(await read({ incomplete: true }, info)).toEqual(["tool-call call-done", "tool-result call-done"])
+        // One stored before calls were marked keeps its place, and the provider's cache with it.
+        expect(await read({}, info)).toEqual([
+          "tool-call call-done", "reasoning", "tool-call call-half", "tool-result call-done", "tool-result call-half",
+        ])
+      }
     })
 
     test("stays out while its only call still waited for the snapshot", async () => {
