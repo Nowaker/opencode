@@ -1,5 +1,5 @@
 import { expect, setDefaultTimeout, test } from "bun:test"
-import type { Part } from "@opencode-ai/sdk/v2"
+import type { Part, SessionPause } from "@opencode-ai/sdk/v2"
 import { tmpdir } from "../../fixture/fixture"
 import { directory, json } from "../../fixture/tui-sdk"
 import { ENTER, forkID, forkPath, revertPath, session, sessionID, withApp, type Rig } from "../../fixture/apply-revert"
@@ -213,6 +213,27 @@ test("behind a running turn, a prompt of only a file is queued and an automatic 
     await rig.press("look")
     await rig.until("the typed text after it", () => rig.draft().input === "[File 1] look")
     expect(rig.api.prompt.read().parts.map((part) => part.type === "file" && part.url)).toEqual(["file:///only-a-file.ts"])
+  })
+})
+
+test("in a paused session at rest, a prompt the pause holds can be unqueued and another one cannot", async () => {
+  await withApp({ width: 120, height: 60, mode: "dark" }, async (rig) => {
+    await rig.ready("second answer")
+    user(rig, "msg_0101", [{ type: "text", text: "came before the pause" }])
+    user(rig, "msg_0102", [{ type: "text", text: "waits in the pause" }])
+    const pause: SessionPause = { at: 1, mode: "soft", state: "paused", source: { kind: "tui" }, held: [{ messageID: "msg_0102", at: 1 }] }
+    rig.emit({ id: "evt_paused", type: "session.status", properties: { sessionID, status: { type: "idle", paused: pause } } })
+    await rig.until("the prompts to wait", () => rig.frame().split("PAUSED").length === 3)
+
+    await rig.actions("came before the pause")
+    expect(rig.frame()).not.toContain("Unqueue")
+    await rig.press("\x1b")
+    await rig.until("the menu to close", () => !rig.frame().includes("Message Actions"))
+    await rig.actions("waits in the pause")
+    const unqueued = rig.gate(`/session/${sessionID}/message/msg_0102/unqueue`)
+    await rig.click("Unqueue")
+    unqueued.resolve(json({ parts: [] }))
+    await rig.until("the prompt back in the prompt box", () => rig.draft().input === "waits in the pause")
   })
 })
 

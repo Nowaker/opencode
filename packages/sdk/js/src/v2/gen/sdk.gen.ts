@@ -5083,7 +5083,7 @@ export class Session2 extends HeyApiClient {
   /**
    * Unqueue prompt
    *
-   * Remove a prompt waiting behind the running turn before the turn reads it, without interrupting the turn. Fails with 409 when no turn is running or the turn has already read the prompt.
+   * Remove a prompt waiting behind the running turn before the turn reads it, without interrupting the turn, or one that the pause of the session holds, which stays paused. Fails with 409 when nothing holds the prompt or the turn has already read it.
    */
   public unqueue<ThrowOnError extends boolean = false>(
     parameters: {

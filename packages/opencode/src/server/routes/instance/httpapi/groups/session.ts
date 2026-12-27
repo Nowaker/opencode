@@ -723,13 +723,21 @@ export const SessionApi = HttpApi.make("session")
           params: { sessionID: SessionID, messageID: MessageID },
           query: WorkspaceRoutingQuery,
           success: described(SessionV1.WithParts, "The removed prompt"),
-          error: [HttpApiError.BadRequest, ApiNotFoundError, PromptNotQueuedError, OwnerSealedError, ProtectedMessageHistoryError],
+          error: [
+            HttpApiError.BadRequest,
+            ApiNotFoundError,
+            PromptNotQueuedError,
+            OwnerSealedError,
+            ProtectedMessageHistoryError,
+            ConflictError,
+            ...executionHomeRefusals,
+          ],
         }).annotateMerge(
           OpenApi.annotations({
             identifier: "session.unqueue",
             summary: "Unqueue prompt",
             description:
-              "Remove a prompt waiting behind the running turn before the turn reads it, without interrupting the turn. Fails with 409 when no turn is running or the turn has already read the prompt.",
+              "Remove a prompt waiting behind the running turn before the turn reads it, without interrupting the turn, or one that the pause of the session holds, which stays paused. Fails with 409 when nothing holds the prompt or the turn has already read it.",
           }),
         ),
         HttpApiEndpoint.post("sendNow", SessionPaths.sendNow, {

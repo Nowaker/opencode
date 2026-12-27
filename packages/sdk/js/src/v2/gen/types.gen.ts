@@ -12180,9 +12180,15 @@ export type SessionUnqueueErrors = {
    */
   404: NotFoundError
   /**
-   * PromptNotQueuedError | OwnerSealed | ProtectedMessageHistoryError
+   * PromptNotQueuedError | OwnerSealed | ProtectedMessageHistoryError | ConflictError | ExecutionHomeElsewhereError | AmbiguousSessionAuthorityError
    */
-  409: PromptNotQueuedError | OwnerSealed | ProtectedMessageHistoryError
+  409:
+    | PromptNotQueuedError
+    | OwnerSealed
+    | ProtectedMessageHistoryError
+    | ConflictError
+    | ExecutionHomeElsewhereError
+    | AmbiguousSessionAuthorityError
 }
 
 export type SessionUnqueueError = SessionUnqueueErrors[keyof SessionUnqueueErrors]

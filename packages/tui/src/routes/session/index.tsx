@@ -2005,9 +2005,11 @@ export function Session(props: {
         partID={partID}
         sessionID={boundHistory ? message.sessionID : route.sessionID}
         queued={
-          // A prompt held by a pause while a turn still runs can be unqueued like a queued one.
+          // A prompt held by a pause while a turn still runs can be unqueued like a queued one. At rest only what the pause
+          // lists waits for it; the others are the stopped turn's own.
           (deliveries().get(messageID)?.state === "queued" ||
-            (deliveries().get(messageID)?.state === "paused" && !idle())) &&
+            (deliveries().get(messageID)?.state === "paused" &&
+              (!idle() || !!sync.data.session_status?.[route.sessionID]?.paused?.held?.some((entry) => entry.messageID === messageID)))) &&
           humanPrompt()
         }
         sendable={

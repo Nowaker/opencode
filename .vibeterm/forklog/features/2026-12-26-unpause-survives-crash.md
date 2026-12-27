@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `fix/unpause-survives-crash` (on `e351c93275`)
 - First local commit: `56e3febcad`
-- Current local commit(s): `56e3febcad`
+- Current local commit(s): `56e3febcad`, `b8543ada0f`
 - Upstream base when introduced: `f5019b302d`
 - Last checked against upstream: not applicable, [the session pause](./2026-11-14-session-pause.md) is local
 
@@ -32,6 +32,7 @@
 - An unpause that a run has to follow keeps the pause stored, with `lifted`: the engine that lifted it (`Engine.Identity`). `SessionPause.read`, `get` and `list` take such a pause for gone while that engine lives on this host. Once it is dead, or on another machine, the pause holds again.
 - The first thing the run stores ends the pause in the same transaction (`storeFirst`): a step, a command's step, a deferred tool that starts, or a summary's row.
 - A run that ends with nothing to do, and a Stop, end it too. A run that cannot begin gives the pause back, without `lifted`.
+- A session that has nothing but the prompts its pause held, and lost them before the unpause, has no user message for the run. That run ends with nothing to do (`b8543ada0f`). Failing on it would give the pause back after every unpause.
 - An engine that closes the session in order (a tab that ends, `/global/dispose`) interrupts the run while it still lives itself. It then notes `lifted.left: true`: the pause holds again at once, and its end is still owed. `opencode serve` has no handler for SIGTERM, so there the process just dies.
 - So a pause that holds and has `lifted` is one whose unpause is still owed. `SessionPause.owed` says so.
 - A new pause before the run takes over what the lifted one held. If the run had already looked at the pause, it goes on, and with its first row the new pause gives up what it took over: the cut turn and the held prompts are the run's. Prompts that came in since stay held.

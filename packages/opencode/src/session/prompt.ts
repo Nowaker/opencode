@@ -699,7 +699,7 @@ export interface Interface {
   readonly unqueue: (input: {
     sessionID: SessionID
     messageID: MessageID
-  }) => Effect.Effect<SessionV1.WithParts, NotQueuedError | NotFoundError | MessageHistoryState.Error>
+  }) => Effect.Effect<SessionV1.WithParts, NotQueuedError | NotFoundError | FencedRunError>
   readonly sendNow: (sessionID: SessionID) => Effect.Effect<MessageID[], SendNowRefusedError | FencedRunError>
   /** Asks the running turn to finish: its next request tells the model so, once. */
   readonly windDown: (input: WindDown.Input) => Effect.Effect<WindDown.Result, MessageHistoryState.Error>
@@ -2224,6 +2224,27 @@ const layer = Layer.effect(
       return pending
     }
 
+    // Takes back a prompt that the session's pause holds. No run is needed for that, and the pause stays without it: whoever
+    // set it ends it. Answers whether the pause held it and no run had read it.
+    const unhold = Effect.fnUntraced(function* (input: { sessionID: SessionID; messageID: MessageID }) {
+      const holds = (pause: SessionPause.Info | undefined) => !!pause?.held?.some((item) => item.messageID === input.messageID)
+      if (!holds(yield* pauses.get(input.sessionID))) return false
+      return yield* pauses.mutate({ sessionID: input.sessionID }, (current) => Effect.gen(function* () {
+        if (!current || !holds(current) || runs.get(input.sessionID)?.seen.has(input.messageID)) return false
+        yield* sessions.requireExecutionHome(input.sessionID)
+        yield* assertHistoryWritable(input.sessionID)
+        const { held, ...rest } = current
+        const others = held!.filter((item) => item.messageID !== input.messageID)
+        withdrawn(input.sessionID).add(input.messageID)
+        yield* pauses.write(input.sessionID, { ...rest, ...(others.length > 0 && { held: others }) })
+        yield* sessions.removeMessage(input)
+        return true
+      })).pipe(
+        Effect.catchTag("PauseChangedError", Effect.die),
+        Effect.onError(() => Effect.sync(() => withdrawn(input.sessionID).delete(input.messageID))),
+      )
+    })
+
     const unqueue = Effect.fn("SessionPrompt.unqueue")(function* (input: {
       sessionID: SessionID
       messageID: MessageID
@@ -2231,6 +2252,7 @@ const layer = Layer.effect(
       const message = yield* MessageV2.get(input).pipe(Effect.provideService(Database.Service, database))
       if (message.info.role !== "user" || message.parts.some(ApprovedActionReceiptPart.ownsPart))
         return yield* new NotQueuedError({ ...input, reason: "idle" })
+      if (yield* unhold(input)) return message
       // The history read yields. The run it is checked against must be the one that was running before the read,
       // or a reply a run wrote and ended with could be missing from it while the next run has not read the prompt
       // yet. A run that changed meanwhile means reading again.

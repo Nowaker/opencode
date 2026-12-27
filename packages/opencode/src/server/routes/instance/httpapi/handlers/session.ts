@@ -674,6 +674,7 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
             }),
           ),
         ),
+        SessionError.mapExecutionHome,
         SessionError.mapProtectedHistory,
       )
     })
