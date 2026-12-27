@@ -228,7 +228,9 @@ type ProcessInput = {
   readonly settled?: readonly SessionV1.WithParts[]
   readonly claimQueued?: (messages: SessionV1.WithParts[], commit: boolean) => SessionV1.WithParts[]
   /** Stores the row of the summary, for a run that has to know when it stored its first one. */
-  readonly storeFirst?: (store: Effect.Effect<SessionV1.Assistant>) => Effect.Effect<SessionV1.Assistant>
+  readonly storeFirst?: (
+    store: Effect.Effect<SessionV1.Assistant, MachineProvenance.ExecutionError>,
+  ) => Effect.Effect<SessionV1.Assistant, MachineProvenance.ExecutionError>
   readonly onContinuation?: (part: SessionV1.TextPart) => void
   /** There is work to go on with: continue it after the summary even though the compaction was manual. */
   readonly resume?: boolean
