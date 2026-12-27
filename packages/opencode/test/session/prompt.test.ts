@@ -2,15 +2,16 @@ import { ConfigV1 } from "@opencode-ai/core/v1/config/config"
 import { OwnerQuiescence } from "@/owner/quiescence"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { Database } from "@opencode-ai/core/database/database"
+import { DatabaseTransaction } from "@opencode-ai/core/database/transaction"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { Global } from "@opencode-ai/core/global"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
-import { eq } from "drizzle-orm"
+import { eq, sql } from "drizzle-orm"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { describe, expect, spyOn, test } from "bun:test"
 import { APICallError } from "ai"
 import { LLMEvent } from "@opencode-ai/llm"
-import { Cause, Clock, Deferred, Duration, Effect, Exit, Fiber, Layer, Schema, Stream } from "effect"
+import { Cause, Clock, Context, Deferred, Duration, Effect, Exit, Fiber, Layer, Schema, Stream } from "effect"
 import { TestClock } from "effect/testing"
 import type { ModelMessage } from "ai"
 import { ChildProcessSpawner } from "effect/unstable/process"
@@ -67,7 +68,7 @@ import { Npm } from "@opencode-ai/core/npm"
 import { NpmTest } from "../fake/npm"
 import { Ripgrep } from "@opencode-ai/core/ripgrep"
 import { Format } from "../../src/format"
-import { TestInstance } from "../fixture/fixture"
+import { TestInstance, tmpdirScoped } from "../fixture/fixture"
 import { MeridianRouting } from "@/provider/meridian-routing"
 import { awaitWithTimeout, pollWithTimeout, testEffect } from "../lib/effect"
 import { httpError, reply, TestLLMServer, raw } from "../lib/llm-server"
@@ -247,7 +248,7 @@ function makePrompt(input?: { mcpInstructions?: MCP.ServerInstructions[]; proces
   return LayerNode.compile(promptRoot, replacements)
 }
 
-function makeHttp(input?: { mcpInstructions?: MCP.ServerInstructions[]; processor?: "blocking" }) {
+function makeHttp(input?: { mcpInstructions?: MCP.ServerInstructions[]; processor?: "blocking"; database?: "file" }) {
   const root = LayerNode.group([promptRoot, testLLMServerNode])
   const replacements = [
     [SessionSummary.node, summary],
@@ -260,6 +261,12 @@ function makeHttp(input?: { mcpInstructions?: MCP.ServerInstructions[]; processo
   if (input?.processor === "blocking") {
     return LayerNode.compile(root, [...replacements, [SessionProcessor.node, blockingProcessor]])
   }
+  if (input?.database === "file") {
+    const file = Layer.unwrap(
+      tmpdirScoped().pipe(Effect.map((dir) => Database.layerFromPath(path.join(dir, "prompt.sqlite")))),
+    ).pipe(Layer.provide(LayerNode.compile(CrossSpawnSpawner.node)), Layer.orDie)
+    return LayerNode.compile(root, [...replacements, [Database.node, file]])
+  }
   return LayerNode.compile(root, replacements)
 }
 
@@ -268,6 +275,8 @@ function makeHttpNoLLMServer(input?: { mcpInstructions?: MCP.ServerInstructions[
 }
 
 const it = testEffect(makeHttp())
+// Another connection can hold its writer.
+const fileBacked = testEffect(makeHttp({ database: "file" }))
 it.instance("owner seal refuses cross-session admissions before persistence or command execution", () =>
   Effect.gen(function* () {
     const test = yield* TestInstance
@@ -7723,6 +7732,77 @@ it.instance("a Stop keeps the input of an unannounced call that still waited for
     })
     expect(state).toMatchObject({ status: "error", input: args, error: "Tool execution aborted", metadata: { interrupted: true } })
     expect(state.status === "error" && state.metadata?.incomplete).toBeUndefined()
+  }),
+  60_000,
+)
+
+// Another process takes SQLite's writer at the Stop and keeps it past the minute that the closing writes have together. It
+// lets go when the turn asks for the writer a second time.
+fileBacked.instance("a finished call keeps its result when the database is busy for longer than a Stop waits", () =>
+  Effect.gen(function* () {
+    const { directory } = yield* TestInstance
+    yield* writeText(
+      path.join(directory, ".opencode", "tool", "quick.ts"),
+      "export default { description: 'answers at once', args: {}, execute: async () => 'quick result' }\n",
+    )
+    yield* useServerConfig(providerCfg)
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const llm = yield* LLM.Service
+    const { db } = yield* Database.Service
+    const paths = yield* db.all<{ name: string; file: string }>(sql`PRAGMA database_list`)
+    const filename = paths.find((entry) => entry.name === "main")?.file
+    if (!filename) throw new Error("expected a file-backed database")
+    // Both connections share this thread, so waiting inside SQLite would never end.
+    yield* db.run("PRAGMA busy_timeout = 0")
+    const { Database: SqliteDatabase } = yield* Effect.promise(() => import("bun:sqlite"))
+    using writer = new SqliteDatabase(filename, { create: false })
+    const chat = yield* sessions.create({ title: "Pinned", permission: [{ permission: "*", pattern: "*", action: "allow" }] })
+    const ran = yield* Deferred.make<void>()
+    const stream = spyOn(llm, "stream").mockImplementation(({ tools }) =>
+      Stream.make(
+        LLMEvent.toolInputStart({ id: "call", name: "quick" }),
+        LLMEvent.toolCall({ id: "call", name: "quick", input: {} }),
+      ).pipe(
+        Stream.concat(Stream.fromEffectDrain(Effect.promise(() =>
+          Promise.resolve(tools.quick.execute!({}, { toolCallId: "call", messages: [], abortSignal: AbortSignal.any([]) }))))),
+        Stream.concat(Stream.fromEffectDrain(Deferred.succeed(ran, undefined))),
+        Stream.concat(Stream.never),
+      ))
+    yield* Effect.addFinalizer(() => Effect.sync(() => stream.mockRestore()))
+    const clock = yield* TestClock.make()
+    yield* clock.setTime(Date.now())
+    yield* user(chat.id, "go")
+    const run = yield* prompt.loop({ sessionID: chat.id }).pipe(
+      Effect.exit,
+      Effect.provideService(Clock.Clock, clock),
+      Effect.forkScoped,
+    )
+    yield* awaitWithTimeout(Deferred.await(ran), "the step never got to the end of the call", "10 seconds")
+
+    let waits = 0
+    const unwatch = DatabaseTransaction.observeWait((context) => {
+      if (Context.get(context, Clock.Clock) === clock && ++waits === 2) writer.run("COMMIT")
+      return () => {}
+    })
+    yield* Effect.addFinalizer(() => Effect.sync(unwatch))
+    const markCanceled = SessionAbort.markCanceled
+    const marked = spyOn(SessionAbort, "markCanceled").mockImplementation((...args) => {
+      if (!waits && !writer.inTransaction) writer.run("BEGIN IMMEDIATE")
+      return markCanceled(...args)
+    })
+    yield* Effect.addFinalizer(() => Effect.sync(() => marked.mockRestore()))
+    const cancel = yield* prompt.cancel(chat.id, { requester: "tui", endsTurn: true }).pipe(Effect.forkScoped)
+    const passing = clock.adjust("1 second").pipe(Effect.forever)
+    yield* awaitWithTimeout(Effect.raceFirst(Fiber.join(run), passing), "the turn never ended", "30 seconds")
+    yield* awaitWithTimeout(Fiber.join(cancel), "the Stop never ended", "20 seconds")
+
+    expect(waits).toBeGreaterThanOrEqual(2)
+    const [, step] = yield* sessions.messages({ sessionID: chat.id })
+    expect(step.info.role === "assistant" && step.info.time.completed).toBeGreaterThan(0)
+    expect(step.parts.flatMap((part) => (part.type === "tool" ? [part.state] : []))).toMatchObject([
+      { status: "completed", output: "quick result" },
+    ])
   }),
   60_000,
 )

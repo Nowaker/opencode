@@ -465,6 +465,13 @@ const layer = Layer.effect(
       let announcing = false
       // From here on no call starts, and what has ended is stored without its announcement.
       let streamOver = false
+      // The parts written once the stream is over. They go into one transaction with the step's completion: one wait for
+      // SQLite's writer, which outlasts a Stop, and no part that gives up on it can leave the step without its completion,
+      // or a finished call without its result.
+      const closing = new Map<PartID, SessionV1.Part>()
+      const close = (part: SessionV1.Part) => Effect.sync(() => void closing.set(part.id, part))
+      const storeCall = (part: SessionV1.ToolPart) =>
+        streamOver ? close(part).pipe(Effect.as(part)) : session.updatePart(part)
       const snapshotWork = (watched: readonly SnapshotWork<unknown>[] = []) => {
         const entries = [...watched, ...(pending.get(ctx.sessionID) ?? [])]
         if (ctx.snapshot) entries.push(ctx.snapshot)
@@ -632,11 +639,11 @@ const layer = Layer.effect(
       const readToolCall = Effect.fn("SessionProcessor.readToolCall")(function* (toolCallID: string) {
         const call = ctx.toolcalls[toolCallID]
         if (!call) return undefined
-        const part = yield* session.getPart({
+        const part = closing.get(call.partID) ?? (yield* session.getPart({
           partID: call.partID,
           messageID: call.messageID,
           sessionID: call.sessionID,
-        })
+        }))
         if (!part || part.type !== "tool") {
           yield* settleToolCall(toolCallID)
           return undefined
@@ -674,7 +681,7 @@ const layer = Layer.effect(
           }
           ctx.toolcalls[toolCallID] = match.call
           yield* Deferred.succeed(replaced, undefined)
-          yield* session.updatePart(match.part)
+          yield* storeCall(match.part)
         }
         if (!match) {
           if (tool === undefined) return undefined
@@ -686,7 +693,7 @@ const layer = Layer.effect(
           match.call.raw = ""
           match.call.pending = undefined
         }
-        const part = yield* session.updatePart(next)
+        const part = yield* storeCall(next)
         ctx.toolcalls[toolCallID] = {
           ...match.call,
           partID: part.id,
@@ -702,7 +709,6 @@ const layer = Layer.effect(
         toolCallID: string,
         output: ToolOutput,
         publication?: ForegroundPublication,
-        write: (part: SessionV1.ToolPart) => Effect.Effect<unknown> = session.updatePart,
       ) {
         const match = yield* readToolCall(toolCallID)
         if (!match) return
@@ -725,7 +731,7 @@ const layer = Layer.effect(
           : undefined)
         if (!execution) return
         const engine = state.metadata?.engine
-        yield* write({
+        yield* storeCall({
           ...match.part,
           tool: publication ? ShellID.ToolID : match.part.tool,
           state: {
@@ -798,7 +804,7 @@ const layer = Layer.effect(
           early.set(toolCallID, deferred)
           return
         }
-        yield* session.updatePart({
+        yield* storeCall({
           ...match.part,
           state: { status: "pending", input: match.part.state.input, raw: "", metadata: { deferred } },
         })
@@ -820,7 +826,7 @@ const layer = Layer.effect(
         match.call.raw = ""
         match.call.pending = undefined
         if (state.status !== "running") return false
-        yield* session.updatePart({
+        yield* storeCall({
           ...match.part,
           state: {
             status: "error",
@@ -857,7 +863,7 @@ const layer = Layer.effect(
         const existing = yield* readToolCall(input.id)
         if (existing) {
           if (!input.providerExecuted || existing.part.metadata?.providerExecuted) return existing
-          const part = yield* session.updatePart({
+          const part = yield* storeCall({
             ...existing.part,
             metadata: { ...existing.part.metadata, providerExecuted: true },
           })
@@ -876,7 +882,7 @@ const layer = Layer.effect(
         }
         const next = initialize ? initialize(initial) : initial
         if (initialize && next === initial) return undefined
-        const part = yield* session.updatePart(next)
+        const part = yield* storeCall(next)
         ctx.toolcalls[input.id] = {
           done: yield* Deferred.make<void>(),
           partID: part.id,
@@ -1365,12 +1371,9 @@ const layer = Layer.effect(
           ctx.snapshot = undefined
         }
 
-        // Every part this closes is written with the step's completion, in one transaction: one wait for SQLite's
-        // writer, and no part that gives up on it can leave the step without its completion.
-        const closing: SessionV1.Part[] = []
-        const close = (part: SessionV1.Part) => Effect.sync(() => closing.push(part))
         yield* mutateTool(
           Effect.gen(function* () {
+            streamOver = true
             acceptingToolCalls = false
             clearRaw()
             if (ctx.currentText) {
@@ -1414,7 +1417,7 @@ const layer = Layer.effect(
               Effect.gen(function* () {
                 if (ctx.toolcalls[toolCallID]?.done !== call.done) return
                 if (output && owner && foreground.get(call.done) === owner) {
-                  yield* completeToolCallNow(toolCallID, output, owner, close)
+                  yield* completeToolCallNow(toolCallID, output, owner)
                   return
                 }
                 const match = yield* readToolCall(toolCallID)
@@ -1456,13 +1459,14 @@ const layer = Layer.effect(
           mutate(
             DatabaseTransaction.boundedBatch(
               database.db,
-              Effect.forEach(closing, session.updatePart, { discard: true }).pipe(
+              Effect.forEach([...closing.values()], session.updatePart, { discard: true }).pipe(
                 Effect.andThen(session.updateMessage(ctx.assistantMessage)),
               ),
             ),
           ).pipe(Effect.catchTag("SqlError", Effect.die), Effect.withSpan("SessionProcessor.closeStep")),
           ctx.sessionID,
           ctx.assistantMessage.id,
+          abort?.cause === "cancel",
         )
         if (snapshotSkipped) yield* summarizeSnapshots
       })
@@ -1575,7 +1579,7 @@ const layer = Layer.effect(
         if (!promotedTools.has(id) && (part.state.status === "pending" || part.state.status === "running")) {
           // One that still waited for its snapshot has not run, and must not read as if it might have.
           const waited = !call.end && part.state.status === "pending" && part.state.metadata?.engine?.phase === "waiting-for-snapshot"
-          yield* session.updatePart({
+          yield* storeCall({
             ...part,
             tool: call.tool,
             state: waited
@@ -1629,10 +1633,11 @@ const layer = Layer.effect(
       )
 
       /**
-       * Whichever way the stream ended, stores the ends it did not bring: a call that has run must not read as cut off, and
+       * Whichever way the stream ended, takes up the ends it did not bring: a call that has run must not read as cut off, and
        * a retry has to know of it. The SDK delivers them all before it closes a stream that ends well, but not when it
        * fails or is interrupted. Calls it never announced get their place now, behind all others and in the order they
        * started. One that still runs, or that the end of the stream stopped, gets its input here, and the clean-up closes it.
+       * All of that is written with the step's completion.
        */
       const storeEnds = Effect.suspend(() => {
         streamOver = true
@@ -1887,12 +1892,14 @@ const layer = Layer.effect(
 // waited out: retried with backoff for about ten more minutes, and finally logged with the step left uncompleted.
 // Only an acquisition timeout is retried; it wrote nothing. The retries run interruptible, so a Stop lands in a
 // backoff or while a retry waits for the writer; DatabaseTransaction itself keeps an admitted transaction whole.
+// A run that was stopped already would not get any of them. It tries once more, for the few seconds its deadline still
+// gives a write: the results of finished calls are lost with this one.
 const COMPLETION_RETRY = Schedule.exponential("1 second").pipe(
   Schedule.either(Schedule.spaced("30 seconds")),
   Schedule.take(9),
 )
 
-function recordCompletion(write: Effect.Effect<unknown>, sessionID: SessionID, messageID: MessageID) {
+function recordCompletion(write: Effect.Effect<unknown>, sessionID: SessionID, messageID: MessageID, canceled: boolean) {
   const attempt = DatabaseTransaction.Deadline.use((deadline) =>
     write.pipe(
       // One minute an attempt, as COMPLETION_RETRY assumes, and less once the run was stopped.
@@ -1915,7 +1922,7 @@ function recordCompletion(write: Effect.Effect<unknown>, sessionID: SessionID, m
         sqlite: TransactionDiagnostic.get(defect),
       }),
     ),
-    Effect.catch(() => attempt.pipe(Effect.retry(COMPLETION_RETRY), Effect.interruptible)),
+    Effect.catch(() => canceled ? attempt : attempt.pipe(Effect.retry(COMPLETION_RETRY), Effect.interruptible)),
     Effect.catch((defect) =>
       Effect.logError("step completion not recorded", {
         "session.id": sessionID,
