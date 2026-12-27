@@ -108,6 +108,8 @@ test("validates config constraints", () => {
   expect(() => decodeInfo({ usage: { cost_thresholds: [-1] } })).toThrow()
   expect(decodeInfo({ busy_indicator: "spinner" })).toEqual({ busy_indicator: "spinner" })
   expect(() => decodeInfo({ busy_indicator: "dots" })).toThrow()
+  expect(decodeInfo({ copy_mode: "expanded" })).toEqual({ copy_mode: "expanded" })
+  expect(() => decodeInfo({ copy_mode: "full" })).toThrow()
   expect(decodeInfo({ model_label: "id" })).toEqual({ model_label: "id" })
   expect(() => decodeInfo({ model_label: "provider" })).toThrow()
   expect(decodeInfo({ footer_variant: true })).toEqual({ footer_variant: true })

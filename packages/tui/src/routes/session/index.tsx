@@ -127,7 +127,9 @@ import type { Theme } from "../../theme"
 import {
   fitsInline,
   formatToolInput, nestedToolInput,
+  hiddenRows,
   inlineToolInput,
+  toolInputText,
   toolOutputReach,
   type ToolInputKind,
   type ToolInputRow,
@@ -160,11 +162,11 @@ import {
   type NavigationScope,
   type ScrollReturn,
 } from "./navigation"
-import { collapseToolOutput, toolOutputPreview } from "../../util/collapse-tool-output"
+import { collapseToolOutput, hiddenLines, toolOutputPreview } from "../../util/collapse-tool-output"
 import { usePluginRuntime } from "../../plugin/runtime"
 import { resetSidebarOrder, sidebarOrderChanged } from "../../plugin/slots"
 import { DialogRetryAction } from "../../component/dialog-retry-action"
-import { getRevertDiffFiles } from "../../util/revert-diff"
+import { diffText, getRevertDiffFiles } from "../../util/revert-diff"
 import { OPENCODE_BASE_MODE, useBindings, useCommandShortcut, useOpencodeKeymap } from "../../keymap"
 import { formatPath, usePathFormatter } from "../../context/path-format"
 import { LocationProvider } from "../../context/location"
@@ -189,6 +191,7 @@ import { isClick, onClick } from "../../ui/click"
 import { DialogModel } from "../../component/dialog-model"
 import { TranscriptFilter } from "./transcript-filter"
 import { toolOutputRowID, TranscriptDisclosure } from "./transcript-disclosure"
+import { markCollapsed } from "../../ui/collapsed-copy"
 import { deliveryBadge, inboxWake, promptDeliveries, overruledProfile, transcriptOrder, type PromptDelivery } from "./prompt-delivery"
 import { DialogTranscriptFilter } from "./dialog-transcript-filter"
 import { ChatVisibilitySaveControls } from "./chat-visibility-save"
@@ -2640,6 +2643,9 @@ function UserMessage(props: {
           label={filterKind() === "machine_prompts" && kind() === "notices" ? "Machine notice" : filterLabel[filterKind()]}
           id={props.message.id}
           findReveal={ctx.find.revealed() === props.message.id}
+          copyText={() =>
+            [head()?.full?.fields ?? head()?.fields, ...segments().map((segment) => segment.text)].filter(Boolean).join("\n\n")
+          }
         >
           <box
             id={compact() ? undefined : props.message.id}
@@ -2790,23 +2796,30 @@ function AutomaticText(props: { segment: AutomaticInput.Segment; label: string; 
   const collapsed = createMemo(() => AutomaticInput.preview(props.segment.text))
   const open = () => AutomaticInput.expanded(props.segment.id)
   const toggle = onClick(() => AutomaticInput.setExpanded([props.segment.id], !open()))
+  const hint = () => (open() ? "▾ Click to collapse" : `▸ ${collapsed()?.rest} · Click to expand`)
+  const markText = (target: TextRenderable) =>
+    markCollapsed(target, () => {
+      const found = open() ? undefined : collapsed()
+      if (!found) return
+      const lines = props.segment.text.split("\n").length
+      return { full: props.segment.text, hiddenLines: lines - (found.text.endsWith("…") ? 0 : found.text.split("\n").length) }
+    })
   return (
     <>
       <text fg={automatic()}>{props.label}</text>
-      <UserText text={!open() ? (collapsed()?.text ?? props.segment.text) : props.segment.text} createdAt={props.createdAt} />
+      <UserText text={!open() ? (collapsed()?.text ?? props.segment.text) : props.segment.text} createdAt={props.createdAt} findRef={markText} />
       <Show when={collapsed()}>
-        {(found) => (
-          <text
-            fg={theme.textMuted}
-            onMouseDown={toggle.onMouseDown}
-            onMouseUp={(event: MouseEvent) => {
-              event.stopPropagation()
-              toggle.onMouseUp(event)
-            }}
-          >
-            {open() ? "▾ Click to collapse" : `▸ ${found().rest} · Click to expand`}
-          </text>
-        )}
+        <text
+          ref={(target: TextRenderable) => markCollapsed(target, () => ({ hint: hint() }))}
+          fg={theme.textMuted}
+          onMouseDown={toggle.onMouseDown}
+          onMouseUp={(event: MouseEvent) => {
+            event.stopPropagation()
+            toggle.onMouseUp(event)
+          }}
+        >
+          {hint()}
+        </text>
       </Show>
     </>
   )
@@ -2915,6 +2928,7 @@ function AssistantMessage(props: { message: AssistantMessage; parts: Part[]; las
                 label={kind() === "answers" ? "Final answer" : "Progress note"}
                 id={part.id}
                 findReveal={ctx.find.revealed() === part.id}
+                copyText={() => part.text.trim()}
               >
                 <TextPart part={part} message={props.message} id={compact() ? undefined : part.id} findOrdinal={index()} />
               </TranscriptDisclosure>
@@ -2954,7 +2968,7 @@ function AssistantMessage(props: { message: AssistantMessage; parts: Part[]; las
         </box>
       </Show>
       <Show when={props.message.error && props.message.error.name !== "MessageAbortedError"}>
-        <TranscriptDisclosure compact={!ctx.filter().errors.shown} label="Turn error" id={`${props.message.id}:error`} findReveal={ctx.find.revealed() === `${props.message.id}:error`}>
+        <TranscriptDisclosure compact={!ctx.filter().errors.shown} label="Turn error" id={`${props.message.id}:error`} findReveal={ctx.find.revealed() === `${props.message.id}:error`} copyText={() => errorMessage(props.message.error)}>
           <box
             id={ctx.filter().errors.shown ? `${props.message.id}:error` : undefined}
             ref={(el: BoxRenderable) => alwaysSeparate.add(el)}
@@ -3093,6 +3107,7 @@ function ReasoningPart(props: { active: boolean; part: ReasoningPart; message: A
         id={props.part.id}
         expandable={!opaque() && Boolean(content())}
         findReveal={findActive()}
+        copyText={content}
       >
         <box
           id={compact() ? undefined : props.part.id}
@@ -3120,6 +3135,7 @@ function ReasoningPart(props: { active: boolean; part: ReasoningPart; message: A
                   : undefined
               }
               encrypted={opaque()}
+              body={summary().body}
               findRef={reasoningTitle}
             />
           </box>
@@ -3151,6 +3167,7 @@ function ReasoningHeader(props: {
   time?: string
   duration?: string
   encrypted?: boolean
+  body?: string
   findRef?: (target: TextRenderable) => void
 }) {
   const { theme } = useTheme()
@@ -3158,11 +3175,16 @@ function ReasoningHeader(props: {
     props.open
       ? RGBA.fromValues(theme.warning.r, theme.warning.g, theme.warning.b, theme.thinkingOpacity)
       : theme.warning
-  const completed = () => {
+  const completed = (open = props.open) => {
     const timing = [props.time, props.duration].filter(Boolean).join(" · ")
     if (props.encrypted) return `Thought${timing ? ` · ${timing}` : ""}`
     const detail = [props.title, timing].filter(Boolean).join(" · ")
-    return `${props.toggleable ? (props.open ? "- " : "+ ") : ""}Thought${detail ? `: ${detail}` : ""}`
+    return `${props.toggleable ? (open ? "- " : "+ ") : ""}Thought${detail ? `: ${detail}` : ""}`
+  }
+
+  const collapsed = () => {
+    if (!props.toggleable || props.open || !props.body) return
+    return { full: `${completed(true)}\n\n${props.body}`, hiddenLines: props.body.split("\n").length }
   }
 
   return (
@@ -3173,7 +3195,14 @@ function ReasoningHeader(props: {
         </box>
       </Match>
       <Match when={true}>
-        <text fg={fg()} wrapMode="none" ref={props.findRef}>
+        <text
+          fg={fg()}
+          wrapMode="none"
+          ref={(target: TextRenderable) => {
+            props.findRef?.(target)
+            markCollapsed(target, collapsed)
+          }}
+        >
           {completed()}
         </text>
       </Match>
@@ -3283,11 +3312,14 @@ function toolFindPreview(part: ToolPart, display: () => FindDisplay | undefined)
   }, display)
 }
 
-function ToolCallDisclosure(props: { part: ToolPart; children: JSX.Element }) {
+// `copyText` is the call as text where it is more than its one-line summary.
+function ToolCallDisclosure(props: { part: ToolPart; copyText?: () => string | undefined; children: JSX.Element }) {
   const scope = useContext(toolCallScope)
   const ctx = use()
+  const path = usePathFormatter()
+  const copyText = () => props.copyText?.() ?? toolCallText(props.part, path.format)
   return (
-    <TranscriptDisclosure compact={scope?.compact() ?? false} label={scope?.label() ?? "Tool call"} id={props.part.id} findReveal={ctx.find.revealed() === props.part.id}>
+    <TranscriptDisclosure compact={scope?.compact() ?? false} label={scope?.label() ?? "Tool call"} id={props.part.id} findReveal={ctx.find.revealed() === props.part.id} copyText={copyText}>
       {props.children}
     </TranscriptDisclosure>
   )
@@ -3399,7 +3431,7 @@ function ToolPart(props: { part: ToolPart; findOrdinal: number }) {
       </toolCallScope.Provider>
       <Show when={answers()}>
         {(answers) => (
-          <TranscriptDisclosure compact={!ctx.filter().question_answers.shown} label="Question answer" id={toolOutputRowID(props.part.id)} findReveal={ctx.find.revealed() === toolOutputRowID(props.part.id)}>
+          <TranscriptDisclosure compact={!ctx.filter().question_answers.shown} label="Question answer" id={toolOutputRowID(props.part.id)} findReveal={ctx.find.revealed() === toolOutputRowID(props.part.id)} copyText={() => answers().map((answer) => answer.join(", ") || "(no answer)").join("\n")}>
             <QuestionAnswers answers={answers()} part={props.part} findOrdinal={props.findOrdinal} />
           </TranscriptDisclosure>
         )}
@@ -3427,7 +3459,7 @@ type ToolProps = {
   part: ToolPart
 }
 
-function ToolOutputDisclosure(props: { part: ToolPart; held?: boolean; children: JSX.Element }) {
+function ToolOutputDisclosure(props: { part: ToolPart; held?: boolean; copyText: () => string | undefined; children: JSX.Element }) {
   const ctx = use()
   const call = useContext(toolCallScope)
   const compact = () =>
@@ -3436,7 +3468,7 @@ function ToolOutputDisclosure(props: { part: ToolPart; held?: boolean; children:
       : call?.compact() === true
   return (
     <box id={toolOutputRowID(props.part.id)} flexDirection="column" flexShrink={0}>
-      <TranscriptDisclosure compact={compact()} label="Tool output" findReveal={ctx.find.revealed() === toolOutputRowID(props.part.id)}>
+      <TranscriptDisclosure compact={compact()} label="Tool output" findReveal={ctx.find.revealed() === toolOutputRowID(props.part.id)} copyText={props.copyText}>
         {props.children}
       </TranscriptDisclosure>
     </box>
@@ -3585,16 +3617,60 @@ function GenericTool(props: ToolProps) {
     previewRef(target)
     if (prose() && !language()) outputRef(target)
   }
+  // What the call's input and its output stand for while they are collapsed, for a copy that takes them in full.
+  const inputText = () => toolInputText(formatToolInput(props.input).rows)
+  const outputText = () => (yamlOutput() ? toolInputText(formatToolInput(yamlValue()).rows) : output())
+  const collapsedInput = () => {
+    const block = inputBlock()
+    if (!block?.overflow || inputExpanded() || findInput()) return
+    return { full: inputText(), hiddenLines: hiddenRows(formatToolInput(props.input).rows, block.rows) }
+  }
+  const collapsedOutput = () => {
+    const yaml = yamlOutput()
+    if (outputExpanded() || findOutput() || !outputCollapsed()) return
+    if (yaml) return { full: outputText(), hiddenLines: hiddenRows(formatToolInput(yamlValue()).rows, yaml.rows) }
+    return { full: output(), hiddenLines: hiddenLines(output(), collapsed().preview) }
+  }
+  // The call's hint stands for input no row of which shows, and for output only expanding the call brings.
+  const collapsedCall = () =>
+    joinCollapsed([
+      inputBlock()?.rows.length ? undefined : collapsedInput(),
+      heldOutput() && !outputExpanded() ? { full: output(), hiddenLines: output().split("\n").length } : undefined,
+    ])
   const outputView = () => (
     <Show
       when={yamlOutput()}
       fallback={
-        <Show when={language()} fallback={<FileOutput model={fileModel()} shown={limited()} prose={prose()} findRef={textOutputRef} />}>
-          {(language) => <ToolOutputText output={output()} shown={limited()} language={language()} findRef={previewRef} />}
+        <Show
+          when={language()}
+          fallback={
+            <FileOutput
+              model={fileModel()}
+              shown={limited()}
+              prose={prose()}
+              findRef={collapsedRef(collapsedOutput, textOutputRef)}
+            />
+          }
+        >
+          {(language) => (
+            <ToolOutputText
+              output={output()}
+              shown={limited()}
+              language={language()}
+              findRef={collapsedRef(collapsedOutput, previewRef)}
+            />
+          )}
         </Show>
       }
     >
-      {(yaml) => <ToolInput onWidth={setInputWidth} rows={yaml().rows} colors={colors()} findRef={outputRef} />}
+      {(yaml) => (
+        <ToolInput
+          onWidth={setInputWidth}
+          rows={yaml().rows}
+          colors={colors()}
+          findRef={collapsedRef(collapsedOutput, outputRef)}
+        />
+      )}
     </Show>
   )
   const outputVisible = () => {
@@ -3603,7 +3679,10 @@ function GenericTool(props: ToolProps) {
   }
   return (
     <>
-      <ToolCallDisclosure part={props.part}>
+      <ToolCallDisclosure
+        part={props.part}
+        copyText={() => (inputBlock() ? `# ${props.tool}\n\n${inputText()}` : `${props.tool} ${input(props.input)}`.trim())}
+      >
         <Show
           when={inputBlock()}
           fallback={
@@ -3640,10 +3719,11 @@ function GenericTool(props: ToolProps) {
                 block().overflow || heldOutput(),
                 block().overflow ? inputExpanded() : outputExpanded(),
               )}
+              collapsed={collapsedCall}
               onClick={block().overflow || expandableOutput() ? toggleCall : undefined}
             >
               <Show when={block().rows.length > 0}>
-                <ToolInput onWidth={setInputWidth} rows={block().rows} colors={colors()} findRef={inputRef} />
+                <ToolInput onWidth={setInputWidth} rows={block().rows} colors={colors()} findRef={collapsedRef(collapsedInput, inputRef)} />
               </Show>
               <RunningToolProgress state={props.part.state} />
             </BlockTool>
@@ -3651,9 +3731,10 @@ function GenericTool(props: ToolProps) {
         </Show>
       </ToolCallDisclosure>
       <Show when={outputShown() && (outputVisible() || outputCollapsed())}>
-        <ToolOutputDisclosure part={props.part} held={offerOutput()}>
+        <ToolOutputDisclosure part={props.part} held={offerOutput()} copyText={outputText}>
           <BlockTool
             hint={expandHint(outputCollapsed(), outputExpanded())}
+            collapsed={() => (outputVisible() ? undefined : collapsedOutput())}
             onClick={outputCollapsed() ? toggleOutput : undefined}
           >
             <Show when={outputVisible()}>{outputView()}</Show>
@@ -4148,11 +4229,32 @@ export function InlineToolRow(props: {
   )
 }
 
+type CollapsedPart = { readonly full: string; readonly hiddenLines: number }
+
+function joinCollapsed(parts: readonly (CollapsedPart | undefined)[]): CollapsedPart | undefined {
+  const found = parts.flatMap((part) => (part ? [part] : []))
+  if (found.length === 0) return
+  return {
+    full: found.map((part) => part.full).join("\n\n"),
+    hiddenLines: found.reduce((sum, part) => sum + part.hiddenLines, 0),
+  }
+}
+
+// A text's ref that also says what the text stands for while it is collapsed.
+function collapsedRef(collapsed: () => CollapsedPart | undefined, ref: (target: TextRenderable) => void) {
+  return (target: TextRenderable) => {
+    ref(target)
+    markCollapsed(target, collapsed)
+  }
+}
+
 function BlockTool(props: {
   title?: string
   titleRef?: (target: TextRenderable) => void
   children?: JSX.Element
   hint?: string
+  /** The collapsed part nothing shows of but the hint. */
+  collapsed?: () => CollapsedPart | undefined
   onClick?: () => void
   part?: ToolPart
   spinner?: boolean
@@ -4218,7 +4320,15 @@ function BlockTool(props: {
       <Show when={props.hint}>
         {(hint) => (
           <box flexDirection="row" gap={2}>
-            <text ref={markOwnIds} flexGrow={1} flexShrink={1} fg={theme.textMuted}>
+            <text
+              ref={(target: TextRenderable) => {
+                markOwnIds(target)
+                markCollapsed(target, () => ({ hint: hint(), ...props.collapsed?.() }))
+              }}
+              flexGrow={1}
+              flexShrink={1}
+              fg={theme.textMuted}
+            >
               {timestamp() ? `${hint()} · ${timestamp()}` : hint()}
             </text>
             {actions()}
@@ -4293,9 +4403,17 @@ function Shell(props: ToolProps) {
     ctx.tui.syntax?.file_output === true && !isRunning() ? bashOutputModel(command(), output()) : undefined,
   )
 
+  const collapsedOutput = () => {
+    if (limited() === output()) return
+    return { full: output(), hiddenLines: hiddenLines(output(), collapsed().preview) }
+  }
+
   return (
     <>
-      <ToolCallDisclosure part={props.part}>
+      <ToolCallDisclosure
+        part={props.part}
+        copyText={() => [summary.text(), `$ ${command()}`].filter(Boolean).join("\n\n")}
+      >
         <Show
           when={stringValue(props.metadata.output) !== undefined}
           fallback={
@@ -4310,6 +4428,7 @@ function Shell(props: ToolProps) {
             part={props.part}
             action={<BashBackgroundAction part={props.part} sessionID={ctx.sessionID} />}
             hint={expandHint(commandOverflow(), commandExpanded())}
+            collapsed={() => hiddenBehindHint(commandLimit(), commandExpanded() || searchCommand(), `$ ${command()}`)}
             onClick={commandOverflow() || expandableOutput() ? toggleCall : undefined}
           >
             <ClippedRows limit={commandLimit()} expanded={commandExpanded() || searchCommand()} onClip={setCommandClipped}>
@@ -4328,13 +4447,14 @@ function Shell(props: ToolProps) {
         </Show>
       </ToolCallDisclosure>
       <Show when={output()}>
-        <ToolOutputDisclosure part={props.part}>
+        <ToolOutputDisclosure part={props.part} copyText={output}>
           <BlockTool
             hint={expandHint(collapsed().overflow, outputExpanded())}
+            collapsed={() => (limited() ? undefined : collapsedOutput())}
             onClick={collapsed().overflow ? () => setOutputExpanded((value) => !value) : undefined}
           >
             <Show when={limited()}>
-              <FileOutput model={fileModel()} shown={limited()} findRef={outputRef} />
+              <FileOutput model={fileModel()} shown={limited()} findRef={collapsedRef(collapsedOutput, outputRef)} />
             </Show>
           </BlockTool>
         </ToolOutputDisclosure>
@@ -4417,7 +4537,7 @@ function Write(props: ToolProps) {
 
   return (
     <>
-      <ToolCallDisclosure part={props.part}>
+      <ToolCallDisclosure part={props.part} copyText={() => [summary.text(), code()].filter(Boolean).join("\n\n")}>
         <Switch>
           <Match when={written() || writing()}>
             <BlockTool
@@ -4425,6 +4545,7 @@ function Write(props: ToolProps) {
               titleRef={summary.ref}
               part={props.part}
               hint={collapse.hint()}
+              collapsed={() => hiddenBehindHint(collapse.limit(), collapse.expanded() || findInput(), code())}
               onClick={collapse.onClick()}
             >
               <ClippedRows limit={collapse.limit()} expanded={collapse.expanded() || findInput()} onClip={collapse.setClipped}>
@@ -4449,7 +4570,7 @@ function Write(props: ToolProps) {
         </Switch>
       </ToolCallDisclosure>
       <Show when={diagnostics().length > 0}>
-        <ToolOutputDisclosure part={props.part}>
+        <ToolOutputDisclosure part={props.part} copyText={() => diagnosticsText(diagnostics())}>
           <BlockTool>
             <Diagnostics errors={diagnostics()} />
           </BlockTool>
@@ -4495,7 +4616,7 @@ function Glob(props: ToolProps) {
       </ToolCallDisclosure>
       <Show when={toolResultText(props.part)}>
         {(result) => (
-          <ToolOutputDisclosure part={props.part}>
+          <ToolOutputDisclosure part={props.part} copyText={result}>
             <ToolResultCounter part={props.part} text={result()} />
           </ToolOutputDisclosure>
         )}
@@ -4541,12 +4662,12 @@ function Read(props: ToolProps) {
         </InlineTool>
       </ToolCallDisclosure>
       <Show when={loaded().length > 0 || preview()}>
-        <ToolOutputDisclosure part={props.part} held={loaded().length === 0 && found.held()}>
+        <ToolOutputDisclosure part={props.part} held={loaded().length === 0 && found.held()} copyText={() => [...loaded().map((path) => `↳ Loaded ${pathFormatter.format(path)}`), display()].filter(Boolean).join("\n\n")}>
           <For each={loaded()}>
             {(filepath) => <ToolResultLine>↳ Loaded {pathFormatter.format(filepath)}</ToolResultLine>}
           </For>
           <Show when={preview()}>
-            <FoundToolPreview found={found} held={loaded().length > 0 && found.held()}>
+            <FoundToolPreview found={found} held={loaded().length > 0 && found.held()} copyText={display}>
               <FileOutput model={model()} shown={display()} findRef={outputRef} />
             </FoundToolPreview>
           </Show>
@@ -4582,12 +4703,12 @@ function Grep(props: ToolProps) {
         </InlineTool>
       </ToolCallDisclosure>
       <Show when={matches() || found.outputShown()}>
-        <ToolOutputDisclosure part={props.part} held={!matches() && found.held()}>
+        <ToolOutputDisclosure part={props.part} held={!matches() && found.held()} copyText={() => [matches(), props.output?.trim()].filter(Boolean).join("\n\n")}>
           <Show when={matches()}>
             {(result) => <ToolResultCounter part={props.part} text={result()} />}
           </Show>
           <Show when={found.outputShown()}>
-            <FoundToolPreview found={found} held={Boolean(matches()) && found.held()}>
+            <FoundToolPreview found={found} held={Boolean(matches()) && found.held()} copyText={() => props.output?.trim()}>
               <FileOutput model={model()} shown={props.output?.trim() ?? ""} findRef={outputRef} />
             </FoundToolPreview>
           </Show>
@@ -4600,10 +4721,11 @@ function Grep(props: ToolProps) {
 function FoundToolPreview(props: {
   readonly found: ReturnType<typeof useFoundOutput>
   readonly held: boolean
+  readonly copyText: () => string | undefined
   readonly children: JSX.Element
 }) {
   return (
-    <TranscriptDisclosure compact={props.held} label="File preview" findReveal={props.found.findReveal()}>
+    <TranscriptDisclosure compact={props.held} label="File preview" findReveal={props.found.findReveal()} copyText={props.copyText}>
       <BlockTool
         hint={props.found.expanded() ? "Click to collapse" : undefined}
         onClick={props.found.expanded() ? props.found.toggle() : undefined}
@@ -4665,7 +4787,7 @@ function WebSearch(props: ToolProps) {
       </ToolCallDisclosure>
       <Show when={toolResultText(props.part)}>
         {(result) => (
-          <ToolOutputDisclosure part={props.part}>
+          <ToolOutputDisclosure part={props.part} copyText={result}>
             <ToolResultCounter part={props.part} text={result()} />
           </ToolOutputDisclosure>
         )}
@@ -4829,6 +4951,12 @@ function useBlockCollapse(tool: () => string, group: TuiConfig.ToolOutputGroup, 
   }
 }
 
+// A part whose limit is 0 rows draws nothing at all, so its hint stands for the whole text.
+function hiddenBehindHint(limit: number | undefined, expanded: boolean, full: string): CollapsedPart | undefined {
+  if (limit !== 0 || expanded || !full) return
+  return { full, hiddenLines: full.split("\n").length }
+}
+
 export function ClippedRows(props: {
   limit: number | undefined
   expanded: boolean
@@ -4947,7 +5075,7 @@ function Execute(props: ToolProps) {
 
   return (
     <>
-      <ToolCallDisclosure part={props.part}>
+      <ToolCallDisclosure part={props.part} copyText={content}>
         <InlineTool
           icon={hasRuntimeError() ? "✗" : props.part.state.status === "completed" ? "✓" : "│"}
           color={hasRuntimeError() ? theme.error : undefined}
@@ -4960,7 +5088,7 @@ function Execute(props: ToolProps) {
         </InlineTool>
       </ToolCallDisclosure>
       <Show when={showOutput()}>
-        <ToolOutputDisclosure part={props.part}>
+        <ToolOutputDisclosure part={props.part} copyText={output}>
           <box paddingLeft={3}>
             <For each={outputPreview().split("\n")}>
               {(line, index) => (
@@ -5021,8 +5149,15 @@ function Edit(props: ToolProps) {
         </Show>
       </ToolCallDisclosure>
       <Show when={stringValue(props.metadata.diff) !== undefined && (diffContent() || diagnostics().length > 0)}>
-        <ToolOutputDisclosure part={props.part}>
-          <BlockTool hint={collapse.hint()} onClick={collapse.onClick()}>
+        <ToolOutputDisclosure
+          part={props.part}
+          copyText={() => [diffText(diffContent()), diagnosticsText(diagnostics())].filter(Boolean).join("\n\n")}
+        >
+          <BlockTool
+            hint={collapse.hint()}
+            collapsed={() => hiddenBehindHint(collapse.limit(), collapse.expanded(), diffText(diffContent()))}
+            onClick={collapse.onClick()}
+          >
             <Show when={diffContent()}>
               <ClippedRows limit={collapse.limit()} expanded={collapse.expanded()} onClip={collapse.setClipped}>
                 <box paddingLeft={1}>
@@ -5104,7 +5239,7 @@ function ApplyPatch(props: ToolProps) {
 
   return (
     <>
-      <ToolCallDisclosure part={props.part}>
+      <ToolCallDisclosure part={props.part} copyText={() => files().map(title).join("\n") || "Patch"}>
         <Show
           when={files().length > 0}
           fallback={
@@ -5117,7 +5252,10 @@ function ApplyPatch(props: ToolProps) {
         </Show>
       </ToolCallDisclosure>
       <Show when={files().length > 0}>
-        <ToolOutputDisclosure part={props.part}>
+        <ToolOutputDisclosure
+          part={props.part}
+          copyText={() => files().map((file) => `${file.relativePath}\n\n${diffText(file.patch)}`).join("\n\n")}
+        >
           <For each={files()}>
             {(file) => {
               const diagnostics = useToolDiagnostics(
@@ -5133,6 +5271,7 @@ function ApplyPatch(props: ToolProps) {
                 <BlockTool
                   title={files().length > 1 ? file.relativePath : undefined}
                   hint={collapse.hint()}
+                  collapsed={() => hiddenBehindHint(collapse.limit(), collapse.expanded(), diffText(file.patch))}
                   onClick={collapse.onClick()}
                 >
                   <Show
@@ -5235,6 +5374,12 @@ function useToolDiagnostics(diagnostics: () => unknown, filePath: () => string |
   return createMemo(() =>
     parseDiagnostics(diagnostics(), normalizePath(filePath() ?? "", terminalEnvironment.platform)),
   )
+}
+
+function diagnosticsText(errors: ReturnType<typeof parseDiagnostics>) {
+  return errors
+    .map(({ range, message }) => `Error [${range.start.line + 1}:${range.start.character + 1}] ${message}`)
+    .join("\n")
 }
 
 function Diagnostics(props: { errors: ReturnType<typeof parseDiagnostics> }) {
