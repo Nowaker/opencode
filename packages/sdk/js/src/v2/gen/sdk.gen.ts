@@ -276,6 +276,10 @@ import type {
   SessionUnshareResponses,
   SessionUpdateErrors,
   SessionUpdateResponses,
+  SessionWindDownCancelErrors,
+  SessionWindDownCancelResponses,
+  SessionWindDownErrors,
+  SessionWindDownResponses,
   SubtaskPartInput,
   SyncHistoryListErrors,
   SyncHistoryListResponses,
@@ -5143,15 +5147,124 @@ export class Session2 extends HeyApiClient {
   }
 
   /**
+   * Ask the turn to finish
+   *
+   * Tell the model in the running turn's next request, once, that it should finish and end its turn. It names the turn and proves who owns the session as an exact abort does, with the target that GET exact-abort returns. Nothing is stored, held or stopped: a caller that cannot wait longer pauses the session and names this wind down, which is refused once it is over. A prompt with unpause: true and an unpause cancel it, and a model that was told is then told to carry on. A wind down already in place is returned unchanged. It ends with the turn and with the engine.
+   */
+  public windDown<ThrowOnError extends boolean = false>(
+    parameters: {
+      sessionID: string
+      directory?: string
+      workspace?: string
+      version?: 1
+      ownerGeneration?: string
+      admissionID?: string
+      messageID?: string
+      fence?: {
+        machineId: string
+        authority:
+          | {
+              kind: "execution"
+              epoch: 0
+            }
+          | {
+              kind: "transfer"
+              epoch: number
+              jobId: string
+            }
+        deadlineMs: number
+      }
+      source?: SessionPauseSource
+      reason?: string
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "path", key: "sessionID" },
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+            { in: "body", key: "version" },
+            { in: "body", key: "ownerGeneration" },
+            { in: "body", key: "admissionID" },
+            { in: "body", key: "messageID" },
+            { in: "body", key: "fence" },
+            { in: "body", key: "source" },
+            { in: "body", key: "reason" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).post<SessionWindDownResponses, SessionWindDownErrors, ThrowOnError>({
+      url: "/session/{sessionID}/wind-down",
+      ...options,
+      ...params,
+      headers: {
+        "Content-Type": "application/json",
+        ...options?.headers,
+        ...params.headers,
+      },
+    })
+  }
+
+  /**
+   * Take a wind down back
+   *
+   * Take back exactly the wind down with this `at`. A model that has read the request to finish is told once to carry on. A pause is never touched, whoever set it. Fails with 409 WindDownRefusedError when that wind down is over or this server doesn't know it.
+   */
+  public windDownCancel<ThrowOnError extends boolean = false>(
+    parameters: {
+      sessionID: string
+      directory?: string
+      workspace?: string
+      at?: number
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "path", key: "sessionID" },
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+            { in: "body", key: "at" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).post<
+      SessionWindDownCancelResponses,
+      SessionWindDownCancelErrors,
+      ThrowOnError
+    >({
+      url: "/session/{sessionID}/wind-down/cancel",
+      ...options,
+      ...params,
+      headers: {
+        "Content-Type": "application/json",
+        ...options?.headers,
+        ...params.headers,
+      },
+    })
+  }
+
+  /**
    * Pause after this step
    *
-   * Let the running tool and the current model response finish, record the tool calls the model asks for afterwards without running them, and stop at the step boundary. The session holds every prompt that does not ask to unpause, survives a restart, and pauses its subagent sessions too. A pause already in place is returned unchanged, except that a person's pause takes over one a program set; a pause never aborts.
+   * Let the running tool and the current model response finish, record the tool calls the model asks for afterwards without running them, and stop at the step boundary. The session holds every prompt that does not ask to unpause, survives a restart, and pauses its subagent sessions too. A pause already in place is returned unchanged, except that a person's pause takes over one a program set; a pause never aborts. With windDown it is refused with 409 WindDownRefusedError unless that wind down is still in place, and with atRestAfter as well unless its turn has ended by itself and nothing has come since. atRestAfter without windDown is a 400.
    */
   public pause<ThrowOnError extends boolean = false>(
     parameters: {
       sessionID: string
       directory?: string
       workspace?: string
+      windDown?: number
+      atRestAfter?: string
       source?: SessionPauseSource
       reason?: string
       notice?: string
@@ -5166,6 +5279,8 @@ export class Session2 extends HeyApiClient {
             { in: "path", key: "sessionID" },
             { in: "query", key: "directory" },
             { in: "query", key: "workspace" },
+            { in: "body", key: "windDown" },
+            { in: "body", key: "atRestAfter" },
             { in: "body", key: "source" },
             { in: "body", key: "reason" },
             { in: "body", key: "notice" },

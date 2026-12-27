@@ -456,6 +456,11 @@
                       "enum": [1],
                       "description": "Serves `GET /mcp/{name}/tools`. A server without it answers that path with the web UI, or forwards it there"
                     },
+                    "windDown": {
+                      "type": "number",
+                      "enum": [2],
+                      "description": "Serves `POST /session/{sessionID}/wind-down`, its `/cancel`, and `windDown` and `atRestAfter` on pause. A server without it answers that path with the web UI, or forwards it there, and pauses without looking at the fields"
+                    },
                     "inbox.admission.unpaused-guard.v1": {
                       "type": "boolean",
                       "enum": [true]
@@ -10684,6 +10689,382 @@
         ]
       }
     },
+    "/session/{sessionID}/wind-down": {
+      "post": {
+        "tags": ["session"],
+        "operationId": "session.windDown",
+        "parameters": [
+          {
+            "name": "sessionID",
+            "in": "path",
+            "schema": {
+              "type": "string",
+              "pattern": "^ses"
+            },
+            "required": true
+          },
+          {
+            "name": "directory",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          },
+          {
+            "name": "workspace",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The turn's wind down, or why it was not asked",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "type": "object",
+                      "properties": {
+                        "kind": {
+                          "type": "string",
+                          "enum": ["accepted"]
+                        },
+                        "windDown": {
+                          "$ref": "#/components/schemas/SessionWindDown"
+                        },
+                        "changed": {
+                          "type": "boolean",
+                          "description": "False when a wind down was already in place, which is returned."
+                        }
+                      },
+                      "required": ["kind", "windDown", "changed"],
+                      "additionalProperties": false
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "kind": {
+                          "type": "string",
+                          "enum": ["refused"]
+                        },
+                        "code": {
+                          "type": "string",
+                          "enum": ["stale", "wrong-home", "expired", "unverified"]
+                        }
+                      },
+                      "required": ["kind", "code"],
+                      "additionalProperties": false
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "kind": {
+                          "type": "string",
+                          "enum": ["refused"]
+                        },
+                        "code": {
+                          "type": "string",
+                          "enum": ["unsupported"],
+                          "description": "This server runs its models through the native LLM runtime."
+                        }
+                      },
+                      "required": ["kind", "code"],
+                      "additionalProperties": false
+                    }
+                  ],
+                  "description": "The turn's wind down, or why it was not asked"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "BadRequest | InvalidRequestError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/effect_HttpApiError_BadRequest"
+                    },
+                    {
+                      "$ref": "#/components/schemas/InvalidRequestError"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "NotFoundError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NotFoundError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "OwnerSealed | ProtectedMessageHistoryError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/OwnerSealed"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ProtectedMessageHistoryError"
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "description": "Tell the model in the running turn's next request, once, that it should finish and end its turn. It names the turn and proves who owns the session as an exact abort does, with the target that GET exact-abort returns. Nothing is stored, held or stopped: a caller that cannot wait longer pauses the session and names this wind down, which is refused once it is over. A prompt with unpause: true and an unpause cancel it, and a model that was told is then told to carry on. A wind down already in place is returned unchanged. It ends with the turn and with the engine.",
+        "summary": "Ask the turn to finish",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "version": {
+                    "type": "number",
+                    "enum": [1]
+                  },
+                  "ownerGeneration": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "admissionID": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "messageID": {
+                    "type": "string",
+                    "pattern": "^msg"
+                  },
+                  "fence": {
+                    "type": "object",
+                    "properties": {
+                      "machineId": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 512
+                      },
+                      "authority": {
+                        "anyOf": [
+                          {
+                            "type": "object",
+                            "properties": {
+                              "kind": {
+                                "type": "string",
+                                "enum": ["execution"]
+                              },
+                              "epoch": {
+                                "type": "number",
+                                "enum": [0]
+                              }
+                            },
+                            "required": ["kind", "epoch"],
+                            "additionalProperties": false
+                          },
+                          {
+                            "type": "object",
+                            "properties": {
+                              "kind": {
+                                "type": "string",
+                                "enum": ["transfer"]
+                              },
+                              "epoch": {
+                                "type": "integer",
+                                "minimum": 0,
+                                "maximum": 9007199254740991
+                              },
+                              "jobId": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": 512
+                              }
+                            },
+                            "required": ["kind", "epoch", "jobId"],
+                            "additionalProperties": false
+                          }
+                        ]
+                      },
+                      "deadlineMs": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 9007199254740991
+                      }
+                    },
+                    "required": ["machineId", "authority", "deadlineMs"],
+                    "additionalProperties": false
+                  },
+                  "source": {
+                    "$ref": "#/components/schemas/SessionPauseSource"
+                  },
+                  "reason": {
+                    "type": "string"
+                  }
+                },
+                "required": ["version", "ownerGeneration", "admissionID", "messageID", "fence"],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "x-codeSamples": [
+          {
+            "lang": "js",
+            "source": "import { createOpencodeClient } from \"@opencode-ai/sdk\n\nconst client = createOpencodeClient()\nawait client.session.windDown({\n  ...\n})"
+          }
+        ]
+      }
+    },
+    "/session/{sessionID}/wind-down/cancel": {
+      "post": {
+        "tags": ["session"],
+        "operationId": "session.windDownCancel",
+        "parameters": [
+          {
+            "name": "sessionID",
+            "in": "path",
+            "schema": {
+              "type": "string",
+              "pattern": "^ses"
+            },
+            "required": true
+          },
+          {
+            "name": "directory",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          },
+          {
+            "name": "workspace",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The wind down was taken back",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "canceled": {
+                      "type": "boolean",
+                      "enum": [true]
+                    }
+                  },
+                  "required": ["canceled"],
+                  "additionalProperties": false,
+                  "description": "The wind down was taken back"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "BadRequest | InvalidRequestError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/effect_HttpApiError_BadRequest"
+                    },
+                    {
+                      "$ref": "#/components/schemas/InvalidRequestError"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "NotFoundError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NotFoundError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "WindDownRefusedError | OwnerSealed | ProtectedMessageHistoryError | ConflictError | ExecutionHomeElsewhereError | AmbiguousSessionAuthorityError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/WindDownRefusedError"
+                    },
+                    {
+                      "$ref": "#/components/schemas/OwnerSealed"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ProtectedMessageHistoryError"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ConflictError"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ExecutionHomeElsewhereError"
+                    },
+                    {
+                      "$ref": "#/components/schemas/AmbiguousSessionAuthorityError"
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "description": "Take back exactly the wind down with this `at`. A model that has read the request to finish is told once to carry on. A pause is never touched, whoever set it. Fails with 409 WindDownRefusedError when that wind down is over or this server doesn't know it.",
+        "summary": "Take a wind down back",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "at": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "The `at` of the wind down to take back."
+                  }
+                },
+                "required": ["at"],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "x-codeSamples": [
+          {
+            "lang": "js",
+            "source": "import { createOpencodeClient } from \"@opencode-ai/sdk\n\nconst client = createOpencodeClient()\nawait client.session.windDownCancel({\n  ...\n})"
+          }
+        ]
+      }
+    },
     "/session/{sessionID}/pause": {
       "post": {
         "tags": ["session"],
@@ -10754,11 +11135,14 @@
             }
           },
           "409": {
-            "description": "OwnerSealed | ProtectedMessageHistoryError",
+            "description": "WindDownRefusedError | OwnerSealed | ProtectedMessageHistoryError",
             "content": {
               "application/json": {
                 "schema": {
                   "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/WindDownRefusedError"
+                    },
                     {
                       "$ref": "#/components/schemas/OwnerSealed"
                     },
@@ -10771,7 +11155,7 @@
             }
           }
         },
-        "description": "Let the running tool and the current model response finish, record the tool calls the model asks for afterwards without running them, and stop at the step boundary. The session holds every prompt that does not ask to unpause, survives a restart, and pauses its subagent sessions too. A pause already in place is returned unchanged, except that a person's pause takes over one a program set; a pause never aborts.",
+        "description": "Let the running tool and the current model response finish, record the tool calls the model asks for afterwards without running them, and stop at the step boundary. The session holds every prompt that does not ask to unpause, survives a restart, and pauses its subagent sessions too. A pause already in place is returned unchanged, except that a person's pause takes over one a program set; a pause never aborts. With windDown it is refused with 409 WindDownRefusedError unless that wind down is still in place, and with atRestAfter as well unless its turn has ended by itself and nothing has come since. atRestAfter without windDown is a 400.",
         "summary": "Pause after this step",
         "requestBody": {
           "content": {
@@ -10779,6 +11163,14 @@
               "schema": {
                 "type": "object",
                 "properties": {
+                  "windDown": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "atRestAfter": {
+                    "type": "string",
+                    "pattern": "^msg"
+                  },
                   "source": {
                     "$ref": "#/components/schemas/SessionPauseSource"
                   },
@@ -20913,6 +21305,23 @@
         "required": ["at", "mode", "state", "source"],
         "additionalProperties": false
       },
+      "SessionWindDown": {
+        "type": "object",
+        "properties": {
+          "at": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "source": {
+            "$ref": "#/components/schemas/SessionPauseSource"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": ["at", "source"],
+        "additionalProperties": false
+      },
       "SessionStageNode": {
         "type": "object",
         "properties": {
@@ -21032,6 +21441,9 @@
               "paused": {
                 "$ref": "#/components/schemas/SessionPause"
               },
+              "windDown": {
+                "$ref": "#/components/schemas/SessionWindDown"
+              },
               "stage": {
                 "$ref": "#/components/schemas/SessionStage"
               }
@@ -21048,6 +21460,9 @@
               },
               "paused": {
                 "$ref": "#/components/schemas/SessionPause"
+              },
+              "windDown": {
+                "$ref": "#/components/schemas/SessionWindDown"
               },
               "stage": {
                 "$ref": "#/components/schemas/SessionStage"
@@ -28572,6 +28987,27 @@
           "reason": {
             "type": "string",
             "enum": ["busy", "empty", "paused", "archived"]
+          },
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": ["_tag", "sessionID", "reason", "message"],
+        "additionalProperties": false
+      },
+      "WindDownRefusedError": {
+        "type": "object",
+        "properties": {
+          "_tag": {
+            "type": "string",
+            "enum": ["WindDownRefusedError"]
+          },
+          "sessionID": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string",
+            "enum": ["over", "unknown"]
           },
           "message": {
             "type": "string"
