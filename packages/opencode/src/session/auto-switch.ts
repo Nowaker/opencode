@@ -21,6 +21,8 @@ const PolicyDecision = Schema.Struct({
   alternates: Schema.Array(AutoSwitchSchema.Route),
   policyRevision: Schema.String,
   returnEnabled: Schema.optionalKey(Schema.Boolean),
+  /** The strategy; only with "low" may the session leave its side early. */
+  when: Schema.optionalKey(Schema.String),
 })
 
 type PolicyInput = {
@@ -38,7 +40,7 @@ type PolicyInput = {
 }
 
 type PolicyReader = (input: PolicyInput) => unknown
-type EarlyFacts = {
+export type EarlyFacts = {
   /** No prompt cache holds the history: it was just compacted, or nothing was ever sent. */
   readonly compacted: boolean
   /** When the session's last request started. */

@@ -9,7 +9,7 @@ import { SessionProjector } from "@opencode-ai/core/session/projector"
 import type { ConfigV1 } from "@opencode-ai/core/v1/config/config"
 import type { ConfigProviderV1 } from "@opencode-ai/core/v1/config/provider"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
-import { Context, Effect, Logger, Schema } from "effect"
+import { Context, Effect, Fiber, Logger, Schema } from "effect"
 import { Config } from "@/config/config"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { EventV2Bridge } from "@/event-v2-bridge"
@@ -60,6 +60,11 @@ const refusal = { refusal: "quota_exhausted" } as const
 const uuid = /^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/
 const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
 
+/** Whether it moves, or for how many milliseconds that holds. */
+type EarlyAnswer = boolean | number
+type Early = (move: "leave" | "return", facts: { readonly compacted: boolean; readonly lastRequestAt?: number; readonly returnedAt?: number }) =>
+  EarlyAnswer | Promise<EarlyAnswer>
+
 const setup = Effect.fnUntraced(function* (fixtureOptions: {
   readonly claudeInputLimit?: number
   readonly pinnedProfile?: string
@@ -76,7 +81,9 @@ const setup = Effect.fnUntraced(function* (fixtureOptions: {
   readonly observePreference?: (preference: string, returnPreference: string) => void
   readonly afterAvailability?: "policy-revision" | "route-removed"
   /** Whether the session moves although neither side refused anything; never, when left out. */
-  readonly early?: (move: "leave" | "return", facts: { readonly compacted: boolean; readonly lastRequestAt?: number; readonly returnedAt?: number }) => boolean
+  readonly early?: Early
+  /** The strategy the policy names; "low" when left out. */
+  readonly when?: string
   /** A route the policy names although this engine has no such model or agent. */
   readonly missing?: Route
 } = {}) {
@@ -140,10 +147,13 @@ const setup = Effect.fnUntraced(function* (fixtureOptions: {
         alternates: afterAvailability && fixtureOptions.afterAvailability === "route-removed" ? [] :
           [source?.providerID === anthropic.providerID ? openai : anthropic, ...(fixtureOptions.missing ? [fixtureOptions.missing] : [])],
         returnEnabled: true,
+        when: fixtureOptions.when ?? "low",
       }
     }),
-    Effect.provideService(AutoSwitch.EarlyPolicy, ({ move, ...facts }) => fixtureOptions.early?.(move, facts)
-      ? { cause: "fixture side is low", validUntil: Date.now() + 60_000 } : undefined),
+    Effect.provideService(AutoSwitch.EarlyPolicy, async ({ move, ...facts }) => {
+      const answer = await fixtureOptions.early?.(move, facts)
+      return answer ? { cause: "fixture side is low", validUntil: Date.now() + (answer === true ? 60_000 : answer) } : undefined
+    }),
     Effect.provideService(MeridianRouting.Trust, {
       claudeInferenceURL: fixtureOptions.managedClaude ? undefined : new URL("/v1/messages", fixture.url).href,
       dataProxy: fixtureOptions.managedClaude ? { version: 1, origin: managedOrigin, inferencePaths: { anthropic: "/v1/messages" } } : undefined,
@@ -544,6 +554,114 @@ for (const { name, home, away, homeWire, awayWire } of directions) {
     expectPosts(ctx.fixture, [paths[homeWire]])
     expect(asked).toBe(2)
     expect(AutoSwitch.stored(yield* ctx.sessions.get(ctx.sessionID)).episode).toBeUndefined()
+  }))
+
+  it.instance(`a ${name} session stopped before its first early request asks again when it goes on`, () => Effect.gen(function* () {
+    let leave = true
+    const asked: string[] = []
+    const atSending = Promise.withResolvers<void>()
+    const ctx = yield* setup({ early: (move) => {
+      asked.push(move)
+      if (!leave || asked.length === 1) return leave
+      atSending.resolve()
+      return new Promise<boolean>(() => {})
+    } })
+    ctx.fixture.enqueue(homeWire, "Answered at home")
+    const prompts = yield* SessionPrompt.Service
+    const running = yield* ctx.submit(submission(ctx.sessionID, home, "First.")).pipe(Effect.forkChild)
+    yield* Effect.promise(() => atSending.promise)
+    expect(AutoSwitch.stored(yield* ctx.sessions.get(ctx.sessionID)).episode).toBeUndefined()
+    yield* prompts.cancel(ctx.sessionID)
+    yield* Fiber.await(running)
+    leave = false
+    const next = submission(ctx.sessionID, home, "Second.")
+    expectAnswer(yield* ctx.submit(next), home, next.messageID, "Answered at home")
+    expect(asked).toEqual(["leave", "leave", "leave"])
+    expectPosts(ctx.fixture, [paths[homeWire]])
+  }))
+
+  it.instance(`a ${name} session moves early only while every answer it goes by still holds`, () => Effect.gen(function* () {
+    // The first answer runs out while the second is being given.
+    const lapse = () => {
+      let asked = 0
+      let until = 0
+      return async () => {
+        if (++asked === 1) {
+          until = Date.now() + 250
+          return 250
+        }
+        while (Date.now() <= until) await Bun.sleep(until - Date.now() + 1)
+        return true
+      }
+    }
+    const slow = lapse()
+    let early: Early = (move) => move === "leave" && slow()
+    const ctx = yield* setup({ early: (move, facts) => early(move, facts) })
+    ctx.fixture.enqueue(homeWire, "Answered at home")
+    const first = submission(ctx.sessionID, home, "First.")
+    expectAnswer(yield* ctx.submit(first), home, first.messageID, "Answered at home")
+    expect(AutoSwitch.stored(yield* ctx.sessions.get(ctx.sessionID)).episode).toBeUndefined()
+
+    early = (move) => move === "leave"
+    ctx.fixture.enqueue(awayWire, "Left early", "Still away")
+    yield* awaitFreshAdmission(ctx.sessionID)
+    yield* ctx.submit(submission(ctx.sessionID, home, "Second."))
+    const back = lapse()
+    early = (move) => move === "return" && back()
+    yield* awaitFreshAdmission(ctx.sessionID)
+    const third = submission(ctx.sessionID, home, "Third.")
+    expectAnswer(yield* ctx.submit(third), away, third.messageID, "Still away")
+  }))
+
+  it.instance(`a ${name} session without the strategy low is never asked about`, () => Effect.gen(function* () {
+    const asked: string[] = []
+    const ctx = yield* setup({ when: "out", early: (move) => asked.push(move) > 0 })
+    ctx.fixture.enqueue(homeWire, "Answered at home")
+    const prompt = submission(ctx.sessionID, home, "First.")
+    expectAnswer(yield* ctx.submit(prompt), home, prompt.messageID, "Answered at home")
+    expect(asked).toEqual([])
+  }))
+
+  it.instance(`a ${name} session goes home when its early target stays down, unless its answer had begun`, () => Effect.gen(function* () {
+    const ctx = yield* setup({ early: (move) => move === "leave" })
+    const down = Array.from({ length: 6 }, () => ({ down: true }))
+    ctx.fixture.enqueue(awayWire, ...down)
+    ctx.fixture.enqueue(homeWire, "Answered at home")
+    const first = submission(ctx.sessionID, home, "First.")
+    expectAnswer(yield* ctx.submit(first), home, first.messageID, "Answered at home")
+    expectPosts(ctx.fixture, [...down.map(() => paths[awayWire]), paths[homeWire]])
+    expect(AutoSwitch.stored(yield* ctx.sessions.get(ctx.sessionID)).episode).toMatchObject({ state: "returned", returnedAt: expect.any(Number) })
+
+    ctx.fixture.enqueue(awayWire, { text: "Half an ans", brokenOff: true }, ...down.slice(1))
+    yield* awaitFreshAdmission(ctx.sessionID)
+    const second = yield* ctx.submit(submission(ctx.sessionID, home, "Second."))
+    expect(second.info).toMatchObject({ role: "assistant", providerID: away.providerID, error: expect.anything() })
+  }), 30_000)
+
+  it.instance(`a ${name} session away early that its own side then refuses too waits, and a later prompt may switch again`, () => Effect.gen(function* () {
+    let leave = true
+    const ctx = yield* setup({ early: (move) => move === "leave" && leave })
+    const pauses = yield* SessionPause.Service
+    ctx.fixture.enqueue(awayWire, "Left early", refusal)
+    yield* ctx.submit(submission(ctx.sessionID, home, "First."))
+    leave = false
+    // The standing early move is an older prompt's, so that alone would let this one go away again after a step at home.
+    ctx.fixture.enqueue(homeWire, { tool: todo }, refusal)
+    yield* awaitFreshAdmission(ctx.sessionID)
+    yield* ctx.submit(submission(ctx.sessionID, home, "Second."))
+    expectPosts(ctx.fixture, [paths[awayWire], paths[awayWire], paths[homeWire], paths[homeWire]])
+    expect(yield* pauses.get(ctx.sessionID)).toBeDefined()
+
+    const other = yield* ctx.sessions.create({ title: "Refused at home later", permission: [{ permission: "*", pattern: "*", action: "allow" }] })
+    leave = true
+    ctx.fixture.enqueue(awayWire, refusal, "Away after all")
+    ctx.fixture.enqueue(homeWire, "Answered at home", refusal)
+    const third = submission(other.id, home, "Third.")
+    expectAnswer(yield* ctx.run((yield* SessionPrompt.Service).prompt(third), other.id), home, third.messageID, "Answered at home")
+    leave = false
+    yield* awaitFreshAdmission(other.id)
+    const fourth = submission(other.id, home, "Fourth.")
+    expectAnswer(yield* ctx.run((yield* SessionPrompt.Service).prompt(fourth), other.id), away, fourth.messageID, "Away after all")
   }))
 
   it.instance(`a ${name} session goes home when its early target refuses the request for its size`, () => Effect.gen(function* () {
