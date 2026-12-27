@@ -2896,7 +2896,7 @@ it.instance("an engine that dies between the unpause of a recovery pause and its
     const { child, handoff } = yield* lostBeforeDispatch(fixture, "died-after-recovery-unpause")
     const gone = { owner: "replaced-engine", pid: Bun.spawnSync(["true"]).pid, host: hostname(), machineId, startedAt: Date.now() - 60_000 }
     // What the session has stored is what that engine leaves, with its name in it.
-    const died = (metadata: Session.Info["metadata"]): Session.Info["metadata"] => JSON.parse(JSON.stringify(metadata), (_key, value) =>
+    const died = (metadata: Session.Info["metadata"]): Record<string, unknown> => JSON.parse(JSON.stringify(metadata ?? {}), (_key, value) =>
       value && typeof value === "object" && "owner" in value && "pid" in value ? { ...value, ...gone } : value)
     yield* sessions.setMetadata({ sessionID: child.id, metadata: died((yield* sessions.get(child.id)).metadata) })
     expect(yield* prompts.recoverParkedChildren()).toBe(1)

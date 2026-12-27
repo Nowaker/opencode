@@ -444,7 +444,7 @@ const layer = Layer.effect(
       // A new pause that comes before the run of the last unpause has to bring back what that one still owed.
       // A recovery pause decides by itself whether its session's input can still be sent, so it only takes the prompts.
       const owes = before !== undefined && !same && !(yield* get(sessionID))
-      const next = !owes
+      const next = !pause || !owes
         ? pause
         : pause.recovery !== undefined
           ? { ...pause, ...((before.held || pause.held) && { held: [...(before.held ?? []), ...(pause.held ?? [])] }) }
