@@ -51,6 +51,7 @@ import { SystemPrompt } from "../../src/session/system"
 import { Ripgrep } from "@opencode-ai/core/ripgrep"
 import { Format } from "../../src/format"
 import { ToolRegistry } from "@/tool/registry"
+import { ShellAdoption } from "@/tool/shell/adoption"
 import { Truncate } from "@/tool/truncate"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { TestInstance, tmpdirScoped } from "../fixture/fixture"
@@ -337,7 +338,7 @@ const heldRun = LayerNode.make({
       })
     }),
   ).pipe(Layer.provide(SessionRunState.node.implementation as Layer.Layer<SessionRunState.Service>)),
-  deps: [BackgroundJob.node, SessionStatus.node, Session.node, Database.node],
+  deps: [BackgroundJob.node, ShellAdoption.node, SessionStatus.node, Session.node, Database.node],
 })
 
 const root = LayerNode.group([
