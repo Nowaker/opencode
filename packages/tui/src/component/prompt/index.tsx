@@ -2306,7 +2306,12 @@ export function Prompt(props: PromptProps) {
           agent: agent.name,
           model: selectedModel,
           variant,
-          parts: [...leading, { id: textPartID, type: "text", text: inputText }, ...nonTextParts],
+          parts: [
+            ...leading,
+            // Choosing the model a session already has shows nowhere else, and a host may treat it as a choice.
+            { id: textPartID, type: "text", text: inputText, ...(local.model.takePicked() && { metadata: { vibetermModelPicked: true } }) },
+            ...nonTextParts,
+          ],
           // A person typing to a paused session means to go on: the deferred calls run first, then this.
           unpause: true,
           unarchive,

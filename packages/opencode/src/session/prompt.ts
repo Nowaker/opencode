@@ -3417,7 +3417,10 @@ const layer = Layer.effect(
         let declinedReturn = false
         // Once the other side cannot go on, a session that left its own early is back on it for the rest of the turn.
         let declinedEarly = false
-        let earlyAsked: MessageID | undefined
+        // At most one switch each way: once this run left or came home, it does not leave early again.
+        let mayLeaveEarly = true
+        // The episode an early move replaced, until its first request goes out.
+        let beforeEarly: { readonly episode: AutoSwitchSchema.Episode | undefined } | undefined
         // After a compaction failed, how full the conversation must be for another one on the same model. Another model
         // has its own limit. The first step of a run takes it from what an earlier run stored: without that, a session
         // whose compaction always fails would send all its requests again at every wake. An unpause does try again.
@@ -3650,17 +3653,25 @@ const layer = Layer.effect(
             !sticky &&
             !detached &&
             !(yield* AutoSwitch.save(sessions, switchState, {
-              episode: { ...settledAlternate, state: "returned", returnPending: false },
+              episode: AutoSwitch.returned(settledAlternate),
             }))
           )
             continue
+          // What says that no cache holds the history: a summary that was made, or that no request was ever sent. A
+          // compaction that failed left the history as it was.
+          const summarized = lastCounted?.summary === true && !lastCounted.error && lastCounted.finish !== "error"
+          const requests = unwithdrawn.flatMap(({ info }) => info.role === "assistant" ? [info.time.created] : [])
+          const earlyFacts = {
+            compacted: summarized || requests.length === 0,
+            ...(requests.length > 0 && { lastRequestAt: Math.max(...requests) }),
+          }
           const admitted = previousIdle !== undefined ? msgs.find((msg) => msg.info.id === lastUser.id) : undefined
           const acceptedAt = admitted ? AutoSwitchAdmission.acceptedAt(admitted) : undefined
           const newSubmission = previousIdle !== undefined && acceptedAt !== undefined && acceptedAt > previousIdle
           const returnRoute = sticky && !sticky.returnCooldown && switchState && !declinedReturn && step === 1 && newSubmission &&
             lastAssistant?.parentID !== lastUser.id && tasks.every((task) => task.type === "compaction") &&
             AutoSwitch.returnEnabled(switchState) &&
-            (!sticky.early || (yield* AutoSwitch.earlyMove(switchState, "return", false))) ? sticky : undefined
+            (!sticky.early || (yield* AutoSwitch.earlyMove(switchState, "return", earlyFacts))) ? sticky : undefined
           const returnModel = returnRoute ? yield* provider.getModel(lastUser.model.providerID, lastUser.model.modelID).pipe(Effect.option) : undefined
           const preferredProvider = MeridianRouting.routeProvider(preferredRoute.providerID)
           const returnPreservation = returnRoute && switchState && CybersecPreservation.stored(switchState.session)
@@ -3694,8 +3705,10 @@ const layer = Layer.effect(
               (returning.preservationRevision !== undefined &&
                 CybersecPreservation.stored(fresh.session).revision !== returning.preservationRevision) ||
               !AutoSwitch.same(fresh.source, preferredRoute)) return false
+            if (returning.episode.early && !(yield* AutoSwitch.earlyMove(fresh, "return", earlyFacts))) return false
+            mayLeaveEarly = false
             return yield* AutoSwitch.save(sessions, fresh, {
-              episode: { ...returning.episode, state: "returned", returnPending: false, autoReturnedTurnID: lastUser.id },
+              episode: { ...AutoSwitch.returned(returning.episode), autoReturnedTurnID: lastUser.id },
               valid: () => latestInputIsCurrent().pipe(Effect.map((valid) => valid && Date.now() <= returning.validUntil)),
             })
           })
@@ -3721,12 +3734,10 @@ const layer = Layer.effect(
           })
           // Between turns, or right behind a compaction, a session may leave a side that is only low. Nothing is sent
           // for it: the standing alternate is recorded, and the step starts over on it.
-          const compacted = !lastCounted || lastCounted.summary === true
-          if (switchState?.policy?.enabled && plannedAlternate && !sticky && !detached && !declinedEarly && earlyAsked !== lastUser.id &&
-            (step === 1 || lastCounted?.summary === true) && tasks.length === 0 && lastAssistant?.parentID !== lastUser.id &&
+          if (switchState?.policy?.enabled && plannedAlternate && !sticky && !detached && mayLeaveEarly &&
+            (step === 1 || summarized) && tasks.length === 0 && lastAssistant?.parentID !== lastUser.id &&
             (!episode || episode.turnID < lastUser.id)) {
-            earlyAsked = lastUser.id
-            const early = yield* AutoSwitch.earlyMove(switchState, "leave", compacted)
+            const early = yield* AutoSwitch.earlyMove(switchState, "leave", earlyFacts)
             const homeAgent = early && (yield* agents.get(preferredRoute.agent))
             let left = false
             if (early && homeAgent) for (const candidate of switchState.policy.alternates) {
@@ -3750,18 +3761,29 @@ const layer = Layer.effect(
               break
             }
             if (left) {
+              mayLeaveEarly = false
+              beforeEarly = { episode }
               step--
               continue
             }
           }
-          const goHome = () => {
+          // The side it left still takes work, so whatever keeps the other one from going on sends the session home
+          // instead of parking it or ending its turn.
+          const goHome = Effect.fnUntraced(function* (ran = false) {
             declinedEarly = true
-            step--
-          }
+            mayLeaveEarly = false
+            if (!ran) step--
+            if (!beforeEarly) return
+            // Nothing was sent there, so it is as if the session had not left.
+            const { episode } = beforeEarly
+            beforeEarly = undefined
+            const current = yield* inspectSwitch()
+            if (current?.episode?.early && current.episode.state === "active") yield* AutoSwitch.save(sessions, current, { episode })
+          })
           const effectiveRoute = (returning ? preferredRoute : sticky?.target) ?? preferredRoute
           if (sticky && !returning && effectiveRoute.agent !== preferredRoute.agent && lastUser.system) {
             if (sticky.early) {
-              goHome()
+              yield* goHome()
               continue
             }
             if (switchState) AutoSwitch.noteBlocked(sessionID, switchState.revision, "unsafe-step")
@@ -3805,6 +3827,10 @@ const layer = Layer.effect(
           if (Exit.isFailure(resolved)) {
             const err = Cause.squash(resolved.cause)
             if (!Provider.ModelNotFoundError.isInstance(err)) return yield* Effect.die(err)
+            if (sticky?.early && !returning) {
+              yield* goHome()
+              continue
+            }
             const error = modelNotFound(err)
             yield* events.publish(Session.Event.Error, { sessionID, error })
             yield* endWithError(lastUser.id, error)
@@ -3827,7 +3853,7 @@ const layer = Layer.effect(
               continue
             }
             if (sticky?.early) {
-              goHome()
+              yield* goHome()
               continue
             }
             if (sticky) {
@@ -3957,12 +3983,7 @@ const layer = Layer.effect(
               }).toObject()
               yield* events.publish(Session.Event.Error, { sessionID, error })
               yield* endWithError(refused.parentID, error)
-            } else {
-              compactAgain = undefined
-              // Went home only to compact: behind the summary it may leave again.
-              declinedEarly = false
-              earlyAsked = undefined
-            }
+            } else compactAgain = undefined
             continue
           }
 
@@ -4043,6 +4064,10 @@ const layer = Layer.effect(
                 providerID: lastUser.model.providerID,
               },
             })
+            if (sticky?.early && !returning) {
+              yield* goHome()
+              continue
+            }
             if (sticky) {
               yield* pause({
                 sessionID,
@@ -4062,6 +4087,10 @@ const layer = Layer.effect(
           }
 
           const selectedAgent = yield* agents.get(effectiveRoute.agent)
+          if (!selectedAgent && sticky?.early && !returning) {
+            yield* goHome()
+            continue
+          }
           if (!selectedAgent) {
             const available = (yield* agents.list()).filter((a) => !a.hidden).map((a) => a.name)
             const hint = available.length ? ` Available agents: ${available.join(", ")}` : ""
@@ -4345,7 +4374,7 @@ const layer = Layer.effect(
 
               if (result === "stop") return "break" as const
               if (result === "compact") {
-                if (input.projectHistory) return "break" as const
+                if (input.projectHistory) return "full" as const
                 if (handle.message.finish && !mayCompact(handle.message.tokens, handle.message)) return "continue" as const
                 yield* compactionDebug({
                   event: "assistant_result_compact",
@@ -4411,6 +4440,10 @@ const layer = Layer.effect(
                       fresh?.policy?.policyRevision !== switchState?.policy?.policyRevision
                     )
                       return false
+                    // Asked once more right before the first request there: a figure, a pick or a rule may have changed.
+                    if (beforeEarly && !(fresh && (yield* AutoSwitch.earlyMove({ ...fresh, episode: beforeEarly.episode }, "leave", earlyFacts))))
+                      return false
+                    beforeEarly = undefined
                     AutoSwitch.markServing(stickyAtDispatch)
                     return true
                   })
@@ -4431,8 +4464,8 @@ const layer = Layer.effect(
           if (outcome === "blocked") {
             if (switchState) AutoSwitch.noteBlocked(sessionID, switchState.revision, "route-ineligible")
             yield* sessions.removeMessage({ sessionID, messageID: handle.message.id })
-            if (sticky?.early && (yield* latestInputIsCurrent())) {
-              goHome()
+            if (sticky?.early) {
+              yield* goHome()
               continue
             }
             if (sticky && (yield* latestInputIsCurrent())) {
@@ -4451,6 +4484,16 @@ const layer = Layer.effect(
               })
             }
             break
+          }
+          const refusedForSize = SessionV1.ContextOverflowError.isInstance(handle.message.error)
+          if (outcome === "full" || (outcome === "break" && refusedForSize)) {
+            // The history does not fit there, or no longer. A step that ran is kept, and its turn goes on at home, which
+            // can compact; one that was refused goes again there, unless it already did something.
+            const ran = !!handle.message.finish && !refusedForSize
+            if (!sticky?.early || (!ran && (handle.hasEffects || handle.toolCalled))) break
+            if (!ran) yield* sessions.removeMessage({ sessionID, messageID: handle.message.id })
+            yield* goHome(ran)
+            continue
           }
           if (outcome === "break") break
           failures = handle.retry?.attempt ?? 0
@@ -4492,7 +4535,7 @@ const layer = Layer.effect(
             }
             if (sticky?.early && !handle.hasEffects && !handle.toolCalled && !sourceRequestChanged && (yield* latestInputIsCurrent())) {
               yield* sessions.removeMessage({ sessionID, messageID: handle.message.id })
-              goHome()
+              yield* goHome()
               continue
             }
             let blockedReason: AutoSwitch.BlockedReason = handle.hasEffects || sourceRequestChanged
@@ -4594,6 +4637,7 @@ const layer = Layer.effect(
                         })
                         if (saved) {
                           claimed = true
+                          mayLeaveEarly = false
                           AutoSwitch.markServing(claim)
                         } else {
                           fencePredicate ??= "claim-state-or-revision"
@@ -4627,7 +4671,7 @@ const layer = Layer.effect(
                       })
                       if (session.parentID) nextInput = lastUser.id
                     }
-                    if (attempt.outcome === "break") break turnLoop
+                    if (attempt.outcome === "break" || attempt.outcome === "full") break turnLoop
                     continue turnLoop
                   }
                 }

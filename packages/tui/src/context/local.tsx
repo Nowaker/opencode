@@ -166,6 +166,7 @@ export const {
     const agent = createAgent()
 
     function createModel() {
+      let picked = false
       const [modelStore, setModelStore] = createStore<{
         ready: boolean
         model: Record<
@@ -335,6 +336,7 @@ export const {
           if (!val) return
           const a = agent.current()
           if (!a) return
+          picked = true
           setModelStore("model", a.name, { ...val })
         },
         cycleFavorite(direction: 1 | -1) {
@@ -363,11 +365,18 @@ export const {
           if (!next) return
           const a = agent.current()
           if (!a) return
+          picked = true
           setModelStore("model", a.name, { ...next })
           setModelStore("recent", recentModels(next, modelStore.recent))
           save()
         },
-        set(model: { providerID: string; modelID: string }, options?: { recent?: boolean }) {
+        /** Whether a person chose the model since the last prompt, also the one it already was; asking clears it. */
+        takePicked() {
+          const taken = picked
+          picked = false
+          return taken
+        },
+        set(model: { providerID: string; modelID: string }, options?: { recent?: boolean; picked?: boolean }) {
           batch(() => {
             if (!isModelValid(model)) {
               toast.show({
@@ -380,6 +389,7 @@ export const {
             const a = agent.current()
             if (!a) return
             setModelStore("model", a.name, model)
+            if (options?.picked) picked = true
             if (options?.recent) {
               setModelStore("recent", recentModels(model, modelStore.recent))
               save()

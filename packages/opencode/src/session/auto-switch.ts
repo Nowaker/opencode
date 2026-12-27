@@ -38,10 +38,16 @@ type PolicyInput = {
 }
 
 type PolicyReader = (input: PolicyInput) => unknown
-type EarlyInput = PolicyInput & {
-  readonly move: "leave" | "return"
-  /** No prompt cache holds the history: it was compacted, or nothing was sent yet. */
+type EarlyFacts = {
+  /** No prompt cache holds the history: it was just compacted, or nothing was ever sent. */
   readonly compacted: boolean
+  /** When the session's last request started. */
+  readonly lastRequestAt?: number
+}
+type EarlyInput = PolicyInput & EarlyFacts & {
+  readonly move: "leave" | "return"
+  /** When the session last came home from another provider. */
+  readonly returnedAt?: number
 }
 type EarlyReader = (input: EarlyInput) => unknown
 const EarlyMove = Schema.Struct({ cause: Schema.String, validUntil: Schema.Number })
@@ -327,9 +333,10 @@ export const inspect = Effect.fnUntraced(function* (
 type Inspection = NonNullable<Effect.Success<ReturnType<typeof inspect>>>
 
 /** Until when the session may move now, or undefined when it stays; also when the policy fails or says nothing readable. */
-export const earlyMove = Effect.fnUntraced(function* (current: Inspection, move: EarlyInput["move"], compacted: boolean) {
+export const earlyMove = Effect.fnUntraced(function* (current: Inspection, move: EarlyInput["move"], facts: EarlyFacts) {
   const policy = yield* EarlyPolicy
-  const answer = yield* Effect.tryPromise(() => Promise.resolve(policy({ ...current.input, move, compacted }))).pipe(Effect.option)
+  const input = { ...current.input, ...facts, move, returnedAt: current.episode?.returnedAt }
+  const answer = yield* Effect.tryPromise(() => Promise.resolve(policy(input))).pipe(Effect.option)
   const parsed = answer._tag === "Some" ? Schema.decodeUnknownOption(EarlyMove)(answer.value) : undefined
   return parsed?._tag === "Some" && parsed.value.validUntil > Date.now() ? parsed.value : undefined
 })
@@ -407,6 +414,11 @@ export const read = Effect.fnUntraced(function* (sessions: Session.Interface, se
     same(latest?.source ?? null, current.source))
 })
 
+/** The episode of a session that is back on its own route. */
+export function returned(episode: AutoSwitchSchema.Episode): AutoSwitchSchema.Episode {
+  return { ...episode, state: "returned", returnPending: false, returnedAt: Date.now() }
+}
+
 export function save(
   sessions: Session.Interface,
   current: Inspection,
@@ -447,11 +459,8 @@ export const settle = Effect.fnUntraced(function* (
     if (!current || episode?.state !== "claimed" || episode.at !== claim.at) return
     if (
       yield* save(sessions, current, {
-        episode: {
-          ...episode,
-          state: episode.returnPending ? "returned" : failed ? "failed" : "active",
-          returnPending: false,
-        },
+        episode: episode.returnPending ? returned(episode)
+          : { ...episode, state: failed ? "failed" : "active", returnPending: false },
       })
     )
       return
@@ -465,7 +474,7 @@ export const finishBoundary = Effect.fnUntraced(function* (
 ) {
   const current = yield* inspect(sessions, active.sessionId, options)
   if (!current?.episode?.returnPending || current.episode.at !== active.at) return
-  yield* save(sessions, current, { episode: { ...current.episode, state: "returned", returnPending: false } })
+  yield* save(sessions, current, { episode: returned(current.episode) })
 })
 
 export const mutate = Effect.fnUntraced(function* (
@@ -489,7 +498,7 @@ export const mutate = Effect.fnUntraced(function* (
     returnPreference: input.action === "set-return-preference" ? input.preference : undefined,
     episode:
       returns && episode && (episode.state === "active" || episode.state === "failed" || inFlight)
-        ? { ...episode, state: inFlight ? episode.state : "returned", returnPending: inFlight }
+        ? inFlight ? { ...episode, returnPending: true } : returned(episode)
         : episode,
   }))
   return { statusCode: saved ? (200 as const) : (409 as const), status: yield* read(sessions, sessionID) }
