@@ -8086,6 +8086,62 @@ unix("the turn goes on after a command moved to the background and the stream st
   60_000,
 )
 
+const hosted = (id: string) => LLMEvent.toolCall({ id, name: "hosted_search", providerExecuted: true, input: {} })
+const found = (id: string) =>
+  LLMEvent.toolResult({ id, name: "hosted_search", providerExecuted: true, result: { type: "text", value: "found" } })
+
+for (const [breaks, message, running] of [
+  ["an error", "The stream timed out", false],
+  ["an error while it runs another", "The stream timed out", true],
+  ["a refusal", `${SessionPause.REFUSAL_PREFIX}all of them are spent`, false],
+  ["silence", undefined, false],
+] as const)
+  it.instance(`a request in which the provider ran a call is not sent again after ${breaks}, and its result stays`, () =>
+    Effect.gen(function* () {
+      yield* useServerConfig(providerCfg)
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const llm = yield* LLM.Service
+      const chat = yield* sessions.create({ title: "Pinned" })
+      const requests: ModelMessage[][] = []
+      const stream = spyOn(llm, "stream").mockImplementation(({ messages }) => {
+        requests.push(structuredClone(messages))
+        if (requests.length === 1)
+          return Stream.fromIterable([hosted("one"), found("one"), ...(running ? [hosted("two")] : [])]).pipe(
+            Stream.concat(message ? Stream.fail(new Error(message)) : Stream.never),
+          )
+        return Stream.make(
+          LLMEvent.textStart({ id: "final" }),
+          LLMEvent.textDelta({ id: "final", text: "went on" }),
+          LLMEvent.textEnd({ id: "final" }),
+          LLMEvent.stepFinish({ index: 0, reason: "stop" }),
+        )
+      })
+      yield* Effect.addFinalizer(() => Effect.sync(() => stream.mockRestore()))
+      const clock = yield* TestClock.make()
+      yield* clock.setTime(Date.now())
+      yield* user(chat.id, "go")
+      const run = yield* prompt.loop({ sessionID: chat.id }).pipe(Effect.provideService(Clock.Clock, clock), Effect.forkScoped)
+      const passing = clock.adjust("1 second").pipe(Effect.forever)
+      const step = yield* awaitWithTimeout(Effect.raceFirst(Fiber.join(run), passing), "the turn never ended", "30 seconds")
+      expect(requests).toHaveLength(1)
+      expect(yield* (yield* SessionPause.Service).get(chat.id)).toBeUndefined()
+      expect(step.info.role === "assistant" && step.info.error).toMatchObject({
+        data: { message: expect.stringContaining(message ?? "silent for 5m") },
+      })
+      expect(step.parts.flatMap((part) => (part.type === "tool" ? [part.state] : []))).toMatchObject([
+        { status: "completed", output: "found" },
+        ...(running ? [{ status: "error", error: MessageV2.INTERRUPTED_CALL }] : []),
+      ])
+
+      yield* user(chat.id, "and now?")
+      yield* awaitWithTimeout(prompt.loop({ sessionID: chat.id }), "the next turn never ended", "20 seconds")
+      expect(requests).toHaveLength(2)
+      expect(pairs(requests[1])).toEqual([["one", "found"], ...(running ? [["two", MessageV2.INTERRUPTED_CALL]] : [])])
+    }),
+    60_000,
+  )
+
 it.instance("a repeated request is watched only once a call has ended in it", () =>
   Effect.gen(function* () {
     yield* useServerConfig(providerCfg)
@@ -8093,9 +8149,6 @@ it.instance("a repeated request is watched only once a call has ended in it", ()
     const sessions = yield* Session.Service
     const llm = yield* LLM.Service
     const chat = yield* sessions.create({ title: "Pinned" })
-    const hosted = (id: string) => LLMEvent.toolCall({ id, name: "hosted_search", providerExecuted: true, input: {} })
-    const found = (id: string) =>
-      LLMEvent.toolResult({ id, name: "hosted_search", providerExecuted: true, result: { type: "text", value: "found" } })
     const again = yield* Deferred.make<void>()
     const answer = yield* Deferred.make<void>()
     const thinking = yield* Deferred.make<void>()
@@ -8103,22 +8156,18 @@ it.instance("a repeated request is watched only once a call has ended in it", ()
     let cutAt = 0
     const stream = spyOn(llm, "stream").mockImplementation(() => {
       requests++
-      // It breaks off while the provider still runs a second call.
+      // A call that never ran ends with an error, and the stream breaks off.
       if (requests === 1)
-        return Stream.make(hosted("one"), found("one"), hosted("two")).pipe(Stream.concat(Stream.fail(new Error("The stream timed out"))))
-      if (requests === 2)
-        return Stream.make(LLMEvent.textStart({ id: "slow" }), LLMEvent.textDelta({ id: "slow", text: "let me see" })).pipe(
-          Stream.concat(Stream.fromEffectDrain(Deferred.succeed(again, undefined).pipe(Effect.andThen(Deferred.await(answer))))),
-          Stream.concat(Stream.make(hosted("three"), found("three"))),
-          Stream.concat(Stream.fromEffectDrain(Deferred.succeed(thinking, undefined))),
-          Stream.concat(Stream.never),
-          Stream.ensuring(Effect.sync(() => void (cutAt = clock.currentTimeMillisUnsafe()))),
-        )
-      return Stream.make(
-        LLMEvent.textStart({ id: "final" }),
-        LLMEvent.textDelta({ id: "final", text: "went on" }),
-        LLMEvent.textEnd({ id: "final" }),
-        LLMEvent.stepFinish({ index: 0, reason: "stop" }),
+        return Stream.make(
+          LLMEvent.toolCall({ id: "one", name: "no_such_tool", input: {} }),
+          LLMEvent.toolError({ id: "one", name: "no_such_tool", message: "there is no such tool" }),
+        ).pipe(Stream.concat(Stream.fail(new Error("The stream timed out"))))
+      return Stream.make(LLMEvent.textStart({ id: "slow" }), LLMEvent.textDelta({ id: "slow", text: "let me see" })).pipe(
+        Stream.concat(Stream.fromEffectDrain(Deferred.succeed(again, undefined).pipe(Effect.andThen(Deferred.await(answer))))),
+        Stream.concat(Stream.make(hosted("two"), found("two"))),
+        Stream.concat(Stream.fromEffectDrain(Deferred.succeed(thinking, undefined))),
+        Stream.concat(Stream.never),
+        Stream.ensuring(Effect.sync(() => void (cutAt = clock.currentTimeMillisUnsafe()))),
       )
     })
     yield* Effect.addFinalizer(() => Effect.sync(() => stream.mockRestore()))
@@ -8129,14 +8178,13 @@ it.instance("a repeated request is watched only once a call has ended in it", ()
     const passing = clock.adjust("1 second").pipe(Effect.forever)
     yield* awaitWithTimeout(Effect.raceFirst(Deferred.await(again), passing), "the request was never repeated", "20 seconds")
     yield* clock.adjust("20 minutes")
-    expect(requests).toBe(2)
+    expect(cutAt).toBe(0)
     yield* Deferred.succeed(answer, undefined)
     yield* awaitWithTimeout(Deferred.await(thinking), "the repeated request never answered", "10 seconds")
     const answered = clock.currentTimeMillisUnsafe()
-    const result = yield* awaitWithTimeout(Effect.raceFirst(Fiber.join(run), passing), "the turn never went on", "30 seconds")
+    yield* awaitWithTimeout(Effect.raceFirst(Fiber.join(run), passing), "the turn never ended", "30 seconds")
     expect(cutAt - answered).toBeGreaterThanOrEqual(300_000)
-    expect(result.parts.some((part) => part.type === "text" && part.text === "went on")).toBe(true)
-    expect(requests).toBe(3)
+    expect(requests).toBe(2)
   }),
   60_000,
 )

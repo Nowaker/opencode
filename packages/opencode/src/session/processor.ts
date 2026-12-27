@@ -313,6 +313,10 @@ const layer = Layer.effect(
       let attempts = 0
       let singleDispatch = false
       let toolCalled = false
+      // Whether the provider ran a call of its own. Its result came with this answer alone, and a request that ends with
+      // it is refused as a prefill. So the step neither repeats its request nor goes on by itself after a break, unless
+      // one of our own tools ran as well.
+      let hostedCalled = false
       let streamAttempt: object | undefined
       // The model request of the current attempt and what it is doing: waiting for its first byte, reasoning, text.
       let request: Busy.Span | undefined
@@ -1089,6 +1093,7 @@ const layer = Layer.effect(
             if (ctx.assistantMessage.summary) {
               throw new Error(`Tool call not allowed while generating summary: ${value.name}`)
             }
+            if (value.providerExecuted) hostedCalled = true
             const attempt = value.name === ShellID.ToolID && !value.providerExecuted ? streamAttempt : undefined
             if (!attempt && promotedTools.has(value.id)) return
             if (value.providerExecuted) yield* mutateTool(ensureToolCall(value))
@@ -1501,8 +1506,9 @@ const layer = Layer.effect(
             yield* events.publish(Session.Event.Error, { sessionID: ctx.sessionID, error })
           return
         }
-        // A compaction's summary is not a step to run again later, so its refusal fails it as before.
-        const refusal = ctx.assistantMessage.summary ? undefined : e instanceof MeridianRouting.TierEmpty ? {
+        // A compaction's summary is not a step to run again later, so its refusal fails it as before. Neither is a step
+        // in which only the provider ran calls.
+        const refusal = ctx.assistantMessage.summary || (hostedCalled && !toolCalled) ? undefined : e instanceof MeridianRouting.TierEmpty ? {
           code: "loaner_tier_unavailable" as const,
           message: e.message,
           api_error: { name: error.name, statusCode: e.statusCode },
@@ -1661,6 +1667,7 @@ const layer = Layer.effect(
         tierRefusedBeforeInference = false
         hasEffects = false
         toolCalled = false
+        hostedCalled = false
         dispatchBlocked = false
         attempts = 0
         singleDispatch = !!streamInput.beforeDispatch && streamInput.retries === 0
@@ -1722,9 +1729,8 @@ const layer = Layer.effect(
             )
             stopped = undefined
             streamOver = false
-            // No attempt follows one that ran a tool, so what is left here are calls the provider ran for the last one.
-            executing.clear()
             announcing = false
+            // A call that never ran can have ended in the last attempt, with an error.
             callEnded.closeUnsafe()
             acceptedNarrative = false
             yield* status.set(ctx.sessionID, { type: "busy" })
@@ -1784,6 +1790,7 @@ const layer = Layer.effect(
                 while: (error) =>
                   !singleDispatch &&
                   !toolCalled &&
+                  !hostedCalled &&
                   !(error instanceof MeridianRouting.DispatchBlocked) &&
                   !(error instanceof MeridianRouting.TierEmpty) &&
                   !SessionPause.refusal(parse(error)),
