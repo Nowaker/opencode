@@ -35,5 +35,6 @@
 
 ## Timeline
 
+- 2026-12-19 [v2.6.4 merge](../sessions/2026-12-19-v2-merge-upstream-264.md) - admission and append share upstream's `SessionSynthetic`; a retried ignored note no longer wakes its session.
 - 2026-11-13 [W1 immediate append follow-on](../sessions/2026-11-13-v2-plugin-controls.md#immediate-append-and-plugin-metadata-parity), source `7da31d898a`, adds the explicit `syntheticAppend` mode without changing ignored/default admission. Both hosts install vt-19 through separate 12/12 gates. Real idle/busy plugin and HTTP proof observes immediate native events and history, no inbox or new inference, unchanged held provider requests and ignored-text exclusion from a later normal prompt.
 - 2026-11-10 [W4 session record](../sessions/2026-11-10-v2-patches.md), [source session](https://portal.vibeterm.desktop.ts.nowaker.net/session/ses_e37e57935ffeTjd0whAV8iFPzQ): restore persisted user-only notes across admission, provider conversion, compaction, migration and clients.

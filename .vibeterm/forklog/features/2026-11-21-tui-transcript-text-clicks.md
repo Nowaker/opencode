@@ -17,5 +17,6 @@ The owning seam is `packages/tui/src/ui/text-click.ts` and the session row handl
 
 ## Timeline and verification
 
+- 2026-12-19 [v2.6.4 merge](../sessions/2026-12-19-v2-merge-upstream-264.md) - keeps plugin text clicks beside upstream's inline math renderer.
 - 2026-11-21 [Session record](../sessions/2026-11-21-tui-transcript-text-clicks.md), [`ses_dfed6cbf8ffeMc348W81QcJloM`](https://portal.vibeterm.desktop.ts.nowaker.net/session/ses_dfed6cbf8ffeMc348W81QcJloM): source delivery and desktop verification, with later m4max install evidence distinguished from end-to-end coverage.
 - 2026-11-25: carried the existing `master-nowaker` record `be62904314` forward under the same paths on `dev-nowaker` and indexed all six exact source SHAs. Documentation only; no source, build, configuration or runtime change.

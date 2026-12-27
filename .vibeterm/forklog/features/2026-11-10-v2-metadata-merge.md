@@ -68,6 +68,7 @@ TBD - original human wording is not quoted in this record. Decision 18 is record
 
 ## Timeline and maintenance
 
+- 2026-12-19 [v2.6.4 merge](../sessions/2026-12-19-v2-merge-upstream-264.md) - keeps `publishPrepared` on upstream's typed commit hook.
 - 2026-11-13 [W1 plugin parity and installed proof](../sessions/2026-11-13-v2-plugin-controls.md#immediate-append-and-plugin-metadata-parity) fixes the host dropping the existing merge selector. The six Promise/Effect mode cases reproduce the lost sibling key before correction and pass afterward. Both hosts install source `7da31d898a`, including parity commit `838da4b2f0`, as vt-19 through separate 12/12 gates; installed RPC verifies both capabilities and the merge/default-replace outcomes.
 - 2026-11-10 [W4 session record](../sessions/2026-11-10-v2-patches.md), [session](https://portal.vibeterm.desktop.ts.nowaker.net/session/ses_e37e57935ffeTjd0whAV8iFPzQ): decision 18, atomic publication design, source/HTTP regressions, both-mirror publication and desktop vt-9 installation/demo. At 2026-11-11 09:04 UTC the coordinator requests this combined record now and holds the Mac vt-9 build until its fseventsd fault is repaired; no gate is bypassed.
 - Recheck `Bus.publishPrepared` transaction ownership, typed preparation errors and post-commit notification on an upstream bump. Regenerate clients from `packages/client`; preserve default replacement and rerun the concurrent installed-binary probe.

@@ -36,4 +36,5 @@
 
 ## Timeline
 
+- 2026-12-19 [v2.6.4 merge](../sessions/2026-12-19-v2-merge-upstream-264.md) - keeps the replay routes in upstream's expanded experimental group.
 - 2026-11-10 [W4 session record](../sessions/2026-11-10-v2-patches.md), [source session](https://portal.vibeterm.desktop.ts.nowaker.net/session/ses_e37e57935ffeTjd0whAV8iFPzQ): retain durable events and expose in-process replay for Phase 0 proofs.

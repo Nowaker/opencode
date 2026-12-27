@@ -46,3 +46,7 @@ Damian's 2026-12-09 decision (Phase 3 of config secrets): provider credentials i
 - Typechecks: v1 `packages/opencode` and `packages/core`, v2 `packages/core` and `packages/cli` clean. `packages/client` `bun run generate`: no diff. Legacy SDK regeneration adds only the auth `key` description.
 - `.vibeterm/build.sh --v2` into a scratch prefix: v2 runtime probes 13/0, `opencode v2.2.7-vt-62-5f76acb125`.
 - `.vibeterm/build.sh` (v1) into a scratch prefix: retry-header cap applied, `vibeterm-v2-guard gate` passed (every v2 release on every poison exited 1, named the poison, dump unchanged).
+
+## Timeline
+
+- 2026-12-19 [v2.6.4 merge](../sessions/2026-12-19-v2-merge-upstream-264.md) - applies secret bindings over upstream's provider identities on v2.

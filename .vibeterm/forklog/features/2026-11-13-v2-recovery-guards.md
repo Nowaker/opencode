@@ -33,6 +33,7 @@ The exact original request is not recovered in this record. W14's reconstructed 
 
 ## Verification and timeline
 
+- 2026-12-19 [v2.6.4 merge](../sessions/2026-12-19-v2-merge-upstream-264.md) - runs the guarded interrupt inside upstream's durable doorbell transaction.
 - 2026-11-13 [W1 delivery](../sessions/2026-11-13-v2-plugin-controls.md#atomic-recovery-guards), [ses_e3832b1b0ffe6q98OeUzhgqhjQ](https://portal.vibeterm.desktop.ts.nowaker.net/session/ses_e3832b1b0ffe6q98OeUzhgqhjQ), closes the source review after a public interrupt cancellation regression: the unmasked facade fails two cases, the full public uninterruptible wrapper passes them without moving cleanup under the transaction.
 - Worker gate: 154 focused tests, six package typechecks, diagnostics on all 40 changed files, six behavioral owner mutations red/restored and repeated no-op generation. Parent combined gate after correction: 188 tests/679 assertions; workspace checks 34/34, including after rebasing above W4's published source. The linked session retains commands/log paths and distinguishes source-only review from executed checks.
 - Both hosts independently build exact f22 source as vt-30 with 12 pass/0 fail/0 skip. Each actual installed guard driver passes four scenarios over native RPC/HTTP and a loopback provider: unchanged idle across metadata, first-ID reconciliation, admit-then-cancel stale refusal, matching stop with parked input, and stale owner refusal while replacement execution finishes.

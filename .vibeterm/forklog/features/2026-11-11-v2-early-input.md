@@ -46,6 +46,7 @@ The native bridge restores shared selection before parsed key/paste dispatch and
 
 ## Timeline
 
+- 2026-12-19 [v2.6.4 merge](../sessions/2026-12-19-v2-merge-upstream-264.md) - keeps the early-input bootstrap and ports upstream's CLI additions into `main.ts`.
 - 2026-11-11 [source session](https://portal.vibeterm.desktop.ts.nowaker.net/session/ses_e37e57935ffeTjd0whAV8iFPzQ) - Phase 2 ownership implementation and frozen BEFORE evidence began; the later delivery record below retains the verification and publication outcome.
 - 2026-11-13 [delivery record](../sessions/2026-11-13-v2-early-input.md) - corrected review findings, published the three-commit series to both mirrors, installed desktop vt-28 and native m4max vt-30, and retained comparison, visual and controller evidence.
 - 2026-11-14 [desktop and Mac qualification](../sessions/2026-11-14-v2-early-input.md) - installed vt-33 input/layout/controller and Mac compiled proofs pass; source-only wordmark correction `25d9d35bb0` is normally published to both mirrors, with no separate build. After host release, the native-argv timing precondition removes a proven prompt-text false positive; one Mac campaign passes forty current first-input ledgers with history/HTTP and baseline-integrity caveats retained.

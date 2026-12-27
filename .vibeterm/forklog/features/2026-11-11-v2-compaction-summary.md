@@ -31,6 +31,7 @@
 
 ## Timeline
 
+- 2026-12-19 [v2.6.4 merge](../sessions/2026-12-19-v2-merge-upstream-264.md) - carries awaited completion onto upstream's summary and stream flow.
 - 2026-11-13 [W13 session](../sessions/2026-11-13-v2-compaction-summary.md), [source conversation](https://portal.vibeterm.desktop.ts.nowaker.net/session/ses_e353f4451ffeLxU5ojxVo28GCb): implementation resumed after the November 11 memory pause; reviewed source published to both mirrors and installed on desktop through the 12/12 gate.
 
 ## Maintenance

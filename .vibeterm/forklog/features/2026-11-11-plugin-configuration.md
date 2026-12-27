@@ -35,6 +35,7 @@
 
 ## Timeline
 
+- 2026-12-19 [v2.6.4 merge](../sessions/2026-12-19-v2-merge-upstream-264.md) - re-applies configuration observation to upstream's rebuilt skill and plugin entry loaders.
 - 2026-11-11 [Session record](../sessions/2026-11-11-plugin-configuration.md), [W12 session](https://portal.vibeterm.desktop.ts.nowaker.net/session/ses_e35a0c9d8ffeV0Ic4uhdjveeAc): agreed native API with W10, implemented the source candidate, exercised native HTTP and lifecycle regressions; delivery facts are pending.
 - 2026-11-13 [Same session record](../sessions/2026-11-11-plugin-configuration.md): resumed after the resource pause, closed all three gate findings, published `72527fce0c`, and completed the sequential gated desktop/m4max installations plus the single controller demo. Source approved; consumer acceptance pending W10.
 

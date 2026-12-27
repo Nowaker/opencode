@@ -48,6 +48,7 @@ TBD - the coordinator's W24 assignment is not in this session's retained history
 
 ## Timeline
 
+- 2026-12-19 [v2.6.4 merge](../sessions/2026-12-19-v2-merge-upstream-264.md) - ports the fence to automations (upstream replaced schedules), keeps a shutdown's doorbell for the next engine, fences upstream's `Session.setCwd` and ports the lease-holder veto and parked-scheduler tests; the claim-forked resume is dropped as covered by per-execution claims.
 - 2026-11-19 [W28 capability fix](../sessions/2026-11-19-v2-engine-stop-capability.md) - advertises engine stop in `/api/info`, adds a native probe, and ships the verified vt-52 desktop install.
 - 2026-11-18 [`ses_e3832b1b0ffe6q98OeUzhgqhjQ`](../sessions/2026-11-18-v2-engine-stop.md) - W24 landed, desktop install, probe fixture fix; W24b landed (`fbf2fbe0fd`) and installed on desktop as vt-51.
 

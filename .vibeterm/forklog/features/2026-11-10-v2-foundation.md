@@ -37,6 +37,7 @@ The coordinator clarified that the fork must refuse an unset `OPENCODE_DB`. `~/.
 
 ## Timeline
 
+- 2026-12-19 [v2.6.4 merge](../sessions/2026-12-19-v2-merge-upstream-264.md) - carries the v1 database guard onto upstream's database client unchanged.
 - 2026-11-22 [session record](../sessions/2026-11-14-v2-build-shared-bun-cache.md#follow-up-2026-11-22-the-build-step-too): the build step's all-platform native install also gets the caller's Bun cache; it had left 8.96 GB of unshared platform binaries per v2 build tree.
 - 2026-11-14 [session record](../sessions/2026-11-14-v2-build-shared-bun-cache.md), [session](https://portal.vibeterm.desktop.ts.nowaker.net/session/ses_e253782a5ffez6LfRkjLK0bav8): `4cd4357861` gives the v2 install the caller's Bun cache; a private cache inside the deleted scratch had left 12.4 GB of unshared `node_modules` per build. `build.test.sh` red then green; a scratch frozen install downloaded nothing and left every file at link count 7 or more.
 - 2026-11-13 [W12 configuration-stage delivery](../sessions/2026-11-11-plugin-configuration.md): preserve the guarded foundation in combined source `72527fce0c`, install vt-15 independently on desktop and m4max, and pass each mandatory 12/12 probe gate including seven byte-preserving v1 database refusals. Both v1 binaries retain their inode/size; protected desktop runtime identities are unchanged.
