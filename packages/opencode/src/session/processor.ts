@@ -1442,6 +1442,8 @@ const layer = Layer.effect(
                   yield* completeToolCallNow(toolCallID, output, owner)
                   return
                 }
+                // It can have ended by itself during that wait, which nothing but its record tells once the stream is over.
+                if (followed.get(toolCallID)?.end) yield* storeEnd(toolCallID)
                 const match = yield* readToolCall(toolCallID)
                 if (!match) return
                 const { part } = match

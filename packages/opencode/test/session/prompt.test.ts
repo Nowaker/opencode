@@ -7602,11 +7602,12 @@ const pairs = (request: ModelMessage[]) => {
 }
 
 // The model calls one tool, and the stream then stands still until somebody stops the turn. The end of the stream aborts the
-// call: `obeys` ends of that before anything is stored, and `ignores` not before the turn is over.
+// call: `obeys` ends of that before anything is stored, and `ignores` not before the turn is over, or by itself while the step
+// closes: after the ends of all calls were taken up, and before the step stops waiting for this one.
 const stoppedStep = Effect.fn("test.stoppedStep")(function* (input: {
   call: { tool: string; args: Record<string, unknown> }
   announced: boolean
-  ends: "before" | "after"
+  ends: "before" | "after" | "while it closes"
   /** Runs instead of waiting for the tool to start, and returns what has to go on once the call is stored. */
   held?: Effect.Effect<Effect.Effect<unknown>, unknown, SessionPrompt.Service>
 }) {
@@ -7642,6 +7643,8 @@ const stoppedStep = Effect.fn("test.stoppedStep")(function* (input: {
   const requests: ModelMessage[][] = []
   const taken = yield* Deferred.make<void>()
   let ended = false
+  let closing = false
+  let work: Promise<unknown> | undefined
   const stream = spyOn(llm, "stream").mockImplementation(({ tools, messages }) => {
     requests.push(structuredClone(messages))
     if (requests.length > 1)
@@ -7653,7 +7656,6 @@ const stoppedStep = Effect.fn("test.stoppedStep")(function* (input: {
       )
     const ctrl = new AbortController()
     const { tool, args } = input.call
-    let work: Promise<unknown> | undefined
     return Stream.fromIterable([
       LLMEvent.toolInputStart({ id: "call", name: tool }),
       ...(input.announced ? [LLMEvent.toolCall({ id: "call", name: tool, input: args })] : []),
@@ -7667,13 +7669,33 @@ const stoppedStep = Effect.fn("test.stoppedStep")(function* (input: {
       Stream.concat(Stream.never),
       Stream.ensuring(Effect.promise(async () => {
         ctrl.abort()
+        closing = input.ends === "while it closes"
         if (input.ends === "before") await work?.catch(() => {})
       })),
     )
   })
   yield* Effect.addFinalizer(() => Effect.sync(() => stream.mockRestore()))
   yield* user(chat.id, "go")
-  const run = yield* prompt.loop({ sessionID: chat.id }).pipe(Effect.exit, Effect.forkScoped)
+  const clock = yield* Clock.Clock
+  const run = yield* prompt.loop({ sessionID: chat.id }).pipe(
+    Effect.exit,
+    Effect.provideService(Clock.Clock, {
+      currentTimeMillis: clock.currentTimeMillis,
+      currentTimeNanos: clock.currentTimeNanos,
+      currentTimeMillisUnsafe: () => clock.currentTimeMillisUnsafe(),
+      currentTimeNanosUnsafe: () => clock.currentTimeNanosUnsafe(),
+      // The step's last wait for a call is over as soon as the tool has ended in it.
+      sleep: (duration) => {
+        if (!closing || Duration.toMillis(duration) !== 250) return clock.sleep(duration)
+        closing = false
+        return Effect.promise(async () => {
+          over.resolve()
+          await work
+        })
+      },
+    }),
+    Effect.forkScoped,
+  )
   yield* awaitWithTimeout(Deferred.await(taken), "the step never got to the call", "10 seconds")
   const release = input.held
     ? yield* input.held
@@ -7686,7 +7708,7 @@ const stoppedStep = Effect.fn("test.stoppedStep")(function* (input: {
     "the stopped call was never stored",
     "20 seconds",
   )
-  expect(ended).toBe(input.ends === "before")
+  expect(ended).toBe(input.ends !== "after")
   yield* release
   yield* awaitWithTimeout(Fiber.join(cancel), "the Stop never ended", "20 seconds")
   yield* awaitWithTimeout(Fiber.join(run), "the turn never ended", "20 seconds")
@@ -7707,6 +7729,18 @@ for (const announced of [true, false]) for (const [tool, ends] of [["obeys", "be
       })
       expect(inputs).toEqual([args])
       expect(pairs).toEqual([["call", MessageV2.INTERRUPTED_CALL]])
+    }),
+    60_000,
+  )
+
+for (const announced of [true, false])
+  it.instance(`${announced ? "a" : "an unannounced"} call whose result arrives while the step closes after a Stop keeps it`, () =>
+    Effect.gen(function* () {
+      const args = { what: "matters" }
+      const { state, inputs, pairs } = yield* stoppedStep({ call: { tool: "ignores", args }, announced, ends: "while it closes" })
+      expect(state).toMatchObject({ status: "completed", input: args, output: "too late" })
+      expect(inputs).toEqual([args])
+      expect(pairs).toEqual([["call", "too late"]])
     }),
     60_000,
   )
