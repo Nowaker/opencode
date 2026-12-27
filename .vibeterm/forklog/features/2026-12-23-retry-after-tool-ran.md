@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `retry-after-tool-ran` (on `45e11b4dfa`), `refusal-after-tool-ran`, `retry-followups`, `fix/half-call-left-out`
 - First local commit: `e5fb461f0f`
-- Current local commit(s): `e5fb461f0f`, `fc9603ecf4`, `89c974674c`, `e7328355d4`, `258cd67444`
+- Current local commit(s): `e5fb461f0f`, `fc9603ecf4`, `89c974674c`, `e7328355d4`, `258cd67444`, `efeb32041a`, `c7986ecc76`
 - Upstream base when introduced: `f5019b302d`
 - Last checked against upstream: not checked. The old behavior comes from upstream.
 
@@ -21,7 +21,8 @@ Found while fixing [the history of errored steps](./2026-12-23-errored-step-tool
 ## Rationale and constraints
 
 - The retried request used to be the one of the broken step, without the calls that had finished meanwhile. In a probe one `bash` command ran twice, and its first result reached no request.
-- The rule applies once a tool's `execute` was called in the step. A step with only text, reasoning or half a call repeats its request as before, and so does one with only tools the provider runs.
+- The rule applies once a tool's `execute` was called in the step. A step with only text, reasoning or half a call repeats its request as before.
+- A step in which only the provider ran calls neither repeats its request nor goes on by itself. Repeated, the provider could run the call again; in a new step, the request would end with the assistant's message, which newer Claude models refuse as a prefill. It stops with the error and keeps the result, which the next prompt sends along. Meridian's refusal for lack of an account does the same there and does not pause the session. This is rare: of 833 stored GPT steps with such a call (1,200 sessions on m4max, 2026-12-27) 3 had no call of our own, and none had been repeated after it.
 - The broken step is stored with `finish: "tool-calls"`, no `error` and a `retry` part (attempt, error). No error event is published. An error would end the turn for held prompts, pauses, waiting parents and other programs.
 - Calls that still run are aborted with the stream and settled first; the next step sees them as interrupted.
 - The wait is in the loop, behind the stored step. An interrupt there finds the turn between two steps (`ended: "cancel"`). A pause stops the turn after the wait, and a prompt sent meanwhile is read by the next step. A killed engine leaves a step whose results the next run sends.
@@ -30,7 +31,7 @@ Found while fixing [the history of errored steps](./2026-12-23-errored-step-tool
 - A rejected permission or question ends the turn without a retry. A captured structured answer ends it too, also when Meridian refuses the step after it.
 - A step Meridian refuses for lack of an account after a tool was called is stored the same way instead of being deleted. The session pauses as before, with `cutTurn`, and unpause goes on from the results. So does a newer prompt on another route.
 - A call stopped after it had started is stored as "Tool execution aborted. It may have run: check before repeating it." The start of the text stays, because Vibeterm's statistics look for it. The output an interrupted call had so far is followed by the same note (`interruptedOutput`). Calls stored earlier keep the old text and output, so no prompt cache changes. A `bash` command says that the connection broke when nobody canceled the run.
-- A call whose input was still arriving when the stream broke, or had arrived without the `tool-call` that stores it, is left out of the model's history, with the reasoning that led only to it: its input is lost, and the model never made a call without one. It is marked `incomplete` when the step is closed. Calls stored before 2026-12-26 have no mark and are sent as before, so no prompt cache changes. The transcript still shows them.
+- A call whose input was still arriving when the stream broke, or had arrived without the `tool-call` that stores it, is left out of the model's history, with the reasoning that led only to it: its input is lost, and the model never made a call without one. It is marked `incomplete` when the step is closed. The same goes for a step that otherwise ended well: it counts as broken off (`brokeOff`), so a request does not end with its text. Calls stored before 2026-12-26 have no mark and are sent as before, so no prompt cache changes. The transcript still shows them.
 - A subagent canceled between two steps (`ended: "cancel"`) is an error for its parent. An abort that does not say a person asked leaves no mark, so there the parent can still read the last text as the result.
 - Attempts of the automatic switch and return that may be sent only once are never retried, as before.
 - A broken step has no token count. The two compaction checks use the last finished step with a count, or a summary.
@@ -44,6 +45,8 @@ Found while fixing [the history of errored steps](./2026-12-23-errored-step-tool
 | `89c974674c` | 2026-12-23 | Text of cut-off calls, a canceled subagent | `INTERRUPTED_CALL` in `processor.ts`; `packages/opencode/src/tool/shell.ts`; `outcome` in `background-task.ts` |
 | `e7328355d4` | 2026-12-23 | Note behind the output of interrupted calls, structured answer before a refusal, log and pause texts | `interruptedOutput` in `message-v2.ts`; `switchParkReason` in `pause.ts` |
 | `258cd67444` | 2026-12-26 | A half received call stays out of the model's history | `replayable` in `message-v2.ts`; `cleanup` in `processor.ts` |
+| `efeb32041a` | 2026-12-27 | No second request once the provider ran a call | `hostedCalled`, `halt` in `processor.ts` |
+| `c7986ecc76` | 2026-12-27 | A half received call also stays out when its step ended well | `isHalfReceived`, `brokeOff`, `replayable` in `message-v2.ts` |
 
 ## Verification
 
@@ -52,6 +55,7 @@ Found while fixing [the history of errored steps](./2026-12-23-errored-step-tool
 - The result of an old step's call that arrives while the next step runs changes neither step (`late result`).
 - Taking out a rule makes a test for it fail.
 - 2026-12-26, m4max: `message-v2` 97 pass, and the tests around a stalled stream read the next request without the half received call. Without the `incomplete` mark 10 of them fail.
+- `efeb32041a` and `c7986ecc76` have not run yet, see [the time limit](./2026-10-11-tool-call-time-limit.md#verification).
 - "cancel preserves the exact foreground result" asserted a second attempt within the same step. Its retry cases now expect each call in its own step.
 - On m4max: `prompt` and `message-v2` 336 pass, `compaction` and `pause` 162, `retry` and `processor-effect` 80, ten more suites that touch the processor; `bun typecheck` clean. Not tried against a real provider.
 
@@ -59,6 +63,7 @@ Found while fixing [the history of errored steps](./2026-12-23-errored-step-tool
 
 - 2026-12-23 [`ses_d63b75b4fffe55RYk6tGVpL6ds`](https://portal.vibeterm.m4max.ts.nowaker.net/session/ses_d63b75b4fffe55RYk6tGVpL6ds) - written.
 - 2026-12-26 [`ses_d61397930ffeCRDTK1d1Eim3W8`](https://portal.vibeterm.m4max.ts.nowaker.net/session/ses_d61397930ffeCRDTK1d1Eim3W8) - half received calls (`258cd67444`).
+- 2026-12-27 [`ses_d4c0733a9ffeX8w47sxaISMSgF`](https://portal.vibeterm.m4max.ts.nowaker.net/session/ses_d4c0733a9ffeX8w47sxaISMSgF) - calls the provider ran (`efeb32041a`), half received calls in a step that ended well (`c7986ecc76`).
 
 ## Current maintenance notes
 
