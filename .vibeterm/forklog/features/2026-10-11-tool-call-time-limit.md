@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `tool-timeout` (fork), `tool-call-limit` (upstream PR), `fix/tool-limit-ends-call`
 - First local commit: `d107564059`
-- Current local commit(s): `d107564059`, `fd28603b98`, `07f983c2ec`, `97ec45c2ab`, `22a073f679`, `65823de856`, `62a633bb03`, `b8db0199a8`, `436618c6f4`
+- Current local commit(s): `d107564059`, `fd28603b98`, `07f983c2ec`, `97ec45c2ab`, `22a073f679`, `65823de856`, `62a633bb03`, `b8db0199a8`, `436618c6f4`, `f54414e2d8`, `d750d0765e`
 - Upstream base when introduced: `dfb56f76c7` (upstream `v1`, `v1.19.0`)
 - Last checked against upstream: `dfb56f76c7`
 - Upstream PR: [anomalyco/opencode#54503](https://github.com/anomalyco/opencode/pull/54503)
@@ -56,6 +56,8 @@ The full design (resolution levels, built-in exemptions, bash interaction, a
 - bash's own `timeout` ends the call and not only the first wait. After it, reading the rest of the output, waiting for the exit, stopping the command and saving long output have 5 s together (`FOREGROUND_RESULT_LIMIT_MS`). Then the call fails with the reason and the output so far, and the job registry cleans up. A command that ended, but whose output never did, keeps its exit code and reports the output as lost: an error would read as if it had to run again. Closing the process is bounded as well, or the job would keep its place and hold up a restart. A process whose exit event is missing is looked up by its pid. A command that still runs moves to the background as before, and one the user moved is not touched. Announcing such a move is not bounded.
 - A call that passed its limit is written directly once the stream has announced it, with its error, or with its result if the command was stopped (`timedOut`), and not only when the stream brings it. The first of the two wins, and nothing that comes later changes it. Its error says that it may have taken effect.
 - The processor knows what runs and what has ended from the tools' `execute`, not from the stream: the SDK can start a call whose events have not arrived. A call that waits for a permission runs. A call the provider runs itself passes no `execute`, so that one counts from its announcement to its result.
+- A call that is over never counts as running. It is taken off the list before its end is read: reading checks what the tool returned or threw, and that can fail. Then the call ends with an error that says it may have taken effect. Every attempt starts with an empty list, because a call the provider ran for a broken attempt never ends.
+- Known gap: a call the provider runs has no limit of ours. If the stream hangs in the middle of one, only the provider's `chunkTimeout` (5 minutes without a byte) or the WebSocket's idle limit ends the step. While keepalives still arrive, as from Meridian on the Claude path, nothing does but a Stop. The only such tool the engine itself offers is OpenAI's `tool_search`.
 - Giving up is one step: the check that nothing runs also keeps any further call from starting. Then the stream ends, and after that the results it never brought are stored. The calls it never announced come last, in the order they started.
 - No end is written before the call's announcement while the stream lives: the SDK can run a call before the step has read what stands before it. Written early, a call stood in front of the reasoning it followed, and skipped the check for repeated calls. A person who is asked by that check is waited for like for any other permission.
 - After a limit, five minutes of silence can also cut a model that is still thinking. That was accepted: the step is repeated, nothing that ran is lost, and it is rare.
@@ -81,11 +83,15 @@ The full design (resolution levels, built-in exemptions, bash interaction, a
 | `62a633bb03` | 2026-12-26 | calls followed at their `execute` | `follow`, `storeEnd`, `stalledStream` in `session/processor.ts` |
 | `b8db0199a8` | 2026-12-26 | calls the provider runs, giving up in one step, one hold for storing an end | `stalledStream`, `giveUp`, `storeEnd`, `HeldToolPermit` in `session/processor.ts` |
 | `436618c6f4` | 2026-12-26 | an end waits for the announcement | `announced`, `handleStreamed`, `storeOverdue` in `session/processor.ts` |
+| `f54414e2d8` | 2026-12-27 | one declared metadata type for all results of `bash` | `Metadata` in `tool/shell.ts` |
+| `d750d0765e` | 2026-12-27 | a call that is over never counts as running: an end that cannot be read, a provider's call of a broken attempt | `follow`, `UNREADABLE_END`, `executing` in `session/processor.ts` |
 
 ## Verification
 
 - 2026-12-26, m4max: `shell-drain` has a call whose output never ends, one whose process is gone without an exit event, one whose command cannot be stopped, one whose long output cannot be saved, and a command that never closes. All of them outlive their limit, or keep their place, without the fix. `prompt.test.ts` ("stalled stream") has a stream that brings nothing of the ended call, its error, or a late result, one after a command stopped at its limit, and one beside which a call runs that the stream never announced, or that waits for a permission, or that the provider runs. A late result comes after the end is stored. Calls that end before their announcement stand where the stream puts them, are checked once if they repeat, and come last if they are never announced. They also read the call/result pairs of the next request. Without the fix none of these turns goes on.
 - 2026-12-26, m4max, an engine run from source with the real AI SDK and a scripted provider: a `bash` call past a 4 s limit, then half a call and only keepalives. The call was an error after 8 s, the next request went out after 308 s with that error in it, the half call was "Tool execution aborted", and the command had run once. The same with a command stopped at its own timeout of 4 s: its result was stored after 8 s and the next request, with that result, went out after 307 s.
+- 2026-12-27, GitHub runners (Linux), [`f54414e2d8`](https://github.com/Nowaker/opencode/actions/runs/52040832535): types clean, 10,452 pass, and the 53 failures are those of the baseline `e351c93275`.
+- `d750d0765e` has not run yet, nor have its two tests in `prompt.test.ts` ("whose result cannot be read", "a repeated request is given up like the first one").
 - `bun test test/tool/timeout.test.ts test/session/tools.test.ts test/tool/registry.test.ts test/tool/code-mode.test.ts test/tool/code-mode-integration.test.ts` - 87 pass, on both `dev-nowaker` and upstream `v1`.
 - `bun test test/session/prompt.test.ts -t "limit|tool_timeout"` - 3 pass (hanging `.opencode/tool` ended at its limit with the turn continuing; bash raise; `tool_timeout.bash` cap).
 - `bun typecheck` in core, opencode, plugin, sdk/js - clean.
