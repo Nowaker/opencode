@@ -1262,6 +1262,50 @@ index 56a8dc98d3697f8fa9748c18bf761301b0002267..0672d49074e4d6ae59b90c6f762e6aef
      updateSelection(currentRenderable: Renderable | undefined, x: number, y: number, options?: {
          finishDragging?: boolean;
      }): void;
+diff --git a/runtime-plugin.js b/runtime-plugin.js
+index c50cf3bd9ca39fbeb1b2b684dcba033ca27a70da..b57b26ddc1cfc196dc991403b456587194bacedb 100644
+--- a/runtime-plugin.js
++++ b/runtime-plugin.js
+@@ -184,10 +184,10 @@ const runtimeLoaderForPath = (path) => {
+     return null;
+ };
+ const resolveImportSpecifierPatterns = [
+-    /(from\s+["'])([^"']+)(["'])/g,
+-    /(import\s+["'])([^"']+)(["'])/g,
+-    /(import\s*\(\s*["'])([^"']+)(["']\s*\))/g,
+-    /(require\s*\(\s*["'])([^"']+)(["']\s*\))/g,
++    /(from\s+["'])([^"'\r\n]+)(["'])/g,
++    /(import\s+["'])([^"'\r\n]+)(["'])/g,
++    /(import\s*\(\s*["'])([^"'\r\n]+)(["']\s*\))/g,
++    /(require\s*\(\s*["'])([^"'\r\n]+)(["']\s*\))/g,
+ ];
+ const isBareSpecifier = (specifier) => {
+     if (specifier.startsWith(".") || specifier.startsWith("/") || specifier.startsWith("\\")) {
+@@ -239,7 +239,14 @@ const collectImportSpecifiers = (code) => {
+     }
+     return [...specifiers];
+ };
++// Bun's resolve asks this plugin's own `onResolve` about package names such as `pkg/file.js`, which looks them up here
++// again. The inner lookup has to leave the answer to Bun, or it repeats until the stack overflows (Nowaker/opentui 4db5871d).
++const specifiersBeingResolved = new Set();
+ const resolveFromParent = (specifier, parent) => {
++    if (specifiersBeingResolved.has(specifier)) {
++        return null;
++    }
++    specifiersBeingResolved.add(specifier);
+     try {
+         const resolvedSpecifier = import.meta.resolve(specifier, parent);
+         if (resolvedSpecifier === specifier ||
+@@ -252,6 +259,9 @@ const resolveFromParent = (specifier, parent) => {
+     catch {
+         return null;
+     }
++    finally {
++        specifiersBeingResolved.delete(specifier);
++    }
+ };
+ const resolveSourcePathFromSpecifier = (specifier, importer) => {
+     if (specifier.startsWith("node:") ||
 diff --git a/types.d.ts b/types.d.ts
 index 6df69c6187dde50eff907aa9975eb76bf35a562d..980c6f39f5cfd3f0cb719e7bcc477a6afa15d0cd 100644
 --- a/types.d.ts
