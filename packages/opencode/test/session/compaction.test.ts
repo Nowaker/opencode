@@ -2293,6 +2293,31 @@ describe("session.compaction of a conversation larger than the model", () => {
     }).pipe(withCompaction({ llm: stub.llmLayer, provider: small() }))
   })
 
+  itCompaction.instance("holds nothing of a request that was refused in the middle of its text", () => {
+    const stub = llm()
+    const sent: string[] = []
+    stub.push((input) => Stream.make(
+      LLMEvent.reasoningStart({ id: "why" }),
+      LLMEvent.reasoningDelta({ id: "why", text: "half a thought" }),
+      LLMEvent.textStart({ id: "half" }),
+      LLMEvent.textDelta({ id: "half", text: "half a summary" }),
+    ).pipe(Stream.concat(refuse(sent)(input))))
+    stub.push(reply("the summary", (input) => sent.push(promptText(input))))
+    return Effect.gen(function* () {
+      const session = yield* SessionNs.use.create({})
+      const prompt = yield* createUserMessage(session.id, "do the work")
+      yield* addSteps(session.id, prompt.id, 30)
+
+      expect(yield* run(session.id)).toBe("continue")
+      expect(sent).toHaveLength(2)
+      const [stored, ...others] = yield* summaries(session.id)
+      expect(others).toEqual([])
+      expect(stored.info).toMatchObject({ finish: "stop", error: undefined })
+      expect(texts(stored)[0]).toBe("the summary")
+      expect(JSON.stringify(stored.parts)).not.toContain("half a")
+    }).pipe(withCompaction({ llm: stub.llmLayer, provider: small() }))
+  })
+
   itCompaction.instance("fails after three smaller requests were refused as well", () => {
     const stub = llm()
     const sent: string[] = []

@@ -1686,6 +1686,10 @@ const layer = Layer.effect(
         hasEffects = false
         toolCalled = false
         hostedCalled = false
+        // A compaction sends all its requests with one processor and removes from the message what a refused one left.
+        // Nothing of that may be written again, or count as still running.
+        closing.clear()
+        executing.clear()
         dispatchBlocked = false
         attempts = 0
         singleDispatch = !!streamInput.beforeDispatch && streamInput.retries === 0
