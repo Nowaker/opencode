@@ -952,20 +952,22 @@ for (const [form, parts] of [
   )
 }
 
-for (const [what, part] of [
-  ["a delivery with a notice's head but another call", deliveredPart("vibeterm_prompt_session", "go on")],
-  ["a prompt that opens with a pasted notice", { type: "text" as const, text: ownNotice.text }],
-  ["a prompt with a mark left from another text", { ...ownNotice, text: "go on" }],
+for (const [what, parts] of [
+  ["a delivery with a notice's head but another call", [deliveredPart("vibeterm_prompt_session", "go on")]],
+  ["a prompt that opens with a pasted notice", [{ type: "text" as const, text: ownNotice.text }]],
+  ["a prompt with a mark left from another text", [{ ...ownNotice, text: "go on" }]],
+  ["a prompt in front of a notice", [{ type: "text" as const, text: "go on" }, ownNotice]],
+  ["a prompt behind a delivered notice", [deliveredPart("vibeterm_bash_exit", "delivered notice"), { type: "text" as const, text: "go on" }]],
 ] as const) it.instance(`${what} still chooses the session's profile`, () =>
   Effect.gen(function* () {
     yield* useServerConfig(twoModelCfg)
     const prompt = yield* SessionPrompt.Service
     const sessions = yield* Session.Service
     const chat = yield* sessions.create({ title: "Pinned" })
-    const queue = (agent: string, part: { type: "text"; text: string }) =>
-      prompt.prompt({ sessionID: chat.id, agent, model: ref, noReply: true, parts: [part] })
-    yield* queue("build", { type: "text", text: "typed prompt" })
-    yield* queue("plan", part)
+    const queue = (agent: string, input: readonly { type: "text"; text: string }[]) =>
+      prompt.prompt({ sessionID: chat.id, agent, model: ref, noReply: true, parts: [...input] })
+    yield* queue("build", [{ type: "text", text: "typed prompt" }])
+    yield* queue("plan", parts)
     expect((yield* sessions.get(chat.id)).agent).toBe("plan")
   }),
 )
