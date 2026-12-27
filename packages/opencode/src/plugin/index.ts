@@ -484,9 +484,12 @@ const layer = Layer.effect(
         const fn = hook[name] as any
         if (!fn) continue
         const invoke = async () => fn(input, output)
-        yield* OwnerQuiescence.promise(
-          worktree === undefined ? invoke : () => snapshotWriters.runPromise(worktree, invoke),
-        ).pipe(Busy.track("plugin.hook", { detail: `${name} · ${pluginNames.get(hook) ?? "plugin"}` }))
+        const detail = `${name} · ${pluginNames.get(hook) ?? "plugin"}`
+        // The step goes on without a text hook that takes too long, and so must the owner.
+        const work = name === "experimental.text.complete"
+          ? OwnerQuiescence.limitedHook(invoke, detail)
+          : OwnerQuiescence.promise(worktree === undefined ? invoke : () => snapshotWriters.runPromise(worktree, invoke))
+        yield* work.pipe(Busy.track("plugin.hook", { detail }))
       }
       return output
     })

@@ -8044,15 +8044,24 @@ it.instance("a stalled stream is kept while what it brought is still being writt
   60_000,
 )
 
-it.instance("a plugin that never finishes with a text holds up neither the text nor what comes after it", () =>
+it.instance("a plugin that never finishes with a text holds up neither the text, nor what comes after it, nor the owner", () =>
   Effect.gen(function* () {
     const plugin = yield* Plugin.Service
     const trigger = plugin.trigger
     let hung = false
+    // The hook joins the loaded ones, so the engine runs it like any other.
     const hanging = spyOn(plugin, "trigger").mockImplementation((name, input, output) => {
       if (name !== "experimental.text.complete" || hung) return trigger(name, input, output)
-      hung = true
-      return Effect.never
+      return plugin.list().pipe(
+        Effect.tap((hooks) => Effect.sync(() => hooks.push({
+          "experimental.text.complete": () => {
+            if (hung) return Promise.resolve()
+            hung = true
+            return new Promise(() => {})
+          },
+        }))),
+        Effect.andThen(trigger(name, input, output)),
+      )
     })
     yield* Effect.addFinalizer(() => Effect.sync(() => hanging.mockRestore()))
     const { finished, call, requests, messages } = yield* stalledStep({
@@ -8074,6 +8083,10 @@ it.instance("a plugin that never finishes with a text holds up neither the text 
     // Only its announcement, which the stream brings after the text, says this of the call.
     expect((yield* call("ended"))?.metadata).toEqual({ fixture: { signature: "seen" } })
     expect(pairs(requests[1])).toEqual([["ended", LIMIT_ERROR]])
+    yield* pollWithTimeout(
+      Effect.sync(() => (OwnerQuiescence.status().active === 0 ? true : undefined)),
+      "the hung hook kept its owner admission after its limit",
+    )
   }),
   60_000,
 )
