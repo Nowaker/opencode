@@ -72,6 +72,10 @@ afterAll(() => {
   else process.env.VIBETERM_MACHINE_ID = before
 })
 const fence = { machineId, authority: { kind: "execution", epoch: 0 }, deadlineMs: Number.MAX_SAFE_INTEGER } as const
+// What a session's metadata says once it has moved to another machine.
+const movedAway = (sessionId: SessionID) => ({
+  sessionId, jobId: "job", machineId: "another", sourceMachineId: machineId, machine: "another", source: "here", at: 1,
+})
 
 const setup = Effect.fnUntraced(function* (llm: Context.Service.Shape<typeof TestLLMServer>, extra?: { parentID?: SessionID }) {
   const sessions = yield* Session.Service
@@ -896,10 +900,7 @@ it.live("one can only be taken back where the session lives, in a history and an
         db.update(SessionTable).set({ metadata }).where(eq(SessionTable.id, ctx.sessionID)).run().pipe(Effect.orDie)
       const attemptWith = (metadata: Record<string, unknown>) =>
         store({ ...before, ...metadata }).pipe(Effect.andThen(attempt), Effect.ensuring(store(before)))
-      const transferHome = {
-        sessionId: ctx.sessionID, jobId: "job", machineId: "another", sourceMachineId: machineId, machine: "another", source: "here", at: 1,
-      }
-      expect(yield* attemptWith({ vibeterm: { ...(before.vibeterm as object), transferHome } })).toBe("WrongExecutionHome")
+      expect(yield* attemptWith({ vibeterm: { ...(before.vibeterm as object), transferHome: movedAway(ctx.sessionID) } })).toBe("WrongExecutionHome")
       expect(yield* attemptWith({ messageHistory: "protected" })).toBe("ProtectedMessageHistoryError")
       expect(yield* ctx.status).toMatchObject({ windDown: asked.windDown })
       expect(yield* attempt).toBe("canceled")
@@ -1014,6 +1015,26 @@ for (const change of ["a queued note", "a finished turn", "an undo", "the messag
       { git: true, config },
     ),
   )
+
+it.live("a session is only paused at rest where it lives", () =>
+  provideTmpdirServer(
+    Effect.fnUntraced(function* ({ llm }) {
+      const ctx = yield* setup(llm)
+      const { at, last } = yield* ended(ctx)
+      const before = (yield* (yield* Session.Service).get(ctx.sessionID)).metadata ?? {}
+      const { db } = yield* Database.Service
+      const store = (metadata: Record<string, unknown>) =>
+        db.update(SessionTable).set({ metadata }).where(eq(SessionTable.id, ctx.sessionID)).run().pipe(Effect.orDie)
+      yield* store({ ...before, vibeterm: { ...(before.vibeterm as object), transferHome: movedAway(ctx.sessionID) } })
+      expect(yield* ctx.pauseAtRest(at, last)).toBe("over")
+      expect(yield* (yield* SessionPause.Service).get(ctx.sessionID)).toBeUndefined()
+      // Nothing else stood in the way.
+      yield* store(before)
+      expect(yield* ctx.pauseAtRest(at, last)).toBe("paused")
+    }),
+    { git: true, config },
+  ),
+)
 
 it.live("a prompt that is admitted but not stored yet is a turn that goes on", () =>
   provideTmpdirServer(
