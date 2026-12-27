@@ -40,6 +40,7 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Active features
 
+- [A TUI plugin's package names are looked up once](./features/2026-12-27-tui-plugin-lookups.md)
 - [A note that lands in a turn's last step waits for the next turn](./features/2026-12-24-queued-notes-wait.md)
 - [What runs in the background is listed above the prompt](./features/2026-12-24-background-section.md)
 - [A step says when Meridian left history out, and a compaction follows](./features/2026-12-23-omitted-history.md)
@@ -292,6 +293,7 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Session records
 
+- [2026-12-27 a TUI plugin's package names are looked up once](./sessions/2026-12-27-tui-plugin-lookups.md) - `69fa4ef3e7` carries our OpenTUI fix: text in a plugin that only looks like an import, or a package name with a dot, no longer makes OpenTUI's lookup call itself until the stack overflows. Not installed yet.
 - [2026-12-30 Stop, ESC and compaction joined with the background set, stop by name and the undo](./sessions/2026-12-30-joined-build-merge.md) - `783336cc8b`, `c36b60a823`: one way to cancel for Stop and for a stop by name, and what else the two sides decide together. Not installed yet.
 - [2026-12-30 ESC around an automatic compaction, merged onto the Stop series](./sessions/2026-12-30-esc-compaction-merge.md) - `c4acad8ba3` and four small fixes: the nine merge points, and which rule each test guards. Not installed yet.
 - [2026-12-23 history that Meridian left out](./sessions/2026-12-23-omitted-history.md) - `78dd713806` stores and shows how many old messages Meridian left out of a step, and compacts the session at the next one.
