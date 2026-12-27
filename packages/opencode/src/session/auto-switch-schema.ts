@@ -74,6 +74,8 @@ export const Episode = Schema.Struct({
   at: Schema.Int,
   autoReturnedTurnID: Schema.optionalKey(Schema.String),
   returnCooldown: Schema.optionalKey(Schema.Boolean),
+  // The session left a side that still took work: that side takes over whenever the other one cannot go on.
+  early: Schema.optionalKey(Schema.Boolean),
 })
 export type Episode = typeof Episode.Type
 
