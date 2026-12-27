@@ -3418,11 +3418,15 @@ const layer = Layer.effect(
         // Once the other side cannot go on, a session that left its own early is back on it for the rest of the turn.
         let declinedEarly = false
         // At most one switch each way in a run, early ones and those a refusal forced counted together: once it left or
-        // came home it does not leave early again, and a refusal at home does not send it away again after it left
-        // early, nor to a side it was on early. A later run may still switch when its own side turns out to be spent.
+        // came home it does not leave early again, and a refusal at home does not send it back to the side it was on
+        // early, on whatever route and whether or not anything was sent there. Only a return the policy asked for leaves
+        // that way open. A later run may still switch when its own side turns out to be spent.
         let mayLeaveEarly = true
-        let leftEarly = false
-        let triedEarly: AutoSwitchSchema.Route | undefined
+        let earlySide: ReturnType<typeof MeridianRouting.routeProvider>
+        const wasThereEarly = ({ target }: AutoSwitchSchema.Episode) => {
+          mayLeaveEarly = false
+          earlySide = MeridianRouting.routeProvider(target.providerID)
+        }
         // After a compaction failed, how full the conversation must be for another one on the same model. Another model
         // has its own limit. The first step of a run takes it from what an earlier run stored: without that, a session
         // whose compaction always fails would send all its requests again at every wake. An unpause does try again.
@@ -3649,16 +3653,10 @@ const layer = Layer.effect(
           // A one-turn profile on another route than the session's runs on its own: the standing alternate is the
           // session's, so that turn neither takes it nor ends it.
           const detached = MessageV2.isOneTurn(lastUser) && !AutoSwitch.same(switchState?.source ?? null, preferredRoute)
-          if (
-            switchState &&
-            settledAlternate &&
-            !sticky &&
-            !detached &&
-            !(yield* AutoSwitch.save(sessions, switchState, {
-              episode: AutoSwitch.returned(settledAlternate),
-            }))
-          )
-            continue
+          if (switchState && settledAlternate && !sticky && !detached) {
+            if (settledAlternate.early) wasThereEarly(settledAlternate)
+            if (!(yield* AutoSwitch.save(sessions, switchState, { episode: AutoSwitch.returned(settledAlternate) }))) continue
+          }
           // What says that no cache holds the history: a summary that was made, or that no request was ever sent. A
           // compaction that failed left the history as it was.
           const summarized = lastCounted?.summary === true && !lastCounted.error && lastCounted.finish !== "error"
@@ -4441,7 +4439,7 @@ const layer = Layer.effect(
                       fresh?.policy?.policyRevision !== switchState?.policy?.policyRevision
                     )
                       return false
-                    if (leaving && !leftEarly) {
+                    if (leaving && !earlySide) {
                       // Asked once more right before the first request there: a figure, a pick or a rule may have changed.
                       const early = fresh && (yield* AutoSwitch.earlyMove(fresh, "leave", earlyFacts()))
                       if (!fresh || !early) return false
@@ -4451,10 +4449,8 @@ const layer = Layer.effect(
                         valid: () => latestInputIsCurrent().pipe(Effect.map((valid) => valid && Date.now() <= validUntil)),
                       }))) return false
                       expectedRevision = fresh.revision + 1
-                      leftEarly = true
-                      mayLeaveEarly = false
                     }
-                    if (stickyAtDispatch.early) triedEarly = stickyAtDispatch.target
+                    if (stickyAtDispatch.early) wasThereEarly(stickyAtDispatch)
                     AutoSwitch.markServing(stickyAtDispatch)
                     return true
                   })
@@ -4554,9 +4550,10 @@ const layer = Layer.effect(
               goHome()
               continue
             }
+            const backThere = earlySide !== undefined && earlySide !== preferredProvider
             let blockedReason: AutoSwitch.BlockedReason = handle.hasEffects || sourceRequestChanged
               ? "unsafe-step"
-              : !handle.routeRefusal && !handle.tierRefusedBeforeInference ? "stale-evidence" : episode?.turnID === lastUser.id || sticky || triedEarly ? "attempted" : "route-ineligible"
+              : !handle.routeRefusal && !handle.tierRefusedBeforeInference ? "stale-evidence" : episode?.turnID === lastUser.id || sticky || backThere ? "attempted" : "route-ineligible"
             let alternateProjectionReason: AutoSwitchTranscript.BlockReason | undefined
             let fencePredicate: AutoSwitch.FencePredicate | undefined
             const sourceEffort = preferredProvider && MeridianRouting.wireEffort({ provider: preferredProvider, model, variant: preferredRoute.variant })
@@ -4568,7 +4565,7 @@ const layer = Layer.effect(
             let gate = !exactSource ? "source-wire" : !plannedAlternate ? "policy-candidate" : "source-admission"
             if (
               !sticky &&
-              !leftEarly &&
+              !backThere &&
               !sourceRequestChanged &&
               exactSource &&
               switchState?.policy?.enabled &&
@@ -4578,7 +4575,6 @@ const layer = Layer.effect(
             ) {
               gate = "target-catalog-or-agent"
               for (const candidate of switchState.policy.alternates) {
-              if (triedEarly && AutoSwitch.sameCandidate(candidate, triedEarly)) continue
               const alternate = yield* alternateFor(candidate, selectedAgent)
               if (alternate) {
                 const { route, targetAgent, target, targetProvider } = alternate

@@ -86,11 +86,15 @@ const setup = Effect.fnUntraced(function* (fixtureOptions: {
   readonly when?: string
   /** A route the policy names although this engine has no such model or agent. */
   readonly missing?: Route
+  /** One more model of a side, which the policy offers behind the first. */
+  readonly second?: Route
 } = {}) {
   const openai = fixtureOptions.routes?.source ?? gpt
   const anthropic = fixtureOptions.routes?.target ?? claude
+  const second = fixtureOptions.second
   const fixture = yield* Effect.acquireRelease(
-    Effect.sync(() => createProviderFixture(openai.modelID, fixtureOptions.port)),
+    Effect.sync(() => createProviderFixture(openai.modelID, fixtureOptions.port,
+      second?.providerID === openai.providerID ? [second.modelID] : [])),
     (server) => Effect.promise(() => server.close()),
   )
   const options = { apiKey: "fixture-only", baseURL: new URL("/v1", fixture.url).href }
@@ -102,6 +106,8 @@ const setup = Effect.fnUntraced(function* (fixtureOptions: {
     modalities: { input: ["text", "image"], output: ["text"] },
     limit: { context: 256_000, output: 10_000 },
   } satisfies typeof ConfigProviderV1.Model.Type
+  const secondModel = (side: Route, effort: string) => second?.providerID === side.providerID
+    ? { [second.modelID]: { ...model, variants: { [second.variant]: { [effort]: second.variant } } } } : {}
   const config = {
     snapshot: false,
     compaction: fixtureOptions.compaction ?? { auto: false },
@@ -114,7 +120,7 @@ const setup = Effect.fnUntraced(function* (fixtureOptions: {
             [openai.variant]: { reasoningEffort: openai.variant }, max: { reasoningEffort: "max" },
           },
           headers: fixtureOptions.pinnedProfile ? { "x-meridian-profile": fixtureOptions.pinnedProfile } : undefined,
-        } },
+        }, ...secondModel(openai, "reasoningEffort") },
       },
       [anthropic.providerID]: {
         npm: "@ai-sdk/anthropic", options: fixtureOptions.managedClaude ? { ...options, baseURL: `${managedOrigin}/v1` } : options,
@@ -126,7 +132,7 @@ const setup = Effect.fnUntraced(function* (fixtureOptions: {
             },
           },
           headers: fixtureOptions.restrictedClaude ? { "x-meridian-require": "restricted" } : undefined,
-        } },
+        }, ...secondModel(anthropic, "effort") },
       },
     },
   } satisfies Partial<ConfigV1.Info>
@@ -145,7 +151,7 @@ const setup = Effect.fnUntraced(function* (fixtureOptions: {
         reason: "default-on",
         policyRevision: afterAvailability && fixtureOptions.afterAvailability === "policy-revision" ? "changed" : "matrix",
         alternates: afterAvailability && fixtureOptions.afterAvailability === "route-removed" ? [] :
-          [source?.providerID === anthropic.providerID ? openai : anthropic, ...(fixtureOptions.missing ? [fixtureOptions.missing] : [])],
+          [source?.providerID === anthropic.providerID ? openai : anthropic, ...[fixtureOptions.missing, second].filter((route) => route !== undefined)],
         returnEnabled: true,
         when: fixtureOptions.when ?? "low",
       }
@@ -497,8 +503,8 @@ it.instance("returns to Claude on the next idle prompt with its own tool exchang
 )
 
 const directions = [
-  { name: "Claude", home: claude, away: gpt, homeWire: "anthropic", awayWire: "openai" },
-  { name: "GPT", home: gpt, away: claude, homeWire: "openai", awayWire: "anthropic" },
+  { name: "Claude", home: claude, away: gpt, second: { ...gpt, modelID: ModelV2.ID.make("gpt-6.2-astra") }, homeWire: "anthropic", awayWire: "openai" },
+  { name: "GPT", home: gpt, away: claude, second: { ...claude, modelID: ModelV2.ID.make("claude-fable-5-2") }, homeWire: "openai", awayWire: "anthropic" },
 ] as const
 const thought = { anthropic: claudeReasoning, openai: gptReasoning } as const
 const secrets = { anthropic: /matrix-claude-(?:private|signature)/, openai: /matrix-gpt-(?:private|encrypted)/ } as const
@@ -506,7 +512,7 @@ const paths = { anthropic: "/v1/messages", openai: "/v1/responses" } as const
 const todo = { name: gptTool.name, input: toolInput }
 const roomy = { compaction: { auto: true, preserve_recent_tokens: 0 } }
 
-for (const { name, home, away, homeWire, awayWire } of directions) {
+for (const { name, home, away, second, homeWire, awayWire } of directions) {
   it.instance(`a ${name} session leaves its side early without asking it, and comes back only when told`, () => Effect.gen(function* () {
     const asked: string[] = []
     let answer = { leave: true, return: false }
@@ -640,12 +646,13 @@ for (const { name, home, away, homeWire, awayWire } of directions) {
 
   it.instance(`a ${name} session away early that its own side then refuses too waits, and a later prompt may switch again`, () => Effect.gen(function* () {
     let leave = true
-    const ctx = yield* setup({ early: (move) => move === "leave" && leave })
+    const ctx = yield* setup({ second, early: (move) => move === "leave" && leave })
     const pauses = yield* SessionPause.Service
     ctx.fixture.enqueue(awayWire, "Left early", refusal)
     yield* ctx.submit(submission(ctx.sessionID, home, "First."))
     leave = false
-    // The standing early move is an older prompt's, so that alone would let this one go away again after a step at home.
+    // The standing early move is an older prompt's, so that alone would let this one go away again after a step at home,
+    // to the second route there if not to the one that refused.
     ctx.fixture.enqueue(homeWire, { tool: todo }, refusal)
     yield* awaitFreshAdmission(ctx.sessionID)
     yield* ctx.submit(submission(ctx.sessionID, home, "Second."))
@@ -689,18 +696,27 @@ for (const { name, home, away, homeWire, awayWire } of directions) {
   ] as const) {
     it.instance(`a ${name} session away early goes home when that ${gone} is gone`, () => Effect.gen(function* () {
       const ctx = yield* setup({ missing })
-      ctx.fixture.enqueue(homeWire, "Answered at home", "And again")
+      ctx.fixture.enqueue(homeWire, "Answered at home", "And again", { tool: todo }, refusal)
+      const standThere = Effect.gen(function* () {
+        const { revision } = AutoSwitch.stored(yield* ctx.sessions.get(ctx.sessionID))
+        expect(yield* ctx.sessions.updateAutoSwitch({
+          sessionID: ctx.sessionID, revision, preference: "inherit", returnPreference: "inherit", current: () => Effect.succeed(true),
+          episode: { sessionId: ctx.sessionID, turnID: "msg_0", step: 1, source: home, target: missing, state: "active", returnPending: false, at: 1, early: true },
+        })).toBeTruthy()
+      })
       yield* ctx.submit(submission(ctx.sessionID, home, "First."))
-      const { revision } = AutoSwitch.stored(yield* ctx.sessions.get(ctx.sessionID))
-      expect(yield* ctx.sessions.updateAutoSwitch({
-        sessionID: ctx.sessionID, revision, preference: "inherit", returnPreference: "inherit", current: () => Effect.succeed(true),
-        episode: { sessionId: ctx.sessionID, turnID: "msg_0", step: 1, source: home, target: missing, state: "active", returnPending: false, at: 1, early: true },
-      })).toBeTruthy()
+      yield* standThere
       yield* awaitFreshAdmission(ctx.sessionID)
       const prompt = submission(ctx.sessionID, home, "Second.")
       expectAnswer(yield* ctx.submit(prompt), home, prompt.messageID, "And again")
       expect(yield* (yield* SessionPause.Service).get(ctx.sessionID)).toBeUndefined()
       expect(AutoSwitch.stored(yield* ctx.sessions.get(ctx.sessionID)).episode).toMatchObject({ state: "returned", returnedAt: expect.any(Number) })
+      // Nothing was sent there, and still a refusal at home does not take the same turn back to that side.
+      yield* standThere
+      yield* awaitFreshAdmission(ctx.sessionID)
+      yield* ctx.submit(submission(ctx.sessionID, home, "Third."))
+      expectPosts(ctx.fixture, Array.from({ length: 4 }, () => paths[homeWire]))
+      expect(yield* (yield* SessionPause.Service).get(ctx.sessionID)).toBeDefined()
     }))
   }
 
