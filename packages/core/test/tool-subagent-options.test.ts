@@ -7,7 +7,6 @@ import { Agent } from "@opencode/core/agent"
 import { SessionEvent } from "@opencode/core/session/event"
 import { SessionMessage } from "@opencode/core/session/message"
 import { SessionRestart } from "@opencode/core/session/execution/restart"
-import { SubagentCompletion } from "@opencode/core/session/subagent-completion"
 import { SubagentGroup } from "@opencode/core/session/subagent-group"
 import { SessionBackground } from "@opencode/core/session/background"
 import { SessionStore } from "@opencode/core/session/store"
@@ -76,7 +75,9 @@ describe("native subagent options", () => {
       const result = yield* s.call({ fork: true }, (update) =>
         Effect.gen(function* () {
           const id = childID(update)
-          expect(yield* s.sessions.inbox(id)).toEqual([])
+          expect(yield* s.sessions.inbox(id)).toMatchObject([
+            { type: "synthetic", payload: { description: "Fork notice" } },
+          ])
           expect((yield* s.sessions.messages({ sessionID: id })).filter((m) => m.type === "assistant")).toHaveLength(1)
         }).pipe(Effect.orDie),
       )
@@ -114,8 +115,8 @@ describe("native subagent options", () => {
       expect(report).toMatchObject({
         type: "synthetic",
         payload: {
-          text: expect.stringContaining(`\n${SubagentCompletion.NO_TEXT}\n</background-result>`),
-          metadata: { childID: childID(result.metadata) },
+          text: expect.stringContaining("Response remained empty after two continuations"),
+          metadata: { childID: childID(result.metadata), state: "error" },
         },
       })
       expect(JSON.stringify(report)).not.toContain("copied parent answer")

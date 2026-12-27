@@ -27,18 +27,37 @@ it.live("retains the admitted move wake under force through recovery publication
     const destination = yield* tmpdirScoped()
     const operation = yield* Deferred.make<EngineStop.Operation>()
     const calls: string[] = []
-    drains.set(s.child.id, Effect.sync(() => { calls.push("provider") }))
+    const entered = yield* Deferred.make<void>()
+    // Upstream applies an idle Session's move directly; only an active execution hands the move to the inbox. The
+    // first drain holds the child busy until the stop interrupts it, and any later drain would be the provider turn.
+    drains.set(
+      s.child.id,
+      Effect.suspend(() => {
+        calls.push(calls.length === 0 ? "busy" : "provider")
+        return calls.length === 1
+          ? Deferred.succeed(entered, undefined).pipe(Effect.andThen(Effect.never))
+          : Effect.void
+      }),
+    )
     const unsubscribe = yield* bus.listen((event) => {
-      if (!isSessionEvent(event) || event.type !== SessionEvent.InboxEnqueued.type || event.data.sessionID !== s.child.id)
+      if (
+        !isSessionEvent(event) ||
+        event.type !== SessionEvent.InboxEnqueued.type ||
+        event.data.sessionID !== s.child.id
+      )
         return Effect.void
       return forceInput(claims).pipe(
         Effect.flatMap(claims.prepare),
         Effect.flatMap((result) => Deferred.succeed(operation, result)),
-        Effect.asVoid, Effect.orDie,
+        Effect.asVoid,
+        Effect.orDie,
       )
     })
     yield* Effect.addFinalizer(() => unsubscribe)
-    const moving = yield* s.sessions.move({ sessionID: s.child.id, directory: AbsolutePath.make(destination.path) })
+    yield* execution.wake(s.child.id)
+    yield* Deferred.await(entered)
+    const moving = yield* s.sessions
+      .move({ sessionID: s.child.id, directory: AbsolutePath.make(destination.path) })
       .pipe(Effect.forkScoped)
     const stop = yield* Effect.raceFirst(
       Deferred.await(operation),
@@ -46,10 +65,13 @@ it.live("retains the admitted move wake under force through recovery publication
     )
     yield* Fiber.await(moving)
     yield* execution.awaitIdle(s.child.id)
-    const row = yield* database.db.select({ claim: SessionTable.time_suspended })
-      .from(SessionTable).where(eq(SessionTable.id, s.child.id)).get()
+    const row = yield* database.db
+      .select({ claim: SessionTable.time_suspended })
+      .from(SessionTable)
+      .where(eq(SessionTable.id, s.child.id))
+      .get()
     expect(row?.claim).toBeNumber()
-    expect(calls).toEqual([])
+    expect(calls).toEqual(["busy"])
     expect((yield* claims.awaitOperation(stop.operationID, 10_000)).status).toBe("sealed")
   }),
 )

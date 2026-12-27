@@ -125,9 +125,9 @@ type FinishResult = {
   cancel?: Effect.Effect<void>
   acknowledged?: Deferred.Deferred<void>
   held?: Deferred.Deferred<void>
-  scope?: Scope.Closeable
+  /** A scope to close always travels with the deferred that awaitIdle waits on, so neither can be dropped. */
+  closing?: { readonly scope: Scope.Closeable; readonly closed: Deferred.Deferred<boolean> }
   generation?: Scope.Closeable
-  closed?: Deferred.Deferred<boolean>
   listed?: JobInfo
   cancelled?: boolean
 }
@@ -472,29 +472,41 @@ export const make = Effect.gen(function* () {
         // A newer generation may already have replaced this one in the registry. Its waiters still
         // need their deferred resolved and its scope closed, so never drop the settlement on the floor.
         if (!job || job.scope !== active.scope) {
-          return [{ info: snapshot(terminal(active)), done: active.done, scope: active.scope }, jobs]
+          return [
+            {
+              info: snapshot(terminal(active)),
+              done: active.done,
+              closing: { scope: active.scope, closed: active.closed },
+            },
+            jobs,
+          ]
         }
         if (job.info.status !== "running") return [{ info: snapshot(job) }, jobs]
         const next = terminal(job)
         if (job.consumed) {
           const remaining = new Map(jobs)
           remaining.delete(id)
-          return [{ info: snapshot(next), done: job.done, scope: job.scope }, remaining]
+          return [
+            { info: snapshot(next), done: job.done, closing: { scope: job.scope, closed: job.closed } },
+            remaining,
+          ]
         }
         // A consumed job's notification row is gone; persisting here would resurrect it.
         // A settling generation's row belongs to the settlement commit; leaving it alone keeps
         // conflict-retained markers and late settlements consistent.
         if (status !== "cancelled" && !job.settling && !job.consumed) yield* persistBackground(next)
         return [
-          { info: snapshot(next), done: job.done, scope: job.scope, closed: job.closed },
+          { info: snapshot(next), done: job.done, closing: { scope: job.scope, closed: job.closed } },
           new Map(jobs).set(id, next),
         ]
       }),
     )
     if (result.info && result.done) yield* Deferred.succeed(result.done, result.info)
     if (result.done && result.info) yield* updated(listed(result.info, active.recovery))
-    if (result.scope && result.closed) {
-      yield* close(id, result.scope, result.closed).pipe(Effect.forkIn(state.scope, { startImmediately: true }))
+    if (result.closing) {
+      yield* close(id, result.closing.scope, result.closing.closed).pipe(
+        Effect.forkIn(state.scope, { startImmediately: true }),
+      )
     }
     return result.info
   })
@@ -602,7 +614,8 @@ export const make = Effect.gen(function* () {
         Effect.asVoid,
       )
       // A claimed job holds an engine-stop reservation for as long as it runs.
-      if (input.claim) yield* input.claim.fork(body, result.job.scope, Effect.void).pipe(Effect.orDie)
+      if (input.claim)
+        yield* input.claim.fork(body, result.job.scope, Effect.void, { startImmediately: true }).pipe(Effect.orDie)
       else yield* body.pipe(Effect.forkIn(result.job.scope, { startImmediately: true }))
     }
     return result.info
@@ -777,9 +790,8 @@ export const make = Effect.gen(function* () {
           {
             info: snapshot(next),
             done: job.done,
-            scope: job.scope,
+            closing: { scope: job.scope, closed: job.closed },
             generation: job.scope,
-            closed: job.closed,
             cancel: job.cancel,
             acknowledged: job.acknowledged,
             held: job.held,
@@ -794,14 +806,14 @@ export const make = Effect.gen(function* () {
     if (result.cancel) yield* Effect.ignoreCause(result.cancel)
     if (result.info && result.done) yield* Deferred.succeed(result.done, result.info)
     if (result.done) yield* updated(result.listed)
-    if (result.scope && result.closed) yield* close(id, result.scope, result.closed)
+    if (result.closing) yield* close(id, result.closing.scope, result.closing.closed)
     if (result.generation) yield* consume(id, result.generation)
     // Resolve acknowledgement only after closing the scope so active work is interrupted, not completed.
     if (result.acknowledged) yield* Deferred.succeed(result.acknowledged, undefined)
     if (result.held) yield* Deferred.succeed(result.held, undefined)
     // Nothing acknowledges a quiet cancel, so its entry goes now. Notifiers already waiting got its info above.
-    if (result.info?.quiet && result.scope) {
-      const scope = result.scope
+    if (result.info?.quiet && result.closing) {
+      const scope = result.closing.scope
       yield* SynchronizedRef.update(state.jobs, (jobs) => {
         if (jobs.get(id)?.scope !== scope) return jobs
         const next = new Map(jobs)

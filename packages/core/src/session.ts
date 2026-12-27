@@ -262,7 +262,7 @@ export interface Interface {
   readonly setCwd: (input: {
     sessionID: SessionSchema.ID
     cwd: Environment.Place | undefined
-  }) => Effect.Effect<void, NotFoundError>
+  }) => Effect.Effect<void, NotFoundError | EngineStop.RefusedError>
   readonly move: SessionMove.Interface["move"]
   readonly prompt: (
     input: Parameters<Session.Handle["prompt"]>[0] & { sessionID: SessionSchema.ID },
@@ -283,7 +283,11 @@ export interface Interface {
     delivery?: SessionInbox.Delivery
   }) => Effect.Effect<
     void,
-    NotFoundError | Command.NotFoundError | Command.ExecutionError | FileSystem.DirectoryNotFoundError | EngineStop.RefusedError
+    | NotFoundError
+    | Command.NotFoundError
+    | Command.ExecutionError
+    | FileSystem.DirectoryNotFoundError
+    | EngineStop.RefusedError
   >
   readonly shell: (
     input: Parameters<Session.Handle["shell"]>[0] & { sessionID: SessionSchema.ID },
@@ -676,10 +680,11 @@ const layer = Layer.effect(
         yield* result.get(sessionID)
         return yield* SessionCwd.read(db, sessionID)
       }),
+      // Fenced like the other Session mutations: a sealed engine changes no durable state.
       setCwd: Effect.fn("Session.setCwd")(function* (input) {
         yield* result.get(input.sessionID)
         yield* SessionCwd.write(db, input.sessionID, input.cwd)
-      }),
+      }, claims.within),
       move: moves.move,
       compact: (input) => sessions.operations.compact(input.sessionID, input),
       wait: sessions.operations.wait,

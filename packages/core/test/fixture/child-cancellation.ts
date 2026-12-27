@@ -43,32 +43,36 @@ const runner = Layer.effect(
 const drainsNode = makeGlobalNode({ service: Drains, layer: Layer.sync(Drains, () => new Map()), deps: [] })
 const runnerNode = makeLocationNode({ service: SessionRunner.Service, layer: runner, deps: [drainsNode] })
 
-export const childCancellationLayer = AppNodeBuilder.build(
-  LayerNode.group([
-    Session.node,
-    Job.node,
-    JobControl.node,
-    LocationServiceMap.node,
-    SessionExecution.node,
-    SessionRestart.node,
-    SessionStore.node,
-    Database.node,
-    Bus.node,
-    Instance.node,
-    EngineStop.node,
-    SessionInbox.node,
-    SubagentJob.node,
-    drainsNode,
-  ]),
-  [
-    SessionRunnerLLM.node.replace(runnerNode),
-    Config.node.replace(Config.configured({ project: false, global: false, claude: false, content: "{}" })),
-    InstructionDiscovery.node.replace(InstructionDiscovery.configured({ project: false, global: false })),
-    Global.node.replace(tempGlobalLayer),
-    Watcher.node.replace(Watcher.configured({ enabled: false })),
-    offlineModels,
-  ],
-)
+// The same graph, with replacements such as a disabled process daemon for tests on TestClock.
+export const childCancellationGraph = (replacements: LayerNode.Replacements = []) =>
+  AppNodeBuilder.build(
+    LayerNode.group([
+      Session.node,
+      Job.node,
+      JobControl.node,
+      LocationServiceMap.node,
+      SessionExecution.node,
+      SessionRestart.node,
+      SessionStore.node,
+      Database.node,
+      Bus.node,
+      Instance.node,
+      EngineStop.node,
+      SessionInbox.node,
+      SubagentJob.node,
+      drainsNode,
+    ]),
+    [
+      SessionRunnerLLM.node.replace(runnerNode),
+      Config.node.replace(Config.configured({ project: false, global: false, claude: false, content: "{}" })),
+      InstructionDiscovery.node.replace(InstructionDiscovery.configured({ project: false, global: false })),
+      Global.node.replace(tempGlobalLayer),
+      Watcher.node.replace(Watcher.configured({ enabled: false })),
+      offlineModels,
+      ...replacements,
+    ],
+  )
+export const childCancellationLayer = childCancellationGraph()
 
 export const childFixture = Effect.gen(function* () {
   const sessions = yield* Session.Service

@@ -15,7 +15,11 @@ import { LayerNode } from "@opencode/util/effect/layer-node"
 import { DateTime, Effect, Schema } from "effect"
 import { testEffect } from "./lib/effect"
 
-const it = testEffect(AppNodeBuilder.build(LayerNode.group([Agent.node, PluginHooks.node, SessionModelRequest.node])))
+const it = testEffect(
+  AppNodeBuilder.build(LayerNode.group([Agent.node, PluginHooks.node, SessionModelRequest.node]), [
+    Location.node.replace(Location.boundNode({ directory: AbsolutePath.make("/project") })),
+  ]),
+)
 const agentID = Agent.ID.make("request-defaults")
 const session = Session.Info.make({
   id: Session.ID.make("ses_agent_request"),

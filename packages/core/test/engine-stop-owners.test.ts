@@ -7,6 +7,7 @@ import { Session } from "@opencode/core/session"
 import { InstructionEntry } from "@opencode/core/session/instruction-entry"
 import { SessionTransfer } from "@opencode/core/session/transfer"
 import { SessionInbox } from "@opencode/core/session/inbox"
+import { Environment } from "@opencode/schema/environment"
 import { Model } from "@opencode/schema/model"
 import { Provider } from "@opencode/schema/provider"
 import { SessionMessage } from "@opencode/schema/session-message"
@@ -110,6 +111,24 @@ it.live("refuses a sealed environment write and still answers a bodyless read", 
     yield* sealed
     yield* refused(s.sessions.environment({ sessionID: s.sessionID, variables: { SEALED: "1" } }), fresh)
     expect(yield* s.sessions.environment({ sessionID: s.sessionID })).toBeUndefined()
+  }),
+)
+
+it.live("refuses a sealed working-directory change and keeps the current one", () =>
+  Effect.gen(function* () {
+    const s = yield* owner
+    const directory = AbsolutePath.make((yield* tmpdirScoped()).path)
+    const before = yield* s.sessions.cwd(s.sessionID)
+    yield* sealed
+    yield* refused(
+      s.sessions.setCwd({
+        sessionID: s.sessionID,
+        cwd: { absolute: directory, environment: { id: Environment.localID } },
+      }),
+      fresh,
+    )
+    yield* refused(s.sessions.setCwd({ sessionID: s.sessionID, cwd: undefined }), fresh)
+    expect(yield* s.sessions.cwd(s.sessionID)).toEqual(before)
   }),
 )
 

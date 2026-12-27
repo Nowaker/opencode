@@ -207,6 +207,17 @@ export const Plugin = {
                               ),
                             ))
 
+                    const wasRunning =
+                      existing !== undefined &&
+                      ((yield* sessions.active).has(child.id) || (yield* jobs.get(child.id))?.status === "running")
+                    if (group && wasRunning)
+                      return yield* new ToolFailure({ message: "A group slot cannot join an already running subagent" })
+                    if (group && existing)
+                      yield* SubagentGroup.claimChild(db, group, child.id).pipe(
+                        Effect.mapError((error) => new ToolFailure({ message: error.message })),
+                      )
+                    if (!group && !wasRunning && (yield* SubagentGroup.owners(db, child.id)).length > 0)
+                      return yield* new ToolFailure({ message: "A group slot is preparing this subagent" })
                     yield* subagents.admit(
                       child.id,
                       Effect.gen(function* () {
@@ -217,11 +228,7 @@ export const Plugin = {
                           return yield* new ToolFailure({
                             message: "A group slot cannot join an already running subagent",
                           })
-                        if (group && existing)
-                          yield* SubagentGroup.claimChild(db, group, child.id).pipe(
-                            Effect.mapError((error) => new ToolFailure({ message: error.message })),
-                          )
-                        if (!group && !running && (yield* SubagentGroup.owners(db, child.id)).length > 0)
+                        if (!group && !wasRunning && (yield* SubagentGroup.owners(db, child.id)).length > 0)
                           return yield* new ToolFailure({ message: "A group slot is preparing this subagent" })
                         // Continuing with a different agent switches the child, mirroring create semantics
                         // where an explicit model wins over the agent's configured model, which wins over the inherited one.

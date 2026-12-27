@@ -1,6 +1,6 @@
 export * as SubagentCompletion from "./subagent-completion.js"
 
-import { Effect } from "effect"
+import { Effect, Option } from "effect"
 import { and, desc, eq, sql } from "drizzle-orm"
 import { BackgroundResult } from "./background-result.js"
 import type { Job } from "../job.js"
@@ -111,58 +111,65 @@ export function line(item: RunningBackgroundItem, owner: SessionSchema.ID) {
   return `- subagent (${item.agent}, sessionID: ${item.childSessionID}): ${clean(item.description)}`
 }
 
-export const deliver = Effect.fnUntraced(function* <E>(
-  sessions: SyntheticSession<E>,
-  jobs: Pick<Job.Interface, "completeBackground">,
-  input: Pick<Job.Info, "status" | "output" | "error" | "notificationID"> & {
-    recovery: Extract<Job.Recovery, { kind: "subagent" }>
-    resume?: boolean
-    db?: Database.Interface["db"]
-  },
-  options?: { readonly join?: boolean },
-) {
-  if (input.status === "running") return
-  const recovery = input.recovery
-  if (recovery.group) {
-    if (!input.db) return yield* Effect.die(new Error("Subagent group delivery requires a database"))
-    yield* SubagentGroup.update(input.db, recovery.group, {
-      status: input.status,
-      ...(input.output === undefined ? {} : { output: input.output }),
-      ...(input.error === undefined ? {} : { error: input.error }),
+export const deliver = Effect.fnUntraced(
+  function* <E>(
+    sessions: SyntheticSession<E>,
+    jobs: Pick<Job.Interface, "completeBackground">,
+    input: Pick<Job.Info, "status" | "output" | "error" | "notificationID"> & {
+      recovery: Extract<Job.Recovery, { kind: "subagent" }>
+      resume?: boolean
+      db?: Database.Interface["db"]
+    },
+    options?: { readonly join?: boolean },
+  ) {
+    if (input.status === "running") return
+    const recovery = input.recovery
+    if (recovery.group) {
+      if (!input.db) return yield* Effect.die(new Error("Subagent group delivery requires a database"))
+      yield* SubagentGroup.update(input.db, recovery.group, {
+        status: input.status,
+        ...(input.output === undefined ? {} : { output: input.output }),
+        ...(input.error === undefined ? {} : { error: input.error }),
+      })
+      const state = yield* SubagentGroup.get(input.db, recovery.parentSessionID, recovery.group.id)
+      if (state) yield* admitGroup(sessions, { db: input.db, state, resume: input.resume })
+      if (input.notificationID) yield* jobs.completeBackground(input.notificationID)
+      return
+    }
+    if (recovery.notice === "none") {
+      if (input.notificationID) yield* jobs.completeBackground(input.notificationID)
+      return
+    }
+    const body =
+      input.status === "completed"
+        ? (input.output ?? NO_TEXT)
+        : input.status === "error"
+          ? (input.error ?? "Subagent failed")
+          : (input.output ?? input.error ?? "Subagent cancelled")
+    // Under subagent_join reports list nothing, ever: no still-running list and no state="running".
+    const outstanding = options?.join ? [] : recovery.outstanding
+    // Older rows lack the snapshot. Replay their recorded job status and preserve the full report body.
+    const state = input.status === "completed" && outstanding?.length ? "running" : input.status
+    const formatted = formatBody(body, recovery.childSessionID, outstanding)
+    yield* sessions.synthetic({
+      ...(input.notificationID ? { id: input.notificationID } : {}),
+      sessionID: recovery.parentSessionID,
+      ...(input.resume === false ? { resume: false } : {}),
+      description: recovery.description,
+      text: BackgroundResult.render(
+        `kind="subagent" sessionID="${recovery.childSessionID}" state="${state}" description="${recovery.description}"`,
+        formatted,
+      ),
+      metadata: { source: "subagent", childID: recovery.childSessionID, agent: recovery.agent, state: input.status },
     })
-    const state = yield* SubagentGroup.get(input.db, recovery.parentSessionID, recovery.group.id)
-    if (state) yield* admitGroup(sessions, { db: input.db, state, resume: input.resume })
     if (input.notificationID) yield* jobs.completeBackground(input.notificationID)
-    return
-  }
-  if (recovery.notice === "none") {
-    if (input.notificationID) yield* jobs.completeBackground(input.notificationID)
-    return
-  }
-  const body =
-    input.status === "completed"
-      ? (input.output ?? NO_TEXT)
-      : input.status === "error"
-        ? (input.error ?? "Subagent failed")
-        : (input.output ?? input.error ?? "Subagent cancelled")
-  // Under subagent_join reports list nothing, ever: no still-running list and no state="running".
-  const outstanding = options?.join ? [] : recovery.outstanding
-  // Older rows lack the snapshot. Replay their recorded job status and preserve the full report body.
-  const state = input.status === "completed" && outstanding?.length ? "running" : input.status
-  const formatted = formatBody(body, recovery.childSessionID, outstanding)
-  yield* sessions.synthetic({
-    ...(input.notificationID ? { id: input.notificationID } : {}),
-    sessionID: recovery.parentSessionID,
-    ...(input.resume === false ? { resume: false } : {}),
-    description: recovery.description,
-    text: BackgroundResult.render(
-      `kind="subagent" sessionID="${recovery.childSessionID}" state="${state}" description="${recovery.description}"`,
-      formatted,
+  },
+  Effect.uninterruptible,
+  (delivery) =>
+    Effect.serviceOption(EngineStop.Service).pipe(
+      Effect.flatMap((claims) => (Option.isSome(claims) ? claims.value.within(delivery) : delivery)),
     ),
-    metadata: { source: "subagent", childID: recovery.childSessionID, agent: recovery.agent, state: input.status },
-  })
-  if (input.notificationID) yield* jobs.completeBackground(input.notificationID)
-}, Effect.uninterruptible)
+)
 
 const admitGroup = Effect.fnUntraced(function* <E>(
   sessions: SyntheticSession<E>,

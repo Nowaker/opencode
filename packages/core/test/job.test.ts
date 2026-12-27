@@ -21,7 +21,7 @@ import { Integration } from "@opencode/core/integration"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Global } from "@opencode/util/global"
 import { eq, like } from "drizzle-orm"
-import { Cause, DateTime, Deferred, Effect, Exit, Fiber, Schema, Scope, Stream } from "effect"
+import { Cause, DateTime, Deferred, Effect, Exit, Fiber, Option, Schema, Scope, Stream } from "effect"
 import { SessionMessage } from "@opencode/core/session/message"
 import { SessionSchema } from "@opencode/core/session/schema"
 import { testEffect } from "./lib/effect"
@@ -636,6 +636,65 @@ describe("Job", () => {
       expect(yield* jobs.pendingBackground).toEqual([])
       expect(yield* jobs.backgroundJobs).toEqual([])
       expect(yield* jobs.get(job.id)).toBeUndefined()
+    }),
+  )
+
+  // awaitIdle resolves true only after settlement closed the job's scope and ran its finalizers.
+  it.live("closes the scope of a job consumed while running, so awaitIdle returns", () =>
+    Effect.gen(function* () {
+      const jobs = yield* Job.Service
+      const latch = yield* Deferred.make<void>()
+      const job = yield* jobs.start({
+        id: "shell_consumed_scope",
+        type: "shell",
+        recovery: {
+          kind: "shell",
+          sessionID: SessionSchema.ID.make("ses_consumed_scope"),
+          shellID: "shell_consumed_scope",
+          command: "bun test",
+        },
+        run: Deferred.await(latch).pipe(Effect.as("done")),
+      })
+      const background = yield* jobs.background(job.id)
+      if (!background?.notificationID) return yield* Effect.die("background marker missing")
+      yield* jobs.completeBackground(background.notificationID)
+      yield* Deferred.succeed(latch, undefined)
+      expect(yield* jobs.awaitIdle(job.id).pipe(Effect.timeoutOption("2 seconds"))).toEqual(Option.some(true))
+    }),
+  )
+
+  it.live("closes the scope of a generation replaced before it settles, so awaitIdle returns", () =>
+    Effect.gen(function* () {
+      const jobs = yield* Job.Service
+      const latch = yield* Deferred.make<void>()
+      const recovery = {
+        kind: "subagent" as const,
+        parentSessionID: SessionSchema.ID.make("ses_replaced_scope_parent"),
+        childSessionID: SessionSchema.ID.make("ses_replaced_scope_child"),
+        agent: "explore",
+        description: "Replaced work",
+      }
+      const job = yield* jobs.start({
+        id: recovery.childSessionID,
+        type: "subagent",
+        recovery,
+        background: true,
+        run: Deferred.await(latch).pipe(Effect.as("old")),
+      })
+      expect(yield* jobs.prepareSubagentReport(job.id)).toMatchObject({ mode: "background" })
+      const replacementLatch = yield* Deferred.make<string>()
+      yield* jobs.start({
+        id: job.id,
+        type: "subagent",
+        recovery,
+        background: true,
+        run: Deferred.await(replacementLatch),
+      })
+      yield* Deferred.succeed(latch, undefined)
+      yield* Deferred.succeed(replacementLatch, "new")
+      expect((yield* jobs.wait({ id: job.id })).info).toMatchObject({ status: "completed", output: "new" })
+      // The superseded generation's scope must close too, or its pending close keeps awaitIdle waiting forever.
+      expect(yield* jobs.awaitIdle(job.id).pipe(Effect.timeoutOption("2 seconds"))).toEqual(Option.some(true))
     }),
   )
 

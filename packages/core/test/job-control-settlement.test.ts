@@ -5,15 +5,19 @@ import { Instance } from "@opencode/core/instance/service"
 import { Job } from "@opencode/core/job"
 import { JobControl } from "@opencode/core/job/control"
 import { LocationServiceMap } from "@opencode/core/location-service-map"
+import { PersistentPty } from "@opencode/core/persistent-pty"
 import { SessionStore } from "@opencode/core/session/store"
 import { Shell } from "@opencode/core/shell"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Context, Deferred, Effect, Exit, Fiber, Layer } from "effect"
 import { TestClock } from "effect/testing"
-import { childCancellationLayer, childFixture } from "./fixture/child-cancellation"
+import { childCancellationGraph, childFixture } from "./fixture/child-cancellation"
+import { disabledPersistentPtyLayer } from "./fixture/persistent-pty"
 import { testEffect } from "./lib/effect"
 
-const it = testEffect(childCancellationLayer)
+// These tests step TestClock through the SIGTERM grace. The process daemon's startup sleeps on that clock, so the shell
+// spawns directly; job-control.test.ts covers the daemon-backed path on the live clock.
+const it = testEffect(childCancellationGraph([PersistentPty.node.replace(disabledPersistentPtyLayer)]))
 const resistant = Effect.gen(function* () {
   const f = yield* childFixture
   const control = yield* JobControl.Service

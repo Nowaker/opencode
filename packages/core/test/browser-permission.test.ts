@@ -30,7 +30,8 @@ const it = testEffect(
       LayerNodePlatform.aiClient.replace(llm),
       SessionTitle.node.replace(Layer.succeed(SessionTitle.Service, { generate: () => Effect.void })),
       SessionRunnerModel.node.replace(
-        Layer.mock(SessionRunnerModel.Service, {
+        Layer.succeed(SessionRunnerModel.Service, {
+          select: (session) => Effect.fail(new SessionRunnerModel.ModelNotSelectedError({ sessionID: session.id })),
           resolve: () =>
             Effect.succeed(
               SessionRunnerModel.resolved(

@@ -2,7 +2,7 @@ import { expect } from "bun:test"
 import { EngineStop } from "@opencode/core/engine-stop"
 import { SessionRunCoordinator } from "@opencode/core/session/run-coordinator"
 import { Cause, Deferred, Effect, Exit, Fiber } from "effect"
-import { forceInput, idleInput, it, seal } from "./fixture/engine-stop"
+import { forceInput, idleInput, it, reopen, seal } from "./fixture/engine-stop"
 
 type Reason = "user" | "shutdown"
 
@@ -103,11 +103,13 @@ it.effect("stops an execution asked to shut down during bootstrap after Started 
   }),
 )
 
-it.effect("hands a successor owed during forced settlement its claim and shutdown, with no drain", () =>
+it.effect("leaves a doorbell owed during forced settlement to the next engine, with no successor drain", () =>
   Effect.gen(function* () {
     let rung = false
+    let drains = 0
     const h = yield* harness({
-      drain: Effect.never,
+      // The first busy period hangs until the stop; the one after reopening finishes.
+      drain: Effect.suspend(() => (++drains === 1 ? Effect.never : Effect.void)),
       // A doorbell rung during interruption cleanup is new work owed at settlement.
       settled: (coordinator) =>
         rung ? Effect.void : Effect.sync(() => (rung = true)).pipe(Effect.andThen(coordinator.wake("ses"))),
@@ -115,10 +117,16 @@ it.effect("hands a successor owed during forced settlement its claim and shutdow
     yield* h.coordinator.wake("ses")
     yield* h.drained
     const input = yield* forceInput(h.claims)
-    yield* h.claims.prepare(input)
+    const operation = yield* h.claims.prepare(input)
     expect(yield* h.claims.awaitOperation(input.operationID, 10_000)).toMatchObject({ status: "sealed" })
-    expect(h.events).toMatchObject({ started: 2, drains: 1, settled: ["shutdown", "shutdown"] })
+    // A successor would take the doorbell before its shutdown checkpoint and lose the owed work; none starts.
+    expect(h.events).toMatchObject({ started: 1, drains: 1, settled: ["shutdown"] })
     expect(yield* h.claims.get()).toMatchObject({ state: "sealed", activeClaims: 0 })
+    yield* reopen(h.claims, operation)
+    // Poking rings nothing new, so a busy period here proves the owed doorbell survived the stop.
+    yield* h.coordinator.poke("ses")
+    yield* h.coordinator.awaitIdle("ses")
+    expect(h.events).toMatchObject({ started: 2, drains: 2, settled: ["shutdown", "succeeded"] })
   }),
 )
 

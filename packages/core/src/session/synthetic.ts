@@ -51,7 +51,8 @@ export const make = (
       .pipe(
         Effect.catchTag("SessionInbox.LifecycleConflict", () => new SyntheticConflictError({ sessionID, inputID: id })),
       )
-    if (wakes && !(yield* get(sessionID)).revert) yield* poke(sessionID)
+    // A retry reconciles to the first admission, so the admitted payload, not this input, decides the wake.
+    if (wakes && !admitted.payload.ignored && !(yield* get(sessionID)).revert) yield* poke(sessionID)
     return admitted
   }, Effect.uninterruptible)
 

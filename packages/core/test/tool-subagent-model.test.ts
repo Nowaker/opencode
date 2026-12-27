@@ -39,8 +39,9 @@ for (const variants of [false, true])
           ...(existing ? { sessionID: existing.id } : {}),
         })
 
-        expect(result).toMatchObject({ status: "completed", metadata: { status: "completed" } })
+        expect(result).toMatchObject({ metadata: { status: "running" } })
         const id = childID(result.metadata)
+        yield* s.sessions.wait(id)
         expect((yield* s.sessions.get(id)).model).toEqual(expected)
         const select = yield* SessionSelection.make
         expect((yield* select({ sessionID: id })).model).toEqual(expected)

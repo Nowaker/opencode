@@ -1,11 +1,12 @@
 import { expect } from "bun:test"
+import { watch } from "node:fs"
 import { Database } from "@opencode/core/database/database"
 import { JobControl } from "@opencode/core/job/control"
 import { JobTable } from "@opencode/core/job/sql"
 import { LocationServiceMap } from "@opencode/core/location-service-map"
 import { SessionMessage } from "@opencode/core/session/message"
 import { Shell } from "@opencode/core/shell"
-import { Deferred, Effect, Fiber } from "effect"
+import { Deferred, Effect, Exit, Fiber } from "effect"
 import { TestClock } from "effect/testing"
 import { childCancellationLayer, childFixture } from "./fixture/child-cancellation"
 import { testEffect } from "./lib/effect"
@@ -57,6 +58,59 @@ it.live("cancels a live native shell and waits for process exit and durable Job 
     expect(yield* f.control.cancel(f.input)).toEqual({ status: "terminal", state: "cancelled" })
   }),
 )
+
+if (process.platform !== "win32") {
+  // The daemon-backed shell on the live clock: job-control-settlement.test.ts covers the same escalation without it.
+  it.live(
+    "keeps cancellation requested while a daemon-backed shell resists SIGTERM, then settles after SIGKILL",
+    () =>
+      Effect.gen(function* () {
+        const f = yield* childFixture
+        const control = yield* JobControl.Service
+        const locations = yield* LocationServiceMap.Service
+        const shell = yield* Shell.Service.pipe(Effect.provide(locations.get(f.parent.location)))
+        const ready = yield* Deferred.make<void>()
+        yield* Effect.acquireRelease(
+          Effect.sync(() =>
+            watch(f.parent.location.directory, (_event, file) => {
+              if (file === "ready") Deferred.doneUnsafe(ready, Exit.void)
+            }),
+          ),
+          (watcher) => Effect.sync(() => watcher.close()),
+        )
+        const info = yield* shell.create({
+          shell: "/bin/sh",
+          command: "trap ': > term' TERM; : > ready; while :; do sleep 300; done",
+        })
+        const pid = info.pid
+        if (pid === undefined) throw new Error("The resistant shell did not expose its process ID")
+        // A failed assertion must not leave the resistant process group running.
+        yield* Effect.addFinalizer(() => Effect.try(() => process.kill(-pid, "SIGKILL")).pipe(Effect.ignore))
+        yield* Deferred.await(ready).pipe(Effect.timeout("5 seconds"))
+        // Shell.create falls back to the direct spawner when the daemon is unavailable; this test must not pass that way.
+        // A daemon-backed command is the daemon's child, never this test process's.
+        const parent = Bun.spawnSync(["ps", "-o", "ppid=", "-p", String(pid)])
+          .stdout.toString()
+          .trim()
+        expect(Number(parent)).not.toBe(process.pid)
+        yield* f.jobs.start({
+          id: info.id,
+          type: "shell",
+          recovery: { kind: "shell", sessionID: f.parent.id, shellID: info.id, command: info.command },
+          run: shell.wait(info.id).pipe(Effect.as("exited")),
+        })
+        yield* f.jobs.background(info.id)
+        const input = { parentID: f.parent.id, jobID: info.id }
+        expect(yield* control.cancel(input)).toEqual({ status: "requested" })
+        expect(process.kill(pid, 0)).toBe(true)
+        expect(yield* shell.wait(info.id).pipe(Effect.timeout("10 seconds"))).toMatchObject({ signal: "SIGKILL" })
+        expect(() => process.kill(pid, 0)).toThrow()
+        yield* f.jobs.awaitIdle(info.id).pipe(Effect.timeout("5 seconds"))
+        expect(yield* control.cancel(input)).toEqual({ status: "terminal", state: "cancelled" })
+      }),
+    20_000,
+  )
+}
 
 it.effect("preserves a finished native image Job as terminal", () =>
   Effect.gen(function* () {

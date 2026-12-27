@@ -333,48 +333,46 @@ const locations = makeGlobalNode({
   ),
   deps: [App.node, Bus.node, SessionStore.node, PermissionSaved.node, Project.node],
 })
-const automationLayer = AppNodeBuilder.build(
-  LayerNode.group([
-    Database.node,
-    Bus.node,
-    SessionProjector.node,
-    SessionStore.node,
-    SessionInbox.node,
-    Session.node,
-    Automation.node,
-    Instance.node,
-    LocationServiceMap.node,
-    EngineStop.node,
-  ]),
-  [
-    Bus.node.replace(Bus.configured({ persist: true })),
-    SessionExecution.node.replace(execution),
-    LocationServiceMap.node.replace(locations),
-    // Virtual directories have nothing to check on disk.
-    FSUtil.node.replace(
-      makeGlobalNode({
-        service: FSUtil.Service,
-        layer: Layer.effect(
-          FSUtil.Service,
-          Effect.map(FSUtil.Service, (real) =>
-            FSUtil.Service.of({
-              ...real,
-              isDir: (target) =>
-                virtualDirectories.has(target)
-                  ? Effect.sync(() => target !== missingDirectory || !folders.missingNow)
-                  : real.isDir(target),
-            }),
-          ),
-        ).pipe(Layer.provide(FSUtil.layer)),
-        deps: [filesystem],
-      }),
-    ),
-    Environments.node.replace(
-      Layer.mock(Environments.Service, { availability: () => Effect.succeed({ _tag: "Cold" }) }),
-    ),
-  ],
-)
+const automationNodes = LayerNode.group([
+  Database.node,
+  Bus.node,
+  SessionProjector.node,
+  SessionStore.node,
+  SessionInbox.node,
+  Session.node,
+  Automation.node,
+  Instance.node,
+  LocationServiceMap.node,
+  EngineStop.node,
+])
+const automationReplacements = [
+  Bus.node.replace(Bus.configured({ persist: true })),
+  SessionExecution.node.replace(execution),
+  LocationServiceMap.node.replace(locations),
+  // Virtual directories have nothing to check on disk.
+  FSUtil.node.replace(
+    makeGlobalNode({
+      service: FSUtil.Service,
+      layer: Layer.effect(
+        FSUtil.Service,
+        Effect.map(FSUtil.Service, (real) =>
+          FSUtil.Service.of({
+            ...real,
+            isDir: (target) =>
+              virtualDirectories.has(target)
+                ? Effect.sync(() => target !== missingDirectory || !folders.missingNow)
+                : real.isDir(target),
+          }),
+        ),
+      ).pipe(Layer.provide(FSUtil.layer)),
+      deps: [filesystem],
+    }),
+  ),
+  Environments.node.replace(Layer.mock(Environments.Service, { availability: () => Effect.succeed({ _tag: "Cold" }) })),
+]
+const automationLayer = AppNodeBuilder.build(automationNodes, automationReplacements)
 const it = testEffect(automationLayer)
+const bare = testEffect(Layer.empty)
 // Input blocks are a full Code Mode feature.
 
 const sessionID = Session.ID.make("ses_automation_test")
@@ -3302,6 +3300,118 @@ describe("Automation", () => {
         const { db } = yield* Database.Service
         expect(yield* db.select().from(KVTable).where(eq(KVTable.key, "automation:leader")).all()).toEqual([])
       }),
+    )
+
+    // Ported from the fork's schedule fence (engine-stop-schedule.test.ts on v2-nowaker 168e030634).
+    it.effect("vetoes an idle stop only while this process holds the lease, naming its active automations", () =>
+      Effect.gen(function* () {
+        const automations = yield* setup()
+        const claims = yield* EngineStop.Service
+        const { db } = yield* Database.Service
+        const due = yield* automations.create({
+          sessionID,
+          name: "due",
+          trigger: every("1 minute"),
+          action: prompt("due"),
+        })
+        const future = yield* automations.create({
+          sessionID,
+          name: "future",
+          trigger: every("1 hour"),
+          action: prompt("future"),
+        })
+        yield* automations.pause(
+          (yield* automations.create({ sessionID, name: "paused", trigger: every("1 hour"), action: prompt("paused") }))
+            .id,
+        )
+        yield* TestClock.adjust("1 minute")
+        // Running the due automation claims the leader lease for this process.
+        yield* automations.tick
+        expect(yield* seal(claims)).toMatchObject({
+          status: "refused",
+          reason: { type: "native-schedule-armed", scheduleIDs: [due.id, future.id].toSorted() },
+        })
+        // Another process holding the lease leaves nothing armed here.
+        const leader = eq(KVTable.key, "automation:leader")
+        yield* db
+          .update(KVTable)
+          .set({ value: sql`json_set(${KVTable.value}, '$.owner', 'peer-process')` })
+          .where(leader)
+          .run()
+          .pipe(Effect.orDie)
+        const nonLeader = yield* seal(claims, "non-leader")
+        expect(nonLeader.status).toBe("sealed")
+        yield* reopen(claims, nonLeader)
+        // Leading again, then letting the lease lapse without a heartbeat, also leaves nothing armed.
+        yield* db.delete(KVTable).where(leader).run().pipe(Effect.orDie)
+        yield* TestClock.adjust("1 minute")
+        yield* automations.tick
+        expect((yield* seal(claims, "leading-again")).status).toBe("refused")
+        yield* TestClock.adjust(60_001)
+        expect((yield* seal(claims, "expired-lease")).status).toBe("sealed")
+      }),
+    )
+
+    // Ported from the fork's schedule fence (engine-stop-schedule.test.ts on v2-nowaker 168e030634).
+    // Built on a bare test layer: the shared automation layer's memo would otherwise hand this graph the already-built
+    // Automation and EngineStop, bypassing the observed EngineStop.
+    bare.effect(
+      "parks a sealed scheduler before its lease acquisition and runs the owed automation after reopening",
+      () =>
+        Effect.gen(function* () {
+          const parked = yield* Deferred.make<void>()
+          const observed = Layer.effect(
+            EngineStop.Service,
+            Effect.gen(function* () {
+              const claims = yield* EngineStop.Service
+              return EngineStop.Service.of({
+                ...claims,
+                awaitOpen: Deferred.succeed(parked, undefined).pipe(Effect.andThen(claims.awaitOpen)),
+              })
+            }),
+          ).pipe(Layer.provide(EngineStop.layer))
+          const context = yield* Layer.build(
+            AppNodeBuilder.build(automationNodes, [...automationReplacements, EngineStop.node.replace(observed)]),
+          )
+          yield* Effect.gen(function* () {
+            const automations = yield* setup()
+            const claims = yield* EngineStop.Service
+            const bus = yield* Bus.Service
+            const { db } = yield* Database.Service
+            const due = yield* automations.create({
+              sessionID,
+              name: "due",
+              trigger: every("1 minute"),
+              action: prompt("owed"),
+            })
+            yield* TestClock.adjust("1 minute")
+            const admitted = yield* bus.subscribe(SessionEvent.InboxEnqueued).pipe(
+              Stream.filter((event) => event.data.sessionID === sessionID),
+              Stream.take(1),
+              Stream.runCollect,
+              Effect.forkScoped({ startImmediately: true }),
+            )
+            const operation = yield* seal(claims)
+            expect(operation.status).toBe("sealed")
+            const runner = yield* Effect.forkScoped(automations.run, { startImmediately: true })
+            yield* Effect.raceFirst(
+              Deferred.await(parked),
+              Fiber.await(runner).pipe(Effect.andThen(Effect.die(new Error("scheduler exited before parking")))),
+            )
+            expect(yield* db.select().from(KVTable).where(eq(KVTable.key, "automation:leader")).all()).toEqual([])
+            expect(yield* pendingIDs).toEqual([])
+            yield* reopen(claims, operation)
+            yield* Effect.raceFirst(
+              Fiber.join(admitted),
+              Fiber.await(runner).pipe(Effect.andThen(Effect.die(new Error("scheduler exited before the owed run")))),
+            )
+            expect(yield* pendingIDs).toEqual([messageID(due, 1)])
+            // The run settles its count after the admission this test awaited. Stopping the scheduler demotes it, which
+            // interrupts and awaits its runs; admission and settlement are one uninterruptible step, so the count is final.
+            yield* Fiber.interrupt(runner)
+            expect((yield* automations.get(due.id)).runCount).toBe(1)
+          }).pipe(Effect.provide(context))
+        }),
     )
 
     it.effect("a forced stop preserves automation rows and reopening runs the owed automation", () =>

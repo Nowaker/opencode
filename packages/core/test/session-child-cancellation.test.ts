@@ -6,6 +6,7 @@ import { Session } from "@opencode/core/session"
 import { SessionChildCancellation } from "@opencode/core/session/child-cancellation"
 import { SessionExecution } from "@opencode/core/session/execution"
 import { SessionRestart } from "@opencode/core/session/execution/restart"
+import { SessionInbox } from "@opencode/core/session/inbox"
 import { SessionTable } from "@opencode/core/session/sql"
 import { SessionEvent } from "@opencode/schema/session-event"
 import { eq } from "drizzle-orm"
@@ -42,7 +43,16 @@ it.effect("stops a running child and settles its durable Job before cancelled, t
     expect(yield* f.sessions.cancelChild(f.input)).toEqual({ status: "cancelled" })
     const execution = yield* SessionExecution.Service
     expect(yield* execution.isActive(f.child.id)).toBe(false)
-    expect(yield* f.jobs.pendingBackground).toMatchObject([{ id: f.child.id, status: "cancelled" }])
+    // Settlement admits the cancelled report to the parent and acknowledges the durable Job in one step.
+    const database = yield* Database.Service
+    expect(
+      (yield* SessionInbox.list(database.db, f.parent.id)).filter(
+        (item) => item.type === "synthetic" && item.payload.metadata?.childID === f.child.id,
+      ),
+    ).toMatchObject([
+      { payload: { text: expect.stringContaining("Subagent cancelled"), metadata: { state: "cancelled" } } },
+    ])
+    expect(yield* f.jobs.pendingBackground).toEqual([])
     expect(yield* f.sessions.cancelChild(f.input)).toEqual({ status: "terminal", state: "cancelled" })
     expect((yield* f.sessions.get(f.child.id)).outcome).toBe("interrupted")
   }),

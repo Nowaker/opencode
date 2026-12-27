@@ -114,7 +114,10 @@ export interface Interface {
   readonly create: (
     input: CreateInput,
     invocation?: Invocation,
-  ) => Effect.Effect<Info, InvalidError | DisabledError | Session.NotFoundError | Permission.Error | EngineStop.RefusedError>
+  ) => Effect.Effect<
+    Info,
+    InvalidError | DisabledError | Session.NotFoundError | Permission.Error | EngineStop.RefusedError
+  >
   /**
    * Changes an automation in place, keeping its id, owning session, run count and state. Changing its action or
    * trigger authorizes the result as create does; other updates validate without reauthorizing. A run already in
@@ -140,7 +143,9 @@ export interface Interface {
   readonly pause: (id: ID) => Effect.Effect<Info, NotFoundError | DisabledError | EngineStop.RefusedError>
   readonly resume: (id: ID) => Effect.Effect<Info, NotFoundError | DisabledError | EngineStop.RefusedError>
   /** Runs an active timer automation once now, leaving its schedule as it was. Event watches can't run now. */
-  readonly runNow: (id: ID) => Effect.Effect<Info, NotFoundError | DisabledError | InvalidError | EngineStop.RefusedError>
+  readonly runNow: (
+    id: ID,
+  ) => Effect.Effect<Info, NotFoundError | DisabledError | InvalidError | EngineStop.RefusedError>
   readonly remove: (id: ID) => Effect.Effect<void, NotFoundError | DisabledError | EngineStop.RefusedError>
   /** Whether automations are enabled in the config of `directory`. */
   readonly enabled: (directory: string) => Effect.Effect<boolean, FileSystem.DirectoryNotFoundError>
@@ -982,7 +987,9 @@ const layer = Layer.effect(
     }, Effect.withSpan("Automation.tick"))
 
     // A run interrupted by remove, or by losing leadership, just didn't happen.
-    const tick = Clock.currentTimeMillis.pipe(
+    // A sealed engine refuses the whole tick before any run is admitted or the lease is claimed.
+    const tick = claims.within(Effect.void).pipe(
+      Effect.andThen(Clock.currentTimeMillis),
       Effect.flatMap(startDue),
       Effect.flatMap((started) =>
         Effect.forEach(
@@ -1748,37 +1755,43 @@ const layer = Layer.effect(
         yield* doorbell.open
         return info(yield* find(id))
       }, claims.within),
-      runNow: Effect.fn("Automation.runNow")(function* (id) {
-        const record = yield* findVisible(id)
-        if (record.schedule.lifecycle._tag !== "Active")
-          return yield* new InvalidError({ reason: "Resume the automation before running it" })
-        const run = AutomationLifecycle.claim(record, AutomationLifecycle.ManualRun.make({}))
-        // An event watch's action expects the event that triggered it.
-        if (!run) return yield* new InvalidError({ reason: "An event automation runs only when its event arrives" })
-        const now = yield* Clock.currentTimeMillis
-        yield* runAction(record, run, now).pipe(
-          Effect.catchCause((cause) => {
-            if (Cause.hasInterruptsOnly(cause)) return Effect.interrupt
-            const error = Cause.squash(cause)
-            if (error instanceof FileSystem.DirectoryNotFoundError)
-              return pauseWith(id, run.runCount, now, `Directory no longer exists: ${error.directory}`)
-            return apply(id, (current) =>
-              current.schedule.lifecycle._tag === "Active"
-                ? AutomationLifecycle.note(
-                    current,
-                    run.runCount,
-                    {
-                      lastOutcome: "failed",
-                      lastOutput: AutomationCode.boundedOutput(error instanceof Error ? error.message : String(error)),
-                    },
-                    now,
-                  )
-                : undefined,
-            )
-          }),
-        )
-        return info(yield* find(id))
-      }, exclusive, claims.within),
+      runNow: Effect.fn("Automation.runNow")(
+        function* (id) {
+          const record = yield* findVisible(id)
+          if (record.schedule.lifecycle._tag !== "Active")
+            return yield* new InvalidError({ reason: "Resume the automation before running it" })
+          const run = AutomationLifecycle.claim(record, AutomationLifecycle.ManualRun.make({}))
+          // An event watch's action expects the event that triggered it.
+          if (!run) return yield* new InvalidError({ reason: "An event automation runs only when its event arrives" })
+          const now = yield* Clock.currentTimeMillis
+          yield* runAction(record, run, now).pipe(
+            Effect.catchCause((cause) => {
+              if (Cause.hasInterruptsOnly(cause)) return Effect.interrupt
+              const error = Cause.squash(cause)
+              if (error instanceof FileSystem.DirectoryNotFoundError)
+                return pauseWith(id, run.runCount, now, `Directory no longer exists: ${error.directory}`)
+              return apply(id, (current) =>
+                current.schedule.lifecycle._tag === "Active"
+                  ? AutomationLifecycle.note(
+                      current,
+                      run.runCount,
+                      {
+                        lastOutcome: "failed",
+                        lastOutput: AutomationCode.boundedOutput(
+                          error instanceof Error ? error.message : String(error),
+                        ),
+                      },
+                      now,
+                    )
+                  : undefined,
+              )
+            }),
+          )
+          return info(yield* find(id))
+        },
+        exclusive,
+        claims.within,
+      ),
       remove: Effect.fn("Automation.remove")(function* (id) {
         yield* findVisibleRow(id)
         yield* db.delete(AutomationTable).where(eq(AutomationTable.id, id)).run().pipe(Effect.orDie)

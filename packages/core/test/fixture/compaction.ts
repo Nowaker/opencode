@@ -62,7 +62,10 @@ const client = TestAI.layer({
         reason: provider.finish,
         usage: { inputTokens: 15, nonCachedInputTokens: 15, outputTokens: 6 },
       }),
-      StreamEvent.finish({ reason: provider.finish }),
+      StreamEvent.finish({
+        reason: provider.finish,
+        usage: { inputTokens: 15, nonCachedInputTokens: 15, outputTokens: 6 },
+      }),
     )
   },
   generate: () => Effect.die("unused"),

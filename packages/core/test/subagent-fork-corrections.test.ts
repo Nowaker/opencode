@@ -105,7 +105,7 @@ it.live("R4 resolves an implicit configured primary for forks and their continua
     const id = childID(first.metadata)
     expect(yield* call({ sessionID: id })).toMatchObject({
       status: "completed",
-      metadata: { sessionID: id, status: "completed" },
+      metadata: { sessionID: id, status: "running" },
     })
   }),
 )

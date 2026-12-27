@@ -1014,14 +1014,14 @@ describe("SubagentTool reporting", () => {
         childText,
       )
 
-      yield* llm.push(TestLLM.stop())
+      yield* llm.push(TestLLM.stop(), TestLLM.stop(), TestLLM.stop())
       const resumed = yield* fixture.call("fork-resumed", { sessionID: childID })
       expect(resumed.metadata).toEqual({ sessionID: childID, status: "running" })
       yield* fixture.sessions.wait(childID)
       yield* fixture.sessions.wait(fixture.parent.id)
       const reports = (yield* fixture.notices).filter((item) => item.metadata?.["source"] === "subagent")
       expect(reports).toHaveLength(2)
-      expect(reports[1]?.text).toContain("Subagent completed without a text response.")
+      expect(reports[1]?.text).toContain("Response remained empty after two continuations")
       expect(reports[1]?.text).not.toContain(childText)
     }),
   )

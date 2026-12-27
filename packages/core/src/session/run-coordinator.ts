@@ -289,6 +289,8 @@ export const make = <Key, E, Reason = never>(options: {
             Effect.sync(() => {
               if (execution.bootstrapped) stop(key, execution, options.shutdownReason)
             }),
+            // Like the unclaimed runtime fork: the execution must reach its started hook before a scope close.
+            { startImmediately: true },
           )
           .pipe(
             Effect.orDie,

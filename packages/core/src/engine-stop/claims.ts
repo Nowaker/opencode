@@ -20,6 +20,7 @@ export interface Reservation {
     effect: Effect.Effect<A, E, R>,
     scope: Scope.Scope,
     shutdown?: Effect.Effect<void>,
+    options?: { readonly startImmediately?: boolean },
   ) => Effect.Effect<Fiber.Fiber<A, E | OwnershipError>, OwnershipError, R>
 }
 
@@ -86,14 +87,14 @@ export function make(state: State) {
       [ReservationTypeId]: ReservationTypeId,
       release: release(owner),
       run,
-      fork: (effect, scope, shutdown) =>
+      fork: (effect, scope, shutdown, options) =>
         Effect.uninterruptible(
           Effect.suspend(() => {
             if (state.owners.get(owner.key) !== owner)
               return Effect.fail(new OwnershipError({ reason: "expired-reservation" }))
             const pending: Owner = { key: owner.key, shutdown: owner.shutdown }
             state.enter(pending)
-            return Effect.forkIn(reservation(pending).run(effect, shutdown), scope).pipe(
+            return Effect.forkIn(reservation(pending).run(effect, shutdown), scope, options).pipe(
               Effect.tap((fiber) => Effect.sync(() => fiber.addObserver(() => state.release(pending)))),
               Effect.onExit((exit) => (Exit.isFailure(exit) ? release(pending) : Effect.void)),
             )

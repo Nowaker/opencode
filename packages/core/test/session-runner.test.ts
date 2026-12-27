@@ -790,7 +790,7 @@ const setupOverflowRecovery = Effect.fnUntraced(function* (s: Scenario) {
   s.requests.length = 0
 })
 
-const messageTexts = (request: LLMRequest, role: "user" | "system") =>
+const messageTexts = (request: LLMRequest, role: "user" | "system" | "assistant") =>
   request.messages.flatMap((message) =>
     message.role === role ? message.content.flatMap((content) => (content.type === "text" ? [content.text] : [])) : [],
   )
@@ -1684,7 +1684,7 @@ describe("SessionRunnerLLM", () => {
     expect(userTexts(s.requests[0])).not.toContain("Visible during natural continuation")
     expect(userTexts(s.requests[1])).toContain("Visible during natural continuation")
     expect(userTexts(s.requests[1])).not.toContain("Ignored during natural continuation")
-    expect(s.requests[1]?.toolChoice).toMatchObject({ type: "none" })
+    expect(messageTexts(s.requests[1], "assistant")).toContainEqual(expect.stringContaining("last step"))
     expect(s.executions).toEqual(["Continue naturally"])
     expect(yield* s.inbox).toEqual([])
   })
@@ -6627,13 +6627,20 @@ describe("SessionRunnerLLM", () => {
             }),
           )
           yield* insertSession(otherSessionID)
-          const sibling = yield* service.ask({ sessionID, action: "deploy", resources: ["sibling"] })
           const other = yield* service.ask({ sessionID: otherSessionID, action: "deploy", resources: ["other"] })
+          const siblingID = Permission.ID.create()
           const requestID = Permission.ID.create()
           const ready = yield* Deferred.make<void>()
           yield* s.bus.subscribe(Permission.Event.Asked).pipe(
             Stream.filter((event) => event.data.id === requestID),
             Stream.runForEach(() => Deferred.succeed(ready, undefined)),
+            Effect.forkScoped({ startImmediately: true }),
+          )
+          // A decline interrupts the step, so the reply waits until the parallel independent call has finished.
+          const independent = yield* Deferred.make<void>()
+          yield* s.bus.subscribe(SessionEvent.Tool.Success).pipe(
+            Stream.filter((event) => event.data.id === "call-independent"),
+            Stream.runForEach(() => Deferred.succeed(independent, undefined)),
             Effect.forkScoped({ startImmediately: true }),
           )
           const registry = yield* Tool.Service
@@ -6647,13 +6654,22 @@ describe("SessionRunnerLLM", () => {
                 output: Schema.Struct({}),
                 execute: (_input, context) =>
                   service
-                    .assert({
-                      id: requestID,
-                      action: "deploy",
-                      resources: ["target"],
+                    .ask({
                       ...Permission.invocation(context),
+                      id: siblingID,
+                      action: "deploy",
+                      resources: ["sibling"],
+                      source: { type: "tool", messageID: context.messageID, id: "call-sibling" },
                     })
                     .pipe(
+                      Effect.andThen(
+                        service.assert({
+                          id: requestID,
+                          action: "deploy",
+                          resources: ["target"],
+                          ...Permission.invocation(context),
+                        }),
+                      ),
                       Effect.as({ output: {}, content: "Granted" }),
                       Effect.mapError((error) => new Tool.Error({ message: "Unable to deploy", error })),
                     ),
@@ -6663,16 +6679,17 @@ describe("SessionRunnerLLM", () => {
           )
           yield* s.admit("Request approval and keep doing independent work")
           yield* s.llm.push(
-            [
+            TestLLM.toolCalls(
               StreamEvent.stepStart({ index: 0 }),
               StreamEvent.toolCall({ id: "call-permitted", name: "permitted", input: {} }),
               StreamEvent.toolCall({ id: "call-independent", name: "echo", input: { text: "Independent result" } }),
               StreamEvent.stepFinish({ index: 0, reason: "tool-calls" }),
-            ],
-            TestLLM.stop(),
+            ),
+            TestLLM.text("Independent work complete", "permission-continuation"),
           )
           const run = yield* s.resume.pipe(Effect.exit, Effect.forkScoped)
           yield* Deferred.await(ready)
+          yield* Deferred.await(independent)
 
           yield* service.reply({ requestID, ...reply })
 
@@ -6681,7 +6698,7 @@ describe("SessionRunnerLLM", () => {
           expect(s.requests).toHaveLength(decline ? 1 : 2)
           expect(outcome._tag).toBe(decline ? "Failure" : "Success")
           expect((yield* service.list()).map((request) => request.id)).toEqual(
-            decline ? [other.id] : [sibling.id, other.id],
+            decline ? [other.id] : [other.id, siblingID],
           )
           expect(yield* s.context).toMatchObject([
             Expected.user("Request approval and keep doing independent work"),

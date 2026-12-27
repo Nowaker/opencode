@@ -522,10 +522,12 @@ describe("SubagentReport settlement", () => {
         run: execution.resume(child).pipe(Effect.as("")),
       })
 
-      // Match the tool's onInterrupt: cancel the job and interrupt the execution before
-      // the coordinator's leading yield lets `started` run.
-      yield* jobs.cancel(child)
-      yield* execution.interrupt(child)
+      // Interrupt the execution while cancellation closes the job scope. Closing the scope
+      // waits for resume's finalizer, which waits for the execution to settle.
+      yield* Effect.all([jobs.cancel(child), execution.interrupt(child)], {
+        concurrency: "unbounded",
+        discard: true,
+      })
       yield* execution.awaitIdle(child)
 
       const reports = yield* SessionInbox.list(database.db, parent)

@@ -1,5 +1,5 @@
 import { expect } from "bun:test"
-import { Effect, Fiber, Scope } from "effect"
+import { Effect, Fiber, Scope, Stream } from "effect"
 import { TestLLM } from "@opencode/ai/testing"
 import { JobTable } from "@opencode/core/job/sql"
 import { LocationServiceMap } from "@opencode/core/location-service-map"
@@ -7,6 +7,7 @@ import { PluginHooks } from "@opencode/core/plugin/hooks"
 import { SessionRestart } from "@opencode/core/session/execution/restart"
 import { SessionStore } from "@opencode/core/session/store"
 import { SessionMessage } from "@opencode/core/session/message"
+import { SessionEvent } from "@opencode/core/session/event"
 import { Agent } from "@opencode/core/agent"
 import { childID, it, setup } from "./fixture/subagent-options"
 
@@ -38,15 +39,29 @@ for (const mode of ["new", "resume", "restart"] as const) {
                 child: { title: "Resumed output", agent: Agent.ID.make("reviewer"), model: s.model },
               })
             : undefined
+        const notice = yield* s.bus.subscribe(SessionEvent.InboxEnqueued).pipe(
+          Stream.filter(
+            (event) =>
+              event.data.sessionID === s.parent.id &&
+              event.data.item.type === "synthetic" &&
+              event.data.item.payload.text.includes("\nanswer 25\n"),
+          ),
+          Stream.take(1),
+          Stream.runCollect,
+          Effect.forkScoped({ startImmediately: true }),
+        )
         const result = yield* s.call(fork ? { sessionID: fork.id } : { fork: true }, (update) =>
           install(childID(update)).pipe(Effect.asVoid),
         )
-        expect(result.content).toEqual([
-          {
-            type: "text",
-            text: `<subagent sessionID="${childID(result.metadata)}" state="completed">\nanswer 25\n</subagent>`,
+        expect(result.metadata).toMatchObject({ status: "running" })
+        const report = Array.from(yield* Fiber.join(notice))[0]?.data.item
+        expect(report).toMatchObject({
+          type: "synthetic",
+          payload: {
+            text: expect.stringContaining("\nanswer 25\n"),
+            metadata: { childID: childID(result.metadata), state: "completed" },
           },
-        ])
+        })
         return
       }
       const child = yield* s.sessions.create({ parentID: s.parent.id, model: s.model })

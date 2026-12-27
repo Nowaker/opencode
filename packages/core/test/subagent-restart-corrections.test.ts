@@ -2,7 +2,6 @@ import { expect } from "bun:test"
 import { eq } from "drizzle-orm"
 import { Deferred, Effect, Fiber, Stream } from "effect"
 import { TestLLM } from "@opencode/ai/testing"
-import { Job } from "@opencode/core/job"
 import { JobTable } from "@opencode/core/job/sql"
 import { Session } from "@opencode/core/session"
 import { SessionRestart } from "@opencode/core/session/execution/restart"
@@ -132,14 +131,8 @@ it.live("F2 preserves a group launched by an idle parent awakened during restart
       .run()
     yield* SessionRestart.Service.use((restart) => restart.resumeSuspendedSessions).pipe(
       Effect.provide(SessionRestart.layer()),
-      Effect.provideService(Job.Service, {
-        ...s.jobs,
-        completeBackground: (id) =>
-          id === previousNotice
-            ? Deferred.await(childRunning).pipe(Effect.andThen(s.jobs.completeBackground(id)))
-            : s.jobs.completeBackground(id),
-      }),
     )
+    yield* Deferred.await(childRunning)
     const fresh = yield* SubagentGroup.get(s.db, s.parent.id, "fresh")
     expect(fresh?.slots).toMatchObject([{ status: "running" }])
     expect(fresh?.delivered).toBe(false)
