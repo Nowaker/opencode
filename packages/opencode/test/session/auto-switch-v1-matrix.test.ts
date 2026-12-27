@@ -67,6 +67,7 @@ type Early = (move: "leave" | "return", facts: { readonly compacted: boolean; re
 
 const setup = Effect.fnUntraced(function* (fixtureOptions: {
   readonly claudeInputLimit?: number
+  readonly gptInputLimit?: number
   readonly pinnedProfile?: string
   readonly routes?: { readonly source: Route; readonly target: Route }
   readonly disableClaudeEffort?: boolean
@@ -116,7 +117,7 @@ const setup = Effect.fnUntraced(function* (fixtureOptions: {
       [openai.providerID]: {
         npm: "@ai-sdk/openai", options,
         models: { [openai.modelID]: {
-          ...model, options: { store: false }, variants: {
+          ...model, limit: { ...model.limit, input: fixtureOptions.gptInputLimit }, options: { store: false }, variants: {
             [openai.variant]: { reasoningEffort: openai.variant }, max: { reasoningEffort: "max" },
           },
           headers: fixtureOptions.pinnedProfile ? { "x-meridian-profile": fixtureOptions.pinnedProfile } : undefined,
@@ -559,6 +560,27 @@ for (const { name, home, away, second, homeWire, awayWire } of directions) {
     expectAnswer(yield* ctx.submit(prompt), home, prompt.messageID, "Answered at home")
     expectPosts(ctx.fixture, [paths[homeWire]])
     expect(asked).toBe(2)
+    expect(AutoSwitch.stored(yield* ctx.sessions.get(ctx.sessionID)).episode).toBeUndefined()
+  }))
+
+  it.instance(`a ${name} session whose early move was withdrawn may still switch once its own side refuses`, () => Effect.gen(function* () {
+    let asked = 0
+    const ctx = yield* setup({ early: () => ++asked === 1 })
+    ctx.fixture.enqueue(homeWire, refusal)
+    ctx.fixture.enqueue(awayWire, "Switched after all")
+    const prompt = submission(ctx.sessionID, home, "First.")
+    expectAnswer(yield* ctx.submit(prompt), away, prompt.messageID, "Switched after all")
+    expectPosts(ctx.fixture, [paths[homeWire], paths[awayWire]])
+  }))
+
+  it.instance(`a ${name} session whose early target cannot take its history waits when its own side refuses too`, () => Effect.gen(function* () {
+    const ctx = yield* setup({ second, ...(homeWire === "anthropic" ? { gptInputLimit: 128 } : { claudeInputLimit: 128 }), early: (move) => move === "leave" })
+    // Only the second route there is free by then, and it could take the history.
+    ctx.fixture.enqueue("availability", true, false)
+    ctx.fixture.enqueue(homeWire, refusal)
+    yield* ctx.submit(submission(ctx.sessionID, home, "First."))
+    expectPosts(ctx.fixture, [paths[homeWire]])
+    expect(yield* (yield* SessionPause.Service).get(ctx.sessionID)).toBeDefined()
     expect(AutoSwitch.stored(yield* ctx.sessions.get(ctx.sessionID)).episode).toBeUndefined()
   }))
 

@@ -3419,8 +3419,8 @@ const layer = Layer.effect(
         let declinedEarly = false
         // At most one switch each way in a run, early ones and those a refusal forced counted together: once it left or
         // came home it does not leave early again, and a refusal at home does not send it back to the side it was on
-        // early, on whatever route and whether or not anything was sent there. Only a return the policy asked for leaves
-        // that way open. A later run may still switch when its own side turns out to be spent.
+        // early, on whatever route and whether or not anything was sent there, nor to one that could not take an early
+        // move. Only a return the policy asked for and a departure it withdrew leave that way open. A later run may still switch when its own side turns out to be spent.
         let mayLeaveEarly = true
         let earlySide: ReturnType<typeof MeridianRouting.routeProvider>
         const wasThereEarly = ({ target }: AutoSwitchSchema.Episode) => {
@@ -3769,9 +3769,12 @@ const layer = Layer.effect(
           }
           // The side it left still takes work, so whatever keeps the other one from going on sends the session home
           // instead of parking it or ending its turn.
+          // A departure withdrawn before its first request says nothing against that side; one it could not take does.
+          let withdrawn = false
           const goHome = (ran = false) => {
             declinedEarly = true
             mayLeaveEarly = false
+            if (sticky?.early && !withdrawn) wasThereEarly(sticky)
             if (!ran) step--
           }
           const effectiveRoute = (returning ? preferredRoute : sticky?.target) ?? preferredRoute
@@ -4453,7 +4456,7 @@ const layer = Layer.effect(
                     if (stickyAtDispatch.early) wasThereEarly(stickyAtDispatch)
                     AutoSwitch.markServing(stickyAtDispatch)
                     return true
-                  })
+                  }).pipe(Effect.tap((goes) => Effect.sync(() => { withdrawn = !goes })))
               : undefined,
           }).pipe(Effect.ensuring(Effect.sync(() => AutoSwitch.stopServing(sessionID))))
           if (returning && outcome === "blocked") {
