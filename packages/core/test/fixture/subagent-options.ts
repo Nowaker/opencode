@@ -29,7 +29,7 @@ import { Tool } from "@opencode/core/tool"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Global } from "@opencode/util/global"
 import { tempGlobalLayer } from "./global"
-import { offlineModels } from "./models"
+import { smallModels } from "./models"
 import { tmpdirScoped } from "./tmpdir"
 import { testEffect } from "../lib/effect"
 import { executeTool, toolIdentity } from "../lib/tool"
@@ -58,7 +58,7 @@ export const it = testEffect(
       ]),
       [
         Global.node.replace(tempGlobalLayer),
-        offlineModels,
+        smallModels,
         Watcher.node.replace(Watcher.configured({ enabled: false })),
         LayerNodePlatform.aiClient.replace(llm),
         SessionRunnerModel.node.replace(
