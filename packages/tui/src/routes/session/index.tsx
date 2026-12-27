@@ -3310,14 +3310,155 @@ function toolFindPreview(part: ToolPart, display: () => FindDisplay | undefined)
   }, display)
 }
 
+// A call and its output are two entries of the transcript, each with its own place to scroll and jump to, drawn as one
+// box while the output is drawn as a block. The entries stack their pieces without a gap between them: one bar, one
+// background that lights up as a whole, one blank line between pieces, and what the call ends with (its error, its
+// time, its actions) once, after the last piece.
+type ToolBox = {
+  readonly part: () => ToolPart
+  readonly joined: () => boolean
+  readonly callCompact: () => boolean
+  readonly outputCompact: () => boolean
+  readonly hover: () => boolean
+  readonly setHover: (value: boolean) => void
+  /** The call's time and duration. */
+  readonly timestamp: () => string | undefined
+  /** Whether the output's own hint is the last line, so the time goes on after it. */
+  readonly endsWithHint: () => boolean
+}
+const toolBox = createContext<ToolBox>()
+
+function outputIsCompact(ctx: ReturnType<typeof use>, part: ToolPart, callCompact: boolean, held = false) {
+  if (part.state.status === "completed") return held || !ctx.filter().tool_outputs.shown
+  return callCompact
+}
+
+// `output` says whether the call has output drawn as a block, `hint` whether that block ends in a hint.
+function ToolBoxProvider(props: {
+  part: ToolPart
+  output: boolean
+  held?: boolean
+  hint?: boolean
+  children: JSX.Element
+}) {
+  const ctx = use()
+  const call = useContext(toolCallScope)
+  const [hover, setHover] = createSignal(false)
+  const callCompact = () => call?.compact() === true
+  const outputCompact = () => outputIsCompact(ctx, props.part, callCompact(), props.held)
+  const joined = createMemo(() => props.output && !(callCompact() && outputCompact()))
+  const timestamp = createMemo(() =>
+    joined() ? formatToolTimestamp(props.part.state, toolFooter(ctx, props.part)) : undefined,
+  )
+  const endsWithHint = () => props.hint === true && !outputCompact() && props.part.state.status !== "error"
+  return (
+    <toolBox.Provider value={{ part: () => props.part, joined, callCompact, outputCompact, hover, setHover, timestamp, endsWithHint }}>
+      {props.children}
+    </toolBox.Provider>
+  )
+}
+
+// A piece of a call's box: the first one opens it, every other goes on below without a gap.
+function ToolBoxPiece(props: {
+  first?: boolean
+  id?: string
+  onMouseOver?: () => void
+  onMouseOut?: () => void
+  onMouseUp?: (event: MouseEvent) => void
+  children: JSX.Element
+}) {
+  const { theme } = useTheme()
+  const box = useContext(toolBox)
+  return (
+    <box
+      id={props.id}
+      ref={(el: BoxRenderable) => alwaysSeparate.add(el)}
+      onMouseOver={props.onMouseOver}
+      onMouseOut={props.onMouseOut}
+      onMouseUp={props.onMouseUp}
+      border={["left"]}
+      paddingTop={props.first ? 1 : 0}
+      paddingBottom={1}
+      paddingLeft={2}
+      marginTop={props.first ? 1 : 0}
+      flexShrink={0}
+      backgroundColor={box?.hover() ? theme.backgroundMenu : theme.backgroundPanel}
+      customBorderChars={SplitBorder.customBorderChars}
+      borderColor={theme.background}
+    >
+      {props.children}
+    </box>
+  )
+}
+
+// Lines of a call's output, such as how many matches it found, in the box while there is one.
+function ToolBoxLines(props: { children: JSX.Element }) {
+  const box = useContext(toolBox)
+  return (
+    <Show when={box?.joined()} fallback={props.children}>
+      <ToolBoxPiece>{props.children}</ToolBoxPiece>
+    </Show>
+  )
+}
+
+function ToolBoxEnd(props: { box: ToolBox }) {
+  const { theme } = useTheme()
+  return (
+    <>
+      <Show when={props.box.part().state.status === "error" && !props.box.callCompact()}>
+        <ToolBoxPiece>
+          <ToolError part={props.box.part()} />
+        </ToolBoxPiece>
+      </Show>
+      {/* There from the first output on, so a call that finishes moves nothing: its time and actions fill the row. */}
+      <Show when={!props.box.endsWithHint()}>
+        <ToolBoxPiece>
+          <box flexDirection="row" gap={2}>
+            <text ref={markOwnIds} flexGrow={1} flexShrink={1} fg={theme.textMuted}>
+              {props.box.timestamp()}
+            </text>
+            <ToolActions part={props.box.part()} />
+          </box>
+        </ToolBoxPiece>
+      </Show>
+    </>
+  )
+}
+
+function ToolError(props: { part: ToolPart }) {
+  const { theme } = useTheme()
+  const call = useContext(toolCallScope)
+  const error = () => (props.part.state.status === "error" ? props.part.state.error : undefined)
+  const ref = findTextRef(props.part.messageID, props.part.id, `${props.part.id}:error`, findBodyOrdinal(call?.findOrdinal() ?? 0, 2), () => toolDisplay(props.part.tool) === "generic")
+  return (
+    <Show when={error()}>
+      <text fg={theme.error} ref={ref}>{error()}</text>
+    </Show>
+  )
+}
+
+// A step still running has no boundary after its tool calls to cut or revert at.
+function toolSettled(part: ToolPart) {
+  return part.state.status === "completed" || part.state.status === "error"
+}
+
+function ToolActions(props: { part: ToolPart }) {
+  return (
+    <Show when={toolSettled(props.part)}>
+      <ActionsButton messageID={props.part.messageID} partID={props.part.id} />
+    </Show>
+  )
+}
+
 // `copyText` is the call as text where it is more than its one-line summary.
 function ToolCallDisclosure(props: { part: ToolPart; copyText?: () => string | undefined; children: JSX.Element }) {
   const scope = useContext(toolCallScope)
   const ctx = use()
+  const box = useContext(toolBox)
   const path = usePathFormatter()
   const copyText = () => props.copyText?.() ?? toolCallText(props.part, path.format)
   return (
-    <TranscriptDisclosure compact={scope?.compact() ?? false} label={scope?.label() ?? "Tool call"} id={props.part.id} findReveal={ctx.find.revealed() === props.part.id} copyText={copyText}>
+    <TranscriptDisclosure compact={scope?.compact() ?? false} label={scope?.label() ?? "Tool call"} id={props.part.id} findReveal={ctx.find.revealed() === props.part.id} copyText={copyText} frame={box?.joined() ? (label) => <ToolBoxPiece first>{label}</ToolBoxPiece> : undefined}>
       {props.children}
     </TranscriptDisclosure>
   )
@@ -3457,18 +3598,23 @@ type ToolProps = {
   part: ToolPart
 }
 
-function ToolOutputDisclosure(props: { part: ToolPart; held?: boolean; copyText: () => string | undefined; children: JSX.Element }) {
+function ToolOutputDisclosure(props: { part: ToolPart; copyText: () => string | undefined; children: JSX.Element }) {
   const ctx = use()
   const call = useContext(toolCallScope)
-  const compact = () =>
-    props.part.state.status === "completed"
-      ? props.held === true || !ctx.filter().tool_outputs.shown
-      : call?.compact() === true
+  const box = useContext(toolBox)
+  const compact = () => (box ? box.outputCompact() : outputIsCompact(ctx, props.part, call?.compact() === true))
   return (
     <box id={toolOutputRowID(props.part.id)} flexDirection="column" flexShrink={0}>
-      <TranscriptDisclosure compact={compact()} label="Tool output" findReveal={ctx.find.revealed() === toolOutputRowID(props.part.id)} copyText={props.copyText}>
+      <TranscriptDisclosure
+        compact={compact()}
+        label="Tool output"
+        findReveal={ctx.find.revealed() === toolOutputRowID(props.part.id)}
+        copyText={props.copyText}
+        frame={box?.joined() ? (label) => <ToolBoxPiece>{label}</ToolBoxPiece> : undefined}
+      >
         {props.children}
       </TranscriptDisclosure>
+      <Show when={box?.joined() ? box : undefined}>{(box) => <ToolBoxEnd box={box()} />}</Show>
     </box>
   )
 }
@@ -3675,8 +3821,11 @@ function GenericTool(props: ToolProps) {
     const yaml = yamlOutput()
     return yaml ? yaml.rows.length > 0 : Boolean(limited())
   }
+  const outputDrawn = () => outputShown() && (outputVisible() || outputCollapsed())
+  // A call drawn as one line stays one while its output is a label under it.
+  const outputBlock = () => outputDrawn() && (inputBlock() !== undefined || (!outputCompact() && !offerOutput()))
   return (
-    <>
+    <ToolBoxProvider part={props.part} output={outputBlock()} held={offerOutput()} hint={outputCollapsed()}>
       <ToolCallDisclosure
         part={props.part}
         copyText={() => (inputBlock() ? `# ${props.tool}\n\n${inputText()}` : `${props.tool} ${input(props.input)}`.trim())}
@@ -3728,8 +3877,8 @@ function GenericTool(props: ToolProps) {
           )}
         </Show>
       </ToolCallDisclosure>
-      <Show when={outputShown() && (outputVisible() || outputCollapsed())}>
-        <ToolOutputDisclosure part={props.part} held={offerOutput()} copyText={outputText}>
+      <Show when={outputDrawn()}>
+        <ToolOutputDisclosure part={props.part} copyText={outputText}>
           <BlockTool
             hint={expandHint(outputCollapsed(), outputExpanded())}
             collapsed={() => (outputVisible() ? undefined : collapsedOutput())}
@@ -3739,7 +3888,7 @@ function GenericTool(props: ToolProps) {
           </BlockTool>
         </ToolOutputDisclosure>
       </Show>
-    </>
+    </ToolBoxProvider>
   )
 }
 
@@ -4069,7 +4218,11 @@ function InlineTool(props: {
   const failed = createMemo(() => Boolean(error() && !denied()))
   const errorKey = findBodyKey(props.part.messageID, { key: `${props.part.id}:error` }, "root")
   const errorRef = findTextRef(props.part.messageID, props.part.id, `${props.part.id}:error`, findBodyOrdinal(call?.findOrdinal() ?? 0, 2), () => toolDisplay(props.part.tool) === "generic")
-  const timestamp = createMemo(() => formatToolTimestamp(props.part.state, toolFooter(ctx, props.part)))
+  const box = useContext(toolBox)
+  const joined = () => box?.joined() === true && !box.callCompact()
+  const timestamp = createMemo(() =>
+    box?.joined() ? undefined : formatToolTimestamp(props.part.state, toolFooter(ctx, props.part)),
+  )
   const clickable = createMemo(() => Boolean(props.onClick || failed()))
   const fg = createMemo(() => {
     if (props.color) return props.color
@@ -4080,9 +4233,31 @@ function InlineTool(props: {
     return theme.text
   })
 
-  return (
+  const pointer = {
+    onMouseOver: () => {
+      if (!clickable()) return
+      setHover(true)
+      if (joined()) box?.setHover(true)
+    },
+    onMouseOut: () => {
+      setHover(false)
+      if (joined()) box?.setHover(false)
+    },
+    onMouseUp: (event: MouseEvent) => {
+      if (ctx.textClick(event)) return
+      if (!isClick(event)) return
+      if (idUnder(renderer.currentRenderBuffer, event)) return
+      if (failed()) {
+        setErrorExpanded((value) => !value)
+        return
+      }
+      props.onClick?.()
+    },
+  }
+  const row = (inside: boolean) => (
     <InlineToolRow
-      id={call?.compact() ? undefined : props.part.id}
+      id={inside || call?.compact() ? undefined : props.part.id}
+      inside={inside}
       icon={props.icon}
       iconColor={props.iconColor}
       color={fg()}
@@ -4102,26 +4277,24 @@ function InlineTool(props: {
       details={props.details}
       timestampColor={theme.textMuted}
       findRef={props.findRef}
-      onMouseOver={() => clickable() && setHover(true)}
-      onMouseOut={() => setHover(false)}
-      onMouseUp={(event) => {
-        if (ctx.textClick(event)) return
-        if (!isClick(event)) return
-        if (idUnder(renderer.currentRenderBuffer, event)) return
-        if (failed()) {
-          setErrorExpanded((value) => !value)
-          return
-        }
-        props.onClick?.()
-      }}
+      {...(inside ? {} : pointer)}
     >
       {props.children}
     </InlineToolRow>
+  )
+  return (
+    <Show when={joined()} fallback={row(false)}>
+      <ToolBoxPiece first id={props.part.id} {...pointer}>
+        {row(true)}
+      </ToolBoxPiece>
+    </Show>
   )
 }
 
 export function InlineToolRow(props: {
   id?: string
+  /** Drawn inside the call's box, which has the margins and the indent. */
+  inside?: boolean
   icon: string
   iconColor?: RGBA
   color?: RGBA
@@ -4149,7 +4322,7 @@ export function InlineToolRow(props: {
   return (
     <box
       id={props.id}
-      paddingLeft={3}
+      paddingLeft={props.inside ? 0 : 3}
       onMouseOver={props.onMouseOver}
       onMouseOut={props.onMouseOut}
       onMouseUp={props.onMouseUp}
@@ -4246,6 +4419,7 @@ function collapsedRef(collapsed: () => CollapsedPart | undefined, ref: (target: 
   }
 }
 
+// `part` is given by the block that draws a call itself, not its output.
 function BlockTool(props: {
   title?: string
   titleRef?: (target: TextRenderable) => void
@@ -4262,17 +4436,21 @@ function BlockTool(props: {
   const ctx = use()
   const renderer = useRenderer()
   const call = useContext(toolCallScope)
-  const [hover, setHover] = createSignal(false)
-  const error = createMemo(() => (props.part?.state.status === "error" ? props.part.state.error : undefined))
-  const errorRef = props.part && findTextRef(props.part.messageID, props.part.id, `${props.part.id}:error`, findBodyOrdinal(call?.findOrdinal() ?? 0, 2), () => !!props.part && toolDisplay(props.part.tool) === "generic")
-  const timestamp = createMemo(() =>
-    props.part ? formatToolTimestamp(props.part.state, toolFooter(ctx, props.part)) : undefined,
-  )
-  // A step still running has no boundary after its tool calls to cut or revert at.
-  const settled = createMemo(() => props.part?.state.status === "completed" || props.part?.state.status === "error")
+  const box = useContext(toolBox)
+  const [hovered, setHovered] = createSignal(false)
+  const joined = () => box?.joined() === true
+  const hover = () => (joined() ? box!.hover() : hovered())
+  const setHover = (value: boolean) => (joined() ? box!.setHover(value) : setHovered(value))
+  // Below the call, or below the label that stands for it.
+  const continued = () => joined() && (!props.part || box!.callCompact())
+  const timestamp = createMemo(() => {
+    if (joined()) return !props.part && box!.endsWithHint() ? box!.timestamp() : undefined
+    return props.part ? formatToolTimestamp(props.part.state, toolFooter(ctx, props.part)) : undefined
+  })
+  const settled = () => props.part !== undefined && toolSettled(props.part)
   const actions = () => (
-    <Show when={settled() && props.part}>
-      {(part) => <ActionsButton messageID={part().messageID} partID={part().id} />}
+    <Show when={joined() ? (!props.part && box!.endsWithHint() ? box!.part() : undefined) : props.part}>
+      {(part) => <ToolActions part={part()} />}
     </Show>
   )
   return (
@@ -4280,10 +4458,10 @@ function BlockTool(props: {
       id={call?.compact() ? undefined : props.part?.id}
       ref={(el: BoxRenderable) => alwaysSeparate.add(el)}
       border={["left"]}
-      paddingTop={1}
+      paddingTop={continued() ? 0 : 1}
       paddingBottom={1}
       paddingLeft={2}
-      marginTop={1}
+      marginTop={continued() ? 0 : 1}
       gap={1}
       backgroundColor={hover() ? theme.backgroundMenu : theme.backgroundPanel}
       customBorderChars={SplitBorder.customBorderChars}
@@ -4306,7 +4484,7 @@ function BlockTool(props: {
                 <text flexGrow={1} flexShrink={1} fg={theme.textMuted} ref={props.titleRef}>
                   {title()}
                 </text>
-                <Show when={!props.hint && !timestamp()}>{actions()}</Show>
+                <Show when={!joined() && !props.hint && !timestamp()}>{actions()}</Show>
               </box>
             }
           >
@@ -4333,10 +4511,10 @@ function BlockTool(props: {
           </box>
         )}
       </Show>
-      <Show when={error()}>
-        <text fg={theme.error} ref={errorRef}>{error()}</text>
+      <Show when={!joined() || box!.callCompact() ? props.part : undefined}>
+        {(part) => <ToolError part={part()} />}
       </Show>
-      <Show when={!props.hint && (timestamp() || (settled() && !props.title))}>
+      <Show when={!props.hint && !joined() && (timestamp() || (settled() && !props.title))}>
         <box flexDirection="row" gap={2} paddingLeft={props.title ? 3 : 0}>
           <text ref={markOwnIds} flexGrow={1} flexShrink={1} fg={theme.textMuted}>
             {timestamp()}
@@ -4407,7 +4585,7 @@ function Shell(props: ToolProps) {
   }
 
   return (
-    <>
+    <ToolBoxProvider part={props.part} output={Boolean(output())} hint={collapsed().overflow}>
       <ToolCallDisclosure
         part={props.part}
         copyText={() => [summary.text(), `$ ${command()}`].filter(Boolean).join("\n\n")}
@@ -4434,7 +4612,7 @@ function Shell(props: ToolProps) {
                 when={ctx.tui.syntax?.bash !== false}
                 fallback={
                   <Show when={isRunning()} fallback={<text fg={theme.text} ref={shellRef}>$ {command()}</text>}>
-                    <Spinner color={theme.text} textRef={inlineRef}>{command()}</Spinner>
+                    <RunningCommand textRef={inlineRef}>{command()}</RunningCommand>
                   </Show>
                 }
               >
@@ -4457,7 +4635,7 @@ function Shell(props: ToolProps) {
           </BlockTool>
         </ToolOutputDisclosure>
       </Show>
-    </>
+    </ToolBoxProvider>
   )
 }
 
@@ -4484,8 +4662,24 @@ export function ShellCommand(props: { command: string; running: boolean; findRef
   const spans = children(() => <CommandSpans segments={segments()} />)
   return (
     <Show when={props.running} fallback={<text fg={theme.text} ref={props.findRef}>$ {spans()}</text>}>
-      <Spinner color={theme.text} textRef={props.runningRef}>{spans()}</Spinner>
+      <RunningCommand textRef={props.runningRef}>{spans()}</RunningCommand>
     </Show>
+  )
+}
+
+// The spinner stands beside the command without sharing a row box with it: in ClippedRows a row box is measured no
+// higher than the limit, so a cut command would report nothing hidden and offer no "Click to expand".
+function RunningCommand(props: { textRef?: (target: TextRenderable) => void; children: JSX.Element }) {
+  const { theme } = useTheme()
+  return (
+    <box paddingLeft={2} flexShrink={0}>
+      <box position="absolute" left={0} top={0}>
+        <Spinner color={theme.text} />
+      </box>
+      <text flexShrink={0} fg={theme.text} ref={(target: TextRenderable) => props.textRef?.(target)}>
+        {props.children}
+      </text>
+    </box>
   )
 }
 
@@ -4534,7 +4728,7 @@ function Write(props: ToolProps) {
   )
 
   return (
-    <>
+    <ToolBoxProvider part={props.part} output={diagnostics().length > 0 && (written() || writing())}>
       <ToolCallDisclosure part={props.part} copyText={() => [summary.text(), code()].filter(Boolean).join("\n\n")}>
         <Switch>
           <Match when={written() || writing()}>
@@ -4574,7 +4768,7 @@ function Write(props: ToolProps) {
           </BlockTool>
         </ToolOutputDisclosure>
       </Show>
-    </>
+    </ToolBoxProvider>
   )
 }
 
@@ -4594,8 +4788,9 @@ function ToolResultCounter(props: { readonly part: ToolPart; readonly text: stri
 
 function ToolResultLine(props: { readonly children: JSX.Element; readonly textRef?: (target: TextRenderable) => void }) {
   const { theme } = useTheme()
+  const box = useContext(toolBox)
   return (
-    <box paddingLeft={3}>
+    <box paddingLeft={box?.joined() ? 0 : 3}>
       <text paddingLeft={3} fg={theme.textMuted} ref={props.textRef}>
         {props.children}
       </text>
@@ -4645,7 +4840,7 @@ function Read(props: ToolProps) {
   })
   const preview = () => found.outputShown() && display()
   return (
-    <>
+    <ToolBoxProvider part={props.part} output={found.previewOpen()} held={loaded().length === 0 && found.held()} hint={found.expanded()}>
       <ToolCallDisclosure part={props.part}>
         <InlineTool
           icon="→"
@@ -4660,10 +4855,14 @@ function Read(props: ToolProps) {
         </InlineTool>
       </ToolCallDisclosure>
       <Show when={loaded().length > 0 || preview()}>
-        <ToolOutputDisclosure part={props.part} held={loaded().length === 0 && found.held()} copyText={() => [...loaded().map((path) => `↳ Loaded ${pathFormatter.format(path)}`), display()].filter(Boolean).join("\n\n")}>
-          <For each={loaded()}>
-            {(filepath) => <ToolResultLine>↳ Loaded {pathFormatter.format(filepath)}</ToolResultLine>}
-          </For>
+        <ToolOutputDisclosure part={props.part} copyText={() => [...loaded().map((path) => `↳ Loaded ${pathFormatter.format(path)}`), display()].filter(Boolean).join("\n\n")}>
+          <Show when={loaded().length > 0}>
+            <ToolBoxLines>
+              <For each={loaded()}>
+                {(filepath) => <ToolResultLine>↳ Loaded {pathFormatter.format(filepath)}</ToolResultLine>}
+              </For>
+            </ToolBoxLines>
+          </Show>
           <Show when={preview()}>
             <FoundToolPreview found={found} held={loaded().length > 0 && found.held()} copyText={display}>
               <FileOutput model={model()} shown={display()} findRef={outputRef} />
@@ -4671,7 +4870,7 @@ function Read(props: ToolProps) {
           </Show>
         </ToolOutputDisclosure>
       </Show>
-    </>
+    </ToolBoxProvider>
   )
 }
 
@@ -4687,7 +4886,7 @@ function Grep(props: ToolProps) {
       : undefined,
   )
   return (
-    <>
+    <ToolBoxProvider part={props.part} output={found.previewOpen()} held={!matches() && found.held()} hint={found.expanded()}>
       <ToolCallDisclosure part={props.part}>
         <InlineTool
           icon="✱"
@@ -4701,9 +4900,13 @@ function Grep(props: ToolProps) {
         </InlineTool>
       </ToolCallDisclosure>
       <Show when={matches() || found.outputShown()}>
-        <ToolOutputDisclosure part={props.part} held={!matches() && found.held()} copyText={() => [matches(), props.output?.trim()].filter(Boolean).join("\n\n")}>
+        <ToolOutputDisclosure part={props.part} copyText={() => [matches(), props.output?.trim()].filter(Boolean).join("\n\n")}>
           <Show when={matches()}>
-            {(result) => <ToolResultCounter part={props.part} text={result()} />}
+            {(result) => (
+              <ToolBoxLines>
+                <ToolResultCounter part={props.part} text={result()} />
+              </ToolBoxLines>
+            )}
           </Show>
           <Show when={found.outputShown()}>
             <FoundToolPreview found={found} held={Boolean(matches()) && found.held()} copyText={() => props.output?.trim()}>
@@ -4712,7 +4915,7 @@ function Grep(props: ToolProps) {
           </Show>
         </ToolOutputDisclosure>
       </Show>
-    </>
+    </ToolBoxProvider>
   )
 }
 
@@ -4761,6 +4964,8 @@ function useFoundOutput(props: ToolProps) {
     outputShown: () => compact() || held() || (reachable() && (expanded() || findReveal())),
     findReveal,
     expanded: () => reachable() && expanded(),
+    /** Whether what the call found shows as a block, rather than as a label or not at all. */
+    previewOpen: () => reachable() && (expanded() || findReveal()),
     toggle: () => (reachable() ? () => setExpanded((value) => !value) : undefined),
   }
 }
@@ -5124,9 +5329,11 @@ function Edit(props: ToolProps) {
     "edit",
     () => diffContent().length > 0,
   )
+  const hasOutput = () =>
+    stringValue(props.metadata.diff) !== undefined && (diffContent().length > 0 || diagnostics().length > 0)
 
   return (
-    <>
+    <ToolBoxProvider part={props.part} output={hasOutput()} hint={collapse.hint() !== undefined}>
       <ToolCallDisclosure part={props.part}>
         <Show
           when={stringValue(props.metadata.diff) !== undefined}
@@ -5146,7 +5353,7 @@ function Edit(props: ToolProps) {
           />
         </Show>
       </ToolCallDisclosure>
-      <Show when={stringValue(props.metadata.diff) !== undefined && (diffContent() || diagnostics().length > 0)}>
+      <Show when={hasOutput()}>
         <ToolOutputDisclosure
           part={props.part}
           copyText={() => [diffText(diffContent()), diagnosticsText(diagnostics())].filter(Boolean).join("\n\n")}
@@ -5185,7 +5392,7 @@ function Edit(props: ToolProps) {
           </BlockTool>
         </ToolOutputDisclosure>
       </Show>
-    </>
+    </ToolBoxProvider>
   )
 }
 
@@ -5236,7 +5443,7 @@ function ApplyPatch(props: ToolProps) {
   }
 
   return (
-    <>
+    <ToolBoxProvider part={props.part} output={files().length > 0}>
       <ToolCallDisclosure part={props.part} copyText={() => files().map(title).join("\n") || "Patch"}>
         <Show
           when={files().length > 0}
@@ -5291,7 +5498,7 @@ function ApplyPatch(props: ToolProps) {
           </For>
         </ToolOutputDisclosure>
       </Show>
-    </>
+    </ToolBoxProvider>
   )
 }
 
