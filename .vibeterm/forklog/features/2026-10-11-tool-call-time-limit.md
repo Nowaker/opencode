@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `tool-timeout` (fork), `tool-call-limit` (upstream PR), `fix/tool-limit-ends-call`, `fix/ended-calls-kept`
 - First local commit: `d107564059`
-- Current local commit(s): `d107564059`, `fd28603b98`, `07f983c2ec`, `97ec45c2ab`, `22a073f679`, `65823de856`, `62a633bb03`, `b8db0199a8`, `436618c6f4`, `ae548feca6`, `8e641ea010`, `2fc17eb671`, `32053f65e8`, `efeb32041a`, `a1592b8b43`
+- Current local commit(s): `d107564059`, `fd28603b98`, `07f983c2ec`, `97ec45c2ab`, `22a073f679`, `65823de856`, `62a633bb03`, `b8db0199a8`, `436618c6f4`, `ae548feca6`, `8e641ea010`, `2fc17eb671`, `32053f65e8`, `efeb32041a`, `a1592b8b43`, `73ea37ed33`
 - Upstream base when introduced: `dfb56f76c7` (upstream `v1`, `v1.19.0`)
 - Last checked against upstream: `dfb56f76c7`
 - Upstream PR: [anomalyco/opencode#54503](https://github.com/anomalyco/opencode/pull/54503)
@@ -66,7 +66,7 @@ The full design (resolution levels, built-in exemptions, bash interaction, a
 - Where the 5 minutes come from (stored sessions and Meridian's records of m4max, read on 2026-12-26). In the 300 newest sessions (about 88,000 steps with a call) and the 400 newest at max or xhigh effort (about 42,000, partly the same), no model went on with its answer after more than 5 silent minutes behind a finished call. The longest was 297 s, Opus 5 at max effort (`msg_10595af6a001Yme20lXpv3M6UN`); whether that was the model or the network is not known. In Meridian's records (Nov 14 to Dec 25) 8 of about 142,000 GPT-6.2 Sol requests were silent for 5.2 to 19.4 minutes after their last call, all at xhigh, and then brought only the end of the answer; none of about 69,000 Claude requests was. Not covered: 14 of the 51 longest requests have no stored step on m4max, and requests that failed are left out. Max effort has only about 7,000 steps.
 - Meridian's `: ping` every 15 s comes from its own timer and says nothing about the model, so it does not count as something heard.
 - The silence counts from the end of an event's handling, and while one is handled the stream is left alone: a write that waits for the database is not the model's silence. What a handler can wait for has a limit of its own, or a person is asked: SQLite's writer (10 minutes, then the step fails), the locks of the step, whose holders wait for nothing but that writer, a client that attaches (5 s for the running writes), a permission (a person), and a plugin's `experimental.text.complete`. That last one had none and gets 5 minutes (`TEXT_HOOK_LIMIT_MS`); after them the text stays as the model wrote it.
-- What is written once the stream is over goes into the one transaction that closes the step. Written one by one, a result could use up the minute that a Stop leaves while another process held the database, and the step was then closed with "interrupted" for a call that had finished. After a Stop that transaction is tried once more, for about 5 s. If the database stays taken, the step is left without its end, as before.
+- What is written once the stream is over goes into the one transaction that closes the step. Written one by one, a result could use up the minute that a Stop leaves while another process held the database, and the step was then closed with "interrupted" for a call that had finished. After a Stop that transaction is tried once more, for about 5 s. If the database stays taken, the step is left without its end, as before. A compaction sends several requests with one processor, so each of them starts without the parts and the running calls of the last one.
 - Once the provider has run a call in a step, a broken stream does not repeat the request, see [the retry in a new step](./2026-12-23-retry-after-tool-ran.md).
 
 ## Changes
@@ -94,6 +94,7 @@ The full design (resolution levels, built-in exemptions, bash interaction, a
 | `32053f65e8` | 2026-12-27 | results that the stream did not bring are written with the step's end | `closing`, `storeCall`, `cleanup`, `recordCompletion` in `session/processor.ts` |
 | `efeb32041a` | 2026-12-27 | no second request once the provider ran a call | `hostedCalled` in `session/processor.ts` |
 | `a1592b8b43` | 2026-12-27 | the silence counts from the end of an event's handling; a limit for the text hook | `handling`, `handleStreamed`, `TEXT_HOOK_LIMIT_MS` in `session/processor.ts` |
+| `73ea37ed33` | 2026-12-27 | a compaction's next request starts without what a refused one left | `closing`, `executing` in `process` of `session/processor.ts` |
 
 ## Verification
 
@@ -103,7 +104,7 @@ The full design (resolution levels, built-in exemptions, bash interaction, a
 - 2026-12-26, m4max, `2fc17eb671`: 32 tests in `prompt.test.ts` pass, with a Stop while a tool runs that obeys at once or not at all, announced or not. Six of the new or changed ones fail on `0b989f52c0`. Each of the six new rules was taken out by itself, and a test failed every time.
 - 2026-12-26, m4max, an engine run from source on `0b989f52c0` with the real AI SDK and a scripted provider: a command that ended well, then half a call and only keepalives. The next request went out after 307 s, with the result and without the half call. On `bfb2f5f291` none came within 7 minutes.
 - Not run on `2fc17eb671`: type check, the whole `prompt.test.ts`, the neighbouring processor files, the larger suites, a real engine.
-- NOTHING has run on `32053f65e8`, `efeb32041a`, `c7986ecc76` and `a1592b8b43` yet, not even their own tests or a type check: m4max was closed for tests. Their tests are in `prompt.test.ts` ("busy for longer than a Stop waits", "is not sent again after", "never finished sending when its step ends", "still being written", "never finishes with a text") and `message-v2.test.ts`.
+- NOTHING has run on `32053f65e8`, `efeb32041a`, `c7986ecc76`, `a1592b8b43` and `73ea37ed33` yet, not even their own tests or a type check: m4max was closed for tests. Their tests are in `prompt.test.ts` ("busy for longer than a Stop waits", "is not sent again after", "never finished sending when its step ends", "still being written", "never finishes with a text"), `message-v2.test.ts`, and `compaction.test.ts` ("refused in the middle of its text").
 - `bun test test/tool/timeout.test.ts test/session/tools.test.ts test/tool/registry.test.ts test/tool/code-mode.test.ts test/tool/code-mode-integration.test.ts` - 87 pass, on both `dev-nowaker` and upstream `v1`.
 - `bun test test/session/prompt.test.ts -t "limit|tool_timeout"` - 3 pass (hanging `.opencode/tool` ended at its limit with the turn continuing; bash raise; `tool_timeout.bash` cap).
 - `bun typecheck` in core, opencode, plugin, sdk/js - clean.
@@ -119,7 +120,7 @@ The full design (resolution levels, built-in exemptions, bash interaction, a
 - 2026-12-19 [`ses_d721526c6ffeaXmV9lPCDxrq2x`](../sessions/2026-12-19-delivered-prompt-profile.md) - a hung plugin or MCP tool no longer keeps the owner busy after its limit ends the call (`07f983c2ec`); vt-895.
 - 2026-12-26 [`ses_d61397930ffeCRDTK1d1Eim3W8`](https://portal.vibeterm.m4max.ts.nowaker.net/session/ses_d61397930ffeCRDTK1d1Eim3W8) - bash's own timeout and a stalled stream after a limit (`97ec45c2ab`, `22a073f679`), after the first review `65823de856`, `62a633bb03`, after the second `b8db0199a8`, and after the third `436618c6f4`. A follow-up keeps finished results (`ae548feca6`).
 - 2026-12-26 [`ses_d4c0733a9ffeX8w47sxaISMSgF`](https://portal.vibeterm.m4max.ts.nowaker.net/session/ses_d4c0733a9ffeX8w47sxaISMSgF) - the watch after any call that ended (`8e641ea010`), and stopped calls (`2fc17eb671`).
-- 2026-12-27 [`ses_d4c0733a9ffeX8w47sxaISMSgF`](https://portal.vibeterm.m4max.ts.nowaker.net/session/ses_d4c0733a9ffeX8w47sxaISMSgF) - after the review by `ses_d63d4bd4cffe`: results in the closing write (`32053f65e8`), calls the provider ran (`efeb32041a`), handling is not silence (`a1592b8b43`).
+- 2026-12-27 [`ses_d4c0733a9ffeX8w47sxaISMSgF`](https://portal.vibeterm.m4max.ts.nowaker.net/session/ses_d4c0733a9ffeX8w47sxaISMSgF) - after the review by `ses_d63d4bd4cffe`: results in the closing write (`32053f65e8`), calls the provider ran (`efeb32041a`), handling is not silence (`a1592b8b43`), and after the reading by `ses_d6467fdc0ffe` the compaction's next request (`73ea37ed33`).
 
 ## Current maintenance notes
 
