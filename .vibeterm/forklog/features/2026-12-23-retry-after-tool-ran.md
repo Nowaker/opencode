@@ -55,7 +55,7 @@ Found while fixing [the history of errored steps](./2026-12-23-errored-step-tool
 - The result of an old step's call that arrives while the next step runs changes neither step (`late result`).
 - Taking out a rule makes a test for it fail.
 - 2026-12-26, m4max: `message-v2` 97 pass, and the tests around a stalled stream read the next request without the half received call. Without the `incomplete` mark 10 of them fail.
-- `efeb32041a` and `c7986ecc76` have not run yet, see [the time limit](./2026-10-11-tool-call-time-limit.md#verification).
+- `efeb32041a` and `c7986ecc76` ran on GitHub, see [the time limit](./2026-10-11-tool-call-time-limit.md#verification). `processor-meridian.test.ts` had expected the park after a call the provider ran, and expects the error since `13bbdd10a3`. The automatic switch is not affected: it never followed a step with effects.
 - "cancel preserves the exact foreground result" asserted a second attempt within the same step. Its retry cases now expect each call in its own step.
 - On m4max: `prompt` and `message-v2` 336 pass, `compaction` and `pause` 162, `retry` and `processor-effect` 80, ten more suites that touch the processor; `bun typecheck` clean. Not tried against a real provider.
 

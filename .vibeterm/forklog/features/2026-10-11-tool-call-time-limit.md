@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `tool-timeout` (fork), `tool-call-limit` (upstream PR), `fix/tool-limit-ends-call`, `fix/ended-calls-kept`
 - First local commit: `d107564059`
-- Current local commit(s): `d107564059`, `fd28603b98`, `07f983c2ec`, `97ec45c2ab`, `22a073f679`, `65823de856`, `62a633bb03`, `b8db0199a8`, `436618c6f4`, `f54414e2d8`, `ae548feca6`, `8e641ea010`, `2fc17eb671`, `32053f65e8`, `efeb32041a`, `a1592b8b43`, `73ea37ed33`, `9d5d221155`, `adf0e9bf51`
+- Current local commit(s): `d107564059`, `fd28603b98`, `07f983c2ec`, `97ec45c2ab`, `22a073f679`, `65823de856`, `62a633bb03`, `b8db0199a8`, `436618c6f4`, `f54414e2d8`, `ae548feca6`, `8e641ea010`, `2fc17eb671`, `32053f65e8`, `efeb32041a`, `a1592b8b43`, `73ea37ed33`, `9d5d221155`, `adf0e9bf51`, `744c28764e`
 - Upstream base when introduced: `dfb56f76c7` (upstream `v1`, `v1.19.0`)
 - Last checked against upstream: `dfb56f76c7`
 - Upstream PR: [anomalyco/opencode#54503](https://github.com/anomalyco/opencode/pull/54503)
@@ -99,6 +99,7 @@ The full design (resolution levels, built-in exemptions, bash interaction, a
 | `73ea37ed33` | 2026-12-27 | a compaction's next request starts without what a refused one left | `closing`, `executing` in `process` of `session/processor.ts` |
 | `9d5d221155` | 2026-12-27 | a text hook that never returns gives back its place in the owner | `limitedHook`, `releasable` in `owner/quiescence.ts`; `trigger` in `plugin/index.ts` |
 | `adf0e9bf51` | 2026-12-27 | a result that arrives while the step closes is kept | `cleanup` in `session/processor.ts` |
+| `744c28764e` | 2026-12-27 | storing the end of a call has no way to fail, so the clean-up can do it | `handleCallEnd` in `session/processor.ts` |
 
 ## Verification
 
@@ -108,8 +109,9 @@ The full design (resolution levels, built-in exemptions, bash interaction, a
 - 2026-12-26, m4max, `2fc17eb671`: 32 tests in `prompt.test.ts` pass, with a Stop while a tool runs that obeys at once or not at all, announced or not. Six of the new or changed ones fail on `0b989f52c0`. Each of the six new rules was taken out by itself, and a test failed every time.
 - 2026-12-26, m4max, an engine run from source on `0b989f52c0` with the real AI SDK and a scripted provider: a command that ended well, then half a call and only keepalives. The next request went out after 307 s, with the result and without the half call. On `bfb2f5f291` none came within 7 minutes.
 - Not run on `2fc17eb671`: type check, the whole `prompt.test.ts`, the neighbouring processor files, the larger suites, a real engine.
-- NOTHING has run on `32053f65e8`, `efeb32041a`, `c7986ecc76`, `a1592b8b43`, `73ea37ed33`, `9d5d221155` and `adf0e9bf51` yet, not even their own tests or a type check: m4max was closed for tests. Their tests are in `prompt.test.ts` ("busy for longer than a Stop waits", "is not sent again after", "never finished sending when its step ends", "still being written", "never finishes with a text", "arrives while the step closes"), `message-v2.test.ts`, and `compaction.test.ts` ("refused in the middle of its text").
-- 2026-12-27, hania-arch, `bfb2f5f291`: the type check failed with one error, in `tool/shell.ts`: since `65823de856` the two results of `bash` had metadata that fit no common type. `f54414e2d8` declares it; not type-checked yet.
+- 2026-12-27, GitHub runners (Linux), [`66f3bf68ad`](https://github.com/Nowaker/opencode/actions/runs/52041857812), the first run of `32053f65e8` to `adf0e9bf51`: every test file is green or as red as on the baseline `e351c93275`, except `processor-meridian`, whose test still expected the park that `efeb32041a` ends (changed in `13bbdd10a3`). The type check had three errors, fixed in `744c28764e`. Their tests are in `prompt.test.ts` ("busy for longer than a Stop waits", "is not sent again after", "never finished sending when its step ends", "still being written", "never finishes with a text", "arrives while the step closes"), `message-v2.test.ts`, and `compaction.test.ts` ("refused in the middle of its text"). That they fail without their fixes is not shown yet, and `744c28764e` has not run.
+- 2026-12-27, hania-arch, `bfb2f5f291`: the type check failed with one error, in `tool/shell.ts`: since `65823de856` the two results of `bash` had metadata that fit no common type. `f54414e2d8` declares it. Five tests failed there because the queue had stopped the run for memory while they ran.
+- 2026-12-27, GitHub runners (Linux), [`f54414e2d8`](https://github.com/Nowaker/opencode/actions/runs/52040832535): types clean, 10,452 pass, and the 53 failures are those of the baseline. The five tests pass.
 - `bun test test/tool/timeout.test.ts test/session/tools.test.ts test/tool/registry.test.ts test/tool/code-mode.test.ts test/tool/code-mode-integration.test.ts` - 87 pass, on both `dev-nowaker` and upstream `v1`.
 - `bun test test/session/prompt.test.ts -t "limit|tool_timeout"` - 3 pass (hanging `.opencode/tool` ended at its limit with the turn continuing; bash raise; `tool_timeout.bash` cap).
 - `bun typecheck` in core, opencode, plugin, sdk/js - clean.
