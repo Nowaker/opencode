@@ -2142,10 +2142,50 @@ index 9300bf024dae00f9c27230b396391afef15de704..d51ed95061b8b43fb3ad3d574172ee00
      set streaming(value: boolean);
      get tableOptions(): MarkdownTableOptions | undefined;
 diff --git a/runtime-plugin.js b/runtime-plugin.js
-index c50cf3bd9ca39fbeb1b2b684dcba033ca27a70da..8024ef3a6307cb46c4a33d3b62234b8b7feb3740 100644
+index c50cf3bd9ca39fbeb1b2b684dcba033ca27a70da..45a830c60afa2cbbca412897e875646e34e40e2e 100644
 --- a/runtime-plugin.js
 +++ b/runtime-plugin.js
-@@ -335,7 +335,7 @@ export function createRuntimePlugin(input = {}) {
+@@ -184,10 +184,10 @@ const runtimeLoaderForPath = (path) => {
+     return null;
+ };
+ const resolveImportSpecifierPatterns = [
+-    /(from\s+["'])([^"']+)(["'])/g,
+-    /(import\s+["'])([^"']+)(["'])/g,
+-    /(import\s*\(\s*["'])([^"']+)(["']\s*\))/g,
+-    /(require\s*\(\s*["'])([^"']+)(["']\s*\))/g,
++    /(from\s+["'])([^"'\r\n]+)(["'])/g,
++    /(import\s+["'])([^"'\r\n]+)(["'])/g,
++    /(import\s*\(\s*["'])([^"'\r\n]+)(["']\s*\))/g,
++    /(require\s*\(\s*["'])([^"'\r\n]+)(["']\s*\))/g,
+ ];
+ const isBareSpecifier = (specifier) => {
+     if (specifier.startsWith(".") || specifier.startsWith("/") || specifier.startsWith("\\")) {
+@@ -239,7 +239,14 @@ const collectImportSpecifiers = (code) => {
+     }
+     return [...specifiers];
+ };
++// Bun's resolve asks this plugin's own `onResolve` about package names such as `pkg/file.js`, which looks them up here
++// again. The inner lookup has to leave the answer to Bun, or it repeats until the stack overflows (Nowaker/opentui 4db5871d).
++const specifiersBeingResolved = new Set();
+ const resolveFromParent = (specifier, parent) => {
++    if (specifiersBeingResolved.has(specifier)) {
++        return null;
++    }
++    specifiersBeingResolved.add(specifier);
+     try {
+         const resolvedSpecifier = import.meta.resolve(specifier, parent);
+         if (resolvedSpecifier === specifier ||
+@@ -252,6 +259,9 @@ const resolveFromParent = (specifier, parent) => {
+     catch {
+         return null;
+     }
++    finally {
++        specifiersBeingResolved.delete(specifier);
++    }
+ };
+ const resolveSourcePathFromSpecifier = (specifier, importer) => {
+     if (specifier.startsWith("node:") ||
+@@ -335,7 +345,7 @@ export function createRuntimePlugin(input = {}) {
                  installedRewriteLoaders.add(canonicalTargetPath);
                  // Register both the resolved path spelling and its canonical realpath so Bun
                  // can reach the loader even if it reports the same file through a different alias.
@@ -2154,7 +2194,7 @@ index c50cf3bd9ca39fbeb1b2b684dcba033ca27a70da..8024ef3a6307cb46c4a33d3b62234b8b
                      const loadedPath = normalizeSourcePath(args.path);
                      if (loadedPath !== canonicalTargetPath) {
                          return undefined;
-@@ -347,7 +347,7 @@ export function createRuntimePlugin(input = {}) {
+@@ -347,7 +357,7 @@ export function createRuntimePlugin(input = {}) {
                      if (!loader) {
                          throw new Error(`Unable to determine runtime loader for path: ${args.path}`);
                      }
