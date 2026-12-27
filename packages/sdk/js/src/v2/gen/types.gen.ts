@@ -794,6 +794,12 @@ export type SessionPause = {
   }
 }
 
+export type SessionWindDown = {
+  at: number
+  source: SessionPauseSource
+  reason?: string
+}
+
 export type SessionStageNode = {
   name: string
   detail?: string
@@ -831,11 +837,13 @@ export type SessionStatus =
       }
       next: number
       paused?: SessionPause
+      windDown?: SessionWindDown
       stage?: SessionStage
     }
   | {
       type: "busy"
       paused?: SessionPause
+      windDown?: SessionWindDown
       stage?: SessionStage
     }
 
@@ -3231,6 +3239,13 @@ export type SendNowRefusedError = {
   _tag: "SendNowRefusedError"
   sessionID: string
   reason: "busy" | "empty" | "paused" | "archived"
+  message: string
+}
+
+export type WindDownRefusedError = {
+  _tag: "WindDownRefusedError"
+  sessionID: string
+  reason: "over" | "unknown"
   message: string
 }
 
@@ -8203,6 +8218,10 @@ export type GlobalHealthResponses = {
      * Serves `GET /mcp/{name}/tools`. A server without it answers that path with the web UI, or forwards it there
      */
     mcpTools?: 1
+    /**
+     * Serves `POST /session/{sessionID}/wind-down`, its `/cancel`, and `windDown` and `atRestAfter` on pause. A server without it answers that path with the web UI, or forwards it there, and pauses without looking at the fields
+     */
+    windDown?: 2
     "inbox.admission.unpaused-guard.v1"?: true
     "session.unpause.archived-guard.v2"?: true
   }
@@ -12227,8 +12246,139 @@ export type SessionSendNowResponses = {
 
 export type SessionSendNowResponse = SessionSendNowResponses[keyof SessionSendNowResponses]
 
+export type SessionWindDownData = {
+  body?: {
+    version: 1
+    ownerGeneration: string
+    admissionID: string
+    messageID: string
+    fence: {
+      machineId: string
+      authority:
+        | {
+            kind: "execution"
+            epoch: 0
+          }
+        | {
+            kind: "transfer"
+            epoch: number
+            jobId: string
+          }
+      deadlineMs: number
+    }
+    source?: SessionPauseSource
+    reason?: string
+  }
+  path: {
+    sessionID: string
+  }
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/session/{sessionID}/wind-down"
+}
+
+export type SessionWindDownErrors = {
+  /**
+   * BadRequest | InvalidRequestError
+   */
+  400: EffectHttpApiErrorBadRequest | InvalidRequestError
+  /**
+   * NotFoundError
+   */
+  404: NotFoundError
+  /**
+   * OwnerSealed | ProtectedMessageHistoryError
+   */
+  409: OwnerSealed | ProtectedMessageHistoryError
+}
+
+export type SessionWindDownError = SessionWindDownErrors[keyof SessionWindDownErrors]
+
+export type SessionWindDownResponses = {
+  /**
+   * The turn's wind down, or why it was not asked
+   */
+  200:
+    | {
+        kind: "accepted"
+        windDown: SessionWindDown
+        /**
+         * False when a wind down was already in place, which is returned.
+         */
+        changed: boolean
+      }
+    | {
+        kind: "refused"
+        code: "stale" | "wrong-home" | "expired" | "unverified"
+      }
+    | {
+        kind: "refused"
+        /**
+         * This server runs its models through the native LLM runtime.
+         */
+        code: "unsupported"
+      }
+}
+
+export type SessionWindDownResponse = SessionWindDownResponses[keyof SessionWindDownResponses]
+
+export type SessionWindDownCancelData = {
+  body?: {
+    /**
+     * The `at` of the wind down to take back.
+     */
+    at: number
+  }
+  path: {
+    sessionID: string
+  }
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/session/{sessionID}/wind-down/cancel"
+}
+
+export type SessionWindDownCancelErrors = {
+  /**
+   * BadRequest | InvalidRequestError
+   */
+  400: EffectHttpApiErrorBadRequest | InvalidRequestError
+  /**
+   * NotFoundError
+   */
+  404: NotFoundError
+  /**
+   * WindDownRefusedError | OwnerSealed | ProtectedMessageHistoryError | ConflictError | ExecutionHomeElsewhereError | AmbiguousSessionAuthorityError
+   */
+  409:
+    | WindDownRefusedError
+    | OwnerSealed
+    | ProtectedMessageHistoryError
+    | ConflictError
+    | ExecutionHomeElsewhereError
+    | AmbiguousSessionAuthorityError
+}
+
+export type SessionWindDownCancelError = SessionWindDownCancelErrors[keyof SessionWindDownCancelErrors]
+
+export type SessionWindDownCancelResponses = {
+  /**
+   * The wind down was taken back
+   */
+  200: {
+    canceled: true
+  }
+}
+
+export type SessionWindDownCancelResponse = SessionWindDownCancelResponses[keyof SessionWindDownCancelResponses]
+
 export type SessionPauseData = {
   body?: {
+    windDown?: number
+    atRestAfter?: string
     source?: SessionPauseSource
     reason?: string
     /**
@@ -12256,9 +12406,9 @@ export type SessionPauseErrors = {
    */
   404: NotFoundError
   /**
-   * OwnerSealed | ProtectedMessageHistoryError
+   * WindDownRefusedError | OwnerSealed | ProtectedMessageHistoryError
    */
-  409: OwnerSealed | ProtectedMessageHistoryError
+  409: WindDownRefusedError | OwnerSealed | ProtectedMessageHistoryError
 }
 
 export type SessionPauseError = SessionPauseErrors[keyof SessionPauseErrors]
