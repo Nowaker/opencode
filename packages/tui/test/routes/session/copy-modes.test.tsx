@@ -245,10 +245,10 @@ test("an expanded copy that starts or ends inside a collapsed part copies that p
 test("the time beside a hint stays in an expanded copy", async () => {
   const config: Config = { ...collapsed, copy_mode: "expanded", footer: { duration: "tool" } }
   await withApp({ width: 80, height: 60, config }, async (rig) => {
-    await answer(rig, (index) => [bash(index, command, "done")])
+    await answer(rig, (index) => [bash(index, command, output)])
     expect(rig.frame()).toContain("Click to expand · 3ms")
     const copied = await all(rig)
-    expect(copied).toContain(`$ ${command}\n\n3ms\n`)
+    expect(copied).toContain(`$ ${command}\n\n${output}\n\n3ms\n`)
     expect(copied).not.toContain("Click to expand")
   })
 })

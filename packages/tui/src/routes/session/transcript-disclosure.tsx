@@ -16,6 +16,8 @@ export function TranscriptDisclosure(props: {
   readonly findReveal?: boolean
   /** What opening it shows, as text, for a copy that takes collapsed parts in full. */
   readonly copyText?: () => string | undefined
+  /** Draws the label as a piece of the box around it, such as a tool call's. */
+  readonly frame?: (label: JSX.Element) => JSX.Element
   readonly children?: JSX.Element
 }) {
   return (
@@ -41,48 +43,51 @@ export function TranscriptDisclosure(props: {
           event.stopPropagation()
           setExpanded((open) => !open)
         })
+        const header = () => (
+          <text
+            ref={(target: TextRenderable) => markCollapsed(target, collapsed)}
+            height={1}
+            alignSelf="flex-start"
+            maxWidth="100%"
+            wrapMode="none"
+            truncate
+            fg={mode === "opaque" ? theme.textMuted : hover() ? theme.text : theme.primary}
+            onMouseOver={mode === "disclosure" ? () => setHover(true) : undefined}
+            onMouseOut={
+              mode === "disclosure"
+                ? () => {
+                    plainPress = false
+                    setHover(false)
+                  }
+                : undefined
+            }
+            onMouseDown={
+              mode === "disclosure"
+                ? (event) => {
+                    plainPress = plainLeft(event)
+                    click.onMouseDown(event)
+                    if (!plainPress) return
+                    // The label is selectable, but the renderer must not focus the transcript's scrollbox.
+                    event.preventDefault()
+                  }
+                : undefined
+            }
+            onMouseUp={
+              mode === "disclosure"
+                ? (event) => {
+                    click.onMouseUp(event)
+                    plainPress = false
+                  }
+                : undefined
+            }
+            onMouseDragEnd={mode === "disclosure" ? () => (plainPress = false) : undefined}
+          >
+            {`${mode === "opaque" ? "" : open() ? "▾ " : "▸ "}${label()}`}
+          </text>
+        )
         return (
           <box id={props.id} flexDirection="column" flexShrink={0}>
-            <text
-              ref={(target: TextRenderable) => markCollapsed(target, collapsed)}
-              height={1}
-              alignSelf="flex-start"
-              maxWidth="100%"
-              wrapMode="none"
-              truncate
-              fg={mode === "opaque" ? theme.textMuted : hover() ? theme.text : theme.primary}
-              onMouseOver={mode === "disclosure" ? () => setHover(true) : undefined}
-              onMouseOut={
-                mode === "disclosure"
-                  ? () => {
-                      plainPress = false
-                      setHover(false)
-                    }
-                  : undefined
-              }
-              onMouseDown={
-                mode === "disclosure"
-                  ? (event) => {
-                      plainPress = plainLeft(event)
-                      click.onMouseDown(event)
-                      if (!plainPress) return
-                      // The label is selectable, but the renderer must not focus the transcript's scrollbox.
-                      event.preventDefault()
-                    }
-                  : undefined
-              }
-              onMouseUp={
-                mode === "disclosure"
-                  ? (event) => {
-                      click.onMouseUp(event)
-                      plainPress = false
-                    }
-                  : undefined
-              }
-              onMouseDragEnd={mode === "disclosure" ? () => (plainPress = false) : undefined}
-            >
-              {`${mode === "opaque" ? "" : open() ? "▾ " : "▸ "}${label()}`}
-            </text>
+            {props.frame ? props.frame(header()) : header()}
             <Show when={open()}>{props.children}</Show>
           </box>
         )

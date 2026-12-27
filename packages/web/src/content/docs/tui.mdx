@@ -950,7 +950,9 @@ A time written with its timezone in what the agent, a tool, a question or a noti
 
 ### Tool output
 
-`tool_output.collapse` sets how many lines of a tool block's output show before **Click to expand**. Clicking the block expands it to the full output, and clicking again collapses it.
+`tool_output.collapse` sets how many lines of a tool block's output show before **Click to expand**. Clicking the output expands it in full, and clicking again collapses it.
+
+A tool call and its output are one box. Each part has its own **Click to expand**: a click on the output opens the output, a click on the call opens both. The time, the duration and **[ actions ]** stand once, at the end of the box. When [Chat visibility](#transcript-filter) hides one of the two, a label such as **▸ Tool call: bash** or **▸ Tool output** takes its place in the box, and a click on it shows it.
 
 ```json title="tui.json"
 {
