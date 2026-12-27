@@ -1,5 +1,8 @@
 #!/bin/sh
 set -e
+# On a machine with Vibeterm, its setup names the check for unsigned commits and landing holds here.
+guard=$(git config --get vibeterm.pushGuard || true)
+if [ -n "$guard" ]; then "$guard" "$@"; fi
 # Check if bun version matches package.json
 # keep in sync with packages/script/src/index.ts semver qualifier
 bun -e '
