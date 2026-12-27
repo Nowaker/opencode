@@ -394,6 +394,71 @@ describe("ConfigInstructionPlugin.Plugin", () => {
     ),
   )
 
+  // Vibeterm's per-session rules are read by their session on purpose; configured matches never load or watch them.
+  for (const source of ["direct", "glob", "canonical", "lexical"] as const) {
+    it.live(`skips reserved session rules reached through a ${source} configured match`, () =>
+      tmpdirScoped().pipe(
+        Effect.flatMap((tmp) => {
+          const project = path.join(tmp.path, "repo")
+          const reserved = path.join(project, ".vibeterm", "rules", "session")
+          const ordinary = path.join(project, "ordinary.md")
+          const outside = path.join(project, "elsewhere")
+          const alias = path.join(project, "alias")
+          const include = {
+            direct: path.join(reserved, "private.md"),
+            glob: ".vibeterm/**/*.md",
+            canonical: path.join(alias, "private.md"),
+            lexical: path.join(reserved, "out", "alias.md"),
+          }[source]
+          return Effect.gen(function* () {
+            yield* Effect.promise(async () => {
+              await fs.mkdir(reserved, { recursive: true })
+              await fs.mkdir(outside, { recursive: true })
+              await Promise.all([
+                fs.writeFile(path.join(reserved, "private.md"), "private session text"),
+                fs.writeFile(ordinary, "ordinary configured text"),
+                fs.writeFile(path.join(outside, "alias.md"), "alias target text"),
+              ])
+              // A symlink from outside into the reserved folder, and one from inside it out.
+              if (source === "canonical") await fs.symlink(reserved, alias)
+              if (source === "lexical") await fs.symlink(outside, path.join(reserved, "out"))
+            })
+            const discovery = yield* start()
+            expect((yield* readInitial(yield* discovery.load())).text).toBe(
+              `Instructions from: ${ordinary}\nordinary configured text`,
+            )
+            const watcher = yield* Watcher.Test
+            const real = yield* Effect.promise(() => fs.realpath(ordinary))
+            // Discovery watches its own AGENTS.md and CLAUDE.md candidates; every other watched file is a configured match.
+            expect(
+              (yield* watcher.subscriptions())
+                .filter((entry) => entry.type === "file")
+                .map((entry) => entry.path)
+                .filter((file) => !["AGENTS.md", "CLAUDE.md"].includes(path.basename(file))),
+            ).toEqual([real])
+          }).pipe(
+            Effect.provide(
+              instructionLayer({
+                config: path.join(tmp.path, "global"),
+                home: tmp.path,
+                instructions: [include, ordinary],
+                locationServiceLayer: Layer.succeed(
+                  Location.Service,
+                  Location.Service.of(
+                    location(
+                      { directory: AbsolutePath.make(project) },
+                      { projectDirectory: AbsolutePath.make(project) },
+                    ),
+                  ),
+                ),
+              }),
+            ),
+          )
+        }),
+      ),
+    )
+  }
+
   it.live("reloads configured sources on config updates and keeps the last fetched URL", () =>
     tmpdirScoped().pipe(
       Effect.flatMap((tmp) => {

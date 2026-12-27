@@ -138,6 +138,13 @@ export const Plugin = define({
           }
           if (!environment.available) continue
           for (const item of (yield* match(source)).toSorted()) {
+            // Vibeterm's per-session rules are read deliberately by their session, never as configured
+            // instructions. Check the path as matched, then its real path, so no symlink in either direction
+            // leaks one in. A path that can't be resolved is skipped: it cannot be classified safely.
+            const lexical = path.resolve(item)
+            if (isSessionRule(lexical)) continue
+            const canonical = yield* fs.realPath(lexical).pipe(Effect.catch(() => Effect.succeed(undefined)))
+            if (canonical === undefined || isSessionRule(canonical)) continue
             const resolved = yield* fs.resolve(item)
             if (watched.has(resolved)) continue
             watched.add(resolved)
@@ -284,6 +291,11 @@ function isMissingOrDenied(error: PlatformError.PlatformError) {
     "code" in cause &&
     (cause.code === "ENOTDIR" || cause.code === "EISDIR")
   )
+}
+
+function isSessionRule(filepath: string) {
+  const normalized = process.platform === "win32" ? filepath.replaceAll("\\", "/") : filepath
+  return /(?:^|\/)\.vibeterm\/rules\/session(?:\/|$)/i.test(normalized)
 }
 
 function isUrl(source: string) {

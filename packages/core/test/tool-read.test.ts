@@ -883,6 +883,23 @@ describe("ReadTool", () => {
     }),
   )
 
+  // Configured instructions skip Vibeterm session rules; a deliberate read of one still works.
+  live.live("allows a deliberate read of a Vibeterm session rule", () =>
+    withTempDir((tmp) =>
+      Effect.gen(function* () {
+        const rule = path.join(tmp.path, ".vibeterm", "rules", "session", "ses_test-local.md")
+        yield* Effect.promise(() =>
+          fs
+            .mkdir(path.dirname(rule), { recursive: true })
+            .then(() => fs.writeFile(rule, "deliberately read session text\n")),
+        )
+        const result = yield* readReal(tmp.path, ".vibeterm/rules/session/ses_test-local.md")
+        expect(result.status).toBe("completed")
+        expect(JSON.stringify(result.content)).toContain("deliberately read session text")
+      }),
+    ),
+  )
+
   live.live("suggests close names from the same folder", () =>
     withTempDir((tmp) =>
       Effect.gen(function* () {
