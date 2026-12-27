@@ -180,6 +180,8 @@ type EarlyToolResult =
   | { readonly type: "completed"; readonly output: ToolOutput }
   | { readonly type: "error"; readonly error: unknown }
 
+type CallEnd = Extract<LLMEvent, { type: "tool-result" | "tool-error" }>
+
 /** A call followed from its start on. */
 type FollowedCall = {
   readonly tool: string
@@ -188,7 +190,7 @@ type FollowedCall = {
    * How it ended by itself: the event with which the stream reports that, and whether it had passed its limit. One that
    * failed because the end of the stream aborted it has none, like one that still runs.
    */
-  end?: { readonly event: Extract<LLMEvent, { type: "tool-result" | "tool-error" }>; readonly late: boolean }
+  end?: { readonly event: CallEnd; readonly late: boolean }
 }
 
 // A result is stored in several steps that each take their processor's tool permit. Whoever holds it goes on without
@@ -1026,9 +1028,50 @@ const layer = Layer.effect(
         }
       }
 
+      /** Unlike the other events, the end of a call asks nobody and cannot fail, so the clean-up can store one too. */
+      const handleCallEnd = Effect.fnUntraced(function* (value: CallEnd) {
+        callEnded.openUnsafe()
+        executing.delete(value.id)
+        if (value.type === "tool-error") {
+          yield* failToolCall(value.id, value.error ?? new Error(value.message))
+          return
+        }
+        if (value.result.type === "error") {
+          yield* failToolCall(value.id, value.result.value)
+          return
+        }
+        const rawOutput = toolResultOutput(value)
+        const deferred = SessionPause.deferredOf(rawOutput.metadata)
+        if (deferred) {
+          yield* deferToolCall(value.id, deferred)
+          return
+        }
+        const normalized = yield* Effect.forEach(rawOutput.attachments ?? [], (attachment) =>
+          attachment.mime.startsWith("image/")
+            ? image.normalize(attachment).pipe(
+                Effect.catchIf(
+                  (error) => error instanceof Image.ResizerUnavailableError,
+                  () => Effect.succeed(attachment),
+                ),
+                Effect.exit,
+              )
+            : Effect.succeed(Exit.succeed<SessionV1.FilePart>(attachment)),
+        )
+        const omitted = normalized.filter(Exit.isFailure).length
+        const attachments = normalized.filter(Exit.isSuccess).map((item) => item.value)
+        const output = {
+          ...rawOutput,
+          output:
+            omitted === 0
+              ? rawOutput.output
+              : `${rawOutput.output}\n\n[${omitted} image${omitted === 1 ? "" : "s"} omitted: could not be resized below the image size limit.]`,
+          attachments: attachments.length ? attachments : undefined,
+        }
+        yield* completeToolCall(value.id, output)
+      })
+
       const handleEvent = Effect.fnUntraced(function* (value: StreamEvent) {
         if (value.type !== "step-start" && value.type !== "provider-error") hasEffects = true
-        if (value.type === "tool-result" || value.type === "tool-error") callEnded.openUnsafe()
         switch (value.type) {
           case "reasoning-start":
             setPhase("llm.reasoning")
@@ -1205,48 +1248,10 @@ const layer = Layer.effect(
             return
           }
 
-          case "tool-result": {
-            executing.delete(value.id)
-            if (value.result.type === "error") {
-              yield* failToolCall(value.id, value.result.value)
-              return
-            }
-            const rawOutput = toolResultOutput(value)
-            const deferred = SessionPause.deferredOf(rawOutput.metadata)
-            if (deferred) {
-              yield* deferToolCall(value.id, deferred)
-              return
-            }
-            const normalized = yield* Effect.forEach(rawOutput.attachments ?? [], (attachment) =>
-              attachment.mime.startsWith("image/")
-                ? image.normalize(attachment).pipe(
-                    Effect.catchIf(
-                      (error) => error instanceof Image.ResizerUnavailableError,
-                      () => Effect.succeed(attachment),
-                    ),
-                    Effect.exit,
-                  )
-                : Effect.succeed(Exit.succeed<SessionV1.FilePart>(attachment)),
-            )
-            const omitted = normalized.filter(Exit.isFailure).length
-            const attachments = normalized.filter(Exit.isSuccess).map((item) => item.value)
-            const output = {
-              ...rawOutput,
-              output:
-                omitted === 0
-                  ? rawOutput.output
-                  : `${rawOutput.output}\n\n[${omitted} image${omitted === 1 ? "" : "s"} omitted: could not be resized below the image size limit.]`,
-              attachments: attachments.length ? attachments : undefined,
-            }
-            yield* completeToolCall(value.id, output)
+          case "tool-result":
+          case "tool-error":
+            yield* handleCallEnd(value)
             return
-          }
-
-          case "tool-error": {
-            executing.delete(value.id)
-            yield* failToolCall(value.id, value.error ?? new Error(value.message))
-            return
-          }
 
           case "provider-error":
             throw new Error(value.message)
@@ -1572,7 +1577,7 @@ const layer = Layer.effect(
         const call: FollowedCall = { tool, input: isRecord(input) ? input : { value: input } }
         executing.add(id)
         followed.set(id, call)
-        const end = (event: NonNullable<FollowedCall["end"]>["event"], late: boolean) => {
+        const end = (event: CallEnd, late: boolean) => {
           executing.delete(id)
           call.end = { event, late }
           heardAt = clock.currentTimeMillisUnsafe()
@@ -1618,7 +1623,7 @@ const layer = Layer.effect(
           })
         }
         promotedTools.add(id)
-        if (call.end) yield* handleEvent(call.end.event)
+        if (call.end) yield* handleCallEnd(call.end.event)
       }, mutateTool)
 
       const storeOverdue = Effect.suspend(() =>

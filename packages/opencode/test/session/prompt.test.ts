@@ -7461,7 +7461,7 @@ const stalledStep = Effect.fn("test.stalledStep")(function* (input: {
       if (toolCallId === "beside") void work.finally(() => Deferred.doneUnsafe(besideOver, Effect.void))
       return work
     }
-    const ended = Effect.promise(() => {
+    const ended = Effect.promise((): Promise<LLMEvent[]> => {
       if (input.beside?.first) void run(input.beside, "beside")
       const work = run(overdue, "ended")
       if (input.beside && !input.beside.first) void run(input.beside, "beside")
