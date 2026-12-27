@@ -164,8 +164,8 @@ until [[ -e exit-shell || -e release-holder ]]; do sleep 0.02; done`
 
               const result = yield* awaitWithTimeout(Fiber.join(call), "timeout promotion did not return")
               expect(result.metadata).toMatchObject({ background: true, jobId: id, exit: null })
-              if (!("outputPath" in result.metadata)) throw new Error("promoted Bash did not return a log path")
               const outputPath = result.metadata.outputPath
+              if (!outputPath) throw new Error("promoted Bash did not return a log path")
               const readOutput = Effect.promise(() => Bun.file(outputPath).text())
               yield* write("write-late")
               yield* pollWithTimeout(

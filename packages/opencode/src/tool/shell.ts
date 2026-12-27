@@ -107,6 +107,18 @@ type Chunk = {
   size: number
 }
 
+type Metadata = {
+  output: string
+  exit: number | null
+  truncated: boolean
+  /** The command was stopped at its timeout, or the rest of its output was lost then. */
+  timedOut?: boolean
+  background?: boolean
+  jobId?: string
+  outputPath?: string
+  readiness?: "ready" | "exited" | "timeout" | "aborted"
+}
+
 const resolveWasm = (asset: string) => {
   if (asset.startsWith("file://")) return fileURLToPath(asset)
   if (asset.startsWith("/") || /^[a-z]:/i.test(asset)) return asset
@@ -1127,7 +1139,7 @@ export const ShellTool = Tool.define(
           description: prompt.description,
           parameters: prompt.parameters,
           callTimeout: (args) => (typeof args.timeout === "number" ? args.timeout : defaultTimeoutMs),
-          execute: (params: Parameters, ctx: Tool.Context) =>
+          execute: (params: Parameters, ctx: Tool.Context): Effect.Effect<Tool.ExecuteResult<Metadata>> =>
             Effect.gen(function* () {
               const instanceCtx = yield* InstanceState.context
               const cwd = params.workdir
