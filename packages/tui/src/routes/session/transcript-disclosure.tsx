@@ -1,7 +1,8 @@
-import { MouseButton, type MouseEvent } from "@opentui/core"
+import { MouseButton, type MouseEvent, type TextRenderable } from "@opentui/core"
 import { createSignal, Show, type JSX } from "solid-js"
 import { useTheme } from "../../context/theme"
 import { onClick } from "../../ui/click"
+import { markCollapsed } from "../../ui/collapsed-copy"
 
 export function toolOutputRowID(partID: string) {
   return `transcript-tool-output:${partID}`
@@ -13,6 +14,8 @@ export function TranscriptDisclosure(props: {
   readonly id?: string
   readonly expandable?: boolean
   readonly findReveal?: boolean
+  /** What opening it shows, as text, for a copy that takes collapsed parts in full. */
+  readonly copyText?: () => string | undefined
   readonly children?: JSX.Element
 }) {
   return (
@@ -27,6 +30,11 @@ export function TranscriptDisclosure(props: {
         // Full and opaque modes retire the local reveal. Label and body updates do not.
         const [expanded, setExpanded] = createSignal(false)
         const open = () => expanded() || (mode === "disclosure" && props.findReveal)
+        const label = () => props.label.replace(/\s+/g, " ").trim()
+        const collapsed = () => {
+          const content = open() || mode === "opaque" ? undefined : props.copyText?.()
+          if (content) return { full: `▾ ${label()}\n${content}`, hiddenLines: content.split("\n").length }
+        }
         let plainPress = false
         const click = onClick((event: MouseEvent) => {
           if (!plainPress || !plainLeft(event)) return
@@ -36,6 +44,7 @@ export function TranscriptDisclosure(props: {
         return (
           <box id={props.id} flexDirection="column" flexShrink={0}>
             <text
+              ref={(target: TextRenderable) => markCollapsed(target, collapsed)}
               height={1}
               alignSelf="flex-start"
               maxWidth="100%"
@@ -72,7 +81,7 @@ export function TranscriptDisclosure(props: {
               }
               onMouseDragEnd={mode === "disclosure" ? () => (plainPress = false) : undefined}
             >
-              {`${mode === "opaque" ? "" : open() ? "▾ " : "▸ "}${props.label.replace(/\s+/g, " ").trim()}`}
+              {`${mode === "opaque" ? "" : open() ? "▾ " : "▸ "}${label()}`}
             </text>
             <Show when={open()}>{props.children}</Show>
           </box>

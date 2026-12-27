@@ -47,6 +47,15 @@ export const BusyIndicator = Schema.Literals(["scanner", "spinner"]).annotate({
     "the turn is alive on a host too lagged to draw the scanner's frames",
   ].join(" "),
 })
+export const CopyMode = Schema.Literals(["shown", "expanded"]).annotate({
+  description: [
+    "What copying selected text takes from collapsed parts: 'shown' (default) copies exactly what the screen shows,",
+    "hints such as 'Click to expand' included, 'expanded' copies as if everything were expanded, without the hints.",
+    "A selection that starts or ends inside a collapsed part copies that part as shown. 'Switch copy mode' in the",
+    "command palette changes it until the TUI exits",
+  ].join(" "),
+})
+export type CopyMode = Schema.Schema.Type<typeof CopyMode>
 export const ModelLabel = Schema.Literals(["name", "id"]).annotate({
   description:
     "How message footers and the prompt label a model: 'name' (default) shows its display name, 'id' shows providerID/modelID, e.g. anthropic/claude-sonnet-4-5",
@@ -892,6 +901,7 @@ export const Info = Schema.Struct({
   diff_style: Schema.optional(DiffStyle),
   busy_indicator: Schema.optional(BusyIndicator),
   vibeterm_color: Schema.optional(VibetermColor),
+  copy_mode: Schema.optional(CopyMode),
   keep_scroll_on_submit: Schema.optional(Schema.Boolean).annotate({
     description:
       "Keep the session scroll position when a prompt is submitted instead of jumping to the bottom (default: false). Set here, it decides on every start and /keep-scroll lasts until the TUI exits; unset, /keep-scroll is remembered",
