@@ -11,7 +11,7 @@ import { EventV2Bridge } from "@/event-v2-bridge"
 import { describe, expect, spyOn, test } from "bun:test"
 import { APICallError } from "ai"
 import { LLMEvent } from "@opencode-ai/llm"
-import { Cause, Clock, Context, Deferred, Duration, Effect, Exit, Fiber, Layer, Schema, Stream } from "effect"
+import { Cause, Clock, Context, Deferred, Duration, Effect, Exit, Fiber, Layer, Option, Schema, Stream } from "effect"
 import { TestClock } from "effect/testing"
 import type { ModelMessage } from "ai"
 import { ChildProcessSpawner } from "effect/unstable/process"
@@ -7603,7 +7603,8 @@ const pairs = (request: ModelMessage[]) => {
 
 // The model calls one tool, and the stream then stands still until somebody stops the turn. The end of the stream aborts the
 // call: `obeys` ends of that before anything is stored, and `ignores` not before the turn is over, or by itself while the step
-// closes: after the ends of all calls were taken up, and before the step stops waiting for this one.
+// closes: after the ends of all calls were taken up, and before the step stops waiting for this one. A call whose tool ends
+// after the abort stores its result itself, so that one is not aborted: it had looked for that just before the Stop.
 const stoppedStep = Effect.fn("test.stoppedStep")(function* (input: {
   call: { tool: string; args: Record<string, unknown> }
   announced: boolean
@@ -7668,8 +7669,8 @@ const stoppedStep = Effect.fn("test.stoppedStep")(function* (input: {
       Stream.concat(Stream.fromEffectDrain(Deferred.succeed(taken, undefined))),
       Stream.concat(Stream.never),
       Stream.ensuring(Effect.promise(async () => {
-        ctrl.abort()
         closing = input.ends === "while it closes"
+        if (!closing) ctrl.abort()
         if (input.ends === "before") await work?.catch(() => {})
       })),
     )
@@ -7817,6 +7818,17 @@ fileBacked.instance("a finished call keeps its result when the database is busy 
     )
     yield* awaitWithTimeout(Deferred.await(ran), "the step never got to the end of the call", "10 seconds")
 
+    // Whether the result was written in a transaction that was already open, which is the one that closes the step.
+    const withTheStep: boolean[] = []
+    const updatePart = sessions.updatePart
+    const written = spyOn(sessions, "updatePart").mockImplementation((part) =>
+      part.type === "tool" && part.state.status === "completed"
+        ? Effect.andThen(
+            Effect.map(Effect.serviceOption(db.$client.transactionService), (open) => void withTheStep.push(Option.isSome(open))),
+            updatePart(part),
+          )
+        : updatePart(part))
+    yield* Effect.addFinalizer(() => Effect.sync(() => written.mockRestore()))
     let waits = 0
     const unwatch = DatabaseTransaction.observeWait((context) => {
       if (Context.get(context, Clock.Clock) === clock && ++waits === 2) writer.run("COMMIT")
@@ -7835,6 +7847,7 @@ fileBacked.instance("a finished call keeps its result when the database is busy 
     yield* awaitWithTimeout(Fiber.join(cancel), "the Stop never ended", "20 seconds")
 
     expect(waits).toBeGreaterThanOrEqual(2)
+    expect(withTheStep).toEqual([true])
     const [, step] = yield* sessions.messages({ sessionID: chat.id })
     expect(step.info.role === "assistant" && step.info.time.completed).toBeGreaterThan(0)
     expect(step.parts.flatMap((part) => (part.type === "tool" ? [part.state] : []))).toMatchObject([
@@ -8060,10 +8073,18 @@ it.instance("a stalled stream is kept while the provider runs a call of its own"
 
 it.instance("a stalled stream is kept while what it brought is still being written, and the silence counts from then on", () =>
   Effect.gen(function* () {
+    // A call that passed its limit would have the watch wait for the lock that the write holds, and prove nothing.
+    Object.assign(globalThis, { gatedToolResult: "all well" })
+    yield* Effect.addFinalizer(() => Effect.sync(() => Reflect.deleteProperty(globalThis, "gatedToolResult")))
     const { givenUpAfter, call, requests } = yield* stalledStep({
       delivers: "its end",
+      overdue: { tool: "gated", args: {} },
       hosted: Effect.void,
-      writing: (callID, clock) => (callID === "hosted" ? clock.adjust("20 minutes") : Effect.void),
+      // Minute by minute, so that the watch looks again and again.
+      writing: (callID, clock) =>
+        callID === "hosted"
+          ? Effect.forEach(Array.from({ length: 20 }), () => clock.adjust("1 minute"), { discard: true })
+          : Effect.void,
     })
     yield* pollWithTimeout(
       call("hosted").pipe(Effect.map((part) => (part?.state.status === "completed" ? true : undefined))),
