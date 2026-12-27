@@ -97,9 +97,12 @@ async function engine(home: string, name: string, { url }: Outside) {
   const listeners = new Set<(event: Event) => void>()
   const stream = await fetch(new URL("/event", baseURL), { headers })
   void (async () => {
+    const reader = stream.body!.pipeThrough(new TextDecoderStream()).getReader()
     let text = ""
-    for await (const part of stream.body!.pipeThrough(new TextDecoderStream())) {
-      text += part
+    while (true) {
+      const { value, done } = await reader.read()
+      if (done) return
+      text += value
       const events = text.split("\n\n")
       text = events.pop()!
       for (const event of events) for (const listen of listeners) listen(JSON.parse(event.replace(/^data: /, "")))
