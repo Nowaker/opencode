@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `feat/wind-down-word`
 - First local commit: `517de4e35b`
-- Current local commit(s): `517de4e35b`, `33c2b20214`, `489bd223a4`, `5216628e85`, `d6fa8d59fd`
+- Current local commit(s): `517de4e35b`, `1498a6239e`, `3ac7239a6e`, `b5ad98948d`, `675af89b6d`
 - Upstream base when introduced: `f5019b302d`
 - Last checked against upstream: not applicable, [the session pause](./2026-11-14-session-pause.md) is local
 
@@ -67,10 +67,11 @@ From the user, as relayed by coordinator [`ses_d6467fdc0ffeY32nimoecUgT9m`](http
 | Commit | Workday | Change | Stable seam |
 |---|---|---|---|
 | `517de4e35b` | 2026-12-26 | The route, the word in the request, the named pause, the status field | `WindDown` in `packages/opencode/src/session/wind-down.ts`; `cancel`, `pauseFor`, `clearPause`, `endPause`, `createUserMessage`, `waitForUnpause`, `tracked`, `run.ending` and the `reminder` of `handle.process` in `prompt.ts`; `whileExact` in `run-state.ts`; `onRollback` in `packages/core/src/database/transaction.ts`; `StreamInput.reminder` in `llm.ts`; `markEffect` in `processor.ts`; `windDown` in `handlers/session.ts` and `isExactLocalWorkspaceRoute`; `setWindDown` in `status.ts`; `WindDown` in `packages/schema/src/session-status-event.ts` |
-| `33c2b20214` | 2026-12-26 | Taking one back by its number, the pause at rest, `windDown: 2` | `cancel`, `ended`, `refuse`, `remembered` in `wind-down.ts`; `cancelWindDown`, `coming`, `turnGoesOn`, `isNewest`, `restsAfter`, `decidedOn` in `prompt.ts`; `SessionPause.lifted`; `windDownCancel` in `handlers/session.ts` |
-| `489bd223a4` | 2026-12-26 | Test for an approved action on its way to a turn | `wind-down.test.ts` |
-| `5216628e85` | 2026-12-26 | A later turn or shell command ends the right to pause at rest; "send now" counts from its first check | `followed` in `wind-down.ts`; `sendNow`, `tracked`, `shell` in `prompt.ts` |
-| `d6fa8d59fd` | 2026-12-27 | The generated client for all of it | `packages/sdk` |
+| `1498a6239e` | 2026-12-26 | Taking one back by its number, the pause at rest, `windDown: 2` | `cancel`, `ended`, `refuse`, `remembered` in `wind-down.ts`; `cancelWindDown`, `coming`, `turnGoesOn`, `isNewest`, `restsAfter`, `decidedOn` in `prompt.ts`; `SessionPause.lifted`; `windDownCancel` in `handlers/session.ts` |
+| `3ac7239a6e` | 2026-12-26 | Test for an approved action on its way to a turn | `wind-down.test.ts` |
+| `b5ad98948d` | 2026-12-26 | A later turn or shell command ends the right to pause at rest; "send now" counts from its first check | `followed` in `wind-down.ts`; `sendNow`, `tracked`, `shell` in `prompt.ts` |
+| `675af89b6d` | 2026-12-27 | The generated client for all of it | `packages/sdk` |
+| `6edce2f176` | 2026-12-27 | Test that a session which has moved away is not paused at rest | `wind-down.test.ts` |
 
 ## Verification
 
@@ -80,11 +81,13 @@ On m4max on 2026-12-26, on top of [the unpause that survives a crash](./2026-12-
 - 38 cases of prompts and commands around an ordinary pause, under both queue rules: the branch's output is identical to that of the installed 1.19.6-vt-1398.
 - `vt-prompt-session` against a paused session with Vibeterm's plugins, under both queue rules: the delivery is held and answered after the unpause.
 - The branch run from source against a scratch Meridian (`5e3b6332`) with its real session resume and a fake provider: every request resumed the session, with the reminder, after it was gone, and with the one that takes it back after a pause and an unpause.
-- Real Claude (`claude-opus-5-6`, high) through the normal Meridian, on `5d25634ad1` run from source, 33 requests in 3 minutes. Asked in the middle of the second of four small parts, the model finished that part and ended its turn in its second request, three times of three, 6 to 14 s after the reminder. Its last text said what is done, what is not and how to go on. Each request with the reminder and the one after it read at least as many cached tokens as the one before, and none diverged. Against the same two steps without the reminder that took 52 to 158 more output tokens, between 48 fewer and 128 more tokens written to the cache, and 2 more uncached ones. Paused in the middle and unpaused, the model did the remaining parts, with the cache intact.
-- Taking one back and the pause at rest (`33c2b20214`), m4max: `wind-down.test.ts` 51 pass. A turn that is admitted but not stored, one that waits for its first row, one that is resumed after a crash, a command and a shell command in preparation, and a turn for a stored message are each held at that moment. Each of 20 rules was taken out by itself, and a test failed every time. `httpapi-session` 79, `pause` 173 and `httpapi-sdk` 18 pass.
-- `5216628e85`, m4max: `wind-down.test.ts` 57 pass, four of them new and failing on `489bd223a4`. Three of its five new rules were taken out by themselves, and a test failed every time. Not run there: `pause`, `httpapi-session`, type check.
-- 2026-12-27, GitHub runners (Linux), [`dafb114d17`](https://github.com/Nowaker/opencode/actions/runs/52047655547): `wind-down.test.ts` 57 pass. The other two rules (a refused "send now" leaves the session at rest, a Stop is noted) were taken out by themselves, and one test failed each time.
-- Not run: a long session, open todos with OMO's continuation, several tools at once and GPT, all with a real model; type check, the larger suites.
+- Real Claude (`claude-opus-5-6`, high) through the normal Meridian, on `41d7ec34e0` run from source, 33 requests in 3 minutes. Asked in the middle of the second of four small parts, the model finished that part and ended its turn in its second request, three times of three, 6 to 14 s after the reminder. Its last text said what is done, what is not and how to go on. Each request with the reminder and the one after it read at least as many cached tokens as the one before, and none diverged. Against the same two steps without the reminder that took 52 to 158 more output tokens, between 48 fewer and 128 more tokens written to the cache, and 2 more uncached ones. Paused in the middle and unpaused, the model did the remaining parts, with the cache intact.
+- Taking one back and the pause at rest (`1498a6239e`), m4max: `wind-down.test.ts` 51 pass. A turn that is admitted but not stored, one that waits for its first row, one that is resumed after a crash, a command and a shell command in preparation, and a turn for a stored message are each held at that moment. Each of 20 rules was taken out by itself, and a test failed every time. `httpapi-session` 79, `pause` 173 and `httpapi-sdk` 18 pass.
+- `b5ad98948d`, m4max: `wind-down.test.ts` 57 pass, four of them new and failing on `3ac7239a6e`. Three of its five new rules were taken out by themselves, and a test failed every time. Not run there: `pause`, `httpapi-session`, type check.
+- 2026-12-27, GitHub runners (Linux), [`d24de196e5`](https://github.com/Nowaker/opencode/actions/runs/52047655547): `wind-down.test.ts` 57 pass. The other two rules (a refused "send now" leaves the session at rest, a Stop is noted) were taken out by themselves, and one test failed each time.
+- 2026-12-27, GitHub runners (Linux), the whole branch as [`c3ab2c1a5b`](https://github.com/Nowaker/opencode/actions/runs/52053903895): 10,549 pass, the 52 failures are those of the baseline, types and generated client clean. [Taken out by itself](https://github.com/Nowaker/opencode/actions/runs/52053366852), asking for the session's home makes a test fail like the two rules above; `wind-down.test.ts` has 58 tests and all pass.
+- These runs name older SHAs of the same code, from before one commit below got its signature: `dafb114d17` is `d24de196e5`, `d35fb4a436` is `6edce2f176`, `0a428173b2` is `c3ab2c1a5b`.
+- Not run: a long session, open todos with OMO's continuation, several tools at once and GPT, all with a real model.
 
 ## Timeline
 
