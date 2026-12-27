@@ -104,6 +104,9 @@ test.each([
     const post = await sentNothingBefore(rig, edit ? draft.text + edit : text)
     // Neither the held Enter nor another one sends it again: the server hears of a later prompt next.
     await post.answer(Response.json(stored(post.sent)))
+    // The prompt is free only once the accepted message was read back, which waits for its answer here.
+    const read = await rig.read()
+    await read.answer(Response.json(stored(post.sent)))
     await reaches(rig, "the prompt being free again", () => rig.api.prompt.snapshot().ready && !rig.api.prompt.snapshot().busy)
     rig.submit("a later prompt")
     expect(typed((await rig.post()).sent)?.text).toBe("a later prompt")
