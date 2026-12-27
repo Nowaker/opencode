@@ -7410,6 +7410,8 @@ const stalledStep = Effect.fn("test.stalledStep")(function* (input: {
   hosted?: Effect.Effect<unknown>
   /** Runs right before a call's end is written. */
   beforeEnd?: (callID: string, tools: Parameters<LLM.Interface["stream"]>[0]["tools"]) => void
+  /** What writing a call's end takes. */
+  writing?: (callID: string, clock: TestClock.TestClock) => Effect.Effect<void>
 }) {
   const { directory } = yield* TestInstance
   const overdue = input.overdue ?? { tool: "hang", args: {} }
@@ -7523,6 +7525,7 @@ const stalledStep = Effect.fn("test.stalledStep")(function* (input: {
       ends.set(part.callID, end)
       settled.push(`${part.callID} ${part.state.status}`)
       input.beforeEnd?.(part.callID, offered)
+      if (input.writing) return Effect.andThen(input.writing(part.callID, clock), updatePart(part))
     }
     return updatePart(part)
   })
@@ -8017,6 +8020,60 @@ it.instance("a stalled stream is kept while the provider runs a call of its own"
     expect(yield* givenUpAfter).toBeGreaterThanOrEqual(300_000)
     expect((yield* call("hosted"))?.state).toMatchObject({ status: "completed", output: "found" })
     expect(requests).toHaveLength(2)
+  }),
+  60_000,
+)
+
+it.instance("a stalled stream is kept while what it brought is still being written, and the silence counts from then on", () =>
+  Effect.gen(function* () {
+    const { givenUpAfter, call, requests } = yield* stalledStep({
+      delivers: "its end",
+      hosted: Effect.void,
+      writing: (callID, clock) => (callID === "hosted" ? clock.adjust("20 minutes") : Effect.void),
+    })
+    yield* pollWithTimeout(
+      call("hosted").pipe(Effect.map((part) => (part?.state.status === "completed" ? true : undefined))),
+      "the provider's result was never stored",
+      "10 seconds",
+    )
+    expect(requests).toHaveLength(1)
+    expect(yield* givenUpAfter).toBeGreaterThanOrEqual(300_000)
+    expect((yield* call("hosted"))?.state).toMatchObject({ status: "completed", output: "found" })
+    expect(requests).toHaveLength(2)
+  }),
+  60_000,
+)
+
+it.instance("a plugin that never finishes with a text holds up neither the text nor what comes after it", () =>
+  Effect.gen(function* () {
+    const plugin = yield* Plugin.Service
+    const trigger = plugin.trigger
+    let hung = false
+    const hanging = spyOn(plugin, "trigger").mockImplementation((name, input, output) => {
+      if (name !== "experimental.text.complete" || hung) return trigger(name, input, output)
+      hung = true
+      return Effect.never
+    })
+    yield* Effect.addFinalizer(() => Effect.sync(() => hanging.mockRestore()))
+    const { finished, call, requests, messages } = yield* stalledStep({
+      delivers: "nothing",
+      noHalf: true,
+      announcedAfter: [
+        LLMEvent.textStart({ id: "why" }),
+        LLMEvent.textDelta({ id: "why", text: "I have to run this" }),
+        LLMEvent.textEnd({ id: "why" }),
+      ],
+    })
+    yield* finished
+    expect(hung).toBe(true)
+    const [, broken] = yield* messages
+    expect(broken.parts.find((part) => part.type === "text")).toMatchObject({
+      text: "I have to run this",
+      time: { end: expect.any(Number) },
+    })
+    // Only its announcement, which the stream brings after the text, says this of the call.
+    expect((yield* call("ended"))?.metadata).toEqual({ fixture: { signature: "seen" } })
+    expect(pairs(requests[1])).toEqual([["ended", LIMIT_ERROR]])
   }),
   60_000,
 )

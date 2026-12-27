@@ -215,8 +215,14 @@ interface ProcessorContext extends Input {
 type StreamEvent = LLMEvent
 type ToolDeferral = NonNullable<ReturnType<typeof SessionPause.deferredOf>>
 
-/** As long as the default `chunkTimeout`. */
+/**
+ * As long as the default `chunkTimeout`. In the stored sessions and Meridian's records of m4max (2026-12-26) no model went
+ * on with its answer after a longer silence behind a finished call; the longest was 297 s, at max effort. What lasted
+ * longer, up to 19 minutes, brought only the end of the answer.
+ */
 export const STALLED_STREAM_MS = 300_000
+/** How long a plugin may take over a finished text. While it does, nothing else ends the wait. */
+const TEXT_HOOK_LIMIT_MS = 300_000
 
 /** A command that was stopped at its timeout, or whose output was lost then, still has a result. */
 const stoppedAtLimit = (tool: string, value: unknown) =>
@@ -457,16 +463,18 @@ const layer = Layer.effect(
       const clock = yield* Clock.Clock
       // The calls whose input the model is still sending, or never finished sending. It is stored with the `tool-call`.
       const receiving = new Set<string>()
-      // When the step last heard of the model or of a call that ended.
+      // When the step was last done with something the model sent, or a call ended.
       let heardAt = 0
       // What runs and what has ended, by the tools themselves: the stream may be behind, or stuck. Only of the calls the
       // provider runs does nobody but the stream know.
       const executing = new Set<string>()
       const followed = new Map<string, FollowedCall>()
       const callEnded = Latch.makeUnsafe(false)
-      // The calls whose `tool-call` was handled, and whether one is being handled: that may ask for a permission.
+      // The calls whose `tool-call` was handled.
       const announced = new Set<string>()
-      let announcing = false
+      // Whether an event of the stream is being handled. That can wait for a person who is asked for a permission, for
+      // SQLite's writer or for a plugin, and none of it is the model's silence. All but the person have a limit of their own.
+      let handling = false
       // From here on no call starts, and what has ended is stored without its announcement.
       let streamOver = false
       // The parts written once the stream is over. They go into one transaction with the step's completion: one wait for
@@ -946,7 +954,8 @@ const layer = Layer.effect(
           }
         }
         completingText = !draft
-        const text = draft ? ctx.currentText.text : (
+        const written = ctx.currentText.text
+        const text = draft ? written : (
           yield* plugin.trigger(
             "experimental.text.complete",
             {
@@ -954,7 +963,16 @@ const layer = Layer.effect(
               messageID: ctx.assistantMessage.id,
               partID: ctx.currentText.id,
             },
-            { text: ctx.currentText.text },
+            { text: written },
+          ).pipe(
+            Effect.timeoutOrElse({
+              duration: TEXT_HOOK_LIMIT_MS,
+              orElse: () =>
+                Effect.logWarning("a plugin did not finish with a text in time; it stays as the model wrote it", {
+                  "session.id": ctx.sessionID,
+                  messageID: ctx.assistantMessage.id,
+                }).pipe(Effect.as({ text: written })),
+            }),
           )
         ).text
         completingText = false
@@ -1010,7 +1028,6 @@ const layer = Layer.effect(
 
       const handleEvent = Effect.fnUntraced(function* (value: StreamEvent) {
         if (value.type !== "step-start" && value.type !== "provider-error") hasEffects = true
-        heardAt = clock.currentTimeMillisUnsafe()
         if (value.type === "tool-result" || value.type === "tool-error") callEnded.openUnsafe()
         switch (value.type) {
           case "reasoning-start":
@@ -1606,21 +1623,22 @@ const layer = Layer.effect(
         Effect.forEach([...followed].filter(([, { end }]) => end?.late), ([id]) => storeEnd(id), { discard: true }))
 
       const handleStreamed = Effect.fnUntraced(function* (event: StreamEvent) {
-        if (event.type !== "tool-call") return yield* handleEvent(event)
-        announcing = true
+        handling = true
         yield* handleEvent(event)
-        announcing = false
-        // A person may have been asked meanwhile, and what the stream brought since is still to be read.
+        if (event.type === "tool-call") {
+          announced.add(event.id)
+          yield* storeOverdue
+        }
+        handling = false
+        // Only now is the next event asked for.
         heardAt = clock.currentTimeMillisUnsafe()
-        announced.add(event.id)
-        yield* storeOverdue
       })
 
       /*
        * From the first call that ended on, the step no longer depends on its stream: a call that passed its limit is stored
        * as soon as it is announced, and the stream is given up once nothing was heard for `STALLED_STREAM_MS`. The provider's
        * own `chunkTimeout` misses that when keepalives still arrive. A call that runs, or waits for a permission, is waited
-       * for. From the moment that none does, none is started any more.
+       * for, and so is the handling of an event. From the moment that none does, none is started any more.
        */
       const stalledStream = callEnded.await.pipe(
         Effect.andThen(
@@ -1628,7 +1646,7 @@ const layer = Layer.effect(
             while (true) {
               yield* storeOverdue
               const silent = clock.currentTimeMillisUnsafe() - heardAt >= STALLED_STREAM_MS
-              if (silent && executing.size === 0 && !announcing) {
+              if (silent && executing.size === 0 && !handling) {
                 streamOver = true
                 return
               }
@@ -1729,7 +1747,7 @@ const layer = Layer.effect(
             )
             stopped = undefined
             streamOver = false
-            announcing = false
+            handling = false
             // A call that never ran can have ended in the last attempt, with an error.
             callEnded.closeUnsafe()
             acceptedNarrative = false
