@@ -276,6 +276,29 @@ describe.skipIf(process.platform === "win32")("a background command and the end 
       yield* p.wait("started", id)
     }), 40_000)
 
+  for (const [when, before] of [["before", true], ["after", false]] as const)
+    it.live(`is told with its whole output when its folder was removed and it ended ${when} its session opened`, () =>
+      Effect.gen(function* () {
+        const p = yield* project()
+        const go = path.join(yield* tmpdirScoped(), "go")
+        const { id, record } = yield* p.start(`echo first; n=0; while [ ! -e ${go} ] && [ $((n+=1)) -lt 1000 ]; do sleep 0.03; done; echo last; exit 3`)
+        yield* p.wait("kept", id)
+        yield* p.end
+        const end = Effect.promise(() => Bun.write(go, ""))
+        if (before) {
+          yield* end
+          yield* gone(pidOf(record))
+        }
+        rmSync(p.dir, { recursive: true, force: true })
+        p.seen.length = 0
+        yield* p.open()
+        if (!before) {
+          yield* p.wait("started", id)
+          yield* end
+        }
+        expect(yield* p.wait("exited", id)).toMatchObject({ status: "failed", exitCode: 3, output: "first\nlast\n" })
+      }), 60_000)
+
   it.live("is announced again by the next opencode when the one that announced its end died right after", () =>
     Effect.gen(function* () {
       const p = yield* project()

@@ -7,6 +7,7 @@ import { Cause, Context, Deferred, Effect, Exit, Fiber, Layer, Scope, Stream } f
 import { ChildProcess } from "effect/unstable/process"
 import { ChildProcessSpawner } from "effect/unstable/process/ChildProcessSpawner"
 import { appendFileSync, closeSync, fstatSync, ftruncateSync, openSync, readSync } from "node:fs"
+import { homedir } from "node:os"
 import { BackgroundJob } from "@/background/job"
 import { Config } from "@/config/config"
 import { InstanceRef } from "@/effect/instance-ref"
@@ -126,7 +127,8 @@ const layer = Layer.effect(
           const [command, ...args] = handle.attach
           const shell = yield* spawner.spawn(
             ChildProcess.make(command, [...args, "--skip", String(written)], {
-              cwd: info.directory,
+              // The command's own folder can be gone by now, and nothing can be started from there then.
+              cwd: homedir(),
               env: { ...process.env },
               stdin: "ignore",
               detached: true,
