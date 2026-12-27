@@ -1814,6 +1814,7 @@ export type GlobalEvent = {
           status: "completed" | "failed" | "timeout" | "cancelled" | "lost"
           reportedBy?: "background_cancel"
           exitCode?: number
+          neverStarted?: true
           durationMs: number
           endedAt?: number
           wake?: "turn" | "queue"
@@ -6906,6 +6907,7 @@ export type ShellBackgroundExited = {
     status: "completed" | "failed" | "timeout" | "cancelled" | "lost"
     reportedBy?: "background_cancel"
     exitCode?: number
+    neverStarted?: true
     durationMs: number
     endedAt?: number
     wake?: "turn" | "queue"
@@ -7937,6 +7939,7 @@ export type EventShellBackgroundExited = {
     status: "completed" | "failed" | "timeout" | "cancelled" | "lost"
     reportedBy?: "background_cancel"
     exitCode?: number
+    neverStarted?: true
     durationMs: number
     endedAt?: number
     wake?: "turn" | "queue"
