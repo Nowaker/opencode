@@ -1,0 +1,52 @@
+name: Fork script CI
+on:
+  push:
+    branches: ['fork-ci/**']
+permissions:
+  contents: read
+jobs:
+  script:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 70
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: setup1
+        continue-on-error: true
+        uses: ./.github/actions/setup-bun
+        with:
+          install-flags: --frozen-lockfile
+      - if: steps.setup1.outcome == 'failure'
+        run: sleep 15
+      - id: setup2
+        if: steps.setup1.outcome == 'failure'
+        continue-on-error: true
+        uses: ./.github/actions/setup-bun
+        with:
+          install-flags: --frozen-lockfile
+      - if: steps.setup2.outcome == 'failure'
+        run: sleep 30
+      - if: steps.setup2.outcome == 'failure'
+        uses: ./.github/actions/setup-bun
+        with:
+          install-flags: --frozen-lockfile
+      - name: Run script
+        shell: bash
+        run: |
+          export OUT="$RUNNER_TEMP/script-result/out"
+          mkdir -p "$OUT"
+          set +e
+          timeout --kill-after=10s 60m bash .github/fork-ci-payload.sh 2>&1 | tee "$OUT/../output.log"
+          code=${PIPESTATUS[0]}
+          printf '%s\n' "$code" > "$OUT/../exit-code"
+          exit "$code"
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: fork-ci-script-result
+          path: ${{ runner.temp }}/script-result/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 7
