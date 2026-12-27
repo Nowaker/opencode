@@ -354,6 +354,41 @@ describe.skipIf(process.platform === "win32")("a background command and the end 
       expect(exit).not.toHaveProperty("exitCode")
     }), 40_000)
 
+  it.live("is told as lost when its opencode ends before its shell has taken it over", () =>
+    Effect.gen(function* () {
+      const p = yield* project()
+      const { id, record } = yield* p.start(`: late; ${forever}`)
+      expect(record.read()?.state).toBe("background")
+      yield* p.end
+      expect(record.handle()).toBeUndefined()
+      expect(p.seen.filter((event) => event.type === "exited")).toEqual([])
+      yield* p.open()
+      const exited = yield* p.wait("exited", id)
+      expect(exited).toMatchObject({ status: "lost" })
+      expect(exited).not.toHaveProperty("exitCode")
+    }), 40_000)
+
+  it.live("is told as lost after a hard kill before that too, once its shell can no longer be at it", () =>
+    Effect.gen(function* () {
+      const p = yield* project()
+      const left = (id: string, ageMs: number, state: "foreground" | "background") => {
+        const record = ShellJobRecord.create({
+          id, sessionID: p.session.id, messageID: "msg_test", callID: "call_test", command: "true", directory: p.dir,
+          startedAt: Date.now() - ageMs, timeoutMs: null, notify: [],
+        })
+        record.update({ state, outputPath: p.file("output"), owner: DEAD })
+        return record
+      }
+      const young = left("bash_0young", 0, "background")
+      const foreground = left("bash_1foreground", 3_600_000, "foreground")
+      left("bash_2old", 3_600_000, "background")
+      yield* p.open()
+      expect(yield* p.wait("exited", "bash_2old")).toMatchObject({ status: "lost" })
+      expect(p.seen.filter((event) => event.type === "exited").map((event) => event.data.id)).toEqual(["bash_2old"])
+      expect(young.read()?.state).toBe("background")
+      for (const record of [young, foreground]) record.remove()
+    }), 40_000)
+
   it.live("keeps its output file as long as its record, however quiet it is", () =>
     Effect.gen(function* () {
       const p = yield* project()

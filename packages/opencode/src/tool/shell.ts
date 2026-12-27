@@ -643,8 +643,10 @@ export const ShellTool = Tool.define(
           if (handoff?.accepted()) yield* handoff.decision
           const interrupted = Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)
           if (record?.handle()) return yield* releaseKept(record, exited.code === null && interrupted)
-          record?.remove()
           const job = yield* background.get(id)
+          // This process ends, and the registry with it. The session thinks that the command runs: the next opencode tells it.
+          if (record && interrupted && !job && record.read()?.state === "background") return ShellJobRecord.lose(record)
+          record?.remove()
           if (job?.metadata?.background !== true) return
           yield* Deferred.await(announced)
           const status = capped

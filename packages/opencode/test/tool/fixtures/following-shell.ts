@@ -68,6 +68,8 @@ while (true) {
     process.kill(-pid, ending ? "SIGKILL" : 0)
   } catch {
     if (code() !== undefined) continue
+    // Whoever ended the command before wrote down how; the first word counts.
+    if (existsSync(at("result.json"))) process.exit(130)
     const stopped = existsSync(at("stop"))
     put("result.json", { version: 3, ...(stopped ? { kind: "exit", signal: 9, stopped } : { kind: "lost" }), endedAt: Date.now() })
     process.exit(stopped ? 137 : 130)

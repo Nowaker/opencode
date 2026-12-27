@@ -76,7 +76,8 @@ const layer = Layer.effect(
     })
 
     const recordsOf = (sessionID: SessionID) =>
-      ShellJobRecord.list.pipe(
+      ShellJobRecord.all.pipe(
+        Effect.map((found) => found.filter(({ info, kept }) => kept || info.state !== "foreground")),
         Effect.flatMap(Effect.filter(({ info }) => within(info.sessionID, sessionID))),
       )
 
@@ -86,6 +87,10 @@ const layer = Layer.effect(
 
     const follow = Effect.fnUntraced(function* (record: ShellJobRecord.Record, info: ShellJobRecord.Info) {
       if (info.state === "ended") return record.told() ? record.remove() : yield* ShellJobEnd.announce(events, record)
+      if (ShellJobRecord.neverKept(record, info) === "yes") {
+        ShellJobRecord.lose(record)
+        return yield* ShellJobEnd.announce(events, record)
+      }
       const handle = record.handle()
       if (!handle) return
       const sessionID = SessionID.make(info.sessionID)
@@ -244,6 +249,10 @@ const layer = Layer.effect(
         const follower = ShellJobRecord.follower(info)
         if (follower === "other") others = true
         if (follower !== "none") continue
+        if (ShellJobRecord.neverKept(record, info) === "unclear") {
+          others = true
+          continue
+        }
         if (info.state === "foreground") {
           if (yield* Effect.promise(() => ShellJobRecord.claim(record)))
             yield* abandon(record).pipe(Effect.forkIn((yield* InstanceState.get(state)).scope))
@@ -268,7 +277,7 @@ const layer = Layer.effect(
       const cfg = yield* config.get()
       const keeps = cfg.bash_background?.keep_on_restart === true
       // Switched off, only what was started before that is still followed.
-      if (!keeps && (yield* ShellJobRecord.list).length === 0) return
+      if (!keeps && (yield* ShellJobRecord.all).length === 0) return
       data.open.add(sessionID)
       yield* Effect.gen(function* () {
         let released = Deferred.makeUnsafe<void>()

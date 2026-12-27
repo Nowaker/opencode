@@ -204,19 +204,43 @@ const readable = <A>(file: string, read: () => A) =>
 /** What is stored about one command, if anything is and it can be read. */
 export const find = (id: string) => Effect.suspend(() => readable(path.join(root(), id), open(id).read))
 
-/** The commands that may outlive their opencode, without those whose files cannot be read. */
-export const list = Effect.suspend(() => readable(root(), () => readdirSync(root()))).pipe(
+/** Everything stored about commands, without what cannot be read. Without a handle a command ends with its opencode. */
+export const all = Effect.suspend(() => readable(root(), () => readdirSync(root()))).pipe(
   Effect.flatMap((ids = []) =>
     Effect.forEach(ids, (id) => {
       const record = open(id)
       return readable(record.dir, () => {
         const info = record.read()
-        return info && record.handle() ? [{ record, info }] : []
+        return info ? [{ record, info, kept: record.handle() !== undefined }] : []
       })
     }),
   ),
   Effect.map((found) => found.flatMap((entry) => entry ?? [])),
 )
+
+/** The commands that may outlive their opencode. */
+export const list = all.pipe(Effect.map((found) => found.filter(({ kept }) => kept)))
+
+/** How long a shell may still write a command's handle, and start it, after the opencode that asked for it is gone. */
+const TAKE_OVER_MS = 60_000
+
+/**
+ * Whether a background command is gone because its opencode ended before the shell had taken it over: "unclear" while the
+ * shell may still be at it.
+ */
+export function neverKept(record: Record, info: Info): "no" | "unclear" | "yes" {
+  if (record.handle() || (info.state !== "background" && info.state !== "stopping")) return "no"
+  return Date.now() - info.startedAt < TAKE_OVER_MS ? "unclear" : "yes"
+}
+
+/** Stores that such a command is gone, for the next opencode of its session to tell. */
+export function lose(record: Record) {
+  const info = record.read()
+  if (!info) return
+  const endedAt = Date.now()
+  const status = info.state === "stopping" ? (info.stopReason ?? "cancelled") : "lost"
+  record.write({ ...info, state: "ended", owner: null, ended: { status, durationMs: endedAt - info.startedAt, endedAt } })
+}
 
 export function follower(info: Info): "self" | "other" | "none" {
   if (!info.owner) return "none"
