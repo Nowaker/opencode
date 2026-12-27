@@ -92,7 +92,7 @@ import { useTuiConfig } from "../../config"
 import { StatusButton, StatusMessage } from "./status-message"
 import { usePromptWorkspace } from "./workspace"
 import { usePromptMove } from "./move"
-import { autoSwitchTransport, createAutoSwitch } from "./auto-switch"
+import { autoSwitchTransport, createAutoSwitch, movedEarly } from "./auto-switch"
 import {
   DefaultPromptPriority,
   changedPromptOptions,
@@ -419,6 +419,7 @@ export function Prompt(props: PromptProps) {
     sessionID: () => props.sessionID,
     request: autoSwitchTransport(sdk),
     agentTitle: (agent) => local.agent.label(agent, "notices"),
+    early: () => movedEarly(props.sessionID ? sync.session.get(props.sessionID)?.metadata : undefined),
   })
   event.on("session.updated", (evt) => {
     if (evt.properties.info.id === props.sessionID) autoSwitch.refresh()
@@ -512,6 +513,8 @@ export function Prompt(props: PromptProps) {
     void write({ sessionID, key: row.key, value }).then(
       (options) => {
         if (options) setSessionOptions(options)
+        // A host's option can change auto-switch too, in the session's row and without an event.
+        if (sessionID === props.sessionID) autoSwitch.refresh()
       },
       (error) => toast.show({ message: errorMessage(error), variant: "error", duration: 5000 }),
     )
