@@ -1,5 +1,5 @@
 import { expect, setDefaultTimeout, test } from "bun:test"
-import type { Part } from "@opencode-ai/sdk/v2"
+import type { Part, SessionPause } from "@opencode-ai/sdk/v2"
 import { tmpdir } from "../../fixture/fixture"
 import { directory, json } from "../../fixture/tui-sdk"
 import { ENTER, forkID, forkPath, revertPath, session, sessionID, withApp, type Rig } from "../../fixture/apply-revert"
@@ -221,7 +221,7 @@ test("in a paused session at rest, a prompt the pause holds can be unqueued and 
     await rig.ready("second answer")
     user(rig, "msg_0101", [{ type: "text", text: "came before the pause" }])
     user(rig, "msg_0102", [{ type: "text", text: "waits in the pause" }])
-    const pause = { at: 1, mode: "soft", state: "paused", source: { kind: "tui" }, held: [{ messageID: "msg_0102", at: 1 }] } as const
+    const pause: SessionPause = { at: 1, mode: "soft", state: "paused", source: { kind: "tui" }, held: [{ messageID: "msg_0102", at: 1 }] }
     rig.emit({ id: "evt_paused", type: "session.status", properties: { sessionID, status: { type: "idle", paused: pause } } })
     await rig.until("the prompts to wait", () => rig.frame().split("PAUSED").length === 3)
 

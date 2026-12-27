@@ -109,6 +109,7 @@ Session [`ses_ed759a0b4ffeCubC9xxc8hYgHY`](../sessions/2026-10-10-revert-unqueue
   as "not queued behind a running turn"; fixed by `MessageV2.answered`.
   Evidence: `296a2bf922`.
 - 2026-12-26 `ses_d61397930ffeCRDTK1d1Eim3W8` for coordinator `ses_d6467fdc0ffeY32nimoecUgT9m` - prompts held by a pause. On m4max: `test/session/pause.test.ts` 181 pass, `test/session/prompt.test.ts -t unqueue` 5 pass, the TUI's `automatic-input-view.test.tsx` 9 pass, the route over HTTP. Not run: type check, larger suites, a real TUI. Evidence: `f1b56629d5`.
+- 2026-12-27 [`ses_d4c0733a9ffeX8w47sxaISMSgF`](https://portal.vibeterm.m4max.ts.nowaker.net/session/ses_d4c0733a9ffeX8w47sxaISMSgF) - the generated client (`10c7115b03`). [The suite on GitHub](https://github.com/Nowaker/opencode/actions/runs/52054895566), with the types of the unpause merged in: 10,483 pass and nothing is red beyond the baseline but the type check, for a read-only list in `automatic-input-view.test.tsx`. The commit that adds this line fixes that. It has not been checked yet.
 
 ## Current maintenance notes
 
