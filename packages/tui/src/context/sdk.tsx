@@ -3,6 +3,8 @@ import type { GlobalEvent } from "@opencode-ai/sdk/v2"
 import { Flag } from "@opencode-ai/core/flag/flag"
 import { createSimpleContext } from "./helper"
 import { batch, onCleanup, onMount } from "solid-js"
+import { useRenderer } from "@opentui/solid"
+import { createProtoGate } from "./proto-hidden"
 import type { BashBackgroundOwner } from "../routes/session/bash-background-action"
 import { createApprovedActivity, type ApprovedActivitySource } from "../routes/session/approved-action"
 import { createNextTurn, engineNextTurn, type NextTurnSource } from "../component/prompt/next-turn"
@@ -24,6 +26,7 @@ type EventBatcherOptions<TimerHandle> = {
   readonly now: () => number
   readonly schedule: (run: () => void, delay: number) => TimerHandle
   readonly cancel: (timer: TimerHandle) => void
+  readonly interval?: () => number | undefined
 }
 
 function isPartDelta(event: GlobalEvent | undefined): event is PartDeltaEvent {
@@ -78,14 +81,15 @@ export function createEventBatcher<TimerHandle>(options: EventBatcherOptions<Tim
 
     if (timer !== undefined) return
     const elapsed = options.now() - last
-    if (elapsed >= EVENT_BATCH_INTERVAL_MS) {
+    const interval = options.interval?.() ?? EVENT_BATCH_INTERVAL_MS
+    if (elapsed >= interval) {
       flush()
       return
     }
     timer = options.schedule(() => {
       timer = undefined
       flush()
-    }, EVENT_BATCH_INTERVAL_MS - elapsed)
+    }, interval - elapsed)
   }
 
   const dispose = () => {
@@ -147,16 +151,23 @@ export const { use: useSDK, provider: SDKProvider } = createSimpleContext({
 
     const retryDelay = 1000
     const maxRetryDelay = 30000
+    const emitAll = (events: readonly GlobalEvent[]) => {
+      batch(() => {
+        for (const event of events) emitter.emit("event", event)
+      })
+    }
     const eventBatcher = createEventBatcher({
-      emit: (events) => {
-        batch(() => {
-          for (const event of events) emitter.emit("event", event)
-        })
-      },
+      emit: emitAll,
+      interval: () => gate.interval(),
       now: Date.now,
       schedule: setTimeout,
       cancel: clearTimeout,
     })
+
+    const gate = createProtoGate(useRenderer(), eventBatcher, emitAll)
+    const push = (event: GlobalEvent) => {
+      if (gate.admit(event)) eventBatcher.push(event)
+    }
 
     function startSSE() {
       sse?.abort()
@@ -180,7 +191,7 @@ export const { use: useSDK, provider: SDKProvider } = createSimpleContext({
 
           for await (const event of events.stream) {
             if (ctrl.signal.aborted) break
-            eventBatcher.push(event)
+            push(event)
           }
 
           eventBatcher.flush()
@@ -196,7 +207,7 @@ export const { use: useSDK, provider: SDKProvider } = createSimpleContext({
 
     onMount(async () => {
       if (props.events) {
-        const unsub = await props.events.subscribe(eventBatcher.push)
+        const unsub = await props.events.subscribe(push)
         onCleanup(unsub)
 
         if (Flag.OPENCODE_EXPERIMENTAL_WORKSPACES) {

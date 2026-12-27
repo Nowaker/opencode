@@ -1,3 +1,4 @@
+import { protoHooks } from "./proto-hidden"
 import type {
   Message,
   Agent,
@@ -818,6 +819,23 @@ export const {
     onMount(() => {
       void bootstrap({ initial: true })
     })
+    protoHooks.forget = () => {
+      batch(() => {
+        for (const id of Object.keys(store.message)) {
+          fullSyncedSessions.delete(id)
+          setStore(
+            produce((draft) => {
+              for (const message of draft.message[id] ?? []) delete draft.part[message.id]
+              draft.message[id] = []
+              delete draft.hidden[id]
+            }),
+          )
+        }
+      })
+    }
+    protoHooks.reread = async () => {
+      await Promise.all(Object.keys(store.message).map((id) => result.session.sync(id)))
+    }
 
     const result = {
       data: store,

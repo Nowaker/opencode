@@ -15,7 +15,7 @@ import {
   untrack,
   useContext,
 } from "solid-js"
-import { createStore, reconcile } from "solid-js/store"
+import { createStore, produce, reconcile } from "solid-js/store"
 import type { CommandContext } from "@opentui/keymap"
 import path from "node:path"
 import { mkdir, writeFile } from "node:fs/promises"
@@ -151,6 +151,7 @@ import { TuiConfig, useTuiConfig } from "../../config"
 import { useClipboard } from "../../context/clipboard"
 import { reasoningSummary } from "../../context/thinking"
 import { getScrollAcceleration, keepScrollAnchor } from "../../util/scroll"
+import { protoHooks, protoUnmounted } from "../../context/proto-hidden"
 import {
   isLandmark,
   navigationTargets,
@@ -462,6 +463,34 @@ export function Session(props: {
     })
     return ordered === kept ? messages() : [...ordered, ...messages().slice(kept.length)]
   })
+
+  protoHooks.trim = (count) => {
+    const start = performance.now()
+    const list = messages()
+    let keep = Number(count)
+    if (count === "screen") {
+      const heights = new Map(scroll.getChildren().map((child) => [child.id, child.height]))
+      let rows = 0
+      keep = 0
+      while (keep < list.length && rows < scroll.viewport.height) {
+        keep++
+        const message = list[list.length - keep]
+        rows += heights.get(message.id) ?? 0
+        for (const part of sync.data.part[message.id] ?? []) rows += heights.get(part.id) ?? 0
+      }
+    }
+    const measuredMs = performance.now() - start
+    const drop = list.slice(0, Math.max(0, list.length - keep)).map((message) => message.id)
+    const before = hidden()?.count ?? 0
+    sync.set(
+      produce((draft) => {
+        for (const id of drop) delete draft.part[id]
+        draft.message[route.sessionID] = (draft.message[route.sessionID] ?? []).slice(drop.length)
+        draft.hidden[route.sessionID] = { head: 0, count: before + drop.length, limit: keep }
+      }),
+    )
+    return { keep, dropped: drop.length, measuredMs, trimMs: performance.now() - start - measuredMs }
+  }
 
   const admission = usePromptAdmission()
   const submitting = createMemo(() => {
@@ -2104,7 +2133,7 @@ export function Session(props: {
                 <Show when={historyError()}>
                   {(error) => <HistoryErrorRow error={error()} retrying={retryingHistory()} onRetry={retryHistory} />}
                 </Show>
-                <For each={transcript()}>
+                <For each={protoUnmounted() ? [] : transcript()}>
                   {(message, index) => (
                     <>
                       <Show when={hidden()?.head === index() ? hidden() : undefined}>
