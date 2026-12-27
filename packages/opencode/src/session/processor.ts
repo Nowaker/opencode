@@ -226,6 +226,8 @@ export const STALLED_STREAM_MS = 300_000
 /** How long a plugin may take over a finished text. While it does, nothing else ends the wait. */
 const TEXT_HOOK_LIMIT_MS = 300_000
 
+const UNREADABLE_END = "The tool ended, but what it returned could not be read. It may have taken effect: check before repeating it."
+
 /** A command that was stopped at its timeout, or whose output was lost then, still has a result. */
 const stoppedAtLimit = (tool: string, value: unknown) =>
   tool === ShellID.ToolID && isRecord(value) && isRecord(value.metadata) && value.metadata.timedOut === true
@@ -1577,19 +1579,28 @@ const layer = Layer.effect(
         const call: FollowedCall = { tool, input: isRecord(input) ? input : { value: input } }
         executing.add(id)
         followed.set(id, call)
-        const end = (event: CallEnd, late: boolean) => {
+        // The event is checked while it is built, and what a tool returns or throws can fail that. The call is over all the same.
+        const end = (read: () => NonNullable<FollowedCall["end"]>) => {
           executing.delete(id)
-          call.end = { event, late }
+          try {
+            call.end = read()
+          } catch (cause) {
+            const error = new Error(UNREADABLE_END, { cause })
+            call.end = { event: LLMEvent.toolError({ id, name: tool, message: error.message, error }), late: false }
+          }
           heardAt = clock.currentTimeMillisUnsafe()
           callEnded.openUnsafe()
         }
         void Promise.resolve(work).then(
-          (value) => end(LLMEvent.toolResult({ id, name: tool, result: ToolResultValue.make(value) }), stoppedAtLimit(tool, value)),
+          (value) => end(() => ({
+            event: LLMEvent.toolResult({ id, name: tool, result: ToolResultValue.make(value) }),
+            late: stoppedAtLimit(tool, value),
+          })),
           (error) => {
             const late = endedByLimit(error)
             // Stopped halfway: the clean-up says so, and that it may have run.
             if (abortSignal?.aborted && !late) return void executing.delete(id)
-            end(LLMEvent.toolError({ id, name: tool, message: errorMessage(error), error }), late)
+            end(() => ({ event: LLMEvent.toolError({ id, name: tool, message: errorMessage(error), error }), late }))
           },
         )
       }
@@ -1694,9 +1705,8 @@ const layer = Layer.effect(
         toolCalled = false
         hostedCalled = false
         // A compaction sends all its requests with one processor and removes from the message what a refused one left.
-        // Nothing of that may be written again, or count as still running.
+        // Nothing of that may be written again.
         closing.clear()
-        executing.clear()
         dispatchBlocked = false
         attempts = 0
         singleDispatch = !!streamInput.beforeDispatch && streamInput.retries === 0
@@ -1758,6 +1768,8 @@ const layer = Layer.effect(
             )
             stopped = undefined
             streamOver = false
+            // No attempt follows one that ran a call. A compaction's next request can follow one that broke off in a call.
+            executing.clear()
             handling = false
             // A call that never ran can have ended in the last attempt, with an error.
             callEnded.closeUnsafe()

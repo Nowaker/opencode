@@ -8125,6 +8125,99 @@ it.instance("a plugin that never finishes with a text holds up neither the text,
   60_000,
 )
 
+it.instance("a call whose result cannot be read has ended with an error, and does not keep a stalled stream", () =>
+  Effect.gen(function* () {
+    Object.assign(globalThis, { gatedToolResult: "fine until a plugin changed it" })
+    yield* Effect.addFinalizer(() => Effect.sync(() => Reflect.deleteProperty(globalThis, "gatedToolResult")))
+    const plugin = yield* Plugin.Service
+    const trigger = plugin.trigger
+    const changing = spyOn(plugin, "trigger").mockImplementation((name, input, output) =>
+      trigger(name, input, output).pipe(Effect.tap(() => Effect.sync(() => {
+        // It now says that it is a list of contents, and is none.
+        if (name === "tool.execute.after") Object.assign(output as object, { type: "content", value: "no list" })
+      }))))
+    yield* Effect.addFinalizer(() => Effect.sync(() => changing.mockRestore()))
+    const { finished, call, requests } = yield* stalledStep({ delivers: "nothing", beside: { tool: "gated", args: {} } })
+    yield* finished
+    const unreadable = expect.stringContaining("what it returned could not be read")
+    expect((yield* call("beside"))?.state).toMatchObject({ status: "error", error: unreadable })
+    expect(requests).toHaveLength(2)
+    expect(pairs(requests[1])).toContainEqual(["beside", unreadable])
+  }),
+  60_000,
+)
+
+it.instance("a repeated request is given up like the first one, and the step after it runs its tools", () =>
+  Effect.gen(function* () {
+    const { directory } = yield* TestInstance
+    yield* writeText(
+      path.join(directory, ".opencode", "tool", "hang.ts"),
+      "export default { description: 'never finishes', args: {}, timeout: 300, execute: () => new Promise(() => {}) }\n",
+    )
+    yield* writeText(
+      path.join(directory, ".opencode", "tool", "quick.ts"),
+      "export default { description: 'answers at once', args: {}, execute: async () => 'quick result' }\n",
+    )
+    yield* useServerConfig(providerCfg)
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const llm = yield* LLM.Service
+    const chat = yield* sessions.create({ title: "Pinned", permission: [{ permission: "*", pattern: "*", action: "allow" }] })
+    const executed: string[] = []
+    let requests = 0
+    const stream = spyOn(llm, "stream").mockImplementation(({ tools }) => {
+      requests++
+      const run = (id: string, name: string) =>
+        Stream.fromIterable<LLMEvent>([LLMEvent.toolInputStart({ id, name }), LLMEvent.toolCall({ id, name, input: {} })]).pipe(
+          Stream.concat(Stream.fromEffect(Effect.promise(async (): Promise<LLMEvent> => {
+            executed.push(id)
+            try {
+              const value: unknown = await tools[name].execute!({}, { toolCallId: id, messages: [], abortSignal: AbortSignal.any([]) })
+              return LLMEvent.toolResult({ id, name, result: { type: "json", value } })
+            } catch (error) {
+              return LLMEvent.toolError({ id, name, message: String(error), error })
+            }
+          }))),
+        )
+      // It breaks off in the middle of a call.
+      if (requests === 1)
+        return Stream.fromIterable<LLMEvent>([
+          LLMEvent.toolInputStart({ id: "cut", name: "quick" }),
+        ]).pipe(Stream.concat(Stream.fail(new Error("The stream timed out"))))
+      if (requests === 2)
+        return run("late", "hang").pipe(
+          Stream.concat(Stream.fromIterable<LLMEvent>([LLMEvent.toolInputStart({ id: "half", name: "quick" })])),
+          Stream.concat(Stream.never),
+        )
+      if (requests === 3)
+        return run("next", "quick").pipe(
+          Stream.concat(Stream.fromIterable<LLMEvent>([LLMEvent.stepFinish({ index: 0, reason: "tool-calls" })])),
+        )
+      return Stream.fromIterable<LLMEvent>([
+        LLMEvent.textStart({ id: "final" }),
+        LLMEvent.textDelta({ id: "final", text: "went on" }),
+        LLMEvent.textEnd({ id: "final" }),
+        LLMEvent.stepFinish({ index: 0, reason: "stop" }),
+      ])
+    })
+    yield* Effect.addFinalizer(() => Effect.sync(() => stream.mockRestore()))
+    const clock = yield* TestClock.make()
+    yield* clock.setTime(Date.now())
+    yield* user(chat.id, "go")
+    const run = yield* prompt.loop({ sessionID: chat.id }).pipe(Effect.provideService(Clock.Clock, clock), Effect.forkScoped)
+    const passing = clock.adjust("1 second").pipe(Effect.forever)
+    const result = yield* awaitWithTimeout(Effect.raceFirst(Fiber.join(run), passing), "the turn never went on", "30 seconds")
+    expect(result.parts.some((part) => part.type === "text" && part.text === "went on")).toBe(true)
+    expect(requests).toBe(4)
+    expect(executed).toEqual(["late", "next"])
+    const parts = (yield* sessions.messages({ sessionID: chat.id })).flatMap((message) => message.parts)
+    expect(parts.find((part) => part.type === "tool" && part.callID === "next")).toMatchObject({
+      state: { status: "completed", output: "quick result" },
+    })
+  }),
+  60_000,
+)
+
 it.instance("a stalled stream is kept while a call beside it waits for a permission", () =>
   Effect.gen(function* () {
     const permission = yield* Permission.Service
