@@ -39,7 +39,9 @@ TBD - no single user prompt. The work follows from a review finding of the coord
 
 ## Verification
 
-- Not run yet: install, type check and the TUI suites. Reviewed by reading only, by `ses_d63d4bd4cffe1wuhnRs1HsBQAu` and `ses_d887e9c9affebQndlW8hi6e2s4`.
+- GitHub, `be1ec4871e` ([run 52064206944](https://github.com/Nowaker/opencode/actions/runs/52064206944)): type check clean; `packages/tui` 1764 passed, 3 failed in both attempts, all in `test/component/prompt-startup-draft.test.ts` ("Enter on a first text sends nothing and says so ..."). The product did what it should: the right text was sent once and accepted. The test never answered the readback that frees the prompt.
+- `487eb9aa3f` answers it; not run yet.
+- Reviewed by reading, by `ses_d63d4bd4cffe1wuhnRs1HsBQAu` and `ses_d887e9c9affebQndlW8hi6e2s4`.
 
 ## Build and install
 
@@ -51,4 +53,4 @@ TBD - no single user prompt. The work follows from a review finding of the coord
 
 ## Unknowns and blocked verification
 
-- Every run, see Verification.
+- A green run of `487eb9aa3f`.
