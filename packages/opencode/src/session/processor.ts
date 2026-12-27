@@ -214,6 +214,8 @@ type ToolDeferral = NonNullable<ReturnType<typeof SessionPause.deferredOf>>
 /** As long as the default `chunkTimeout`. */
 export const STALLED_STREAM_MS = 300_000
 
+const UNREADABLE_END = "The tool ended, but what it returned could not be read. It may have taken effect: check before repeating it."
+
 /** A command that was stopped at its timeout, or whose output was lost then, still has a result. */
 const stoppedAtLimit = (tool: string, value: unknown) =>
   tool === ShellID.ToolID && isRecord(value) && isRecord(value.metadata) && value.metadata.timedOut === true
@@ -1533,14 +1535,27 @@ const layer = Layer.effect(
         const call: FollowedCall = { tool, input: isRecord(input) ? input : { value: input } }
         executing.add(id)
         followed.set(id, call)
-        const end = (event: NonNullable<FollowedCall["end"]>["event"], late: boolean) => {
+        // The event is checked while it is built, and what a tool returns or throws can fail that. The call is over all the same.
+        const end = (read: () => Pick<NonNullable<FollowedCall["end"]>, "event" | "late">) => {
           executing.delete(id)
-          call.end = { event, at: clock.currentTimeMillisUnsafe(), late }
-          if (late) limitPassed.openUnsafe()
+          const at = clock.currentTimeMillisUnsafe()
+          try {
+            call.end = { ...read(), at }
+          } catch (cause) {
+            const error = new Error(UNREADABLE_END, { cause })
+            call.end = { event: LLMEvent.toolError({ id, name: tool, message: error.message, error }), at, late: false }
+          }
+          if (call.end.late) limitPassed.openUnsafe()
         }
         void Promise.resolve(work).then(
-          (value) => end(LLMEvent.toolResult({ id, name: tool, result: ToolResultValue.make(value) }), stoppedAtLimit(tool, value)),
-          (error) => end(LLMEvent.toolError({ id, name: tool, message: errorMessage(error), error }), endedByLimit(error)),
+          (value) => end(() => ({
+            event: LLMEvent.toolResult({ id, name: tool, result: ToolResultValue.make(value) }),
+            late: stoppedAtLimit(tool, value),
+          })),
+          (error) => end(() => ({
+            event: LLMEvent.toolError({ id, name: tool, message: errorMessage(error), error }),
+            late: endedByLimit(error),
+          })),
         )
       }
 
@@ -1689,6 +1704,8 @@ const layer = Layer.effect(
               }),
             )
             stopped = undefined
+            // No attempt follows one that ran a tool of ours. A call the provider ran for a broken one never ends any more.
+            executing.clear()
             acceptedNarrative = false
             yield* status.set(ctx.sessionID, { type: "busy" })
             const bash = tools[ShellID.ToolID]
