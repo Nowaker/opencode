@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `tool-timeout` (fork), `tool-call-limit` (upstream PR), `fix/tool-limit-ends-call`, `fix/ended-calls-kept`
 - First local commit: `d107564059`
-- Current local commit(s): `d107564059`, `fd28603b98`, `07f983c2ec`, `97ec45c2ab`, `22a073f679`, `65823de856`, `62a633bb03`, `b8db0199a8`, `436618c6f4`, `ae548feca6`, `8e641ea010`, `2fc17eb671`, `32053f65e8`, `efeb32041a`, `a1592b8b43`, `73ea37ed33`, `9d5d221155`, `adf0e9bf51`
+- Current local commit(s): `d107564059`, `fd28603b98`, `07f983c2ec`, `97ec45c2ab`, `22a073f679`, `65823de856`, `62a633bb03`, `b8db0199a8`, `436618c6f4`, `f54414e2d8`, `ae548feca6`, `8e641ea010`, `2fc17eb671`, `32053f65e8`, `efeb32041a`, `a1592b8b43`, `73ea37ed33`, `9d5d221155`, `adf0e9bf51`
 - Upstream base when introduced: `dfb56f76c7` (upstream `v1`, `v1.19.0`)
 - Last checked against upstream: `dfb56f76c7`
 - Upstream PR: [anomalyco/opencode#54503](https://github.com/anomalyco/opencode/pull/54503)
@@ -89,6 +89,7 @@ The full design (resolution levels, built-in exemptions, bash interaction, a
 | `62a633bb03` | 2026-12-26 | calls followed at their `execute` | `follow`, `storeEnd`, `stalledStream` in `session/processor.ts` |
 | `b8db0199a8` | 2026-12-26 | calls the provider runs, giving up in one step, one hold for storing an end | `stalledStream`, `giveUp`, `storeEnd`, `HeldToolPermit` in `session/processor.ts` |
 | `436618c6f4` | 2026-12-26 | an end waits for the announcement | `announced`, `handleStreamed`, `storeOverdue` in `session/processor.ts` |
+| `f54414e2d8` | 2026-12-27 | one declared metadata type for all results of `bash` | `Metadata` in `tool/shell.ts` |
 | `ae548feca6` | 2026-12-26 | a finished call keeps its result however the stream ends | `storeEnds` in `session/processor.ts` |
 | `8e641ea010` | 2026-12-26 | the watch covers every step in which a call has ended | `callEnded`, `heardAt`, `stalledStream` in `session/processor.ts` |
 | `2fc17eb671` | 2026-12-26 | a stopped call reads as interrupted and keeps its input; each attempt is watched afresh | `follow`, `storeEnd`, `callEnded`, `receiving` in `session/processor.ts` |
@@ -108,6 +109,7 @@ The full design (resolution levels, built-in exemptions, bash interaction, a
 - 2026-12-26, m4max, an engine run from source on `0b989f52c0` with the real AI SDK and a scripted provider: a command that ended well, then half a call and only keepalives. The next request went out after 307 s, with the result and without the half call. On `bfb2f5f291` none came within 7 minutes.
 - Not run on `2fc17eb671`: type check, the whole `prompt.test.ts`, the neighbouring processor files, the larger suites, a real engine.
 - NOTHING has run on `32053f65e8`, `efeb32041a`, `c7986ecc76`, `a1592b8b43`, `73ea37ed33`, `9d5d221155` and `adf0e9bf51` yet, not even their own tests or a type check: m4max was closed for tests. Their tests are in `prompt.test.ts` ("busy for longer than a Stop waits", "is not sent again after", "never finished sending when its step ends", "still being written", "never finishes with a text", "arrives while the step closes"), `message-v2.test.ts`, and `compaction.test.ts` ("refused in the middle of its text").
+- 2026-12-27, hania-arch, `bfb2f5f291`: the type check failed with one error, in `tool/shell.ts`: since `65823de856` the two results of `bash` had metadata that fit no common type. `f54414e2d8` declares it; not type-checked yet.
 - `bun test test/tool/timeout.test.ts test/session/tools.test.ts test/tool/registry.test.ts test/tool/code-mode.test.ts test/tool/code-mode-integration.test.ts` - 87 pass, on both `dev-nowaker` and upstream `v1`.
 - `bun test test/session/prompt.test.ts -t "limit|tool_timeout"` - 3 pass (hanging `.opencode/tool` ended at its limit with the turn continuing; bash raise; `tool_timeout.bash` cap).
 - `bun typecheck` in core, opencode, plugin, sdk/js - clean.
