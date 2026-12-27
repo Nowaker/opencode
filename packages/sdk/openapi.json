@@ -10529,7 +10529,7 @@
             }
           },
           "409": {
-            "description": "PromptNotQueuedError | OwnerSealed | ProtectedMessageHistoryError",
+            "description": "PromptNotQueuedError | OwnerSealed | ProtectedMessageHistoryError | ConflictError | ExecutionHomeElsewhereError | AmbiguousSessionAuthorityError",
             "content": {
               "application/json": {
                 "schema": {
@@ -10542,6 +10542,15 @@
                     },
                     {
                       "$ref": "#/components/schemas/ProtectedMessageHistoryError"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ConflictError"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ExecutionHomeElsewhereError"
+                    },
+                    {
+                      "$ref": "#/components/schemas/AmbiguousSessionAuthorityError"
                     }
                   ]
                 }
@@ -10549,7 +10558,7 @@
             }
           }
         },
-        "description": "Remove a prompt waiting behind the running turn before the turn reads it, without interrupting the turn. Fails with 409 when no turn is running or the turn has already read the prompt.",
+        "description": "Remove a prompt waiting behind the running turn before the turn reads it, without interrupting the turn, or one that the pause of the session holds, which stays paused. Fails with 409 when nothing holds the prompt or the turn has already read it.",
         "summary": "Unqueue prompt",
         "x-codeSamples": [
           {
