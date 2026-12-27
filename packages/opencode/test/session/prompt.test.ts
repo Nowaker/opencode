@@ -8148,7 +8148,8 @@ it.instance("a plugin that never finishes with a text holds up neither the text,
 
 it.instance("a call whose result cannot be read has ended with an error, and does not keep a stalled stream", () =>
   Effect.gen(function* () {
-    Object.assign(globalThis, { gatedToolResult: "fine until a plugin changed it" })
+    const gate = Promise.withResolvers<string>()
+    Object.assign(globalThis, { gatedToolResult: gate.promise })
     yield* Effect.addFinalizer(() => Effect.sync(() => Reflect.deleteProperty(globalThis, "gatedToolResult")))
     const plugin = yield* Plugin.Service
     const trigger = plugin.trigger
@@ -8158,7 +8159,10 @@ it.instance("a call whose result cannot be read has ended with an error, and doe
         if (name === "tool.execute.after") Object.assign(output as object, { type: "content", value: "no list" })
       }))))
     yield* Effect.addFinalizer(() => Effect.sync(() => changing.mockRestore()))
-    const { finished, call, requests } = yield* stalledStep({ delivers: "nothing", beside: { tool: "gated", args: {} } })
+    const { finished, besideEnded, call, requests } = yield* stalledStep({ delivers: "nothing", beside: { tool: "gated", args: {} } })
+    // Not before the other call's end is stored: the first end starts the watch, and its clock stands still until then.
+    gate.resolve("fine until a plugin changed it")
+    yield* besideEnded
     yield* finished
     const unreadable = expect.stringContaining("what it returned could not be read")
     expect((yield* call("beside"))?.state).toMatchObject({ status: "error", error: unreadable })
