@@ -5201,13 +5201,17 @@ it.instance("a structured answer ends its turn, so the next prompt on another mo
   30_000,
 )
 
-for (const structured of [true, false]) {
-  it.instance(`a background turn that compacts first takes nothing from the finished prompt before it${structured ? ", which had a structured answer" : ""}`, () =>
+for (const before of ["finished", "structured", "failed"] as const) {
+  const structured = before === "structured"
+  it.instance(`a background turn that compacts first takes nothing from the prompt before it, which ${{ finished: "is finished", structured: "had a structured answer", failed: "failed" }[before]}`, () =>
     Effect.gen(function* () {
       const { llm, prompt, sessions, sessionID } = yield* imageTurn(200_000)
       yield* llm.text("earlier answer")
       yield* prompt.prompt(typedInput(sessionID, "an earlier prompt"))
-      yield* llm.push((structured ? reply().tool("StructuredOutput", { answer: 42 }) : reply().text("finished").stop())
+      const failed = before === "failed"
+      if (failed) yield* llm.push(reply().tool("bash", { command: "echo sent", description: "send" }).usage({ input: 95_000, output: 10 }))
+      if (failed) yield* llm.error(400, { error: { message: "invalid request" } })
+      else yield* llm.push((structured ? reply().tool("StructuredOutput", { answer: 42 }) : reply().text("finished").stop())
         .usage({ input: 95_000, output: 10 }))
       yield* prompt.prompt({
         ...typedInput(sessionID, "answer"), system: "mind the gap", promptOptions: { model: other },
@@ -5218,10 +5222,10 @@ for (const structured of [true, false]) {
       yield* prompt.prompt({ sessionID, parts: [{ type: "text", text: "a background result", synthetic: true }] })
 
       const hits = yield* llm.hits
-      expect(hits).toHaveLength(4)
-      expect(JSON.stringify(hits[2]!.body)).toContain("a background result")
-      expect(hits[3]!.body.model).toBe(ref.modelID)
-      expect(JSON.stringify(hits[3]!.body)).not.toContain("mind the gap")
+      expect(hits).toHaveLength(failed ? 5 : 4)
+      expect(JSON.stringify(hits.at(-2)!.body)).toContain("a background result")
+      expect(hits.at(-1)!.body.model).toBe(ref.modelID)
+      expect(JSON.stringify(hits.at(-1)!.body)).not.toContain("mind the gap")
       const continuation = (yield* sessions.messages({ sessionID })).find((msg) =>
         msg.parts.some((part) => part.type === "text" && part.metadata?.compaction_continue))?.info
       expect(continuation).toMatchObject({ role: "user", model: ref })
@@ -5251,6 +5255,52 @@ for (const tools of [true, false]) {
   )
 }
 
+for (const tools of [true, false]) {
+  it.instance(`a turn that two compactions could not make fit ends${tools ? " after its tools ran" : ""}, and the next prompt is still answered`, () =>
+    Effect.gen(function* () {
+      const { llm, prompt, sessionID } = yield* imageTurn()
+      yield* llm.text("earlier answer")
+      yield* prompt.prompt(typedInput(sessionID, "an earlier prompt"))
+      if (tools) yield* llm.push(reply().tool("bash", { command: "echo sent", description: "send" }))
+      for (const _ of [1, 2]) {
+        yield* llm.error(413, tooLarge)
+        yield* llm.text("the summary")
+      }
+      yield* llm.error(413, tooLarge)
+      const before = yield* llm.calls
+      const { info } = yield* prompt.prompt(typedInput(sessionID, "send it"))
+      expect((yield* llm.calls) - before).toBe(tools ? 6 : 5)
+      expect(info.role === "assistant" && info.error).toMatchObject({
+        name: "ContextOverflowError", data: { message: expect.stringContaining("compacting it twice did not help") },
+      })
+
+      yield* llm.text("the next answer")
+      const next = yield* prompt.prompt(typedInput(sessionID, "the next prompt", { model: other }))
+      expect(next.parts.some((part) => part.type === "text" && part.text === "the next answer")).toBe(true)
+    }),
+    { git: true },
+    30_000,
+  )
+}
+
+it.instance("a turn that goes on between its compactions may need more than two", () =>
+  Effect.gen(function* () {
+    const { llm, prompt, sessionID } = yield* imageTurn()
+    yield* llm.text("earlier answer")
+    yield* prompt.prompt(typedInput(sessionID, "an earlier prompt"))
+    for (const count of [1, 2, 3]) {
+      yield* llm.push(reply().tool("bash", { command: `echo sent ${count}`, description: "send" }))
+      yield* llm.error(413, tooLarge)
+      yield* llm.text("the summary")
+    }
+    yield* llm.text("the answer")
+    const last = yield* prompt.prompt(typedInput(sessionID, "send it"))
+    expect(BackgroundTask.outcome(last)).toEqual({ state: "completed", text: "the answer" })
+  }),
+  { git: true },
+  30_000,
+)
+
 it.instance("a subagent whose turn stops at a compaction does not report the summary as its result", () =>
   Effect.gen(function* () {
     const { llm, prompt, sessionID } = yield* imageTurn()
@@ -5270,6 +5320,56 @@ it.instance("a subagent whose turn stops at a compaction does not report the sum
     expect(BackgroundTask.outcome(last)).toEqual({
       state: "error", text: "Stopped after its conversation was compacted, before it was finished",
     })
+  }),
+  { git: true },
+  30_000,
+)
+
+for (const summary of ["succeeds", "fails"] as const) {
+  it.instance(`a subagent compacted during its last step reports that step's answer when the summary ${summary}`, () =>
+    Effect.gen(function* () {
+      const { llm, prompt, sessionID } = yield* imageTurn()
+      const compaction = yield* SessionCompaction.Service
+      const gate = yield* Deferred.make<void>()
+      yield* llm.text("earlier answer")
+      yield* prompt.prompt(typedInput(sessionID, "an earlier prompt"))
+      yield* llm.push(reply().wait(deferredAsPromise(gate)).text("the result").stop())
+      if (summary === "succeeds") yield* llm.text("the summary")
+      else yield* llm.error(400, { error: { message: "invalid request" } })
+      const turn = yield* prompt.prompt(typedInput(sessionID, "send it")).pipe(Effect.forkChild)
+      yield* llm.wait(2)
+      yield* compaction.create({ sessionID, agent: "build", model: ref, auto: false })
+      yield* Deferred.succeed(gate, undefined)
+      const last = yield* Fiber.join(turn)
+      expect(yield* llm.calls).toBe(3)
+      expect(BackgroundTask.outcome(last)).toEqual({ state: "completed", text: "the result" })
+      // A run with nothing left to do names the same message, by which its parent knows it has the result already.
+      expect((yield* prompt.loop({ sessionID })).info.id).toBe(last.info.id)
+      expect(yield* llm.calls).toBe(3)
+    }),
+    { git: true },
+    30_000,
+  )
+}
+
+it.instance("a subagent stopped at a compaction before its prompt was read does not report its earlier answer", () =>
+  Effect.gen(function* () {
+    const { llm, prompt, sessionID } = yield* imageTurn(200_000)
+    const plugin = yield* Plugin.Service
+    const trigger = plugin.trigger
+    yield* Effect.acquireRelease(
+      Effect.sync(() => spyOn(plugin, "trigger").mockImplementation((name, input, output) =>
+        trigger(name, input, output).pipe(Effect.tap(() => Effect.sync(() => {
+          if (name === "experimental.compaction.autocontinue") Object.assign(output as object, { enabled: false })
+        }))))),
+      (spy) => Effect.sync(() => spy.mockRestore()),
+    )
+    yield* llm.push(reply().text("earlier answer").stop().usage({ input: 95_000, output: 10 }))
+    yield* prompt.prompt(typedInput(sessionID, "an earlier prompt", { model: other }))
+    yield* llm.text("the summary")
+    const last = yield* prompt.prompt({ sessionID, agent: "build", model: ref, parts: [{ type: "text", text: "a background result", synthetic: true }] })
+    expect(yield* llm.calls).toBe(2)
+    expect(BackgroundTask.outcome(last).state).toBe("error")
   }),
   { git: true },
   30_000,
