@@ -4,9 +4,9 @@
 
 - Status: active, for landing switched off; not to be switched on before the open points of the third review are done
 - Integration branch: `dev-nowaker`
-- Development branch(es): `bash-survives-restart` (cut from `dev-nowaker` `e351c93275`)
+- Development branch(es): `bash-survives-restart` (cut from `dev-nowaker` `e351c93275`), `bash-survives-landing-1228` (merged with `6b432bee62`)
 - First local commit: `c5ad5c6c4a`
-- Current local commit(s): `c5ad5c6c4a`, `5a1ac8780c`, `f576ee0af5`, `46eff90dc0`, `7c672f0206`
+- Current local commit(s): `c5ad5c6c4a`, `5a1ac8780c`, `f576ee0af5`, `46eff90dc0`, `7c672f0206`, `e8cbd3f980`, merge `64ca59e3c2`, `3701cea9a7`
 - Upstream base when introduced: `f5019b302d`
 - Last checked against upstream: `f5019b302d`
 - Other halves: opencode-tools and Oh My OpenAgent, branch `bash-survives-restart` in each
@@ -62,6 +62,8 @@ One directory per command that may, `<data>/shell-jobs/<id>/` (0700, files 0600)
 | `46eff90dc0` | 2026-12-24 | A record only for a command that may outlive its opencode; the look every 10 s; exact process identity | `list`, `changedAt` in `job-record.ts`; `releaseKept` and `publishExited` in `tool/shell.ts`; `stopKeptCommands` in `session/session.ts`; `packages/core/src/util/process-identity.ts` |
 | `f576ee0af5` | 2026-12-24 | `shellJobs` in the plugin input | `packages/plugin/src/index.ts`, `packages/opencode/src/plugin/index.ts` |
 | `7c672f0206` | 2026-12-24 | Records that cannot be read fail nothing else | `readable`, `list`, `find` in `tool/shell/job-record.ts` |
+| `64ca59e3c2` | 2026-12-28 | Fork merge with the limit that ends a call (`2026-10-11-tool-call-time-limit.md`). `failUnsettled` and the last snapshot use the tail that moved to `job-end.ts`; a command with a record keeps its longer stop, `STOP_MS` | `failUnsettled`, `withinGrace`, `kill` in `tool/shell.ts` |
+| `3701cea9a7` | 2026-12-28 | Binding a tab to its session loads no project. It uses that of its own folder if it is loaded, and loads another only for a command recorded there; loading holds an owner admission, so a restart or a move was refused meanwhile, also with the setting off | `followCommands` in `cli/tui/worker.ts` |
 
 ## Accepted limits
 
@@ -80,6 +82,7 @@ See the [session record](../sessions/2026-12-24-bash-survives-restart.md).
 ## Timeline
 
 - 2026-12-24 [`ses_d5e1871a6ffeFMW9nm2j0ecrSn`](https://portal.vibeterm.hania-arch.ts.nowaker.net/session/ses_d5e1871a6ffeFMW9nm2j0ecrSn) ([record](../sessions/2026-12-24-bash-survives-restart.md)) - initial build, then the fixes for two reviews and the first part of the third. Evidence: `c5ad5c6c4a`, `5a1ac8780c`, `f576ee0af5`, `46eff90dc0`, `7c672f0206`.
+- 2026-12-28 the same session - merged with `dev-nowaker` `6b432bee62` for the landing, switched off; the whole suite then found that binding a tab loaded a project. Evidence: `64ca59e3c2`, `3701cea9a7`.
 
 ## Current maintenance notes
 

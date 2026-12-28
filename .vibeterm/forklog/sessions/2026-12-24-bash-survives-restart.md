@@ -89,6 +89,8 @@ Open, and needed before the setting may be switched on: the identity of a comman
 - After the second review, on `46eff90dc0`: `shell-survival` 22, `shell-ordinary` 4, and the others as above. `shell-ordinary.test.ts` passes on `e351c93275` too, and the test files of `e351c93275` for `shell-background`, `shell`, `archive`, `session`, `run-state` and `truncation` pass on this code.
 - After the third review, on `7c672f0206`: `shell-ordinary` 5, `shell-survival` 23, and `shell-background`, `shell`, `run-state`, `archive`, `session`, `truncation`, `background/job` as above. The new case of `shell-ordinary`, records that cannot be read, passes on `e351c93275` and failed on `8ad1ee81a2`.
 - Real tabs, 06:58Z to 07:29Z Dec 25, one run each, on `8ad1ee81a2`, opencode-tools `a7ac7f8127` and OMO `b1fa1ea776`: 12 of 12 pass. Restart by TERM and by KILL, an end with no tab open, two tabs, both tabs open before the start, a session opened past the time limit, an inbox that could not be written, archiving a command that ignores TERM; and with the setting off, an older opencode, an older OMO or an older shell, the command ends with its tab and is reported lost once. The code of the third review's fixes has not run in a real tab.
+- After the merge with `6b432bee62`, on `64ca59e3c2`: `shell-survival` 23, `shell-ordinary` 5, `shell-background` 31, `shell-timeout-promotion` 1, `shell-drain` 10, `shell-snapshot-writer` 1, `shell` 25, `session/pause` 143, `session/tools` 15: all pass.
+- The whole suite on GitHub, on `64ca59e3c2` ([run](https://github.com/Nowaker/opencode/actions/runs/52300860502)): `httpapi-cybersec-preservation.test.ts` red twice, the owner busy after binding; fixed in `3701cea9a7`. On `3701cea9a7` ([run](https://github.com/Nowaker/opencode/actions/runs/52324143242)) that file passes and the types are clean; the reds left, a race in the prompt-origin test and auto-switch on a slow runner, are known and not from this change.
 - Process identity on macOS: on m2pro and m1pro it equals what Vibeterm computes, in two time zones.
 - `bun typecheck` clean in `opencode`, `core`, `schema`, `tui`. The SDK was regenerated; a second run changed nothing.
 - Real tab, 03:48Z to 04:02Z Dec 25, with OMO `cafb1046de`, the real shell, a scripted model and a throwaway tmux server (opencode-tools `bash-survives-restart.e2e.test.ts`). On a build of `c5ad5c6c4a`, 4 of 4 pass: restart by TERM, restart by KILL, an end with no tab open, two tabs on one session. Each had the whole output, exit code 3 and exactly one notice.
@@ -101,7 +103,10 @@ Open, and needed before the setting may be switched on: the identity of a comman
 ## Commit provenance
 
 - `c5ad5c6c4a` - the feature
-- `5a1ac8780c`, `f576ee0af5` - the review fixes
+- `5a1ac8780c`, `f576ee0af5`, `46eff90dc0`, `7c672f0206` - the review fixes
+- `e8cbd3f980` - test only: the pause tests' run state has the part that takes commands over
+- `64ca59e3c2` - merge with `dev-nowaker` `6b432bee62`
+- `3701cea9a7` - binding a tab loads no project
 - Required trailer: `AI-Session-ID: ses_d5e1871a6ffeFMW9nm2j0ecrSn`
 
 ## Unknowns and blocked verification
