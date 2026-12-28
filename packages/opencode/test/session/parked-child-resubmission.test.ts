@@ -2601,6 +2601,54 @@ it.instance("a prompt stored between a recovery's read and its write is answered
   })),
 )
 
+// A long child's history takes a while to read, and every session of the machine waits for the write lock meanwhile.
+for (const [between, outcome, reads] of [
+  ["nothing", "accepted", ["before the lock"]],
+  ["a prompt", "competing-input", ["before the lock", "before the lock"]],
+  ["a new title every time", "accepted", ["before the lock", "before the lock", "under the lock"]],
+] as const) {
+  it.instance(`an admission reads the child's history before it takes the write lock, with ${between} stored in between`, () =>
+    withFixture((fixture) => Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const prompts = yield* SessionPrompt.Service
+      const { db } = yield* Database.Service
+      const parent = yield* sessions.create({ title: "Parent" })
+      const child = yield* sessions.create({ parentID: parent.id, title: "Child" })
+      const originalID = MessageID.ascending()
+      fixture.enqueue("openai", { refusal: "quota_exhausted" })
+      fixture.enqueue("anthropic", "Linked answer")
+      const waiter = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source, variant: source.variant,
+        agent: "general", parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
+      const parked = yield* request(child.id, originalID, { model: target, operationID: "read-before-lock", waiter })
+      const stored = MessageID.ascending()
+      const handoff = { ...parked, messageID: MessageID.ascending() }
+      const seen: string[] = []
+      const messages = sessions.messages
+      const probe = spyOn(sessions, "messages").mockImplementation(((input: Parameters<typeof messages>[0]) => Effect.gen(function* () {
+        const history = yield* messages(input)
+        if (input.sessionID !== child.id || input.limit !== undefined) return history
+        const locked = Option.isSome(yield* Effect.serviceOption(db.$client.transactionService))
+        seen.push(locked ? "under the lock" : "before the lock")
+        if (locked) return history
+        if (between === "a prompt" && seen.length === 1)
+          yield* sessions.createMessage({ id: stored, sessionID: child.id, role: "user", agent: "general", model: source, time: { created: Date.now() } })
+        if (between === "a new title every time") yield* sessions.setTitle({ sessionID: child.id, title: `Child ${seen.length}` })
+        return history
+      }).pipe(Effect.orDie)) as typeof messages)
+      yield* Effect.addFinalizer(() => Effect.sync(() => probe.mockRestore()))
+      const result = yield* prompts.resubmitParkedChild(handoff)
+      const during = [...seen]
+      probe.mockRestore()
+      expect(result.kind === "accepted" ? result.kind : result.code).toBe(outcome)
+      expect(during).toEqual([...reads])
+      if (outcome !== "accepted") return yield* prompts.cancel(child.id)
+      const answer = yield* awaitWithTimeout(Fiber.join(waiter), "the linked turn never answered its waiter", "20 seconds")
+      expect(answer.parts).toContainEqual(expect.objectContaining({ type: "text", text: "Linked answer" }))
+      expect(postsOf(fixture)).toEqual(["openai", "anthropic"])
+    })),
+  )
+}
+
 it.instance("an approved action's result that arrives under a final recovery pause is kept and answered at once", () =>
   withFixture((fixture) => Effect.gen(function* () {
     const prompts = yield* SessionPrompt.Service

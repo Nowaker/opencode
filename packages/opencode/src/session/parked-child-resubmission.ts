@@ -1,5 +1,6 @@
 import { Database } from "@opencode-ai/core/database/database"
 import { DatabaseTransaction } from "@opencode-ai/core/database/transaction"
+import { EventV2 } from "@opencode-ai/core/event"
 import { ModelV2 } from "@opencode-ai/core/model"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { MessageTable } from "@opencode-ai/core/session/sql"
@@ -147,7 +148,8 @@ export const admit = Effect.fnUntraced(function* (input: ParkedChildResubmission
   const { db } = database
   const bound = fingerprint(input)
   const agent = yield* deps.supportedAgent
-  const result = yield* writeExactOwner(db, input.sessionID, input.fence, (currentDeadline) =>
+  const messages = deps.sessions.messages({ sessionID: input.sessionID })
+  const claim = (read: { readonly sequence: number; readonly history: readonly SessionV1.WithParts[] | undefined } | undefined) => writeExactOwner(db, input.sessionID, input.fence, (currentDeadline) =>
     Effect.gen(function* () {
       const session = yield* deps.sessions.requireExecutionHome(input.sessionID)
       const journal = receipts(session)
@@ -173,7 +175,9 @@ export const admit = Effect.fnUntraced(function* (input: ParkedChildResubmission
       // With rows dated ahead of this machine's clock, a prompt that comes in during the linked turn would sort before it and
       // never be answered.
       const admittedAt = Date.now()
-      const history = yield* deps.sessions.messages({ sessionID: input.sessionID })
+      const history = !read ? yield* messages
+        : read.sequence === (yield* EventV2.latestSequence(db, input.sessionID)) ? read.history : undefined
+      if (!history) return "changed" as const
       if (history.some(({ info }) => info.time.created > admittedAt)) return refused("unsafe")
       const retry = history.find(({ info }) => info.id === input.retryUserID)?.info
       if (retry?.role !== "user" ||
@@ -260,7 +264,14 @@ export const admit = Effect.fnUntraced(function* (input: ParkedChildResubmission
       return accepted(receipt)
     }),
   ).pipe(Effect.provideService(Database.Service, database))
-  return result.kind === "claimed" ? result.value : refused(result.kind)
+  // The history of a long child is read before the write lock is taken. The sequence moves on any session, message or part
+  // write, so an unchanged one under the lock proves it current. A child that is written to all the time has it read there.
+  for (let attempt = 1; ; attempt++) {
+    const sequence = yield* EventV2.latestSequence(db, input.sessionID)
+    const result = yield* claim(attempt < 3 ? { sequence, history: Option.getOrUndefined(yield* messages.pipe(Effect.option)) } : undefined)
+    if (result.kind !== "claimed") return refused(result.kind)
+    if (result.value !== "changed") return result.value
+  }
 }, (work) => OwnerQuiescence.activity(work))
 
 export function write(sessions: Session.Interface, session: Session.Info, updated: readonly Receipt[]) {
