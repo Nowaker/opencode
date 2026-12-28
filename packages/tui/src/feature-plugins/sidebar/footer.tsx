@@ -1,6 +1,6 @@
 import type { TuiPlugin, TuiPluginApi } from "@opencode-ai/plugin/tui"
 import type { BuiltinTuiPlugin } from "../builtins"
-import { createMemo, Show } from "solid-js"
+import { createMemo, createSignal, For, onMount, Show } from "solid-js"
 import { displayPath } from "../../runtime"
 import { useTuiPaths } from "../../context/runtime"
 import { useTuiConfig } from "../../config"
@@ -9,14 +9,41 @@ import { copyText, onClick } from "../../ui/click"
 import { branchClick } from "../../ui/branch-click"
 import type { MouseEvent } from "@opentui/core"
 import { useClipboard } from "../../context/clipboard"
+import { findPlugin, pluginVersion } from "../../util/plugin-version"
 
 const id = "internal:sidebar-footer"
+
+// A plugin's code stays as it was loaded when opencode started, so each version is read once.
+const versions = new Map<string, ReturnType<typeof pluginVersion>>()
+
+function PluginVersion(props: { api: TuiPluginApi; name: string; spec: string }) {
+  const [version, setVersion] = createSignal<string>()
+  onMount(() => {
+    const read = versions.get(props.spec) ?? pluginVersion(props.spec)
+    versions.set(props.spec, read)
+    void read.then(setVersion)
+  })
+  return (
+    <Show when={version()}>
+      <text fg={props.api.theme.current.textMuted}>
+        <span style={{ fg: props.api.theme.current.success }}>•</span> <b>{props.name}</b> {version()}
+      </text>
+    </Show>
+  )
+}
 
 function View(props: { api: TuiPluginApi; sessionID: string }) {
   const paths = useTuiPaths()
   const tuiConfig = useTuiConfig()
   const clipboard = useClipboard()
   const theme = () => props.api.theme.current
+  const plugins = createMemo(() => {
+    const specs = (props.api.state.config.plugin ?? []).map((item) => (typeof item === "string" ? item : item[0]))
+    return (tuiConfig.sidebar?.plugin_versions ?? []).flatMap((name) => {
+      const spec = findPlugin(specs, name)
+      return spec ? [{ name, spec }] : []
+    })
+  })
   const has = createMemo(() =>
     props.api.state.provider.some(
       (item) => item.id !== "opencode" || Object.values(item.models).some((model) => model.cost?.input !== 0),
@@ -88,13 +115,16 @@ function View(props: { api: TuiPluginApi; sessionID: string }) {
         <span style={{ fg: theme().textMuted }}>{path().parent}</span>
         <span style={{ fg: theme().text }}>{path().name}</span>
       </text>
-      <text fg={theme().textMuted}>
-        <span style={{ fg: theme().success }}>•</span> <b>Open</b>
-        <span style={{ fg: theme().text }}>
-          <b>Code</b>
-        </span>{" "}
-        <span>{props.api.app.version}</span>
-      </text>
+      <box>
+        <text fg={theme().textMuted}>
+          <span style={{ fg: theme().success }}>•</span> <b>Open</b>
+          <span style={{ fg: theme().text }}>
+            <b>Code</b>
+          </span>{" "}
+          <span>{props.api.app.version}</span>
+        </text>
+        <For each={plugins()}>{(plugin) => <PluginVersion api={props.api} {...plugin} />}</For>
+      </box>
     </box>
   )
 }

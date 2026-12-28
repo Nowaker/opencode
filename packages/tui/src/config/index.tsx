@@ -180,6 +180,10 @@ export const Sidebar = Schema.Struct({
     description:
       "Show the buttons [ ] [•] [✓] at the right of the sidebar Todo heading, which show (green) or hide (red) the open, current and completed todos (default: false). What they hide is remembered",
   }),
+  plugin_versions: Schema.optional(Schema.Array(Schema.String)).annotate({
+    description:
+      "Plugins whose checkout's version shows below OpenCode's at the bottom of the sidebar, written as they should read, such as 'OhMyOpenAgent' for a plugin configured from the directory oh-my-openagent (default: none). A plugin from npm, or one that is not configured, shows nothing",
+  }),
 }).annotate({ description: "Session sidebar settings" })
 export type Sidebar = Schema.Schema.Type<typeof Sidebar>
 
