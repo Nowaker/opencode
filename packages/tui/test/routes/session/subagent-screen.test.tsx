@@ -27,6 +27,13 @@ const newer = {
   permission: [{ permission: "*", pattern: "*", action: "deny" }],
   time: { created: 1_700_000_002_000, updated: 1_700_000_005_000 },
 }
+const parent = {
+  ...base,
+  id: parentID,
+  slug: parentID,
+  title: "Prompt app",
+  time: { created: 1_700_000_000_000, updated: 1_700_000_000_000 },
+}
 const children = [older, newer]
 
 // A finished turn: a prompt and the step that answered it.
@@ -96,13 +103,7 @@ function subagents(options: { runtime?: number; sent?: { sessionID: string; body
     if (url.pathname === `/session/${parentID}/children`) return json(children)
     if (url.pathname === "/session")
       return json([
-        {
-          ...base,
-          id: parentID,
-          slug: parentID,
-          title: "Prompt app",
-          time: { created: 1_700_000_000_000, updated: 1_700_000_000_000 },
-        },
+        parent,
         ...children,
       ])
   }
@@ -323,6 +324,54 @@ test("while a subagent is paused with its parent, Enter keeps the text, and send
       expect(sent.map((item) => item.sessionID)).toEqual([older.id])
     },
     { width: 110, fetch, config: { subagent: { prompt: true }, prompt: { runtime: true } } },
+  )
+})
+
+// The status list can also leave a pause out for good, when the session is filed under another project than its folder.
+test("a subagent opened before the status is known is paused with its parent, by the pauses the two sessions store", async () => {
+  const sent: { sessionID: string; body: { agent?: string } }[] = []
+  const answer = subagents({ sent })
+  const status = Promise.withResolvers<Response>()
+  const pauses: Record<string, unknown> = { [parentID]: paused(), [older.id]: paused(parentID) }
+  const stored = (item: { id: string }) => (pauses[item.id] ? { ...item, metadata: { pause: pauses[item.id] } } : item)
+  await withPrompt(
+    async (rig) => {
+      const frame = await open(rig, older.id, (frame) => frame.includes("/unpause"))
+      expect(line(frame, "/unpause")).toContain("Paused with its parent. /unpause to send.")
+      await rig.press("look again")
+      await rig.press("\r")
+      await rig.settle()
+      expect(rig.text()).toBe("look again")
+      expect(sent).toEqual([])
+      status.resolve(json({}))
+      await rig.settle()
+      expect(rig.frame()).toContain("Paused with its parent. /unpause to send.")
+      // The parent goes on alone: what is left is a pause of the subagent's own, which its next prompt ends.
+      rig.emit({
+        directory,
+        payload: { id: "evt_parent", type: "session.status", properties: { sessionID: parentID, status: { type: "idle" } } },
+      })
+      await wait(() => {
+        void rig.settle()
+        return !rig.frame().includes("Paused with its parent")
+      })
+      await rig.press("\r")
+      await wait(() => sent.length > 0)
+      expect(sent.map((item) => item.sessionID)).toEqual([older.id])
+    },
+    {
+      width: 110,
+      fetch: async (url, request) => {
+        if (url.pathname === "/session/status") return status.promise
+        if (url.pathname === `/session/${older.id}`) return json(stored(older))
+        if (url.pathname === `/session/${parentID}`) return json(stored(parent))
+        const response = await answer(url, request)
+        if (url.pathname !== "/session" || !response) return response
+        const list: { id: string }[] = await response.json()
+        return json(list.map(stored))
+      },
+      config: { subagent: { prompt: true } },
+    },
   )
 })
 

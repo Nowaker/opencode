@@ -63,6 +63,7 @@ import type {
   SubtaskPartInput,
   TextPartInput,
   UserMessage,
+  SessionStatus,
 } from "@opencode-ai/sdk/v2"
 import { Locale } from "../../util/locale"
 import { AgentDisplay } from "../../util/agent-display"
@@ -327,13 +328,13 @@ export function Prompt(props: PromptProps) {
   const dialog = useDialog()
   const sessionDialog = useSessionDialog()
   const toast = useToast()
-  const status = createMemo(() => sync.data.session_status?.[props.sessionID ?? ""] ?? { type: "idle" })
+  const status = createMemo((): SessionStatus => sync.session.reported(props.sessionID ?? "") ?? { type: "idle" })
   const paused = createMemo(() => status().paused)
   // A subagent under the very pause its parent is under. Sending would lift it here only, so Enter keeps the text until
   // either is unpaused. A pause of its own, or one its parent has left behind, ends with the next prompt as in any session.
   const pausedWithParent = createMemo(() => {
     const own = paused()
-    const above = own?.root ? sync.data.session_status?.[own.root]?.paused : undefined
+    const above = own?.root ? sync.session.reported(own.root)?.paused : undefined
     return own !== undefined && above?.at === own.at
   })
   // What the running turn is doing, beside the spinner; its clock ticks only while a stage is shown.
