@@ -1,9 +1,10 @@
-import type { Renderable, RGBA, TextChunk } from "@opentui/core"
+import { RenderableEvents, type Renderable, type RGBA, type TextChunk } from "@opentui/core"
 import type { Theme } from "../theme"
 import { toolInputColors } from "../theme/tool-code"
 import { yamlRanges, yamlSegments } from "../util/message-blocks"
 
-// A message with more lines of YAML than this stays plain: it is data rather than text to read.
+// A text block with more lines of YAML than this stays plain: it is data rather than text to read. A text block is a text
+// part of an answer, or a stretch of a prompt between two formatted blocks.
 const LINE_LIMIT = 200
 
 const lineCount = (ranges: readonly { lines: number }[]) => ranges.reduce((sum, range) => sum + range.lines, 0)
@@ -54,16 +55,24 @@ export function colorYaml(chunks: TextChunk[], source: string, theme: Theme, ran
   return result
 }
 
-// `colorYaml` for an answer, which is drawn block by block: the limit counts all its blocks together. `redraw` is
-// called when the answer passes the limit, or comes back under it, since that changes blocks already drawn.
+// `colorYaml` for a text part of an answer, which is drawn paragraph by paragraph: the limit counts them together.
+// `redraw` is called when the part passes the limit, or comes back under it, since that changes blocks already drawn.
 export function answerYaml(redraw: () => void) {
-  const counts = new Map<Renderable, number>()
+  const counts = new WeakMap<Renderable, number>()
+  let total = 0
   let over = false
   return (chunks: TextChunk[], source: string, theme: Theme, block: Renderable) => {
+    // A paragraph replaced while its colors were still being worked out.
+    if (block.isDestroyed) return chunks
     const ranges = yamlRanges(source)
-    counts.set(block, lineCount(ranges))
-    for (const known of counts.keys()) if (known.isDestroyed) counts.delete(known)
-    const total = [...counts.values()].reduce((sum, count) => sum + count, 0)
+    const known = counts.get(block)
+    const count = lineCount(ranges)
+    if (known === undefined)
+      block.once(RenderableEvents.DESTROYED, () => {
+        total -= counts.get(block) ?? 0
+      })
+    counts.set(block, count)
+    total += count - (known ?? 0)
     if (total > LINE_LIMIT !== over) {
       over = !over
       queueMicrotask(redraw)
