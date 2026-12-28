@@ -26815,6 +26815,9 @@
           },
           "url": {
             "type": "string"
+          },
+          "alias": {
+            "type": "string"
           }
         },
         "additionalProperties": false

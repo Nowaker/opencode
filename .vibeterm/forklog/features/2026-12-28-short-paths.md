@@ -33,15 +33,17 @@
 - The home directory as `~` needs no switch: the side bar and the home screen always wrote it so, only the row under the prompt did not.
 - The branch page comes from the server, which has the repository; the TUI may be attached from elsewhere. It is read on the click, since a branch gets pushed while the tab is open.
 - A branch without a remote-tracking ref of its own name opens nothing and says so. The branch it follows can have another name, as a new worktree branch cut from `origin/dev-nowaker` does, and opening that one would mislead.
-- An unknown host is taken for a self-hosted GitLab.
+- An unknown host is taken for a self-hosted GitLab. An SSH host without a top-level domain (`work`, `github.com-work`) is a name from the SSH config and says nothing about the web address, so it has no page.
+- The page is always http(s) without a login, every part of the repository path is encoded, and it opens only when the checkout is still on the branch the label shows.
 - The branch stays part of the one drawn text, and the click is placed by its column, so wrapping and the startup screen did not change.
 
 ## Changes
 
 | Commit | Workday | Change | Stable seam |
 |---|---|---|---|
-| `0bfc243198` | 2026-12-28 | `GET /vcs/branch-page` | `BranchPage.url` in `packages/opencode/src/project/branch-page.ts`; `branchRemote` in `src/git/index.ts`; `Vcs.branchPage` |
+| `0bfc243198` | 2026-12-28 | `GET /vcs/branch-page` | `BranchPage.find` in `packages/opencode/src/project/branch-page.ts`; `branchRemote` in `src/git/index.ts`; `Vcs.branchPage` |
 | `437d38b572` | 2026-12-28 | `path_display.roots`, `path_display.open_branch` | `displayPath` in `packages/tui/src/runtime.tsx`; `branchClick` in `src/ui/branch-click.ts`; `pathRoots` in `src/instant/config.ts` |
+| `e16da74d0b` | 2026-12-28 | no page for an SSH alias or another branch; the repository path is encoded | `BranchPage.find`, `VcsBranchPage.alias`, `noPage` in `src/ui/branch-click.ts` |
 
 ## Verification
 
