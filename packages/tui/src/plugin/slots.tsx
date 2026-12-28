@@ -1,7 +1,7 @@
 import type { TuiPluginApi, TuiSlotContext, TuiSlotMap, TuiSlotProps } from "@opencode-ai/plugin/tui"
-import { CliRenderEvents, MouseButton, type PluginContext } from "@opentui/core"
+import { CliRenderEvents, MouseButton, type MouseEvent, type PluginContext, type Renderable } from "@opentui/core"
 import { createSlot, createSolidSlotRegistry, type JSX, type SolidPlugin } from "@opentui/solid"
-import { children, createEffect, createRoot, createSignal } from "solid-js"
+import { children, createEffect, createRoot, createSignal, onCleanup } from "solid-js"
 import type { TuiConfig } from "../config"
 import { TuiLayout } from "../layout"
 import { isRecord } from "../util/record"
@@ -176,9 +176,29 @@ export function createSlots() {
         })
       }
 
+      // Takes a press on a section's grip, or a ctrl press anywhere on its heading, as the start of a move.
+      const grab = (section: Renderable, name: string, event: MouseEvent) => {
+        if (event.button !== MouseButton.LEFT) return false
+        cancel()
+        if (event.y !== section.y) return false
+        if (!event.modifiers.ctrl && event.x !== section.x + section.width - 1) return false
+        pressed = { name }
+        api.renderer.once(CliRenderEvents.BLUR, cancel)
+        event.preventDefault()
+        api.renderer.clearSelection()
+        api.renderer.setCapturedRenderable(section)
+        return true
+      }
+
       const wrap = (name: string, content: SidebarRenderer<RuntimeSlotMap, TuiSlotContext>) =>
         ((ctx, props) => {
           const resolved = children(() => content(ctx, props))
+          // The sidebar can close, or show another session, while a section of it is held.
+          onCleanup(() => {
+            if (pressed?.name !== name) return
+            cancel()
+            api.renderer.setCapturedRenderable(undefined)
+          })
           return (
             <box
               paddingRight={TuiLayout.Sidebar.contentPaddingRight}
@@ -188,16 +208,10 @@ export function createSlots() {
                   ? api.theme.current.backgroundElement
                   : undefined
               }
+              // With text selected, a ctrl press goes only to what registered for it here, never to onMouseDown.
+              ref={(section: Renderable) => (section.onSelectionPress = (event) => grab(section, name, event))}
               onMouseDown={function (event) {
-                if (event.button !== MouseButton.LEFT) return
-                cancel()
-                if (event.y !== this.y) return
-                if (!event.modifiers.ctrl && event.x !== this.x + this.width - 1) return
-                pressed = { name }
-                api.renderer.once(CliRenderEvents.BLUR, cancel)
-                event.preventDefault()
-                api.renderer.clearSelection()
-                api.renderer.setCapturedRenderable(this)
+                grab(this, name, event)
               }}
               onMouseDrag={(event) => {
                 if (event.button === MouseButton.LEFT && !event.isDragging && pressed) setDragging(pressed.name)
