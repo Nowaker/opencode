@@ -10181,11 +10181,11 @@ test("a cancel covers what its run had read ahead of the clock, and nothing that
   expect(SessionAbort.canceledUntil(early.canceled!, [{ created: 1 }])).toBe(early.canceled!.at)
 })
 
-/** Puts every row the session has a minute ahead of this machine's clock. */
-const moveAhead = Effect.fn("test.moveAhead")(function* (sessionID: SessionID) {
+/** Puts every row the session has ahead of this machine's clock, by a minute if not told otherwise. */
+const moveAhead = Effect.fn("test.moveAhead")(function* (sessionID: SessionID, by = 60_000) {
   const sessions = yield* Session.Service
   const { db } = yield* Database.Service
-  const created = Date.now() + 60_000
+  const created = Date.now() + by
   for (const { info } of yield* sessions.messages({ sessionID })) {
     yield* sessions.updateMessage({ ...info, time: { ...info.time, created } })
     yield* db.update(MessageTable).set({ time_created: created }).where(eq(MessageTable.id, info.id)).run().pipe(Effect.orDie)
@@ -10210,6 +10210,23 @@ noLLMServer.instance("a ! command in a session ahead of the clock does not end b
   { config: cfg },
 )
 
+const heldPlugin = pathToFileURL(path.join(import.meta.dir, "..", "fixture", "held-message-plugin.ts")).href
+
+/** A URL that keeps a `[held]` prompt in its chat.message hook, after it arrived and before it is stored. */
+const holdPrompt = Effect.gen(function* () {
+  const held = Promise.withResolvers<void>(), release = Promise.withResolvers<void>()
+  const gate = yield* Effect.acquireRelease(
+    Effect.sync(() => Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch() {
+      held.resolve()
+      await release.promise
+      return new Response("go")
+    } })),
+    (server) => Effect.promise(async () => { release.resolve(); await server.stop(true) }),
+  )
+  return { url: gate.url, release: release.resolve,
+    reached: awaitWithTimeout(Effect.promise(() => held.promise), "the held prompt never reached its hook", "20 seconds") }
+})
+
 noLLMServer.instance("a prompt that took long to prepare is stored behind one that came in meanwhile, ahead of the clock", () =>
   Effect.gen(function* () {
     const prompt = yield* SessionPrompt.Service
@@ -10217,21 +10234,36 @@ noLLMServer.instance("a prompt that took long to prepare is stored behind one th
     const { id: sessionID } = yield* sessions.create({ title: "Pinned", permission: allowAll })
     yield* prompt.prompt(typedInput(sessionID, "the first prompt", { noReply: true }))
     yield* moveAhead(sessionID)
-    const held = Promise.withResolvers<void>(), release = Promise.withResolvers<void>()
-    const gate = yield* Effect.acquireRelease(
-      Effect.sync(() => Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch() {
-        held.resolve()
-        await release.promise
-        return new Response("go")
-      } })),
-      (server) => Effect.promise(async () => { release.resolve(); await server.stop(true) }),
-    )
+    const gate = yield* holdPrompt
     const slow = yield* prompt.prompt(typedInput(sessionID, `[held] ${gate.url}`, { noReply: true })).pipe(Effect.forkChild)
-    yield* awaitWithTimeout(Effect.promise(() => held.promise), "the slow prompt never reached its hook", "20 seconds")
+    yield* gate.reached
     const fast = yield* prompt.prompt(typedInput(sessionID, "the fast prompt", { noReply: true }))
-    release.resolve()
+    gate.release()
     const last = yield* awaitWithTimeout(Fiber.join(slow), "the slow prompt was never stored", "20 seconds")
     expect((yield* sessions.messages({ sessionID })).slice(1).map(({ info }) => info.id)).toEqual([fast.info.id, last.info.id])
   }),
-  { config: { ...cfg, plugin: [pathToFileURL(path.join(import.meta.dir, "..", "fixture", "held-message-plugin.ts")).href] } },
+  { config: { ...cfg, plugin: [heldPlugin] } },
+)
+
+it.instance("a prompt is answered once when the clock passes the rows ahead of it while the prompt is prepared", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig((url) => ({ ...twoModelCfg(url), plugin: [heldPlugin] }))
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const { id: sessionID } = yield* sessions.create({ title: "Pinned", permission: allowAll })
+    yield* llm.text("the first answer")
+    yield* prompt.prompt(typedInput(sessionID, "the first prompt"))
+    const gate = yield* holdPrompt
+    for (const text of ["the held answer", "asked again"]) yield* llm.text(text)
+    const turn = yield* prompt.prompt(typedInput(sessionID, `[held] ${gate.url}`)).pipe(Effect.forkChild)
+    yield* gate.reached
+    // The prompt has arrived by now, so rows put just ahead of the clock are ahead of it for certain.
+    const ahead = yield* moveAhead(sessionID, 1)
+    yield* pollWithTimeout(Effect.sync(() => Date.now() > ahead || undefined), "the clock never passed the rows")
+    gate.release()
+    const last = yield* awaitWithTimeout(Fiber.join(turn), "the held prompt was never answered", "20 seconds")
+    expect(last.parts.some((part) => part.type === "text" && part.text === "the held answer")).toBe(true)
+    expect(yield* llm.calls).toBe(2)
+  }),
+  30_000,
 )
