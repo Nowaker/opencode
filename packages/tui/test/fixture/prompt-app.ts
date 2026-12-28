@@ -1,7 +1,7 @@
 import { mock } from "bun:test"
 import type { TuiComposerDraft, TuiPluginApi, TuiPluginStatus } from "@opencode-ai/plugin/tui"
 import type { Session } from "@opencode-ai/sdk/v2"
-import { createTestRenderer } from "@opentui/core/testing"
+import { createTestRenderer, type MouseButton } from "@opentui/core/testing"
 import { Effect } from "effect"
 import { Global } from "@opencode-ai/core/global"
 import { tmpdir } from "./fixture"
@@ -35,7 +35,7 @@ export type PromptRig = {
   api: TuiPluginApi
   renderer: Awaited<ReturnType<typeof createTestRenderer>>["renderer"]
   press(bytes: string): Promise<void>
-  click(x: number, y: number): Promise<void>
+  click(x: number, y: number, button?: MouseButton): Promise<void>
   // One turn of the wheel; `drawn` false goes on without waiting for the frame.
   scroll(x: number, y: number, direction: "up" | "down", drawn?: boolean): Promise<void>
   cursor(): { x: number; y: number; visible: boolean }
@@ -166,8 +166,8 @@ export async function withPrompt(
         api,
         renderer: setup.renderer,
         press,
-        async click(x, y) {
-          await setup.mockMouse.click(x, y)
+        async click(x, y, button) {
+          await setup.mockMouse.click(x, y, button)
           await Bun.sleep(30)
           await render()
         },

@@ -1,4 +1,5 @@
 import { expect, setDefaultTimeout, test } from "bun:test"
+import { MouseButtons } from "@opentui/core/testing"
 import { withPrompt, type PromptRig } from "../fixture/prompt-app"
 import { json } from "../fixture/tui-sdk"
 
@@ -122,6 +123,52 @@ test("a click after the wheel puts the caret where it was clicked", async () => 
     await rig.press("Z")
     expect(rig.text()).toBe(words.replace(target, `Z${target}`))
   }, sizes)
+})
+
+for (const [name, button] of [["middle", MouseButtons.MIDDLE], ["right", MouseButtons.RIGHT]] as const) {
+  test(`a ${name} click after the wheel leaves the caret where it was`, async () => {
+    await withPrompt(async (rig) => {
+      place(rig, words, words.length)
+      const { y } = await rowOf(rig, "w0500")
+      for (let step = 0; step < 6; step++) await rig.scroll(10, y - 2, "up")
+      expect(await rig.settle()).not.toContain("w0500")
+      await rig.click(10, y - 2, button)
+      expect(rig.api.prompt.read().caret).toEqual({ offset: words.length })
+      await rig.press("Z")
+      expect(rig.text()).toBe(`${words}Z`)
+    }, sizes)
+  })
+}
+
+test("the wheel over selected text hides the cursor once its row is out of view", async () => {
+  // `inside` turns bring the caret to the last row it shows on, one more takes it out.
+  for (const [direction, back, key, from, caretLine, inside] of [
+    ["up", "down", "\x1b[1;2A", lines.length, "line 198", 2],
+    ["down", "up", "\x1b[1;2B", 0, "line 003", 2],
+  ] as const)
+    await withPrompt(async (rig) => {
+      place(rig, lines, from, `selected-${direction}`)
+      // Shift and an arrow, twice.
+      await rig.press(key)
+      await rig.press(key)
+      const { y } = await rowOf(rig, caretLine)
+      const selected = rig.api.prompt.read().caret
+      expect(selected?.selection).toBeDefined()
+      expect(rig.cursor().visible).toBe(true)
+      for (let step = 0; step < inside; step++) await rig.scroll(10, y, direction)
+      expect(await rig.settle()).toContain(caretLine)
+      expect(rig.cursor().visible).toBe(true)
+      await rig.scroll(10, y, direction)
+      expect(await rig.settle()).not.toContain(caretLine)
+      expect(rig.cursor().visible).toBe(false)
+      for (let step = 0; step < 9; step++) await rig.scroll(10, y, direction)
+      expect(rig.cursor().visible).toBe(false)
+      expect(rig.api.prompt.read().caret).toEqual(selected)
+      await rig.settle()
+      for (let step = 0; step < 12; step++) await rig.scroll(10, y, back)
+      expect(await rig.settle()).toContain(caretLine)
+      expect(rig.cursor().visible).toBe(true)
+    }, sizes)
 })
 
 test("a command picked with the mouse after the wheel scrolled the prompt completes at the caret", async () => {

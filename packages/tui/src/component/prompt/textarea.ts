@@ -34,8 +34,9 @@ export class PromptTextareaRenderable extends TextareaRenderable {
   // before every frame, and its own wheel handler takes the caret along by whole lines, so it cannot scroll inside one
   // long paragraph. Here the native caret moves by wrapped rows to stay inside the new view, hidden, as a stand-in,
   // while the real one is parked: readers of the caret get the parked one, and the next key, paste, edit or resize puts
-  // it back, and the view with it, before anything acts on it. A click places the caret anew. With a selection the
-  // view does not follow the caret, so it just moves.
+  // it back, and the view with it, before anything acts on it. A press that places a caret (`updatePromptSelection`)
+  // drops the parked one; any other press leaves it. With a selection the view does not follow the caret, so it just
+  // moves.
   protected override handleScroll(event: MouseEvent) {
     const direction = event.scroll?.direction
     if (direction !== "up" && direction !== "down") return super.handleScroll(event)
@@ -85,14 +86,18 @@ export class PromptTextareaRenderable extends TextareaRenderable {
     this.requestRender()
   }
 
-  protected override onMouseEvent(event: MouseEvent) {
-    if (event.type === "down") this.release()
-    super.onMouseEvent(event)
+  protected override renderCursor(buffer: OptimizedBuffer) {
+    if (!this.parked && !this.leftBehind()) return super.renderCursor(buffer)
+    if (this.focused) this._ctx.setCursorPosition(0, 0, false)
   }
 
-  protected override renderCursor(buffer: OptimizedBuffer) {
-    if (!this.parked) return super.renderCursor(buffer)
-    if (this.focused) this._ctx.setCursorPosition(0, 0, false)
+  // With a selection the view does not follow the caret, and OpenTUI would draw it below the box, or on the first row
+  // for a caret above it: the native row stops at 0 there.
+  private leftBehind() {
+    if (!this.hasSelection()) return false
+    const { visualRow, offset } = this.editorView.getVisualCursor()
+    if (visualRow > 0) return visualRow >= this.height
+    return offset < this.editorView.getLineInfo().lineStartCols[0]
   }
 
   protected override onResize(width: number, height: number) {
@@ -206,6 +211,8 @@ export class PromptTextareaRenderable extends TextareaRenderable {
 
   private updatePromptSelection(selection: Selection | null) {
     if (!selection) this.editorView.resetSelection()
+    // Every pointer press that places the caret arrives here as a selection, and places it even where the stand-in was.
+    if (selection?.isActive) this.release()
     if (!this.selecting || !selection) return super.onSelectionChanged(selection)
 
     // Keep renderer ownership for copy/dismiss, but use caret boundaries instead of mouse cells.

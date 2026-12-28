@@ -45,7 +45,8 @@ export const Session = {
   paddingBottom: 1,
   gap: 1,
   logPaddingTop: 1,
-  // The transcript keeps these rows above a prompt of any height, tui.json's prompt.max_height included.
+  // The transcript keeps these rows, where there is room, above a prompt of any height, tui.json's prompt.max_height
+  // included. One row to type in comes first.
   transcriptMinRows: 4,
   wideWidth: 120,
 } as const
