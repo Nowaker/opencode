@@ -456,6 +456,7 @@ export function Prompt(props: PromptProps) {
     const target = props.sessionID
       ? { sessionID: props.sessionID }
       : {
+          ...(source.supportsHomeDirectory ? { directory: location()?.directory ?? paths.cwd } : {}),
           agent: local.agent.current()?.name,
           model: model ? `${model.providerID}/${model.modelID}` : undefined,
           variant: local.model.variant.current(),

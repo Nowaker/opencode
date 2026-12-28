@@ -60,15 +60,16 @@
 - The modal uses the large dialog and truncates a value to the room its longest label leaves, so `Spawn model` never shrinks to `Spa`.
 - `TuiLayout.promptChromeRows` takes the summary's row count (0 or 1), so the instant frame and the TUI size the prompt alike with and without it.
 
-- Escape goes one step back in every menu under the modal, to the row it was opened from, and closes the modal from its own list; ctrl+c closes everything. A dialog names its step back as the third argument of `dialog.replace`, and Escape and a click on the `esc` label take it. A dialog that names none closes as before, so nothing outside the modal changes, and plugins' `api.ui.dialog.replace` does not offer it.
-- A choice may carry a `detail`, shown dimmed behind its label: what a choice that follows something else comes to now. The host words it; without one nothing is shown. Vibeterm fills it from opencode-tools `_lib/session-options`.
+- Escape goes one step back in every menu under the modal, to the row it was opened from with the search typed there, and closes the modal from its own list; ctrl+c closes everything. A dialog names its step back as the third argument of `dialog.replace`, and Escape and a click on the `esc` label take it. A dialog that names none closes as before, so nothing outside the modal changes, and plugins' `api.ui.dialog.replace` does not offer it. A finished choice returns to the list without the search.
+- A next-turn choice is saved by the session's owner, which can take a while. Its answer opens a screen only if the dialog the choice was made in is still the open one (`write` in `dialog-next-turn.tsx`); the save itself always goes on, and a refusal is always shown.
+- A choice may carry a `detail`, shown dimmed behind its label: what a choice that follows something else comes to now. On the highlighted row it stays weaker too (`dimDescription` of a `DialogSelect` option, which other dialogs do not set): never bold, and faded towards the row's color by up to 40%, as far as it keeps WCAG's 3:1 (`weakerText`). In 9 of the 66 theme and mode pairs the row's own text is at or below about 3:1, so there only the weight differs. The host words it; without one nothing is shown. Vibeterm fills it from opencode-tools `_lib/session-options`.
 
 ## Changes
 
 | Commit | Workday | Change | Stable seam |
 |---|---|---|---|
 | `337b619c7f` | 2026-12-16 | modal, summary line, `prompt.options_summary`, `api.sessionOptions`, engine session rows, scoped runtime field, instant frame and layout | `component/dialog-prompt-options.tsx` `DialogAdvancedOptions`; `component/prompt/prompt-options.ts` `advancedRows`, `optionsSummary`, `withEngineSessionRows`; `TuiSessionOptionsSource` in `packages/plugin/src/tui.ts`; `TuiLayout.optionsSummaryRows`; `opencode/src/plugin/tui/runtime.ts` scoped API |
-| this commit | 2026-12-28 | Escape goes one step back; a choice's `detail` | `back` in `ui/dialog.tsx`; `pick`, `reopen` in `component/dialog-prompt-options.tsx` and `dialog-next-turn.tsx`; `choices[].detail` of `TuiSessionOptionRow` |
+| this commit | 2026-12-28 | Escape goes one step back; a choice's `detail`; the home prompt's folder | `back` in `ui/dialog.tsx`; `pick`, `reopen` in `component/dialog-prompt-options.tsx`, `write`, `reopen` in `dialog-next-turn.tsx`; `choices[].detail` of `TuiSessionOptionRow`; `supportsHomeDirectory` of `TuiSessionOptionsSource`; `dimDescription` in `ui/dialog-select.tsx` |
 
 ## Verification
 
@@ -96,7 +97,7 @@ Candidate rows for **This session**, noted and not built yet (TUI-plumbing coord
 
 The subtask and spawn model rows stay read-only until Damian answers what "ability to change" means; a per-session override is being built on opencode-tools `feat/session-model-override`, unlanded.
 
-The home prompt does not tell the host its directory yet, so a choice there names the default even where a rule covers the folder. `spawn-row-restart-hint` (`0dda70bd65`, unlanded) sends it to a source that declares `supportsHomeDirectory`, as Vibeterm's does. That branch also has its own Escape binding per menu (`escapeBack`), which the step back in `dialog.replace` replaces when it is rebased.
+The home prompt tells its folder to a source that declares `supportsHomeDirectory`, as Vibeterm's does. The declaration and the read are taken word for word from `spawn-row-restart-hint` (`0dda70bd65`, unlanded), so they fall away when it is rebased. That branch also has its own Escape binding per menu (`escapeBack`), which the step back in `dialog.replace` replaces then.
 
 ## Current maintenance notes
 

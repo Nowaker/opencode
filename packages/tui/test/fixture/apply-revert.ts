@@ -452,12 +452,16 @@ function createRig(input: {
         line.spans.some((span) => span.text.includes(text) && rgb(span.bg).join(",") === expected),
       )
     },
-    /** The drawn foreground of the first span holding `text` on the line that also holds `row`, as 0-255 RGB. */
-    fg(text: string, row = text) {
+    /** The first drawn span holding `text` on the line that also holds `row`. */
+    span(text: string, row = text) {
       const line = input.setup
         .captureSpans()
         .lines.find((item) => item.spans.map((span) => span.text).join("").includes(row) && item.spans.some((span) => span.text.includes(text)))
-      const span = line?.spans.find((item) => item.text.includes(text))
+      return line?.spans.find((item) => item.text.includes(text))
+    },
+    /** That span's foreground, as 0-255 RGB. */
+    fg(text: string, row = text) {
+      const span = this.span(text, row)
       return span && rgb(span.fg)
     },
     /** The text of every crossed-out span on screen. */

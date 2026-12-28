@@ -32,6 +32,7 @@ import tokyonight from "./assets/tokyonight.json" with { type: "json" }
 import vercel from "./assets/vercel.json" with { type: "json" }
 import vesper from "./assets/vesper.json" with { type: "json" }
 import zenburn from "./assets/zenburn.json" with { type: "json" }
+import { contrast } from "../util/contrast"
 
 export type Theme = {
   readonly primary: RGBA
@@ -348,6 +349,16 @@ export function tint(base: RGBA, overlay: RGBA, alpha: number): RGBA {
   const g = base.g + (overlay.g - base.g) * alpha
   const b = base.b + (overlay.b - base.b) * alpha
   return RGBA.fromInts(Math.round(r * 255), Math.round(g * 255), Math.round(b * 255))
+}
+
+/** `text` faded towards the `bg` it stands on, as far as it stays readable there; unchanged where it barely is. */
+export function weakerText(text: RGBA, bg: RGBA): RGBA {
+  for (const alpha of [0.4, 0.35, 0.3, 0.25, 0.2, 0.15, 0.1, 0.05]) {
+    const weaker = tint(text, bg, alpha)
+    // WCAG's lower bound for text that is not the main one.
+    if (contrast(weaker, bg) >= 3) return weaker
+  }
+  return text
 }
 
 export function terminalMode(colors: TerminalColors): "dark" | "light" | undefined {

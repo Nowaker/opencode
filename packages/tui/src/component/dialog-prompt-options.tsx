@@ -4,7 +4,7 @@ import { createMemo, type Accessor } from "solid-js"
 import { useLocal } from "../context/local"
 import { useTheme } from "../context/theme"
 import { useDialog } from "../ui/dialog"
-import { DialogSelect } from "../ui/dialog-select"
+import { DialogSelect, type DialogSelectRef } from "../ui/dialog-select"
 import { Locale } from "../util/locale"
 import { DialogNextTurn } from "./dialog-next-turn"
 import type { NextTurnProfile, NextTurnState } from "./prompt/next-turn"
@@ -35,6 +35,8 @@ type Props = {
   }
   /** The row the cursor starts on, when the modal reopens after a choice. */
   cursor?: string
+  /** The search the list opens with, when a step back returns to it. */
+  filter?: string
 }
 
 const rowKey = (row: AdvancedRow) =>
@@ -65,16 +67,21 @@ export function DialogAdvancedOptions(props: Props) {
     const labels = Math.max(...rows().map((row) => row.title.length))
     return Math.max(8, wide() - 4 - 6 - 3 - labels - 2)
   })
-  const reopen = (cursor: string) => dialog.replace(() => <DialogAdvancedOptions {...props} cursor={cursor} />)
+  let list: DialogSelectRef<string> | undefined
+  const reopen = (cursor: string, filter = "") =>
+    dialog.replace(() => <DialogAdvancedOptions {...props} cursor={cursor} filter={filter} />)
 
   // Every row's edit goes through here, so a picker for a row that is read-only today (the models) drops in as
   // choices from the host, or as one more branch.
   function open(row: AdvancedRow) {
-    const back = () => reopen(rowKey(row))
+    const filter = list?.filter
+    // A step back finds the list as it was left; after a choice it starts over, on the row that changed.
+    const back = () => reopen(rowKey(row), filter)
+    const done = () => reopen(rowKey(row))
     if (row.kind === "nextTurn") {
       const nextTurn = props.nextTurn
       if (!nextTurn) return
-      dialog.replace(() => <DialogNextTurn state={nextTurn.state} write={nextTurn.write} onBack={back} />, undefined, back)
+      dialog.replace(() => <DialogNextTurn state={nextTurn.state} write={nextTurn.write} onBack={back} onCleared={done} />, undefined, back)
       return
     }
     if (row.kind === "prompt") {
@@ -82,7 +89,7 @@ export function DialogAdvancedOptions(props: Props) {
       const current = choices.find((choice) => choice.value === props.options()[row.key])?.label
       return pick(row.title, choices, current, back, (choice) => {
         props.onChoose({ key: row.key, value: choice.value } as Choice)
-        back()
+        done()
       })
     }
     const choices = row.row.editable ? (row.row.choices ?? []) : []
@@ -90,7 +97,7 @@ export function DialogAdvancedOptions(props: Props) {
       const current = choices.find((choice) => choice.value === row.row.value)?.label
       return pick(row.title, choices, current, back, (choice) => {
         props.onSession(row.row, choice.value)
-        back()
+        done()
       })
     }
     dialog.replace(() => (
@@ -118,6 +125,7 @@ export function DialogAdvancedOptions(props: Props) {
           title: choice.label,
           value: choice.label,
           description: choice.detail && `  ${Locale.truncate(choice.detail, Math.max(8, wide() - 14 - choice.label.length))}`,
+          dimDescription: true,
         }))}
         onSelect={(option) => {
           const choice = choices.find((item) => item.label === option.value)
@@ -147,7 +155,9 @@ export function DialogAdvancedOptions(props: Props) {
   return (
     <DialogSelect<string>
       title="Advanced options"
+      ref={(ref) => (list = ref)}
       initialCursor={props.cursor}
+      initialFilter={props.filter}
       options={rows().map((row) => ({
         title: row.title,
         value: rowKey(row),
