@@ -4544,6 +4544,54 @@ it.instance("a person's prompt that comes in during a linked turn whose clock is
   })),
 )
 
+// A prompt can arrive before a resubmission and be stored after it, while its files or hooks are worked through. It is stored
+// behind the linked input, whose receipt cannot name it, or the linked answer would count as its own.
+it.instance("a person's prompt still being prepared while a resubmission is admitted waits for the linked turn and is answered on its own", () =>
+  withFixture((fixture) => Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const prompts = yield* SessionPrompt.Service
+    const parent = yield* sessions.create({ title: "Parent" })
+    const child = yield* sessions.create({ parentID: parent.id, title: "Child" })
+    yield* Effect.addFinalizer(() => prompts.cancel(child.id))
+    const first = yield* Latch.make()
+    const prepared = yield* Latch.make()
+    yield* Effect.addFinalizer(() => Effect.all([first.open, prepared.open]))
+    fixture.enqueue("openai", { refusal: "quota_exhausted" }, "Answer to the person", ...extraReplies)
+    fixture.enqueue("anthropic", { text: "Linked answer", wait: Effect.runPromise(first.await) }, ...extraReplies)
+    const originalID = MessageID.ascending()
+    const waiter = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source, variant: source.variant,
+      agent: "general", parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
+    const handoff = yield* request(child.id, originalID, { model: target, operationID: "prompt-in-preparation", waiter })
+    // The last thing a prompt does before it is stored under the write lock.
+    const reached = yield* Deferred.make<number>()
+    const retire = ParkedChildRecovery.retireUnsendable
+    const held = spyOn(ParkedChildRecovery, "retireUnsendable").mockImplementationOnce(((...args: Parameters<typeof retire>) =>
+      Effect.sync(() => Date.now()).pipe(Effect.flatMap((at) => Deferred.succeed(reached, at)), Effect.andThen(prepared.await),
+        Effect.andThen(retire(...args)))) as typeof retire)
+    yield* Effect.addFinalizer(() => Effect.sync(() => held.mockRestore()))
+    const personID = MessageID.ascending()
+    const person = yield* prompts.prompt({ sessionID: child.id, messageID: personID, model: source, variant: source.variant, agent: "general",
+      parts: [{ type: "text", text: "A person's question for the child" }] }).pipe(Effect.forkChild)
+    const arrived = yield* awaitWithTimeout(Deferred.await(reached), "the person's prompt was never prepared", "10 seconds")
+    yield* pollWithTimeout(Effect.sync(() => Date.now() > arrived ? true : undefined), "the clock stood still", "5 seconds")
+    expect(yield* prompts.resubmitParkedChild(handoff)).toMatchObject({ kind: "accepted", messageID: handoff.messageID })
+    yield* pollWithTimeout(Effect.sync(() => fixture.captured.find(({ wire }) => wire === "anthropic")), "the linked step never started", "10 seconds")
+    yield* prepared.open
+    yield* untilStored(child.id, personID)
+    yield* first.open
+    const result = yield* awaitWithTimeout(Fiber.join(waiter), "the linked turn never answered its waiter", "10 seconds")
+    expect(textsOf(result)).toEqual(["Linked answer"])
+    const answer = yield* awaitWithTimeout(Fiber.join(person), "the person's prompt was never answered", "10 seconds")
+    expect(textsOf(answer)).toEqual(["Answer to the person"])
+    expect(answer.info).toMatchObject({ role: "assistant", parentID: personID, providerID: source.providerID, finish: "stop" })
+    yield* untilAtRest(child.id, "5 seconds")
+    expect(postsOf(fixture)).toEqual(["openai", "anthropic", "openai"])
+    const receipt = yield* linkedReceipt(child.id, handoff.messageID)
+    expect(receipt).toMatchObject({ state: "settled" })
+    expect(receipt?.earlierInputs).toBeUndefined()
+  })),
+)
+
 // What a compaction stores is dated behind the history too, or the summary would never be asked for, and an ordinary turn's steps
 // are: without that its prompt is sent again after every answer until the clock has caught up.
 for (const turn of ["a linked turn that compacts", "an ordinary turn", "an ordinary turn that compacts"] as const) {
