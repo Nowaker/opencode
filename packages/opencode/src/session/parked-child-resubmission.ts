@@ -266,6 +266,8 @@ export const admit = Effect.fnUntraced(function* (input: ParkedChildResubmission
   ).pipe(Effect.provideService(Database.Service, database))
   // The history of a long child is read before the write lock is taken. The sequence moves on any session, message or part
   // write, so an unchanged one under the lock proves it current. A child that is written to all the time has it read there.
+  // Rows Vibeterm writes straight into the database don't move it. One missed here is as if it were written right after the
+  // admission, which it can be at any time; the pause, the receipts, the source's text and the new ID are read under the lock.
   for (let attempt = 1; ; attempt++) {
     const sequence = yield* EventV2.latestSequence(db, input.sessionID)
     const result = yield* claim(attempt < 3 ? { sequence, history: Option.getOrUndefined(yield* messages.pipe(Effect.option)) } : undefined)

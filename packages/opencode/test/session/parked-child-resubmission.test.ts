@@ -1236,6 +1236,78 @@ it.instance("a later linked step whose stream breaks after its tool call goes on
   })),
 )
 
+// A child whose first linked step broke after its tool ran, in the wait before the next step. That wait goes by `clock` and lasts
+// until a test lets time pass.
+const waitingAfterBrokenStep = Effect.fnUntraced(function* (fixture: ReturnType<typeof createProviderFixture>, operationID: string) {
+  const sessions = yield* Session.Service
+  const prompts = yield* SessionPrompt.Service
+  const status = yield* SessionStatus.Service
+  const parent = yield* sessions.create({ title: "Parent" })
+  const child = yield* sessions.create({ parentID: parent.id, title: "Child" })
+  const originalID = MessageID.ascending()
+  const ran = yield* Latch.make()
+  yield* Effect.addFinalizer(() => ran.open)
+  fixture.enqueue("openai", { refusal: "quota_exhausted" })
+  fixture.enqueue("anthropic", { tool: { ...glob, id: "toolu_first_step" }, breakAfterTool: { error: "overloaded", wait: Effect.runPromise(ran.await) } },
+    "Linked answer")
+  const clock = yield* TestClock.make()
+  yield* clock.setTime(Date.now())
+  const waiter = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source, variant: source.variant,
+    agent: "general", parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.provideService(Clock.Clock, clock), Effect.forkChild)
+  const handoff = yield* request(child.id, originalID, { model: target, operationID, waiter })
+  expect(yield* prompts.resubmitParkedChild(handoff)).toMatchObject({ kind: "accepted", messageID: handoff.messageID })
+  yield* pollWithTimeout(toolCalls(child.id, "toolu_first_step").pipe(Effect.map((calls) =>
+    calls.some((call) => call.state.status === "completed") ? true : undefined)), "the linked step's tool never ran", "10 seconds")
+  yield* ran.open
+  yield* pollWithTimeout(status.get(child.id).pipe(Effect.map(({ type }) => type === "retry" ? true : undefined)),
+    "the broken step was not followed by a wait", "10 seconds")
+  expect((yield* linkedReceipt(child.id, handoff.messageID))?.state).toBe("claimed")
+  return { child, handoff, waiter, passing: clock.adjust("1 second").pipe(Effect.forever) }
+})
+
+it.instance("a Stop in the wait after a broken first linked step ends the child for a relaunch, and nothing more is sent", () =>
+  withFixture((fixture) => Effect.gen(function* () {
+    const prompts = yield* SessionPrompt.Service
+    const pauses = yield* SessionPause.Service
+    const { child, handoff, waiter, passing } = yield* waitingAfterBrokenStep(fixture, "stopped-in-the-wait")
+    yield* prompts.cancel(child.id, { requester: "tui", endsTurn: true })
+    yield* awaitWithTimeout(Fiber.await(waiter), "the stopped caller never returned", "10 seconds")
+    const pause = yield* pollWithTimeout(pauses.get(child.id), "the stopped linked turn left no pause", "10 seconds")
+    expect(pause).toMatchObject({ recovery: "outcome-unknown", reason: expect.stringContaining("Relaunch the subagent.") })
+    expect(yield* linkedReceipt(child.id, handoff.messageID)).toMatchObject({ state: "settled", recovery: "outcome-unknown" })
+    yield* Effect.raceFirst(passing, untilAtRest(child.id))
+    expect(postsOf(fixture)).toEqual(["openai", "anthropic"])
+    const sessions = yield* Session.Service
+    const step = (yield* sessions.messages({ sessionID: child.id })).find(({ parts }) =>
+      parts.some((part) => part.type === "tool" && part.callID === "toolu_first_step"))
+    expect(step?.info).toMatchObject({ finish: "tool-calls", ended: "cancel" })
+  })),
+)
+
+it.instance("a pause in the wait after a broken first linked step settles the receipt, and the turn goes on after the unpause", () =>
+  withFixture((fixture) => Effect.gen(function* () {
+    const prompts = yield* SessionPrompt.Service
+    const pauses = yield* SessionPause.Service
+    const { child, handoff, waiter, passing } = yield* waitingAfterBrokenStep(fixture, "paused-in-the-wait")
+    yield* prompts.pause({ sessionID: child.id, source: { kind: "tui" } })
+    const pause = yield* Effect.raceFirst(passing, pollWithTimeout(pauses.get(child.id).pipe(Effect.map((pause) =>
+      pause?.state === "paused" && pause.stoppedAt !== undefined ? pause : undefined)), "the child never stopped after the wait", "10 seconds"))
+    expect(pause.recovery).toBeUndefined()
+    const receipt = yield* linkedReceipt(child.id, handoff.messageID)
+    expect(receipt?.state).toBe("settled")
+    expect(receipt?.recovery).toBeUndefined()
+    expect(waiter.pollUnsafe()).toBeUndefined()
+    expect(postsOf(fixture)).toEqual(["openai", "anthropic"])
+    expect(yield* prompts.unpause({ sessionID: child.id, source: { kind: "tui" } })).toMatchObject({ changed: true })
+    const result = yield* awaitWithTimeout(Effect.raceFirst(Fiber.join(waiter), passing), "the unpaused linked turn never answered its waiter", "20 seconds")
+    expect(result.info).toMatchObject({ role: "assistant", parentID: handoff.messageID, providerID: target.providerID, finish: "stop" })
+    expect(textsOf(result)).toEqual(["Linked answer"])
+    expect(postsOf(fixture)).toEqual(["openai", "anthropic", "anthropic"])
+    expect((yield* toolCalls(child.id, "toolu_first_step")).map((call) => call.state.status)).toEqual(["completed"])
+    expect(yield* pauses.get(child.id)).toBeUndefined()
+  })),
+)
+
 // The first linked step is sent under the handoff's claim, and only once. After its tool ran the turn goes on from the tool's
 // result all the same, whether the stream breaks or stands still, and the receipt stays claimed until the turn has ended.
 for (const ending of ["breaks after its tool ran", "stands still after its call passed its limit"] as const) {
