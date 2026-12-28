@@ -9,7 +9,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `feat/paste-dialog-keys`, on `6b432bee62`
 - Upstream base: `f5019b302d`
-- Source result commit(s): `0369f5aad2`
+- Source result commit(s): `0369f5aad2`, `0624e7e1d7`
 - Forklog commit: this file's introducing commit
 
 ## User requests
@@ -31,11 +31,22 @@ Damian, 2026-12-15 (`msg_27763c90b001hC4gMcvxTmr5hj`), relayed by the forks coor
 
 | Feature | Outcome | Evidence |
 |---|---|---|
-| [A paste dialog with cleanup and wrap options on every paste](../features/2026-10-16-paste-dialog-mode.md) | extended: `0369f5aad2` | `prompt-paste-dialog.test.tsx`, `paste-options.test.ts`, real tab |
+| [A paste dialog with cleanup and wrap options on every paste](../features/2026-10-16-paste-dialog-mode.md) | extended: `0369f5aad2`, `0624e7e1d7` | `prompt-paste-dialog.test.tsx`, `paste-options.test.ts`, real tab |
+
+## Review
+
+The outside review of `b4508a067b` found, fixed in `0624e7e1d7`:
+
+- A run of backticks went on across a visit to the editor, and a held key counted as many presses. Where the terminal does not say that a key repeats, a held key still does.
+- `>` did nothing where the terminal reports shift and the key it is on (Kitty's CSI u). The keys now match the character typed, so other keyboard layouts work too.
+- At 40 columns the options left the editor no room. Where the editor's box would have fewer than 16 columns, only the one with the focus shows, and the bottom row stays on screen at 40x15.
+
+Declined by the coordinator: `submit` or the leader key mapped to a bare letter; nobody can type a prompt with that.
 
 ## Verification
 
-- `packages/tui`: the whole suite 1761 pass, 1 skip, 0 fail. After it only a comment and the order of three constants changed; the dialog's tests and the typecheck passed again.
+- `0624e7e1d7`: `packages/tui` 1764 pass, 1 skip, 0 fail; typecheck clean. The tests of the three points failed before it; the clock of the backtick tests is the test's own. Real tab at 40x15: the options, then the editor after tab, each with the bottom row, and `>` in Kitty's form with the character it types (`CSI 46:62;2u`) ticks the quote.
+- `0369f5aad2`: `packages/tui` 1761 pass, 1 skip, 0 fail. After it only a comment and the order of three constants changed; the dialog's tests and the typecheck passed again.
 - Real tab from source on a throwaway tmux socket with scratch directories and Oh My OpenAgent's TUI plugin, at 120x40 and 60x40: each key pressed there ticks its option, three backticks turn the code block on and three more turn it off, and the pasted text is what the preview showed.
 
 ## Build and install
