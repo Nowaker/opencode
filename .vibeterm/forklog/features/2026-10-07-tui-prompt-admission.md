@@ -69,8 +69,10 @@ text vanished from the composer and was retyped.
   when the message's last reply finished cleanly, so a late admission of the
   same ID after a failed or aborted turn ran the model again. The guard sits
   in `SessionPrompt.prompt`, where every admission enters.
-- A 502/503/504, a transport error or no response is ambiguous; any other
-  status is the server's own answer, so a lookup that misses means rejected.
+- A 502/503/504, a transport error, no response or a body that is not
+  OpenCode's own is ambiguous. After OpenCode's own answer a lookup that
+  misses means rejected; one that finds the message without the text part it
+  was sent with is ambiguous too (`4a841a91c8`).
 
 ## Changes
 

@@ -9,7 +9,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `fix/refused-prompt-in-chat`; Oh My OpenAgent `fix/prompt-refusal-reason`
 - Upstream base: `f5019b302d`
-- Source result commit(s): `d4830bb835`, `433a43f06e`, `719efa3b94`; Oh My OpenAgent `2040a5d63e`
+- Source result commit(s): `d4830bb835`, `433a43f06e`, `719efa3b94`, `4a841a91c8`; Oh My OpenAgent `2040a5d63e`
 - Forklog commit: this file's introducing commit
 
 ## User requests
@@ -27,6 +27,17 @@ The coordinator: "one look for both, not two" (a refused prompt and a failed tur
 - `719efa3b94` replaces `44b67d0bba`: that one drew a box of its own and missed slash commands.
 - OMO `2040a5d63e` takes `7420ba8b01` and also marks a prompt that a `UserPromptSubmit` hook blocks.
 
+## Review
+
+The outside review of `5d74281cd6` found, fixed in `4a841a91c8`:
+
+- A stored prompt could get a lasting "Not sent" box: when its row was found under another text part ID, or after a proxy's 408 and one lookup that missed.
+- Slash and shell commands got the box after any status below 500, with no lookup at all.
+- `plugins.mdx` promised that a refusal changes nothing. It does not undo a template's shell parts or earlier hooks.
+- **details** kept every field a server answered with.
+
+Follow-up, not done: the text of a slash or shell command goes back to the composer it was sent from, which is gone after a session switch.
+
 ## Features touched
 
 | Feature | Outcome | Evidence |
@@ -40,6 +51,7 @@ The coordinator: "one look for both, not two" (a refused prompt and a failed tur
 - `packages/opencode`: `prompt-admission.test.ts` 14 pass, `plugin-lifecycle.test.ts` 7 pass; typecheck clean there and in `packages/plugin`.
 - The five tests of `refused-prompt.test.tsx` failed before `719efa3b94`.
 - Oh My OpenAgent: the hook tests 126 pass; the new one failed before the change; `packages/omo-opencode` typecheck clean.
+- `4a841a91c8`: the whole `packages/tui` suite 1782 pass, 1 skip, 1 fail; the failing test answered with a body OpenCode never sends, and passes with a real refusal. `prompt-admission.test.ts` 15 pass, typechecks clean. Eight tests and the image test failed before it.
 - Real tab on a throwaway tmux socket with scratch directories, the TUI run from this branch's source with opencode-tools `1ff470f68`: a turn the model refused, a prompt refused by OMO's own Hephaestus hook and a plugin that crashed show in one look at 120x40 and 60x40. The refused text is in the prompt, and **details** opens the stored error with its `ref`.
 
 ## Build and install

@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `chat-message-prompt-refusal`, `fix/tui-transcript-visibility`, `fix/refused-prompt-in-chat`
 - First local commit: `5adb691d96`
-- Current local commit(s): `433a43f06e` (`cb12fd20b7` rebased), `719efa3b94` (replaces `44b67d0bba`)
+- Current local commit(s): `433a43f06e` (`cb12fd20b7` rebased), `719efa3b94` (replaces `44b67d0bba`), `4a841a91c8`
 - Upstream base when introduced: `006d837c50` (upstream `v1`, `v1.19.5`), on `dev-nowaker` `015c3a223e`
 - Last checked against upstream: `006d837c50`
 
@@ -25,13 +25,14 @@ Damian, 2026-12-14, verbatim: "tui improvement (maybe affects portal also): cann
 - No `session.error` is published for the refusal, so Vibeterm's engine-refusal tracker does not replace the reason with a prefixed stack.
 - The TUI composer gets the draft back and shows the message.
 - The transcript keeps a **Not sent** box where the prompt or slash command would have been, in the look of a [failed turn](./2026-12-25-turn-error-card.md), under the Errors choice, for the last 20 refusals of the process (`719efa3b94`). A deliberate refusal shows its whole message; an unexpected error gets the failed turn's words and **details**.
+- The box and the automatic return of the draft need proof that nothing was stored: a refusal the server gives beforehand (`refused` of `serverAnswer`), or for a prompt an answer of OpenCode's own followed by a lookup that misses. Anything else is unconfirmed (`4a841a91c8`).
 - Oh My OpenAgent's `HephaestusRequiresGptError`, and a prompt its `UserPromptSubmit` hooks block, carry their own `promptRefusal: true` (OMO `2040a5d63e`, branch `fix/prompt-refusal-reason`).
 
 ## Non-goals
 
 - Other hook errors keep today's behavior: `prompt_async` 400 with the error message and a `session.error` carrying `Cause.pretty`; synchronous routes 500 `UnknownError`.
 - No session-wide state and no retry.
-- opencode-tools' `readResult` (spawn plugin `control-result.ts`) maps `PromptAdmissionError` only for `prompt_async`; noReply owner-control deliveries need that changed in opencode-tools.
+- A refusal undoes nothing that ran before it: the shell parts of a slash command's template, and hooks of plugins loaded earlier.
 
 ## Rationale and constraints
 
@@ -44,6 +45,7 @@ Damian, 2026-12-14, verbatim: "tui improvement (maybe affects portal also): cann
 |---|---|---|---|
 | `5adb691d96` (`cb12fd20b7` on `fix/tui-transcript-visibility`) | 2026-12-11 | `promptRefusal` defect from `chat.message` becomes `AdmissionRejected`; synchronous prompt routes map it to `PromptAdmissionError`; SDK regenerated; plugin docs | `SessionPrompt.createUserMessage` (`isPromptRefusal`), `SessionError.mapPromptRequest`, `session.prompt`/`session.command`/`session.init` error lists, `packages/sdk/js/src/v2/gen/types.gen.ts` |
 | `719efa3b94` | 2026-12-28 | The **Not sent** box, for prompts and slash commands; docs "Prompts that were not sent" | `serverAnswer`, `refuse()` and `refusals()` in `packages/tui/src/prompt/admission.tsx`; `keepRefusal` in `component/prompt/index.tsx`; `RefusedPrompt`, `ErrorBox` and the `refused` memo in `routes/session/index.tsx`; `test/routes/session/refused-prompt.test.tsx` |
+| `4a841a91c8` | 2026-12-28 | What counts as proof that nothing was stored; an unreadable or too large image is refused with its reason; a kept answer holds named fields only | `serverAnswer` and `reconcile` in `packages/tui/src/prompt/admission.tsx`; `actionUnknown` in `component/prompt/index.tsx`; `mapPromptRequest` |
 | `44b67d0bba` (not merged, replaced) | 2026-12-14 | NOT SENT transcript row for a definitely refused prompt; docs "When a prompt fails to send"; time behind `entry_details.refusal_time` (`371b6449b6`) | `createPromptAdmission` `refusals()` / `release()` in `packages/tui/src/prompt/admission.tsx`; `RefusedPrompt` and `refused` memo in `routes/session/index.tsx`; `test/component/prompt-preview.test.tsx` "a prompt a plugin refused" |
 
 Oh My OpenAgent: `7420ba8b01` on `hephaestus-prompt-refusal` (cut from OMO `dev-nowaker` `d2fe93e157`) adds `promptRefusal = true` to `HephaestusRequiresGptError` (`packages/omo-opencode/src/hooks/no-hephaestus-non-gpt/hook.ts`).
@@ -61,7 +63,7 @@ Oh My OpenAgent: `7420ba8b01` on `hephaestus-prompt-refusal` (cut from OMO `dev-
 
 - 2026-12-11 [`ses_d993c49b7ffeFf3svUruAdx0Xz`](../sessions/2026-12-11-chat-message-prompt-refusal.md) - initial build on `chat-message-prompt-refusal`. Evidence: `5adb691d96`.
 - 2026-12-14 [`ses_d885410d8ffel83H6dWMFM5Kqc`](https://portal.vibeterm.hania-arch.ts.nowaker.net/session/ses_d885410d8ffel83H6dWMFM5Kqc) - cherry-picked onto `fix/tui-transcript-visibility`, the transcript's NOT SENT row, OMO's Hephaestus refusal marked as a prompt refusal. Evidence: `cb12fd20b7`, `44b67d0bba`, OMO `7420ba8b01`.
-- 2026-12-28 [`ses_d447e4b30ffeFTfT1bGTN6ZwN7`](../sessions/2026-12-28-refused-prompt-in-chat.md) - rebased, and one look with a failed turn. Evidence: `433a43f06e`, `719efa3b94`, OMO `2040a5d63e`.
+- 2026-12-28 [`ses_d447e4b30ffeFTfT1bGTN6ZwN7`](../sessions/2026-12-28-refused-prompt-in-chat.md) - rebased, and one look with a failed turn. Evidence: `433a43f06e`, `719efa3b94`, `4a841a91c8` after the review, OMO `2040a5d63e`.
 
 ## Current maintenance notes
 
