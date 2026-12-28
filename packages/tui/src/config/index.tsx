@@ -81,7 +81,7 @@ export const Syntax = Schema.Struct({
   }),
   yaml_text: Schema.optional(Schema.Boolean).annotate({
     description:
-      "Color YAML in the text of prompts and answers like a tool input block: two or more lines of 'key: value' in a row, with the nested lines among them. Code blocks and lists keep their own colors, and the text and its copy stay as written (default: false)",
+      "Color YAML in the text of prompts and answers like a tool input block: two or more lines of 'key: value' in a row, with the nested lines among them. Code blocks, lists, inline code and bold text keep their own colors, and copying gives the same as before. A message with more than 200 such lines stays plain (default: false)",
   }),
   answer_colors: Schema.optional(Schema.Boolean).annotate({
     description:
@@ -190,7 +190,7 @@ export const Sidebar = Schema.Struct({
   }),
   plugin_versions: Schema.optional(Schema.Array(Schema.String)).annotate({
     description:
-      "Plugins whose version shows below OpenCode's at the bottom of the sidebar, written as they should read, such as 'OhMyOpenAgent' for the plugin oh-my-openagent (default: none). A plugin that is not loaded shows nothing",
+      "Plugins whose checkout's version shows below OpenCode's at the bottom of the sidebar, written as they should read, such as 'OhMyOpenAgent' for a plugin configured from the directory oh-my-openagent (default: none). A plugin from npm, or one that is not configured, shows nothing",
   }),
 }).annotate({ description: "Session sidebar settings" })
 export type Sidebar = Schema.Schema.Type<typeof Sidebar>
@@ -828,7 +828,7 @@ export const Subagent = Schema.Struct({
   }),
   order: Schema.optional(Schema.Literals(["created", "activity"])).annotate({
     description: [
-      "The order the subagent previous/next keys walk a parent's subagents in: 'created' (default), newest first;",
+      "The order the subagent previous/next keys walk a parent's subagents in: 'created' (default), oldest to newest;",
       "'activity' the running ones first, oldest to newest, then the finished ones by last activity, most recent",
       "first. Under 'activity' the first-subagent key opens the newest running one",
     ].join(" "),

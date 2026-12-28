@@ -170,7 +170,7 @@ describe("Vcs branch page", () => {
         yield* run("checkout", "-b", "feat/one#page")
         yield* run("remote", "add", "origin", "git@gitlab.com:group/sub/project.git")
         const vcs = yield* init()
-        expect(yield* vcs.branchPage()).toEqual({ branch: "feat/one#page", remote: "origin", url: undefined })
+        expect(yield* vcs.branchPage()).toEqual({ branch: "feat/one#page", remote: "origin" })
 
         yield* run("update-ref", "refs/remotes/origin/feat/one#page", "HEAD")
         expect((yield* vcs.branchPage()).url).toBe("https://gitlab.com/group/sub/project/-/tree/feat/one%23page")
@@ -195,8 +195,27 @@ describe("Vcs branch page", () => {
     ["/srv/git/project.git", undefined],
     ["file:///srv/git/project.git", undefined],
     ["C:\\git\\project", undefined],
+    ["git@git.example.com:group/a project?x#y.git", "https://git.example.com/group/a%20project%3Fx%23y/-/tree/main"],
+    ["https://git.example.com/group/a%20project%3Fx.git", "https://git.example.com/group/a%20project%3Fx/-/tree/main"],
+    ["https://git.example.com/group/%zz.git", undefined],
+    ["git@git.example.com:group/../../other.git", undefined],
+    ["me@evil@git.example.com:group/project.git", undefined],
+    ["https://user:secret@git.example.com/group/project.git", "https://git.example.com/group/project/-/tree/main"],
   ])("the page of main on %s is %s", (remote, page) => {
-    expect(BranchPage.url(remote, "main")).toBe(page)
+    expect(BranchPage.find(remote, "main").url).toBe(page)
+  })
+
+  test.each([
+    ["work:group/project.git", "work"],
+    ["git@github-work:me/project.git", "github-work"],
+    ["git@github.com-work:me/project.git", "github.com-work"],
+    ["ssh://git@forge:2222/group/project.git", "forge"],
+    ["git@gitlab.com:group/project.git", undefined],
+    ["http://localhost:8080/group/project", undefined],
+  ])("the host of %s is the SSH alias %s", (remote, alias) => {
+    const found = BranchPage.find(remote, "main")
+    expect(found.alias).toBe(alias)
+    if (alias) expect(found.url).toBeUndefined()
   })
 })
 

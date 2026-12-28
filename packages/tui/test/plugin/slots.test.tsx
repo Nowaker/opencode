@@ -3,7 +3,7 @@ import { expect, test } from "bun:test"
 import { createSlot, createSolidSlotRegistry, testRender, useRenderer } from "@opentui/solid"
 import { MouseButtons } from "@opentui/core/testing"
 import type { TuiPluginApi, TuiPluginMeta, TuiSlotPlugin } from "@opencode-ai/plugin/tui"
-import { onMount } from "solid-js"
+import { createSignal, onMount, Show } from "solid-js"
 import { type TuiConfig, TuiConfigProvider } from "../../src/config"
 import { onHeaderClick } from "../../src/feature-plugins/sidebar/click"
 import SidebarMcp from "../../src/feature-plugins/sidebar/mcp"
@@ -128,6 +128,7 @@ test("dragging a section moves it to the drop target's place", () => {
 async function renderDraggableSidebar() {
   const slots = createSlots()
   const base = createTuiPluginApi()
+  const [open, setOpen] = createSignal(true)
   const section = (title: string, data: string) => () => (
     <box>
       <box flexDirection="row" gap={1}>
@@ -150,13 +151,15 @@ async function renderDraggableSidebar() {
     host.register({ id: "internal:sidebar-mcp", order: 200, slots: { sidebar_content: section("MCP", "•3") } })
     return (
       <box gap={1}>
-        <slots.Slot name="sidebar_content" session_id="ses_test" />
+        <Show when={open()}>
+          <slots.Slot name="sidebar_content" session_id="ses_test" />
+        </Show>
       </box>
     )
   }
   const app = await testRender(() => <App />, { width: 30, height: 8 })
   await app.renderOnce()
-  return { app, order: () => base.kv.get(SIDEBAR_ORDER_KEY) }
+  return { app, setOpen, order: () => base.kv.get(SIDEBAR_ORDER_KEY) }
 }
 
 test("a section drags by its grip", async () => {
@@ -191,6 +194,27 @@ test.each(["grip", "ctrl"])("losing focus during a %s drag drops the move, and t
     expect(sidebar.order()).toBeUndefined()
 
     await mockMouse.drag(start, 3, start, 0, MouseButtons.LEFT, options)
+    expect(sidebar.order()).toEqual(["mcp", "context"])
+  } finally {
+    renderer.destroy()
+  }
+})
+
+test("closing the sidebar while a section is held drops the move and lets go of the pointer", async () => {
+  const sidebar = await renderDraggableSidebar()
+  const { mockMouse, renderer, renderOnce } = sidebar.app
+  try {
+    await mockMouse.pressDown(29, 3)
+    await mockMouse.moveTo(29, 2)
+    sidebar.setOpen(false)
+    await renderOnce()
+    sidebar.setOpen(true)
+    await renderOnce()
+    await mockMouse.moveTo(29, 0)
+    await mockMouse.release(29, 0)
+    expect(sidebar.order()).toBeUndefined()
+
+    await mockMouse.drag(29, 3, 0, 0)
     expect(sidebar.order()).toEqual(["mcp", "context"])
   } finally {
     renderer.destroy()

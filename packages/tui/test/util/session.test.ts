@@ -33,6 +33,17 @@ describe("sessionOutcome", () => {
 })
 
 describe("mcpDenied", () => {
+  test("a later rule that may allow one of the server's tools leaves it available", () => {
+    const deny = { permission: "*", pattern: "*", action: "deny" } as const
+    for (const permission of ["github_get_issue", "github_get_*", "git*", "*_get_issue", "g?thub_x"])
+      expect(mcpDenied("github", [deny, { permission, pattern: "*", action: "allow" }])).toBe(false)
+    for (const permission of ["read", "gitlab_get_issue", "github"])
+      expect(mcpDenied("github", [deny, { permission, pattern: "*", action: "allow" }])).toBe(true)
+    // Denied again after it, or never allowed.
+    expect(mcpDenied("github", [{ permission: "github_get_issue", pattern: "*", action: "allow" }, deny])).toBe(true)
+    expect(mcpDenied("github", [deny, { permission: "github_get_issue", pattern: "*", action: "deny" }])).toBe(true)
+  })
+
   test("a server is denied when the session's rules deny every tool name it would use", () => {
     expect(mcpDenied("github", [{ permission: "*", pattern: "*", action: "deny" }])).toBe(true)
     expect(mcpDenied("github", [{ permission: "github_*", pattern: "*", action: "deny" }])).toBe(true)

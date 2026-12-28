@@ -251,6 +251,9 @@ export const BranchPageInfo = Schema.Struct({
   url: Schema.optional(Schema.String).annotate({
     description: "The branch's page on GitLab, GitHub or another forge; absent when its remote does not have it",
   }),
+  alias: Schema.optional(Schema.String).annotate({
+    description: "The remote's host when it is only an SSH alias, which names no web address; there is no url then",
+  }),
 }).annotate({ identifier: "VcsBranchPage" })
 export type BranchPageInfo = Schema.Schema.Type<typeof BranchPageInfo>
 
@@ -364,7 +367,8 @@ const layer: Layer.Layer<Service, never, Git.Service | EventV2Bridge.Service> = 
         if (!branch) return {}
         const remote = yield* git.branchRemote(ctx.directory, branch)
         if (!remote) return { branch }
-        return { branch, remote: remote.name, url: remote.pushed ? BranchPage.url(remote.url, branch) : undefined }
+        const page = BranchPage.find(remote.url, branch)
+        return { branch, remote: remote.name, ...(remote.pushed || page.alias ? page : {}) }
       }),
       status: Effect.fn("Vcs.status")(function* () {
         const ctx = yield* InstanceState.context

@@ -3,6 +3,7 @@ import { Renderable, TextBufferRenderable } from "@opentui/core"
 import { MouseButtons } from "@opentui/core/testing"
 import SidebarFiles from "../../../src/feature-plugins/sidebar/files"
 import SidebarTodo from "../../../src/feature-plugins/sidebar/todo"
+import type { BuiltinTuiPlugin } from "../../../src/feature-plugins/builtins"
 import { session, sessionID, withApp, type Rig } from "../../fixture/apply-revert"
 
 setDefaultTimeout(60_000)
@@ -18,11 +19,20 @@ function cell(lines: readonly string[], text: string) {
   return { x: lines[y].indexOf(text), y }
 }
 
+// Something in the sidebar that acts on a press, as the ✕ of the Getting started card does.
+let presses = 0
+const Pressable: BuiltinTuiPlugin = {
+  id: "test:pressable",
+  tui: async (api) => {
+    api.slots.register({ slots: { sidebar_footer: () => <text onMouseDown={() => presses++}>Press me</text> } })
+  },
+}
+
 async function withSidebar(body: (rig: Rig, lines: string[]) => Promise<void>) {
   const options = {
     width: 170,
     config: { sidebar: { session_id: true } },
-    plugins: [SidebarTodo, SidebarFiles],
+    plugins: [SidebarTodo, SidebarFiles, Pressable],
   }
   await withApp(options, async (rig) => {
     await rig.ready("second answer")
@@ -206,5 +216,29 @@ test("clicking the gap above Todo copies nothing", async () => {
     await rig.mouse.click(gap.x, gap.y)
     await draw(rig)
     expect(rig.copied).toEqual([])
+  })
+})
+
+// Selects the text cells from column x on, as a finished drag leaves them.
+function select(rig: Rig, at: { x: number; y: number }, length: number) {
+  const renderer = rig.api.renderer
+  const text = Renderable.renderablesByNumber.get(renderer.hitTest(at.x, at.y))
+  if (!(text instanceof TextBufferRenderable)) throw new Error("no text there")
+  renderer.startSelection(text, at.x, at.y)
+  renderer.updateSelection(text, at.x + length, at.y, { finishDragging: true })
+}
+
+test("ctrl+press with a selection extends it and presses nothing else", async () => {
+  await withSidebar(async (rig, lines) => {
+    const target = cell(lines, "Press me")
+    const before = presses
+    const item = cell(lines, firstItem)
+    select(rig, item, 5)
+    const ctrl = { modifiers: { ctrl: true } }
+    await rig.mouse.pressDown(target.x + 5, target.y, MouseButtons.LEFT, ctrl)
+    await rig.mouse.release(target.x + 5, target.y, MouseButtons.LEFT, ctrl)
+    await draw(rig)
+    expect(presses).toBe(before)
+    expect(rig.copied.at(-1)).toStartWith(`${firstItem}\n`)
   })
 })

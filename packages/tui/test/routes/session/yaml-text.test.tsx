@@ -93,6 +93,34 @@ test("without syntax.yaml_text they stay plain", async () => {
   })
 })
 
+test("a prompt's inline code and bold text keep their colors inside key: value lines", async () => {
+  await withApp({ width: 120, config: { syntax: { yaml_text: true, user_messages: true } } }, async (rig) => {
+    await rig.ready("second answer")
+    arrive(rig, "msg_0101", "user", "A `sample` and **strong** words\n\nstate: done `code` and **bold** too\ncount: 12")
+    await rig.until("the prompt", () => rig.frame().includes("count: 12"))
+    await rig.until("the colors", () => color(rig, "state: done") !== color(rig, "A `sample`"))
+    await rig.until("the markdown", () => color(rig, "sample") !== color(rig, "A `sample`"))
+    expect(color(rig, "code` and")).toBe(color(rig, "sample"))
+    expect(color(rig, "bold** too")).toBe(color(rig, "strong"))
+    expect(color(rig, "too")).toBe(color(rig, "done `code`"))
+    expect(color(rig, "too")).not.toBe(color(rig, "words"))
+  })
+})
+
+test("an answer with more than 200 lines of YAML stays plain, whichever block they are in", async () => {
+  const block = (name: string, lines: number) => Array.from({ length: lines }, (_, index) => `${name}${index}: x`).join("\n")
+  await withApp({ width: 120, height: 60, config: { syntax: { yaml_text: true } } }, async (rig) => {
+    await rig.ready("second answer")
+    arrive(rig, "msg_0101", "user", prompt)
+    arrive(rig, "msg_0102", "assistant", `${block("a", 190)}\n\n${block("b", 10)}\n\nThe end`)
+    await rig.until("the colors", () => rig.frame().includes("The end") && color(rig, "b9: x") !== color(rig, "The end"))
+    arrive(rig, "msg_0102", "assistant", `${block("a", 190)}\n\n${block("b", 10)}\n\nThe end\n\n${block("c", 2)}`)
+    await rig.until("the plain text", () => rig.frame().includes("c1: x") && color(rig, "b9: x") === color(rig, "The end"))
+    expect(color(rig, "a189: x")).toBe(color(rig, "The end"))
+    expect(color(rig, "c1: x")).toBe(color(rig, "The end"))
+  })
+})
+
 test("a word the answer colors keeps its color inside a key: value line", async () => {
   await withApp({ width: 120, config: { syntax: { yaml_text: true, answer_colors: true } } }, async (rig) => {
     await rig.ready("second answer")
