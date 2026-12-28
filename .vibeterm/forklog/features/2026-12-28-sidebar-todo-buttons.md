@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `todo-filter-buttons` (on `6b432bee62`)
 - First local commit: `4fa578f5b1`
-- Current local commit(s): `4fa578f5b1`
+- Current local commit(s): `4fa578f5b1`, `b64d111ee3`
 - Upstream base when introduced: `f5019b302d`
 - Last checked against upstream: `f5019b302d`
 
@@ -27,13 +27,14 @@
 - A cancelled to-do is drawn as `[ ]`, so the `[ ]` button covers it.
 - The counts in the heading keep covering every to-do, so a filter never looks like finished work.
 - What is hidden is one choice for all sessions, in kv.json under `sidebar_todo_hidden`. With the setting off it has no effect: nothing on screen could bring the to-dos back.
-- No buttons on a collapsed list, or on one of two items or fewer, which has no arrow either.
+- No buttons on a collapsed list, or on one of two items or fewer, which has no arrow either. Such a short list shows every to-do; the choice stays saved for longer ones.
 
 ## Changes
 
 | Commit | Workday | Change | Stable seam |
 |---|---|---|---|
 | `4fa578f5b1` | 2026-12-28 | the buttons and `sidebar.todo_filter` | `View` in `packages/tui/src/feature-plugins/sidebar/todo.tsx`; `Sidebar` in `packages/tui/src/config/index.tsx` |
+| `b64d111ee3` | 2026-12-28 | a list without the buttons is never filtered | `buttons` in `todo.tsx` |
 
 ## Verification
 
