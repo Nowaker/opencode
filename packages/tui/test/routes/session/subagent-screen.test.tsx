@@ -2,6 +2,7 @@ import { expect, setDefaultTimeout, test } from "bun:test"
 import { json } from "../../fixture/tui-sdk"
 import { wait, withPrompt, type PromptRig } from "../../fixture/prompt-app"
 import { directory } from "../../fixture/tui-sdk"
+import type { BuiltinTuiPlugin } from "../../../src/feature-plugins/builtins"
 import SidebarMcp from "../../../src/feature-plugins/sidebar/mcp"
 
 // The first test in the file also pays for starting the whole app.
@@ -249,5 +250,50 @@ test("subagent.sidebar shows the same sidebar, and sidebar.mcp_access greys a se
       plugins: [SidebarMcp],
       config: { subagent: { prompt: true, sidebar: true }, sidebar: { mcp_access: true } },
     },
+  )
+})
+
+// Replaces the session's prompt with opencode's own, as Oh My OpenAgent does to follow it.
+const ReplacedPrompt: BuiltinTuiPlugin = {
+  id: "test:replaced-prompt",
+  tui: async (api) => {
+    api.slots.register({
+      slots: {
+        session_prompt: (_ctx, value) =>
+          api.ui.Prompt({
+            sessionID: value.session_id,
+            visible: value.visible,
+            disabled: value.disabled,
+            onSubmit: value.on_submit,
+            ref: value.ref,
+          }),
+      },
+    })
+  },
+}
+
+test("a plugin that replaces the prompt keeps the subagent's place and keys", async () => {
+  await withPrompt(
+    async (rig) => {
+      const frame = await open(rig, older.id, (frame) => frame.includes("done looking") && frame.includes("commands"))
+      expect(frame).toContain("Subagent 1 of 2")
+      expect(line(frame, "commands")).toContain("parent")
+    },
+    { width: 160, fetch: subagents(), plugins: [ReplacedPrompt], config: { subagent: { prompt: true } } },
+  )
+})
+
+test("a subagent paused with its parent says so whole, before the keys", async () => {
+  const paused = { at: 1, mode: "soft", state: "paused", source: { kind: "tui" }, root: parentID }
+  const answer = subagents()
+  const fetch = async (url: URL, request: Request) =>
+    url.pathname === "/session/status" ? json({ [older.id]: { type: "idle", paused } }) : answer(url, request)
+  await withPrompt(
+    async (rig) => {
+      const frame = await open(rig, older.id, (frame) => frame.includes("/unpause"))
+      expect(line(frame, "/unpause")).toContain("its parent is paused, so new prompts wait")
+      expect(line(frame, "/unpause")).toContain("parent")
+    },
+    { width: 110, fetch, config: { subagent: { prompt: true }, prompt: { runtime: true } } },
   )
 })

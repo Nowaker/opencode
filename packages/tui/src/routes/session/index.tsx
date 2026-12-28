@@ -52,7 +52,7 @@ import {
   type SyntaxStyle,
   type TextChunk,
 } from "@opentui/core"
-import { Prompt, type PromptRef } from "../../component/prompt"
+import { Prompt, SubagentPlace, type PromptRef } from "../../component/prompt"
 import type {
   AssistantMessage,
   Part,
@@ -2362,27 +2362,28 @@ export function Session(props: {
                   <SubagentFooter {...subagentPosition()} />
                 </Show>
                 <Show when={visible()}>
-                  <pluginRuntime.Slot
-                    name="session_prompt"
-                    mode="replace"
-                    session_id={route.sessionID}
-                    visible={visible()}
-                    disabled={disabled() || applyingRevert()}
-                    on_submit={onPromptSubmit}
-                    ref={bind}
-                  >
-                    <Prompt
+                  <SubagentPlace.Provider value={() => (session()?.parentID ? subagentPosition() : undefined)}>
+                    <pluginRuntime.Slot
+                      name="session_prompt"
+                      mode="replace"
+                      session_id={route.sessionID}
                       visible={visible()}
-                      focusSuspended={find.find.isOpen()}
-                      ref={bind}
                       disabled={disabled() || applyingRevert()}
-                      onSubmit={onPromptSubmit}
-                      sessionID={route.sessionID}
-                      subagent={session()?.parentID ? subagentPosition() : undefined}
-                      space={promptSpace()}
-                      right={<pluginRuntime.Slot name="session_prompt_right" session_id={route.sessionID} />}
-                    />
-                  </pluginRuntime.Slot>
+                      on_submit={onPromptSubmit}
+                      ref={bind}
+                    >
+                      <Prompt
+                        visible={visible()}
+                        focusSuspended={find.find.isOpen()}
+                        ref={bind}
+                        disabled={disabled() || applyingRevert()}
+                        onSubmit={onPromptSubmit}
+                        sessionID={route.sessionID}
+                        space={promptSpace()}
+                        right={<pluginRuntime.Slot name="session_prompt_right" session_id={route.sessionID} />}
+                      />
+                    </pluginRuntime.Slot>
+                  </SubagentPlace.Provider>
                 </Show>
               </box>
             </Show>

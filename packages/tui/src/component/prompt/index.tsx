@@ -20,7 +20,7 @@ import type {
   TuiSessionOptionRow,
   TuiSessionOptions,
 } from "@opencode-ai/plugin/tui"
-import { batch, createEffect, createMemo, onMount, createSignal, onCleanup, on, untrack, Show, Switch, Match, For } from "solid-js"
+import { batch, createContext, createEffect, createMemo, onMount, createSignal, onCleanup, on, untrack, Show, Switch, Match, For, useContext } from "solid-js"
 import { registerOpencodeSpinner } from "../register-spinner"
 import path from "path"
 import { fileURLToPath } from "url"
@@ -131,10 +131,12 @@ import { discardLine } from "../../util/line-discard"
 
 registerOpencodeSpinner()
 
+// A subagent's place among its parent's subagents, shown before its agent with the parent/previous/next keys. The
+// session's screen provides it rather than passing it, so a plugin that puts a prompt of its own there has it too.
+export const SubagentPlace = createContext<() => { index: number; total: number } | undefined>(() => undefined)
+
 export type PromptProps = {
   sessionID?: string
-  // A subagent's place among its parent's subagents, shown before its agent with the parent/previous/next keys.
-  subagent?: { index: number; total: number }
   visible?: boolean
   disabled?: boolean
   focusSuspended?: boolean
@@ -295,6 +297,7 @@ const pasteOrigins = new Map<string, PasteOrigin>()
 let lastPaste: { input: string; origin: PasteOrigin } | undefined
 
 export function Prompt(props: PromptProps) {
+  const subagent = useContext(SubagentPlace)
   let input: PromptTextareaRenderable
   let anchor: BoxRenderable
   const [inputTarget, setInputTarget] = createSignal<TextareaRenderable | undefined>()
@@ -628,6 +631,7 @@ export function Prompt(props: PromptProps) {
     return text ? `${text} total` : undefined
   })
   const [statusWidth, setStatusWidth] = createSignal(0)
+  const pausedAbove = "its parent is paused, so new prompts wait"
   const usageWidth = createMemo(() =>
     Bun.stringWidth([runtime(), usage()?.context, usage()?.cost].filter(Boolean).join(" · ")),
   )
@@ -635,14 +639,17 @@ export function Prompt(props: PromptProps) {
   // the keys that no longer fit are left out: the siblings' first, then commands, the parent's last.
   const statusKeys = createMemo(() => {
     const commands = { command: "command.palette.show", shortcut: paletteShortcut(), label: "commands" }
-    if (!props.subagent && !runtime()) return [commands]
+    if (!subagent() && !runtime()) return [commands]
     const parent = { command: "session.parent", shortcut: parentShortcut(), label: "parent" }
     const previous = { command: "session.child.previous", shortcut: previousShortcut(), label: "prev" }
     const next = { command: "session.child.next", shortcut: nextShortcut(), label: "next" }
-    const room = statusWidth() - TuiLayout.Prompt.stateMinWidth - TuiLayout.Prompt.statusGap - usageWidth()
+    // Why a subagent's prompts wait goes before the keys.
+    const state = status().paused?.root ? Bun.stringWidth(`   paused   /unpause   ${pausedAbove} `) : 0
+    const room =
+      statusWidth() - Math.max(TuiLayout.Prompt.stateMinWidth, state) - TuiLayout.Prompt.statusGap - usageWidth()
     const needed = (keys: (typeof commands)[]) =>
       keys.reduce((sum, key) => sum + TuiLayout.Prompt.statusGap + Bun.stringWidth(`${key.shortcut} ${key.label}`), 0)
-    const choices = props.subagent ? [[parent, previous, next, commands], [parent, commands], [parent]] : [[commands]]
+    const choices = subagent() ? [[parent, previous, next, commands], [parent, commands], [parent]] : [[commands]]
     return choices.find((keys) => needed(keys) <= room) ?? []
   })
   const outcome = createMemo(() =>
@@ -2117,14 +2124,14 @@ export function Prompt(props: PromptProps) {
   useBindings(() => ({
     target: inputTarget,
     priority: 1,
-    enabled: inputTarget() !== undefined && !!props.subagent && store.prompt.input === "",
+    enabled: inputTarget() !== undefined && !!subagent() && store.prompt.input === "",
     bindings: ["session.parent", "session.child.previous", "session.child.next"].flatMap((command) =>
       tuiConfig.keybinds.get(command),
     ),
   }))
   useBindings(() => ({
     target: inputTarget,
-    enabled: inputTarget() !== undefined && !!props.subagent && store.prompt.input !== "" && !auto()?.visible,
+    enabled: inputTarget() !== undefined && !!subagent() && store.prompt.input !== "" && !auto()?.visible,
     bindings: ["input.move.left", "input.move.right", "input.move.up", "input.move.down"].flatMap((command) =>
       tuiConfig.keybinds.get(command),
     ),
@@ -3453,13 +3460,13 @@ export function Prompt(props: PromptProps) {
               <Show when={local.agent.current()} fallback={<box height={1} />}>
                 {(agent) => (
                   <>
-                    <Show when={props.subagent}>
-                      {(subagent) => (
+                    <Show when={subagent()}>
+                      {(place) => (
                         <>
                           <text fg={fadeColor(theme.text, agentMetaAlpha())}>
                             Subagent{" "}
                             <span style={{ fg: fadeColor(theme.textMuted, agentMetaAlpha()) }}>
-                              {subagent().index} of {subagent().total}
+                              {place().index} of {place().total}
                             </span>
                           </text>
                           <text fg={fadeColor(theme.textMuted, agentMetaAlpha())}>·</text>
@@ -3711,7 +3718,7 @@ export function Prompt(props: PromptProps) {
                   text={[
                     pauseTools().deferred > 0 && `${pauseTools().deferred} deferred, /discard`,
                     // The server holds what is sent here: the pause belongs to the parent.
-                    paused()?.root && "its parent is paused, so new prompts wait",
+                    paused()?.root && pausedAbove,
                     paused()?.reason,
                   ]
                     .filter(Boolean)
