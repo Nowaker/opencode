@@ -14,11 +14,20 @@ export function sessionOutcome(messages: readonly Message[]) {
   return "finished"
 }
 
-// Whether a session's permission rules deny every tool of an MCP server, as opencode hides a tool whose
-// last matching rule denies it for every pattern. A rule naming one of the server's tools leaves it available.
+// Whether a session's permission rules are sure to deny every tool of an MCP server, as opencode hides a tool whose
+// last matching rule denies it for every pattern. The server's tools are not known here, so any later rule that could
+// allow one of them counts as doing so.
 export function mcpDenied(server: string, rules: PermissionRuleset) {
   // Tool names as opencode's McpCatalog.toolName builds them: `<server>_<tool>`, each part sanitized.
-  const tools = `${server.replace(/[^a-zA-Z0-9_-]/g, "_")}_*`
-  const rule = rules.findLast((rule) => Wildcard.match(tools, rule.permission))
-  return rule?.pattern === "*" && rule.action === "deny"
+  const prefix = `${server.replace(/[^a-zA-Z0-9_-]/g, "_")}_`
+  const denies = (rule: PermissionRuleset[number]) => rule.pattern === "*" && rule.action === "deny"
+  const blanket = rules.findLastIndex((rule) => denies(rule) && Wildcard.match(`${prefix}*`, rule.permission))
+  return blanket !== -1 && rules.slice(blanket + 1).every((rule) => denies(rule) || !matchesBelow(rule.permission, prefix))
+}
+
+// Whether a wildcard pattern matches any longer name that starts with `prefix`.
+function matchesBelow(pattern: string, prefix: string): boolean {
+  if (!prefix) return pattern !== ""
+  if (pattern[0] === "*") return matchesBelow(pattern.slice(1), prefix) || matchesBelow(pattern, prefix.slice(1))
+  return (pattern[0] === "?" || pattern[0] === prefix[0]) && matchesBelow(pattern.slice(1), prefix.slice(1))
 }
