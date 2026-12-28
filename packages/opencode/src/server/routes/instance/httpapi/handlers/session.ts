@@ -25,6 +25,8 @@ import { SessionArchive } from "@/session/archive"
 import { MachineProvenance } from "@/session/machine-provenance"
 import { SessionSummary } from "@/session/summary"
 import { Todo } from "@/session/todo"
+import { SessionRuntime } from "@/session/runtime"
+import { Busy } from "@/busy"
 import { MessageID, SessionID } from "@/session/schema"
 import { NamedError } from "@opencode-ai/core/util/error"
 import { Cause, Deferred, Effect, Exit, Option, Schema, Scope } from "effect"
@@ -162,6 +164,12 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
     const todo = Effect.fn("SessionHttpApi.todo")(function* (ctx: { params: { sessionID: SessionID } }) {
       yield* requireSession(ctx.params.sessionID)
       return yield* todoSvc.get(ctx.params.sessionID)
+    })
+
+    const runtime = Effect.fn("SessionHttpApi.runtime")(function* (ctx: { params: { sessionID: SessionID } }) {
+      yield* requireSession(ctx.params.sessionID)
+      const since = Busy.since(ctx.params.sessionID, "session.turn")
+      return yield* SessionRuntime.read(ctx.params.sessionID, since === undefined ? undefined : { since, now: Date.now() })
     })
 
     const diff = Effect.fn("SessionHttpApi.diff")(function* (ctx: {
@@ -810,6 +818,7 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       )
       .handle("children", children)
       .handle("todo", todo)
+      .handle("runtime", runtime)
       .handle("diff", diff)
       .handle("messages", messages)
       .handle("message", message)
