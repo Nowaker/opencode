@@ -7,9 +7,9 @@
 - Agent/platform: Sisyphus - ultraworker / Linux (nas)
 - Repository: `~/projects/webapps/opencode`
 - Integration branch: `dev-nowaker`
-- Development branch(es): `fix/refused-prompt-in-chat`; Oh My OpenAgent `fix/prompt-refusal-reason`
+- Development branch(es): `fix/refused-prompt-in-chat`, `fix/command-text-follows-session` on top of it; Oh My OpenAgent `fix/prompt-refusal-reason`
 - Upstream base: `f5019b302d`
-- Source result commit(s): `d4830bb835`, `433a43f06e`, `719efa3b94`, `4a841a91c8`, `b2b67af99e`; Oh My OpenAgent `2040a5d63e`
+- Source result commit(s): `d4830bb835`, `433a43f06e`, `719efa3b94`, `4a841a91c8`, `b2b67af99e`, `700e4dafcf`; Oh My OpenAgent `2040a5d63e`
 - Forklog commit: this file's introducing commit
 
 ## User requests
@@ -38,7 +38,7 @@ The outside review of `5d74281cd6` found, fixed in `4a841a91c8`:
 
 The forks coordinator found in `4a841a91c8`, fixed in `b2b67af99e`: a 408 with a body like OpenCode's own still counted as its answer; a message found under another text part could be resent; the cut of a long reason was not said.
 
-Follow-up, not done: the text of a slash or shell command goes back to the composer it was sent from, which is gone after a session switch.
+Follow-up, asked for by the coordinator, `700e4dafcf` on `fix/command-text-follows-session`: when a slash or shell command was refused after another screen had been opened, its text was lost with an unhandled "EditBuffer is destroyed". It now waits for the prompt of its session, as a refused prompt does. While at it: a refused draft of any kind that came back dropped what had been typed on the other screen; both stay now.
 
 ## Features touched
 
@@ -49,6 +49,7 @@ Follow-up, not done: the text of a slash or shell command goes back to the compo
 
 ## Verification
 
+- `700e4dafcf`: the whole `packages/tui` suite 1791 pass, 1 skip, 0 fail; typecheck clean; its five tests failed before it. Real tab from source at 120x40 with Oh My OpenAgent's TUI plugin and a plugin that refuses a slash command after 6 seconds, with the home screen opened and typed on meanwhile. Back in the session, `9ebf9d3d3b` shows only what was typed on the home screen; with the fix the command stands above it and the chat says why it was not sent.
 - `packages/tui`: `bun typecheck` clean; the whole suite 1774 pass, 1 skip, 1 fail. The failure, "the auto-return toggle saves its own preference and keeps the draft", timed out on a loaded machine and passes alone, three times out of three. After it only the wording of the box's second line changed; its tests and those around it pass (31).
 - `packages/opencode`: `prompt-admission.test.ts` 14 pass, `plugin-lifecycle.test.ts` 7 pass; typecheck clean there and in `packages/plugin`.
 - The five tests of `refused-prompt.test.tsx` failed before `719efa3b94`.
