@@ -41,7 +41,7 @@ const rowKey = (row: AdvancedRow) =>
   row.kind === "prompt" ? `prompt.${row.key}` : row.kind === "nextTurn" ? "session.nextTurn" : row.row.key
 
 // The prompt's advanced options: one row per option with what it is set to and why. Enter opens that
-// option's choices and comes back here; a read-only row shows what it is made of.
+// option's choices and comes back here, as Escape does; a read-only row shows what it is made of.
 export function DialogAdvancedOptions(props: Props) {
   const dialog = useDialog()
   const { theme } = useTheme()
@@ -58,11 +58,12 @@ export function DialogAdvancedOptions(props: Props) {
       nextTurn: props.nextTurn?.row(),
     }),
   )
+  const wide = () => Math.min(88, dimensions().width - 2)
   // A value never pushes its label off the row: it gets what the longest label leaves of the dialog, less the
   // dialog's and the row's padding.
   const valueRoom = createMemo(() => {
     const labels = Math.max(...rows().map((row) => row.title.length))
-    return Math.max(8, Math.min(88, dimensions().width - 2) - 4 - 6 - 3 - labels - 2)
+    return Math.max(8, wide() - 4 - 6 - 3 - labels - 2)
   })
   const reopen = (cursor: string) => dialog.replace(() => <DialogAdvancedOptions {...props} cursor={cursor} />)
 
@@ -73,13 +74,13 @@ export function DialogAdvancedOptions(props: Props) {
     if (row.kind === "nextTurn") {
       const nextTurn = props.nextTurn
       if (!nextTurn) return
-      dialog.replace(() => <DialogNextTurn state={nextTurn.state} write={nextTurn.write} onBack={back} />)
+      dialog.replace(() => <DialogNextTurn state={nextTurn.state} write={nextTurn.write} onBack={back} />, undefined, back)
       return
     }
     if (row.kind === "prompt") {
-      const choices = promptChoices(row.key, props.session)
+      const choices = promptChoices(row.key, props.session, props.catalog())
       const current = choices.find((choice) => choice.value === props.options()[row.key])?.label
-      return pick(row.title, choices, current, (choice) => {
+      return pick(row.title, choices, current, back, (choice) => {
         props.onChoose({ key: row.key, value: choice.value } as Choice)
         back()
       })
@@ -87,7 +88,7 @@ export function DialogAdvancedOptions(props: Props) {
     const choices = row.row.editable ? (row.row.choices ?? []) : []
     if (choices.length > 0) {
       const current = choices.find((choice) => choice.value === row.row.value)?.label
-      return pick(row.title, choices, current, (choice) => {
+      return pick(row.title, choices, current, back, (choice) => {
         props.onSession(row.row, choice.value)
         back()
       })
@@ -101,22 +102,30 @@ export function DialogAdvancedOptions(props: Props) {
         ]}
         onSelect={back}
       />
-    ))
+    ), undefined, back)
     dialog.setSize("large")
   }
 
-  function pick<T extends { label: string }>(title: string, choices: readonly T[], current: string | undefined, choose: (choice: T) => void) {
+  // A choice such as "As the settings say" is followed by what it comes to now, dimmed; that needs the wide dialog too.
+  function pick<T extends { label: string; detail?: string }>(
+    title: string, choices: readonly T[], current: string | undefined, back: () => void, choose: (choice: T) => void,
+  ) {
     dialog.replace(() => (
       <DialogSelect<string>
         title={title}
         current={current}
-        options={choices.map((choice) => ({ title: choice.label, value: choice.label }))}
+        options={choices.map((choice) => ({
+          title: choice.label,
+          value: choice.label,
+          description: choice.detail && `  ${Locale.truncate(choice.detail, Math.max(8, wide() - 14 - choice.label.length))}`,
+        }))}
         onSelect={(option) => {
           const choice = choices.find((item) => item.label === option.value)
           if (choice) choose(choice)
         }}
       />
-    ))
+    ), undefined, back)
+    if (choices.some((choice) => choice.detail)) dialog.setSize("large")
   }
 
   // A changed value shows in the warning color, except the next-turn override: an agent's own color can be the warning
@@ -153,7 +162,15 @@ export function DialogAdvancedOptions(props: Props) {
   )
 }
 
-function promptChoices(key: keyof TuiPromptOptions, session: boolean): readonly { value: TuiPromptOptions[typeof key]; label: string }[] {
+function promptChoices(
+  key: keyof TuiPromptOptions, session: boolean, catalog: TuiSessionOptions | undefined,
+): readonly { value: TuiPromptOptions[typeof key]; label: string; detail?: string }[] {
   if (key === "priority") return PriorityChoices
-  return turnChoices(session)
+  const host = catalog?.rows.find((row) => row.key === `prompt.${key}`)?.choices
+  // The host names the choice this prompt has when nothing is picked; here it is `undefined`.
+  const unpicked = session ? "session" : "inherit"
+  return turnChoices(session).map((choice) => ({
+    ...choice,
+    detail: host?.find((item) => item.value === (choice.value ?? unpicked))?.detail,
+  }))
 }

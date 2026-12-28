@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `feat/advanced-options-modal`, on top of `feat/composer-lists-and-options` (`d32c877e15`)
 - First local commit: `337b619c7f`
-- Current local commit(s): `337b619c7f`
+- Current local commit(s): `337b619c7f`, and the commit that made Escape go back (`fix/advanced-options-step-back`)
 - Upstream base when introduced: `006d837c50` (merge-base with `github/v1`)
 - Last checked against upstream: `006d837c50`
 - Supersedes: [Priority and auto-switch behind an advanced prompt row](./2026-12-15-prompt-options-row.md) (its inline expansion; the per-turn options it sends are unchanged)
@@ -28,6 +28,13 @@
 > same thing needs to be passed to portal. currently, one icon opens two checkboxes for auto/switch and auto/return; that surface should get larger and contain the other ones too.
 
 (Damian, 2026-12-15 ~21:40Z, relayed verbatim by fork coordinator [`ses_ef8235798ffejGr4sa22eXmVNv`](https://portal.vibeterm.m4max.ts.nowaker.net/session/ses_ef8235798ffejGr4sa22eXmVNv).)
+
+> esc in ^o menu does not always mean go back - but it should. it often just closes the whole thing.
+
+> \> As the settings say
+> it should say what the settings say in dimmed color maybe; i like how in later example, we showed rule name that matched.
+
+(Damian, 2026-12-28 01:27Z and 01:33Z, relayed verbatim by the Meridian coordinator [`ses_fe8a27c6effe6KEx3TRNvOLgUo`](https://portal.vibeterm.mini.ts.nowaker.net/session/ses_fe8a27c6effe6KEx3TRNvOLgUo).)
 
 ## Goals
 
@@ -53,11 +60,15 @@
 - The modal uses the large dialog and truncates a value to the room its longest label leaves, so `Spawn model` never shrinks to `Spa`.
 - `TuiLayout.promptChromeRows` takes the summary's row count (0 or 1), so the instant frame and the TUI size the prompt alike with and without it.
 
+- Escape goes one step back in every menu under the modal, to the row it was opened from, and closes the modal from its own list; ctrl+c closes everything. A dialog names its step back as the third argument of `dialog.replace`, and Escape and a click on the `esc` label take it. A dialog that names none closes as before, so nothing outside the modal changes, and plugins' `api.ui.dialog.replace` does not offer it.
+- A choice may carry a `detail`, shown dimmed behind its label: what a choice that follows something else comes to now. The host words it; without one nothing is shown. Vibeterm fills it from opencode-tools `_lib/session-options`.
+
 ## Changes
 
 | Commit | Workday | Change | Stable seam |
 |---|---|---|---|
 | `337b619c7f` | 2026-12-16 | modal, summary line, `prompt.options_summary`, `api.sessionOptions`, engine session rows, scoped runtime field, instant frame and layout | `component/dialog-prompt-options.tsx` `DialogAdvancedOptions`; `component/prompt/prompt-options.ts` `advancedRows`, `optionsSummary`, `withEngineSessionRows`; `TuiSessionOptionsSource` in `packages/plugin/src/tui.ts`; `TuiLayout.optionsSummaryRows`; `opencode/src/plugin/tui/runtime.ts` scoped API |
+| this commit | 2026-12-28 | Escape goes one step back; a choice's `detail` | `back` in `ui/dialog.tsx`; `pick`, `reopen` in `component/dialog-prompt-options.tsx` and `dialog-next-turn.tsx`; `choices[].detail` of `TuiSessionOptionRow` |
 
 ## Verification
 
@@ -70,17 +81,22 @@
   - Stock (no plugin, no `options_summary`): no summary row; ctrl+o shows This prompt and the engine's own `Auto-switch Off · by rule`, `Auto-return Off · default`.
 - A `MaxListenersExceededWarning` on `PromptTextareaRenderable` at startup appears on `feat/composer-lists-and-options` too, so it predates this feature.
 
+- Escape and details, 2026-12-28: `test/routes/session/advanced-options.test.tsx` drives the whole app through all seven rows, the three next-turn pickers, ctrl+c, a click on `esc`, a plugin's dialog without a step back, and the dimmed details. Its four cases and the changed next-turn case fail on `e351c93275`: https://github.com/Nowaker/opencode/actions/runs/52258892552. The whole tui suite, 1750 pass, 1 skip, 0 fail, `plugin-lifecycle.test.ts` 6 pass, types of `tui`, `plugin` and `opencode` clean: https://github.com/Nowaker/opencode/actions/runs/52258876542. `auto-switch.test.tsx` typed before the search field had focus and failed 3 of 5 runs on `e351c93275`; it waits now, 5 of 5 pass. Tried in a real terminal from source with Vibeterm's route plugin, a fake model and scratch data
+
 ## Timeline
 
 - 2026-12-16 [`ses_d8364b730ffe2xuuSleKn2rg0g`](../sessions/2026-12-16-advanced-options-modal.md) - built on `feat/advanced-options-modal`, not merged into `dev-nowaker` or installed.
 - 2026-12-19 [`ses_d704963e6ffeyPsW2cERRgHmTq`](../sessions/2026-12-19-next-turn-landing.md) - landed on `dev-nowaker` inside `next-turn-admission`; dropped the false "Vibeterm sets 'always'" for `prompt.options_summary` (`26ea86eb47`).
 - 2026-12-19 [`ses_d71ec0aeeffey7ILFyfdD3I4Q5`](../sessions/2026-12-19-next-turn-override.md) - Next turn row under **This session** (`27ddabfae0` by `ses_d7330b9d8ffeRL5ZlHL0O4iIuk`, wired to the engine by `078e45c8ea`).
+- 2026-12-28 [`ses_d4b714b1cffeSeSjHxXuOKHhQg`](https://portal.vibeterm.hania-arch.ts.nowaker.net/session/ses_d4b714b1cffeSeSjHxXuOKHhQg) - Escape goes back, choices say what they come to.
 
 ## Follow-ups
 
 Candidate rows for **This session**, noted and not built yet (TUI-plumbing coordinator `ses_d887e9c9affebQndlW8hi6e2s4`, 2026-12-16): cybersec preservation per session (today a palette entry, `/cybersec`); delivery wake policy at the working-session cap (wake or wait for a slot; vibeterm-api already serves `/vibeterm/session/{id}/delivery-wake-policy`); the session's auto-approve; the compaction model. Each one is a catalog row in opencode-tools `_lib/session-options` and needs no modal change.
 
 The subtask and spawn model rows stay read-only until Damian answers what "ability to change" means; a per-session override is being built on opencode-tools `feat/session-model-override`, unlanded.
+
+The home prompt does not tell the host its directory yet, so a choice there names the default even where a rule covers the folder. `spawn-row-restart-hint` (`0dda70bd65`, unlanded) sends it to a source that declares `supportsHomeDirectory`, as Vibeterm's does. That branch also has its own Escape binding per menu (`escapeBack`), which the step back in `dialog.replace` replaces when it is rebased.
 
 ## Current maintenance notes
 

@@ -128,7 +128,9 @@ test("the override is set from the modal, waits at the bottom of the transcript,
     expect(fake.writes[2]).toEqual({ agent: "plan", model: { providerID: "test", modelID: "other" }, variant: "max" })
 
     await rig.press(ESC)
-    await rig.until("the dialog to close", () => !rig.frame().includes("Next turn: "))
+    await rig.until("the advanced options again", () => rig.frame().includes("Advanced options"))
+    await rig.press(ESC)
+    await rig.until("the dialog to close", () => !rig.frame().includes("Advanced options"))
     // Editing started no turn and left the draft alone.
     expect(rig.draft().input).toBe("half-typed thought")
     await rig.until("the waiting item", () => rig.frame().includes("Next turn override · waiting for the next turn"))

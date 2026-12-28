@@ -31,7 +31,7 @@ export function DialogNextTurn(props: Props) {
   const toast = useToast()
   const { theme } = useTheme()
   const pending = createMemo(() => props.state()?.pending ?? {})
-  const reopen = (cursor: Field) => dialog.replace(() => <DialogNextTurn {...props} cursor={cursor} />)
+  const reopen = (cursor: Field) => dialog.replace(() => <DialogNextTurn {...props} cursor={cursor} />, undefined, props.onBack)
 
   function save(profile: NextTurnProfile, cursor: Field) {
     void props.write(hasProfile(profile) ? profile : null).then(
@@ -71,7 +71,7 @@ export function DialogNextTurn(props: Props) {
         ]}
         onSelect={(option) => save(without("agent", option.value || undefined), "agent")}
       />
-    ))
+    ), undefined, () => reopen("agent"))
   }
 
   function pickModel() {
@@ -100,7 +100,7 @@ export function DialogNextTurn(props: Props) {
           save(keep ? next : withoutVariant, "model")
         }}
       />
-    ))
+    ), undefined, () => reopen("model"))
   }
 
   function pickVariant() {
@@ -114,7 +114,7 @@ export function DialogNextTurn(props: Props) {
         ]}
         onSelect={(option) => save(without("variant", option.value || undefined), "variant")}
       />
-    ))
+    ), undefined, () => reopen("variant"))
   }
 
   const options = createMemo(() => {

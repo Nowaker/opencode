@@ -582,7 +582,7 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
               {props.title}
             </text>
           )}
-          <text fg={theme.textMuted} onMouseUp={(event: MouseEvent) => isClick(event) && dialog.clear()}>
+          <text fg={theme.textMuted} onMouseUp={(event: MouseEvent) => isClick(event) && dialog.back()}>
             esc
           </text>
         </box>
