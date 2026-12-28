@@ -97,6 +97,7 @@ import { detectFiletype, filetype } from "../../util/filetype"
 import { highlightCached } from "../../util/highlight-cache"
 import { forgivingMarkdown, TRANSCRIPT_MARKDOWN_LIMIT } from "../../util/user-markdown"
 import { messageSegments, yamlSegments, type MessageSegment } from "../../util/message-blocks"
+import { answerYaml, colorYaml } from "../../ui/yaml-text"
 import {
   provenanceAll,
   toggleAllProvenance,
@@ -3226,12 +3227,14 @@ function TextPart(props: { part: TextPart; message: AssistantMessage; id?: strin
   const { theme, syntax } = useTheme()
   const written = createMemo(() => splitOpenQuestions(props.part.text))
   const text = createMemo(() => written().body.trim())
+  const yaml = answerYaml(() => times.refresh())
   // Times are read in the text as written: the trim drops indentation that makes a first line code,
   // and blocks alone cannot tell the whole text is one JSON document.
   const times = localizeMarkdown({
     createdAt: () => props.message.time.created,
     format: () => ctx.tui.datetime_format,
     written: () => written().body,
+    recolor: (chunks, source, block) => (ctx.tui.syntax?.yaml_text ? yaml(chunks, source, theme, block) : chunks),
   })
   const ordinal = findBodyOrdinal(props.findOrdinal)
   return (
@@ -3884,6 +3887,7 @@ function UserText(props: { text: string; createdAt?: number; findRef?: (target: 
   const { theme, toolSyntax } = useTheme()
   const pluginRuntime = usePluginRuntime()
   const markdown = createMemo(() => ctx.tui.syntax?.user_messages === true)
+  const yaml = createMemo(() => ctx.tui.syntax?.yaml_text === true)
   const segments = createMemo(() => {
     if (props.text.length > TRANSCRIPT_MARKDOWN_LIMIT) return []
     return messageSegments(props.text, [...(ctx.tui.syntax?.blocks ?? []), ...pluginRuntime.blocks()])
@@ -3896,7 +3900,7 @@ function UserText(props: { text: string; createdAt?: number; findRef?: (target: 
     const text = props.text
     const list = segments()
     const colorMarkdown = markdown()
-    if (!colorMarkdown && !list.some((segment) => segment.kind === "block")) return setHighlighted(undefined)
+    if (!colorMarkdown && !yaml() && !list.some((segment) => segment.kind === "block")) return setHighlighted(undefined)
     Promise.all(
       list.map((segment) => {
         if (segment.kind === "text") {
@@ -3916,7 +3920,7 @@ function UserText(props: { text: string; createdAt?: number; findRef?: (target: 
   const chunks = createMemo(() => {
     const result = highlighted()
     if (!result || result.segments !== segments()) return
-    return messageChunks(props.text, result.segments, result.highlights, theme, toolSyntax())
+    return messageChunks(props.text, result.segments, result.highlights, theme, toolSyntax(), yaml())
   })
   const local = createMemo(() => {
     if (props.createdAt === undefined) return
@@ -3929,13 +3933,14 @@ function UserText(props: { text: string; createdAt?: number; findRef?: (target: 
 
 // A user message as colored chunks: each text segment by its markdown highlights, each block's
 // opening and closing lines muted and its body by its format. `highlights` holds one entry per
-// segment; a segment without any is plain.
+// segment; a segment without any is plain. With `yaml`, the YAML in a text segment is colored on top.
 export function messageChunks(
   text: string,
   segments: MessageSegment[],
   highlights: (SimpleHighlight[] | undefined)[],
   theme: Theme,
   syntax: SyntaxStyle,
+  yaml = false,
 ) {
   const colors = toolInputColors(theme)
   const plain = (part: string, fg = theme.text): TextChunk[] => (part ? [{ __isChunk: true, text: part, fg }] : [])
@@ -3943,7 +3948,10 @@ export function messageChunks(
     found?.length ? treeSitterToTextChunks(part, found, syntax, { enabled: false }) : plain(part)
   const slice = (range: { start: number; end: number }) => text.slice(range.start, range.end)
   return segments.flatMap((segment, index) => {
-    if (segment.kind === "text") return highlight(slice(segment), highlights[index])
+    if (segment.kind === "text") {
+      const drawn = highlight(slice(segment), highlights[index])
+      return yaml ? colorYaml(drawn, slice(segment), theme) : drawn
+    }
     const body =
       segment.format === "yaml"
         ? yamlSegments(slice(segment.body)).flatMap((part) => plain(part.text, colors[part.kind]))

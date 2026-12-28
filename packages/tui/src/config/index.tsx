@@ -79,6 +79,10 @@ export const Syntax = Schema.Struct({
     description:
       "Color the markdown in your submitted messages: headings, numbered and bulleted lists, `inline code`, fenced code blocks in their language, emphasis, links, quotes and tables. The text is shown exactly as typed and wraps as it does plain (default: false)",
   }),
+  yaml_text: Schema.optional(Schema.Boolean).annotate({
+    description:
+      "Color YAML in the text of prompts and answers like a tool input block: two or more lines of 'key: value' in a row, with the nested lines among them. Code blocks, lists, inline code and bold text keep their own colors, and copying gives the same as before. A message with more than 200 such lines stays plain (default: false)",
+  }),
   blocks: Schema.optional(
     Schema.Array(
       Schema.Struct({
