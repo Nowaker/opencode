@@ -55,6 +55,7 @@ import { SessionProcessor } from "../../src/session/processor"
 import { SessionPrompt } from "../../src/session/prompt"
 import { SessionRevert } from "../../src/session/revert"
 import { SessionRunState } from "../../src/session/run-state"
+import { Engine } from "../../src/owner/engine"
 import { MessageID, PartID, SessionID } from "../../src/session/schema"
 import { SessionStatus } from "../../src/session/status"
 import { SessionV2 } from "@opencode-ai/core/session"
@@ -9514,13 +9515,21 @@ for (const cancels of [1, 2]) {
   )
 }
 
-/** The mark of a compaction that another engine is making, with a process that is there. */
-const openElsewhere = Effect.fn("test.openElsewhere")(function* (startedAt = Date.now()) {
+/**
+ * The mark of a compaction that another engine is making, with a process that is there. It lives, may live, or is gone and
+ * the process only has its number. Off Linux, `failingPs` makes it one that may live.
+ */
+const openElsewhere = Effect.fn("test.openElsewhere")(function* (engine: "lives" | "may live" | "gone") {
   const other = yield* Effect.acquireRelease(
     Effect.sync(() => Bun.spawn(["sleep", "60"])),
     (child) => Effect.sync(() => child.kill()),
   )
-  return { compaction_open: { owner: "another engine", pid: other.pid, host: os.hostname(), startedAt } }
+  const boot = engine === "may live" ? undefined : Engine.bootOf(other.pid)
+  const gone = engine === "gone"
+  return { compaction_open: {
+    owner: "another engine", pid: other.pid, host: os.hostname(), startedAt: Date.now() - (gone ? 3_600_000 : 0),
+    ...(boot && { boot: { ...boot, startTicks: boot.startTicks - (gone ? 1 : 0) } }),
+  } }
 })
 
 /** Puts a `ps` first on the path that fails, as on a machine out of processes. */
@@ -9566,7 +9575,7 @@ for (const lives of [false, true, "maybe"] as const) {
       })
       if (lives) yield* sessions.updatePart({
         id: PartID.ascending(), messageID: request.info.id, sessionID, type: "text", text: "", synthetic: true, ignored: true,
-        metadata: yield* openElsewhere(),
+        metadata: yield* openElsewhere(lives === "maybe" ? "may live" : "lives"),
       })
       const { db } = yield* Database.Service
       const updatedAt = (id: MessageID) => db.select({ at: MessageTable.time_updated }).from(MessageTable)
@@ -9687,10 +9696,10 @@ it.instance("a compaction an older engine completed stays completed, though its 
   30_000,
 )
 
-for (const [name, startedAt, remade, ps] of [
-  ["leaves a compaction alone whose engine lives", () => Date.now(), false],
-  ["leaves a compaction alone whose engine may live", () => Date.now(), false, failingPs],
-  ["makes a compaction again whose engine died and left its process number to a new process", () => Date.now() - 3_600_000, true],
+for (const [name, engine, remade] of [
+  ["leaves a compaction alone whose engine lives", "lives", false],
+  ["leaves a compaction alone whose engine may live", "may live", false],
+  ["makes a compaction again whose engine died and left its process number to a new process", "gone", true],
 ] as const) {
   it.instance(`a run ${name}`, () =>
     Effect.gen(function* () {
@@ -9701,8 +9710,8 @@ for (const [name, startedAt, remade, ps] of [
       yield* Fiber.await(turn)
       const [mark] = yield* open
       if (mark?.type !== "text") throw new Error("expected the mark")
-      yield* sessions.updatePart({ ...mark, metadata: yield* openElsewhere(startedAt()) })
-      if (ps) yield* ps
+      yield* sessions.updatePart({ ...mark, metadata: yield* openElsewhere(engine) })
+      if (engine === "may live") yield* failingPs
       for (const text of ["the summary", "the work goes on"]) yield* llm.text(text)
       yield* prompt.loop({ sessionID })
       expect(yield* sent).toHaveLength(remade ? 2 : 0)

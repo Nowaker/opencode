@@ -4041,7 +4041,8 @@ const layer = Layer.effect(
           const rule = queueRule(yield* config.get())
           const paused = yield* pauses.get(sessionID)
           if (resume !== run?.resume || released !== releasedInput.get(sessionID)) continue
-          // An engine that lives still stores what follows its summary. The next step asks again about one that may live.
+          // An engine that lives still stores what follows its summary. Beside one that may live this run goes on, and each
+          // step asks again until one is answered: from then on the compaction counts as settled (`openSummary`).
           const open = openSummary(storedHistory)
           if (open && !(yield* Effect.filter(open.marks, ({ engine }) =>
             Engine.livesElsewhere(engine).pipe(Effect.map((lives) => lives !== false)))).length) {

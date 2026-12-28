@@ -469,7 +469,8 @@ const layer = Layer.effect(
       // a copy, but reads like one whose engine shut down in good order.
       const cutOff = input.messages.filter(({ info }) =>
         info.role === "assistant" && info.summary && info.parentID === parentID && !info.finish && !info.error)
-      // One that is still being written by an engine that lives, or may live, is not this one's to end.
+      // One that is still being written by an engine that lives, or may live, is not this one's to end. This one writes its
+      // own beside it.
       const marks = openParts(parent)
       const living = yield* Effect.filter(marks, ({ engine }) =>
         Engine.livesElsewhere(engine).pipe(Effect.map((lives) => lives !== false)))
