@@ -83,6 +83,10 @@ export const Syntax = Schema.Struct({
     description:
       "Color YAML in the text of prompts and answers like a tool input block: two or more lines of 'key: value' in a row, with the nested lines among them. Code blocks and lists keep their own colors, and the text and its copy stay as written (default: false)",
   }),
+  answer_colors: Schema.optional(Schema.Boolean).annotate({
+    description:
+      "Draw colors in answers, written as a link whose address is a color, such as '[failed](color:red)': red, green, yellow, blue, purple and gray in the theme's own shades, or '#rrggbb'. When off, or for a color that could not be read on the theme's background, the word shows plain (default: false)",
+  }),
   blocks: Schema.optional(
     Schema.Array(
       Schema.Struct({

@@ -1110,6 +1110,7 @@ index be7df0e11bc6eac9ac8aacacdf2a4686670f09e1..53fa7d616531c14e444f823a8ca821ea
      for (const extmark of this.extmarks.values()) {
        if (extmark.virtual && offset >= extmark.start && offset < extmark.end) {
 diff --git a/index.bun.js b/index.bun.js
+index 815856bd386617571e24bda7b45da694c731cd04..6aa07f086bd0469497b20304f0433d6d5256cb86 100644
 --- a/index.bun.js
 +++ b/index.bun.js
 @@ -8277,6 +8277,42 @@ class TextTableRenderable extends Renderable {
@@ -1155,15 +1156,117 @@ diff --git a/index.bun.js b/index.bun.js
    }
    get wrapMode() {
      return this._wrapMode;
-@@ -8621,6 +8657,8 @@ class TextTableRenderable extends Renderable {
+@@ -8619,6 +8655,8 @@ class TextTableRenderable extends Renderable {
+     return { textBuffer, textBufferView, syntaxStyle };
+   }
    toStyledText(content) {
 +    if (isStyledText(content))
 +      return content;
      if (Array.isArray(content)) {
        return new StyledText(content);
      }
-     if (content === null || content === undefined) {
-       return stringToStyledText("");
+@@ -9325,6 +9363,39 @@ class MarkdownRenderable extends Renderable {
+     content: context.content,
+     highlights: context.highlights
+   });
++  // A link whose address `linkColor` answers for is a color, not a link: its label is drawn in that color, or as plain
++  // text for null, without the address and without a link to open. Prose gets there through its highlights, tables
++  // and the first unhighlighted draw through their inline tokens (renderInlineToken).
++  _linkColor;
++  _colorLinkHighlights = (highlights, context) => {
++    if (!this._linkColor)
++      return;
++    let result = highlights;
++    for (const [start, end, group] of highlights) {
++      if (group !== "markup.link.url")
++        continue;
++      const color = this._linkColor(context.content.slice(start, end));
++      if (color === undefined)
++        continue;
++      const label = highlights.findLast((item) => item[2] === "markup.link.label" && item[1] <= start);
++      const close = context.content.indexOf(")", end);
++      if (!label || close < 0 || context.content.slice(label[1], start).trim() !== "](")
++        continue;
++      const [from, to] = label;
++      const name = `link.color.${String(color ?? "none")}`;
++      if (color !== null && !context.syntaxStyle.getStyle(name))
++        context.syntaxStyle.registerStyle(name, { fg: parseColor(color) });
++      const inside = (item) => item[0] >= from - 1 && item[1] <= close + 1;
++      const marks = (item) => item[2].startsWith("markup.link") || item[0] >= to || item[1] <= from;
++      result = result.filter((item) => !(inside(item) && marks(item)));
++      // As from the inline grammar: hidden markup of a block takes the space after it along.
++      const hidden = { isInjection: true, conceal: "" };
++      result.push([from - 1, from, "conceal", hidden], [to, close + 1, "conceal", hidden]);
++      if (color !== null)
++        result.push([from, to, name]);
++    }
++    return result === highlights ? undefined : result;
++  };
+   _contentDefaultOptions = {
+     content: "",
+     conceal: true,
+@@ -9347,6 +9418,7 @@ class MarkdownRenderable extends Renderable {
+     this._treeSitterClient = options.treeSitterClient;
+     this._tableOptions = options.tableOptions;
+     this._renderNode = options.renderNode;
++    this._linkColor = options.linkColor;
+     this._streaming = options.streaming ?? this._contentDefaultOptions.streaming;
+     this._internalBlockMode = options.internalBlockMode ?? this._contentDefaultOptions.internalBlockMode;
+     this.updateBlocks();
+@@ -9410,6 +9482,16 @@ class MarkdownRenderable extends Renderable {
+       this._styleDirty = true;
+     }
+   }
++  get linkColor() {
++    return this._linkColor;
++  }
++  set linkColor(value) {
++    if (this._linkColor !== value) {
++      this._linkColor = value;
++      this._styleDirty = true;
++      this.requestRender();
++    }
++  }
+   get streaming() {
+     return this._streaming;
+   }
+@@ -9548,6 +9630,19 @@ class MarkdownRenderable extends Renderable {
+         break;
+       case "link": {
+         const linkHref = { url: token.href };
++        const linkColor = this._linkColor?.(token.href);
++        if (linkColor !== undefined) {
++          const label = [];
++          if (!this._conceal)
++            label.push(this.createDefaultChunk("["));
++          for (const child of token.tokens) {
++            this.renderInlineTokenWithStyle(child, label, "default");
++          }
++          if (!this._conceal)
++            label.push(this.createDefaultChunk(`](${token.href})`));
++          chunks.push(...linkColor === null ? label : label.map((chunk) => ({ ...chunk, fg: parseColor(linkColor), colored: true })));
++          break;
++        }
+         if (this._conceal) {
+           for (const child of token.tokens) {
+             this.renderInlineTokenWithStyle(child, chunks, "markup.link.label", linkHref);
+@@ -9631,6 +9726,7 @@ class MarkdownRenderable extends Renderable {
+       streaming: true,
+       initialStyledText,
+       baseHighlight,
++      onHighlight: this._colorLinkHighlights,
+       onChunks,
+       treeSitterClient: this._treeSitterClient,
+       width: "100%",
+@@ -10089,7 +10185,7 @@ class MarkdownRenderable extends Renderable {
+     });
+     return baseChunks.map((chunk) => ({
+       ...chunk,
+-      fg: headingStyle.fg ?? chunk.fg,
++      fg: chunk.colored ? chunk.fg : headingStyle.fg ?? chunk.fg,
+       bg: headingStyle.bg ?? chunk.bg,
+       attributes: headingAttributes
+     }));
 diff --git a/renderables/TextTable.d.ts b/renderables/TextTable.d.ts
 --- a/renderables/TextTable.d.ts
 +++ b/renderables/TextTable.d.ts
@@ -1311,3 +1414,142 @@ index 6df69c6187dde50eff907aa9975eb76bf35a562d..980c6f39f5cfd3f0cb719e7bcc477a6a
      currentFocusedRenderable: Renderable | null;
      currentFocusedEditor: EditBufferRenderable | null;
      focusRenderable: (renderable: Renderable) => void;
+diff --git a/index.node.js b/index.node.js
+index 0ddf03bf666a05f50c66bef32af65b1403ed0192..c7090120b99065874dec6ceaec3009a4556d1687 100644
+--- a/index.node.js
++++ b/index.node.js
+@@ -9324,6 +9324,39 @@ class MarkdownRenderable extends Renderable {
+     content: context.content,
+     highlights: context.highlights
+   });
++  // A link whose address `linkColor` answers for is a color, not a link: its label is drawn in that color, or as plain
++  // text for null, without the address and without a link to open. Prose gets there through its highlights, tables
++  // and the first unhighlighted draw through their inline tokens (renderInlineToken).
++  _linkColor;
++  _colorLinkHighlights = (highlights, context) => {
++    if (!this._linkColor)
++      return;
++    let result = highlights;
++    for (const [start, end, group] of highlights) {
++      if (group !== "markup.link.url")
++        continue;
++      const color = this._linkColor(context.content.slice(start, end));
++      if (color === undefined)
++        continue;
++      const label = highlights.findLast((item) => item[2] === "markup.link.label" && item[1] <= start);
++      const close = context.content.indexOf(")", end);
++      if (!label || close < 0 || context.content.slice(label[1], start).trim() !== "](")
++        continue;
++      const [from, to] = label;
++      const name = `link.color.${String(color ?? "none")}`;
++      if (color !== null && !context.syntaxStyle.getStyle(name))
++        context.syntaxStyle.registerStyle(name, { fg: parseColor(color) });
++      const inside = (item) => item[0] >= from - 1 && item[1] <= close + 1;
++      const marks = (item) => item[2].startsWith("markup.link") || item[0] >= to || item[1] <= from;
++      result = result.filter((item) => !(inside(item) && marks(item)));
++      // As from the inline grammar: hidden markup of a block takes the space after it along.
++      const hidden = { isInjection: true, conceal: "" };
++      result.push([from - 1, from, "conceal", hidden], [to, close + 1, "conceal", hidden]);
++      if (color !== null)
++        result.push([from, to, name]);
++    }
++    return result === highlights ? undefined : result;
++  };
+   _contentDefaultOptions = {
+     content: "",
+     conceal: true,
+@@ -9346,6 +9379,7 @@ class MarkdownRenderable extends Renderable {
+     this._treeSitterClient = options.treeSitterClient;
+     this._tableOptions = options.tableOptions;
+     this._renderNode = options.renderNode;
++    this._linkColor = options.linkColor;
+     this._streaming = options.streaming ?? this._contentDefaultOptions.streaming;
+     this._internalBlockMode = options.internalBlockMode ?? this._contentDefaultOptions.internalBlockMode;
+     this.updateBlocks();
+@@ -9409,6 +9443,16 @@ class MarkdownRenderable extends Renderable {
+       this._styleDirty = true;
+     }
+   }
++  get linkColor() {
++    return this._linkColor;
++  }
++  set linkColor(value) {
++    if (this._linkColor !== value) {
++      this._linkColor = value;
++      this._styleDirty = true;
++      this.requestRender();
++    }
++  }
+   get streaming() {
+     return this._streaming;
+   }
+@@ -9547,6 +9591,19 @@ class MarkdownRenderable extends Renderable {
+         break;
+       case "link": {
+         const linkHref = { url: token.href };
++        const linkColor = this._linkColor?.(token.href);
++        if (linkColor !== undefined) {
++          const label = [];
++          if (!this._conceal)
++            label.push(this.createDefaultChunk("["));
++          for (const child of token.tokens) {
++            this.renderInlineTokenWithStyle(child, label, "default");
++          }
++          if (!this._conceal)
++            label.push(this.createDefaultChunk(`](${token.href})`));
++          chunks.push(...linkColor === null ? label : label.map((chunk) => ({ ...chunk, fg: parseColor(linkColor), colored: true })));
++          break;
++        }
+         if (this._conceal) {
+           for (const child of token.tokens) {
+             this.renderInlineTokenWithStyle(child, chunks, "markup.link.label", linkHref);
+@@ -9630,6 +9687,7 @@ class MarkdownRenderable extends Renderable {
+       streaming: true,
+       initialStyledText,
+       baseHighlight,
++      onHighlight: this._colorLinkHighlights,
+       onChunks,
+       treeSitterClient: this._treeSitterClient,
+       width: "100%",
+@@ -10088,7 +10146,7 @@ class MarkdownRenderable extends Renderable {
+     });
+     return baseChunks.map((chunk) => ({
+       ...chunk,
+-      fg: headingStyle.fg ?? chunk.fg,
++      fg: chunk.colored ? chunk.fg : headingStyle.fg ?? chunk.fg,
+       bg: headingStyle.bg ?? chunk.bg,
+       attributes: headingAttributes
+     }));
+diff --git a/renderables/Markdown.d.ts b/renderables/Markdown.d.ts
+index 9300bf024dae00f9c27230b396391afef15de704..d51ed95061b8b43fb3ad3d574172ee0012069141 100644
+--- a/renderables/Markdown.d.ts
++++ b/renderables/Markdown.d.ts
+@@ -98,6 +98,11 @@ export interface MarkdownOptions extends RenderableOptions<MarkdownRenderable> {
+      * or undefined/null to use default rendering.
+      */
+     renderNode?: (token: Token, context: RenderNodeContext) => Renderable | undefined | null;
++    /**
++     * The color a link's address stands for, such as "color:red". The link's label is then drawn in that color, or as
++     * plain text for null, without its address and without being a link. Undefined leaves an ordinary link.
++     */
++    linkColor?: (address: string) => ColorInput | null | undefined;
+     /**
+      * Internal only.
+      * - "coalesced": combine ordinary markdown into larger render blocks.
+@@ -142,6 +147,7 @@ export declare class MarkdownRenderable extends Renderable {
+     private _tableOptions?;
+     private _renderNode?;
+     private _internalBlockMode;
++    private _linkColor?;
+     _parseState: ParseState | null;
+     private _streaming;
+     _blockStates: BlockState[];
+@@ -168,6 +174,8 @@ export declare class MarkdownRenderable extends Renderable {
+     set conceal(value: boolean);
+     get concealCode(): boolean;
+     set concealCode(value: boolean);
++    get linkColor(): MarkdownOptions["linkColor"];
++    set linkColor(value: MarkdownOptions["linkColor"]);
+     get streaming(): boolean;
+     set streaming(value: boolean);
+     get tableOptions(): MarkdownTableOptions | undefined;
