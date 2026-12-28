@@ -1,0 +1,47 @@
+# A short side bar floats over the chat
+
+## Identity
+
+- Status: active
+- Integration branch: `dev-nowaker`
+- Development branch(es): `floating-sidebar` (on `6b432bee62`)
+- First local commit: `26d0b1b8fa`
+- Current local commit(s): `26d0b1b8fa`
+- Upstream base when introduced: `f5019b302d`
+- Last checked against upstream: `f5019b302d`
+
+## Original request
+
+> opencode sidebar: for sidebars whose content of title + sesid + todos + mcps (whether collapsed or expanded), if that content would take LESS space than viewport height minus prompt height, le'ts introduce a floating mode or something, while the sidebar is floating. the default width of the content should then be assumed to be as if there is no sidebar, and as if sidebar just floats. it just floats arond it. if you have sestitle+sesid+collapsed mcps, todos, etc. then you'll see much more.
+
+`msg_28271fe550011yE6ErqgI0zIH8`, 2026-12-17.
+
+## Release note
+
+- `sidebar.float`: a side bar short enough to end above the prompt lies over the top right corner, and the chat and the prompt use the whole width.
+
+## Rationale and constraints
+
+- Off by default. Whether Vibeterm turns it on waits for Damian's look at the pictures: since 2026-12-25 `rightSidebar.keepOpen` keeps the tab at one width, and a side bar that outgrows its place docks and redraws the chat narrower.
+- It is the same `Sidebar` component in the same place of the tree; only its height and position change, so its scroll place and folded sections stay.
+- It decides with the rows of an empty prompt. A prompt that grows takes rows from the floating side bar, which then scrolls. Docking on it would redraw the chat while he types.
+- The chat does not wrap around it: text would wrap anew on every scrolled row. Long lines run under the side bar until they scroll below it.
+
+## Changes
+
+| Commit | Workday | Change | Stable seam |
+|---|---|---|---|
+| `26d0b1b8fa` | 2026-12-28 | `sidebar.float` | `sidebarFloats` in `packages/tui/src/routes/session/index.tsx`; `Sidebar` in `routes/session/sidebar.tsx`; `sessionPromptMinRows` in `packages/tui/src/layout.ts` |
+
+## Verification
+
+- `test/routes/session/sidebar-float.test.tsx`, 3 pass: a short side bar floats and a growing prompt does not dock it, a long one docks, without the setting it docks. `bun typecheck` in `packages/tui` is clean.
+- Manual surface, from source on the NAS in a throwaway tmux at 200, 160 and 60 columns. At 60 the side bar is an overlay as before.
+
+## Timeline
+
+- 2026-12-28 [`ses_d43c188a8ffenV6GHXnJLYDvMh`](https://portal.vibeterm.nas.ts.nowaker.net/session/ses_d43c188a8ffenV6GHXnJLYDvMh) - introduce.
+
+## Current maintenance notes
+
+- Known gap: the startup screen (`instant/frame.ts`) draws the prompt beside a docked side bar, so with `sidebar.float` on, the prompt widens once when the session has loaded.

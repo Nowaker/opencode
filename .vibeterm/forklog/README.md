@@ -174,6 +174,7 @@ carries every feature forward unchanged. That commit includes the full
 - [Compact sidebar Context display](./features/2026-10-04-sidebar-context-compact.md)
 - [Keep a scrolled-up reader's place in a long session](./features/2026-10-04-scroll-anchor.md)
 - [Order, hide and drag session sidebar sections](./features/2026-10-04-sidebar-section-order.md)
+- [A short side bar floats over the chat](./features/2026-12-28-sidebar-float.md)
 - [Per-status MCP counts in the sidebar heading](./features/2026-10-04-sidebar-mcp-summary.md)
 - [Todo counts after the sidebar Todo heading](./features/2026-10-04-sidebar-todo-summary.md)
 - [Color context usage and cost by thresholds](./features/2026-10-04-sidebar-context-colors.md)
