@@ -12,8 +12,13 @@ export type MessageSegment =
 // aside. In `open`, `*` matches a run of non-space characters, and each `*` in `close` stands for
 // what the corresponding `*` in `open` matched, so `[vibeterm_*]` closes only at the
 // `[/vibeterm_*]` with the same name. An opening line with no closing line is plain text. The
-// first rule whose opening line matches wins. The segments cover the text exactly, in order.
-export function messageSegments(text: string, rules: readonly MessageBlockRule[]): MessageSegment[] {
+// first rule whose opening line matches wins. The segments cover the text exactly, in order. With
+// `yaml`, the YAML in the plain stretches (see `yamlRanges`) is a block too, with empty delimiters.
+export function messageSegments(
+  text: string,
+  rules: readonly MessageBlockRule[],
+  options: { yaml?: boolean } = {},
+): MessageSegment[] {
   const compiled = rules.flatMap((rule) => {
     if (!rule.open.trim() || !rule.close.trim()) return []
     const open = new RegExp(`^${rule.open.trim().split("*").map(escape).join("(\\S+)")}$`)
@@ -53,7 +58,64 @@ export function messageSegments(text: string, rules: readonly MessageBlockRule[]
     index = found.closing + 1
   }
   if (plain < text.length) segments.push({ kind: "text", start: plain, end: text.length })
-  return segments
+  if (!options.yaml) return segments
+  return segments.flatMap((segment) => (segment.kind === "text" ? withYaml(text, segment) : [segment]))
+}
+
+function withYaml(text: string, range: Range): MessageSegment[] {
+  const found = yamlRanges(text.slice(range.start, range.end)).map((item) => ({
+    start: range.start + item.start,
+    end: range.start + item.end,
+  }))
+  const blocks = found.flatMap(({ start, end }, index): MessageSegment[] => [
+    { kind: "text", start: found[index - 1]?.end ?? range.start, end: start },
+    { kind: "block", format: "yaml", start, end, open: { start, end: start }, body: { start, end }, close: { start: end, end } },
+  ])
+  return [...blocks, { kind: "text" as const, start: found.at(-1)?.end ?? range.start, end: range.end }].filter(
+    (segment) => segment.end > segment.start,
+  )
+}
+
+// A line that reads as a YAML mapping: a name, a colon, and a value or nothing before a nested level. A name has at
+// most four words, none of them ending a sentence, and no markdown in it, so most prose with a colon is not one.
+const YAML_KEY = /^\s*(?=[^:]*[\p{L}_])(?:[\p{L}\p{N}_"'$@/.][\p{L}\p{N}_"'$@/.-]*(?<!\.)(?: (?=\S)|(?=:))){1,4}:(?: +\S.*| *)$/u
+const YAML_LIST_KEY = /^\s*- +(?=\S)/
+
+// Where unmarked text is YAML: at least two `key: value` lines, with the nested and list lines among and after them. A
+// plain markdown list of `- name: text` items is not; one whose items go on with indented keys is. Fenced code is left
+// to its own language.
+export function yamlRanges(text: string): Range[] {
+  const found: Range[] = []
+  let fence: string | undefined
+  let run: { start: number; end: number; keys: number } | undefined
+  const close = () => {
+    if (run && run.keys >= 2) found.push({ start: run.start, end: run.end })
+    run = undefined
+  }
+  for (const range of lineRanges(text)) {
+    const line = text.slice(range.start, range.end)
+    const marker = /^\s*(`{3,}|~{3,})/.exec(line)?.[1]
+    if (fence !== undefined || marker) {
+      close()
+      if (fence === undefined) fence = marker
+      else if (marker?.startsWith(fence) && line.trim() === marker) fence = undefined
+      continue
+    }
+    if (YAML_KEY.test(line)) {
+      if (run?.keys === 0 && !/^\s/.test(line)) run = undefined
+      run = { start: run?.start ?? range.start, end: range.end, keys: (run?.keys ?? 0) + 1 }
+      continue
+    }
+    if (run && /^\s*- |^\s+\S/.test(line)) {
+      run.end = range.end
+      continue
+    }
+    close()
+    if (YAML_LIST_KEY.test(line) && YAML_KEY.test(line.replace(YAML_LIST_KEY, "")))
+      run = { start: range.start, end: range.end, keys: 0 }
+  }
+  close()
+  return found
 }
 
 // `key: value` lines colored the way a tool's input block is: the key, its colon, and the value by

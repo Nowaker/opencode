@@ -96,6 +96,7 @@ import { detectFiletype, filetype } from "../../util/filetype"
 import { highlightCached } from "../../util/highlight-cache"
 import { forgivingMarkdown, TRANSCRIPT_MARKDOWN_LIMIT } from "../../util/user-markdown"
 import { messageSegments, yamlSegments, type MessageSegment } from "../../util/message-blocks"
+import { colorYaml } from "../../ui/yaml-text"
 import {
   provenanceAll,
   toggleAllProvenance,
@@ -3192,6 +3193,7 @@ function TextPart(props: { part: TextPart; message: AssistantMessage; id?: strin
     createdAt: () => props.message.time.created,
     format: () => ctx.tui.datetime_format,
     written: () => written().body,
+    recolor: (chunks, source) => (ctx.tui.syntax?.yaml_text ? colorYaml(chunks, source, theme) : chunks),
   })
   const ordinal = findBodyOrdinal(props.findOrdinal)
   return (
@@ -3846,7 +3848,9 @@ function UserText(props: { text: string; createdAt?: number; findRef?: (target: 
   const markdown = createMemo(() => ctx.tui.syntax?.user_messages === true)
   const segments = createMemo(() => {
     if (props.text.length > TRANSCRIPT_MARKDOWN_LIMIT) return []
-    return messageSegments(props.text, [...(ctx.tui.syntax?.blocks ?? []), ...pluginRuntime.blocks()])
+    return messageSegments(props.text, [...(ctx.tui.syntax?.blocks ?? []), ...pluginRuntime.blocks()], {
+      yaml: ctx.tui.syntax?.yaml_text,
+    })
   })
   const [highlighted, setHighlighted] = createSignal<{
     segments: MessageSegment[]
