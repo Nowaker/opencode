@@ -33,10 +33,11 @@ import { isRecord } from "../util/record"
  *    composer takes the draft back.
  *  - anything else: the server may have stored it, or still will. That is a
  *    lookup that failed, one that misses after a transport or proxy error (a
- *    408 included), and one that finds the message without the text part, which
- *    a hook can have replaced. The entry becomes "unknown", is looked up again
- *    periodically, and can be resent; a resend looks it up first and reuses the
- *    same IDs, so it cannot create a second message.
+ *    408 included, whatever its body), and one that finds the message without
+ *    the text part, which a hook can have replaced. The entry becomes "unknown"
+ *    and is looked up again periodically. It can be resent until the message is
+ *    found (`stored`); a resend looks it up first and reuses the same IDs, so it
+ *    cannot create a second message.
  */
 
 export type Admission<Body> = {
@@ -51,6 +52,8 @@ export type Admission<Body> = {
   error?: string
   /** The server's own answer, when it gave one. */
   answer?: ServerAnswer
+  /** With "unknown": the message is in the session, only not with the text part it was sent with. */
+  stored?: boolean
   archive?: SessionArchive.Details
   /** The engine refused it because sending here would make the session's history diverge from its execution home. */
   divergence?: ExecutionHomeDivergence
@@ -88,29 +91,57 @@ const REFUSALS_KEPT = 20
 
 const MESSAGE_LIMIT = 4_000
 const FIELD_LIMIT = 200
+
+// How OpenCode's server says no to a prompt, command or shell run: by which name, and with which status. The status
+// is part of it, since what stands between can answer with a body that looks alike.
+const REFUSALS: Readonly<Record<string, number>> = {
+  PromptAdmissionError: 400,
+  InvalidRequestError: 400,
+  SessionBusyError: 409,
+  "execution-home-elsewhere": 409,
+  "ambiguous-session-authority": 409,
+}
+const ANSWERS: Readonly<Record<string, number>> = {
+  ...REFUSALS,
+  BadRequest: 400,
+  ConfigJsonError: 400,
+  ConfigInvalidError: 400,
+  ConfigFrontmatterError: 400,
+  ConfigDirectoryTypoError: 400,
+  ConfigRemoteAuthError: 400,
+  NotFoundError: 404,
+  ConflictError: 409,
+  OwnerSealed: 409,
+  ProtectedMessageHistoryError: 409,
+  SessionArchivedError: 409,
+  SessionTransferPendingError: 409,
+  InternalServerError: 500,
+  UnknownError: 500,
+}
 // All a kept answer holds beside its message: what finds the error in the log, and what it is about.
 const FIELDS = ["ref", "code", "kind", "field", "resource"] as const
 
-/** The answer in `error`, if OpenCode's server gave it. A proxy's page or body says nothing about the prompt. */
+/** The answer in `error`, if OpenCode's server gave it. What a proxy answers says nothing about the prompt. */
 export function serverAnswer(error: unknown, status: number | undefined): ServerAnswer | undefined {
   if (!isRecord(error)) return
   const data = isRecord(error.data) ? error.data : error
-  const divergence = executionHomeDivergence(error)
-  const name = [isRecord(error.data) ? error.name : undefined, error._tag, divergence?.code].find((item) => typeof item === "string")
-  if (typeof name !== "string") return
+  const name = [isRecord(error.data) ? error.name : undefined, error._tag, executionHomeDivergence(error)?.code].find(
+    (item) => typeof item === "string",
+  )
+  if (status === undefined || typeof name !== "string" || !Object.hasOwn(ANSWERS, name) || ANSWERS[name] !== status) return
   const fields = FIELDS.flatMap((key) => {
     const value = data[key]
-    return typeof value === "string" ? [[key, value.slice(0, FIELD_LIMIT)]] : []
+    return typeof value === "string" ? [[key, cut(value, FIELD_LIMIT)]] : []
   })
   return {
-    error: { name: name.slice(0, FIELD_LIMIT), data: { ...Object.fromEntries(fields), message: errorMessage(error).slice(0, MESSAGE_LIMIT) } },
-    deliberate: status !== undefined && status < 500,
-    refused:
-      divergence !== undefined ||
-      (name === "PromptAdmissionError" && data.possiblyAccepted === false) ||
-      name === "SessionBusyError" ||
-      name === "InvalidRequestError",
+    error: { name, data: { ...Object.fromEntries(fields), message: cut(errorMessage(error), MESSAGE_LIMIT) } },
+    deliberate: status < 500,
+    refused: Object.hasOwn(REFUSALS, name) && (name !== "PromptAdmissionError" || data.possiblyAccepted === false),
   }
+}
+
+function cut(text: string, limit: number) {
+  return text.length > limit ? `${text.slice(0, limit)}… [cut at ${limit.toLocaleString("en-US")} characters]` : text
 }
 
 export type AdmissionSend =
@@ -223,7 +254,7 @@ export function createPromptAdmission<Body>(io: AdmissionIO<Body>) {
     if (entry.delivery) return remove(messageID)
     if (cause.type === "rejected" && (cause.answer.refused ? found.type !== "found" : found.type === "missing"))
       return update(messageID, { state: "rejected" })
-    update(messageID, { state: "unknown" })
+    update(messageID, { state: "unknown", stored: found.type === "found" })
     watch(messageID, 0)
   }
 
@@ -261,6 +292,7 @@ export function createPromptAdmission<Body>(io: AdmissionIO<Body>) {
     if (chains.get(messageID) !== chain || find(messageID) !== entry) return
     if (settled(entry, found)) return remove(messageID)
     if (found.type === "stored" && entry.state !== "confirmed") return confirm(messageID, false)
+    if (found.type === "found" && entry.state === "unknown") update(messageID, { stored: true })
     watch(messageID, count + 1, chain)
   }
 
@@ -309,13 +341,14 @@ export function createPromptAdmission<Body>(io: AdmissionIO<Body>) {
     /** Look the submission up by ID, and send it again with the same IDs only if it is not there. */
     async resend(messageID: string) {
       const entry = find(messageID)
-      if (entry?.state !== "unknown") return
+      if (entry?.state !== "unknown" || entry.stored) return
       update(messageID, { state: "checking" })
       const found = await lookup(entry)
       if (find(messageID) !== entry) return
       if (settled(entry, found)) return remove(messageID)
       if (found.type === "stored") return confirm(messageID, false)
       if (found.type === "error") return update(messageID, { state: "unknown", error: found.message })
+      if (found.type === "found") return update(messageID, { state: "unknown", stored: true })
       await attempt(messageID)
     },
     /** Stop tracking a submission and hand its draft back. */
@@ -348,16 +381,13 @@ export const { use: usePromptAdmission, provider: PromptAdmissionProvider } = cr
         if ("thrown" in result) return { type: "ambiguous", message: errorMessage(result.thrown) }
         if (!result.error) return { type: "ok" }
         const message = errorMessage(result.error)
-        const status = result.response?.status
-        const answer = serverAnswer(result.error, status)
+        // Without an answer of OpenCode's own nothing says whether it stored the prompt.
+        const answer = serverAnswer(result.error, result.response?.status)
         if (!answer) return { type: "ambiguous", message }
         const archive = archiveError(result.error)
         if (archive) return { type: "rejected", message, answer, archive }
         const divergence = executionHomeDivergence(result.error)
         if (divergence) return { type: "rejected", message, answer, divergence }
-        // A gateway error or a missing response says nothing about whether the
-        // server stored the prompt, whatever its body looks like.
-        if (!status || status === 502 || status === 503 || status === 504) return { type: "ambiguous", message }
         return { type: "rejected", message, answer }
       },
       async lookup(sessionID, messageID, entry): Promise<AdmissionLookup> {

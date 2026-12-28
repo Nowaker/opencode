@@ -2520,7 +2520,9 @@ function SubmittingPrompt(props: { entry: SubmittingEntry }) {
                 : props.entry.state === "confirmed"
                   ? "ACCEPTED"
                   : props.entry.state === "unknown"
-                    ? "UNCONFIRMED"
+                    ? props.entry.stored
+                      ? "ALREADY STORED"
+                      : "UNCONFIRMED"
                     : "SUBMITTING"}{" "}
             </span>
           </text>

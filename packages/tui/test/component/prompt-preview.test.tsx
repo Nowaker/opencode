@@ -130,6 +130,28 @@ test("a prompt that may not have been received shows once as UNCONFIRMED", async
   })
 })
 
+test("a 408 while the prompt is still being accepted refuses nothing, and the prompt then shows as stored", async () => {
+  const text = "delta slow prompt"
+  await whileRunning({}, async (rig) => {
+    rig.submit(text)
+    const post = await rig.post()
+    await post.answer(json({ _tag: "Timeout", message: "Request Timeout" }, { status: 408 }))
+    await (await rig.read()).answer(notFound())
+    const waiting = await rig.show()
+    expect(waiting).toContain("UNCONFIRMED")
+    expect(waiting).not.toContain("Not sent")
+    expect(rig.api.prompt.read().input).toBe("")
+
+    await rig.advance(READBACK_RETRY_MS)
+    await (await rig.read()).answer(json(stored(post.sent)))
+    const drawn = await rig.show()
+    expect(drawn).not.toContain("UNCONFIRMED")
+    expect(drawn).not.toContain("Not sent")
+    expect(occurrences(drawn, text)).toBe(1)
+    expect(rig.prompts).toHaveLength(1)
+  })
+})
+
 test("a prompt received with none of its events shows as the stored row read back once by ID", async () => {
   const text = "epsilon missed events prompt"
   await whileRunning({}, async (rig) => {

@@ -156,7 +156,8 @@ test("a refused prompt follows the Errors choice of Chat visibility", async () =
   )
 })
 
-const timeout = () => new Response("<html>Request Timeout</html>", { status: 408, headers: { "content-type": "text/html" } })
+// What stands between answers in the server's manner of speaking; only the status gives it away.
+const timeout = () => json({ _tag: "Timeout", message: "Request Timeout" }, { status: 408 })
 
 test("a proxy that gives up on a prompt still being accepted leaves it unconfirmed, not refused", async () => {
   await withPrompt(
@@ -179,10 +180,12 @@ test("a prompt found under another text part may have run, so it is neither refu
   await withPrompt(
     async (rig) => {
       await send(rig, "first words")
-      await wait(() => chat(rig).includes("UNCONFIRMED"))
+      await wait(() => chat(rig).includes("ALREADY STORED"))
+      expect(rig.frame()).toContain("This message is already in the session")
+      expect(rig.frame()).not.toContain("Resend")
       expect(rig.frame()).not.toContain("Not sent")
       expect(rig.text()).toBe("")
-      rig.api.keymap.dispatchCommand("prompt.unconfirmed.restore")
+      await click(rig, "Restore text")
       await wait(() => rig.text() === "first words")
       await clear(rig)
     },

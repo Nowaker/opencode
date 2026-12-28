@@ -151,7 +151,10 @@ describe("prompt admission", () => {
     t.server.partial()
     const id = t.submit("half")
     await until(() => t.state(id) === "unknown")
-    expect(t.admission.entries()[0].error).toBe("locked")
+    expect(t.admission.entries()[0]).toMatchObject({ error: "locked", stored: true })
+    // It is there, so there is nothing to send again.
+    await t.admission.resend(id)
+    expect(t.server.sends).toHaveLength(1)
     expect(t.admission.release(id)?.input).toBe("half")
     t.dispose()
   })
@@ -190,6 +193,19 @@ describe("prompt admission", () => {
     t.server.store(t.server.sends[0])
     await t.admission.resend(id)
     expect(t.state(id)).toBeUndefined()
+    expect(t.server.sends).toHaveLength(1)
+    t.dispose()
+  })
+
+  test("a resend that finds the message under another text part sends nothing", async () => {
+    const t = setup()
+    t.server.drop()
+    t.server.unreachable()
+    const id = t.submit("landed with other text")
+    await until(() => t.state(id) === "unknown")
+    t.server.messages.set(id, ["prt_from_a_hook"])
+    await t.admission.resend(id)
+    expect(t.admission.entries()[0]).toMatchObject({ state: "unknown", stored: true })
     expect(t.server.sends).toHaveLength(1)
     t.dispose()
   })
@@ -385,6 +401,18 @@ describe("serverAnswer", () => {
       expect(serverAnswer(body, 408)).toBeUndefined()
   })
 
+  test("a body like the server's own counts only with the status the server sends it with", () => {
+    const admission = { name: "PromptAdmissionError", data: { message: "no", possiblyAccepted: false } }
+    expect(serverAnswer(admission, 400)).toBeDefined()
+    expect(serverAnswer({ name: "UnknownError", data: { message: "broken" } }, 500)).toBeDefined()
+    for (const status of [undefined, 200, 408, 429, 499, 502, 503, 504, 524]) {
+      expect(serverAnswer(admission, status)).toBeUndefined()
+      expect(serverAnswer({ name: "UnknownError", data: { message: "broken" } }, status)).toBeUndefined()
+      expect(serverAnswer({ _tag: "Timeout", message: "slow" }, status)).toBeUndefined()
+    }
+    expect(serverAnswer({ _tag: "toString", message: "odd" }, 400)).toBeUndefined()
+  })
+
   test("only a refusal given before anything is stored counts as one", () => {
     const refused = (body: unknown, status: number) => serverAnswer(body, status)?.refused
     expect(refused({ name: "PromptAdmissionError", data: { message: "no", possiblyAccepted: false } }, 400)).toBe(true)
@@ -401,6 +429,9 @@ describe("serverAnswer", () => {
       { name: "UnknownError", data: { message: "x".repeat(100_000), ref: "err_1", stack: "at secret.ts", headers: { cookie: "c" } } },
       500,
     )
-    expect(answer?.error).toEqual({ name: "UnknownError", data: { message: "x".repeat(4_000), ref: "err_1" } })
+    expect(answer?.error).toEqual({
+      name: "UnknownError",
+      data: { message: `${"x".repeat(4_000)}… [cut at 4,000 characters]`, ref: "err_1" },
+    })
   })
 })

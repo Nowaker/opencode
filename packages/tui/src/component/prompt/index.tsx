@@ -1589,10 +1589,16 @@ export function Prompt(props: PromptProps) {
           <box flexDirection="row" gap={TuiLayout.Prompt.statusGap}>
             <StatusMessage
               title="Prompt delivery"
-              text={`Prompt may not have been received: ${entry().error ?? "no response"}`}
+              text={
+                entry().stored
+                  ? `This message is already in the session: ${entry().error ?? "no response"}`
+                  : `Prompt may not have been received: ${entry().error ?? "no response"}`
+              }
               fg={theme.warning}
             />
-            <StatusButton label="Resend" onPress={resendUnconfirmed} />
+            <Show when={entry().stored} fallback={<StatusButton label="Resend" onPress={resendUnconfirmed} />}>
+              <StatusButton label="Restore text" onPress={restoreUnconfirmed} />
+            </Show>
           </box>
         )}
       </Match>
@@ -1711,10 +1717,10 @@ export function Prompt(props: PromptProps) {
   function sendAction(send: (unarchive: boolean) => Promise<{ error?: unknown; response?: Response }>, draft: PromptInfo, unarchive: boolean, sent: SentKind) {
     void send(unarchive).then((result) => {
       if (!result.error) return
-      const archive = archiveError(result.error)
-      if (archive) return recoverArchived(archive, draft, () => sendAction(send, draft, true, sent))
-      const divergence = executionHomeDivergence(result.error)
       const answer = serverAnswer(result.error, result.response?.status)
+      const archive = answer && archiveError(result.error)
+      if (archive) return recoverArchived(archive, draft, () => sendAction(send, draft, true, sent))
+      const divergence = answer && executionHomeDivergence(result.error)
       if (divergence) return refuseDivergence(divergence, draft, sent, answer)
       if (!answer?.refused) return actionUnknown(result.error, draft)
       const returned = giveBack(draft)
@@ -1837,13 +1843,21 @@ export function Prompt(props: PromptProps) {
     unconfirmed().forEach((entry) => void admission.resend(entry.messageID))
   }
 
+  function restoreUnconfirmed() {
+    unconfirmed().forEach((entry) => {
+      const received = entry.stored ? "Message is already in the session" : "Prompt may already have been received"
+      const draft = admission.release(entry.messageID)
+      if (draft) setUnsent(`${received} - ${givenBack[giveBack(draft)]}`)
+    })
+  }
+
   const stashCommands = createMemo(() =>
     [
       {
         title: "Resend unconfirmed prompt",
         name: "prompt.unconfirmed.resend",
         category: "Prompt",
-        enabled: unconfirmed().length > 0,
+        enabled: unconfirmed().some((entry) => !entry.stored),
         run: () => {
           resendUnconfirmed()
           dialog.clear()
@@ -1855,10 +1869,7 @@ export function Prompt(props: PromptProps) {
         category: "Prompt",
         enabled: unconfirmed().length > 0,
         run: () => {
-          unconfirmed().forEach((entry) => {
-            const draft = admission.release(entry.messageID)
-            if (draft) setUnsent(`Prompt may already have been received - ${givenBack[giveBack(draft)]}`)
-          })
+          restoreUnconfirmed()
           dialog.clear()
         },
       },

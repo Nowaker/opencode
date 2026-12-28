@@ -885,10 +885,10 @@ The error toast shows the same title.
 
 When the server certainly did not store a prompt or a slash command, the same kind of box stands in the transcript where it would have been. It starts with **Not sent:** and says where your text went: back in the prompt, above anything you typed since.
 
-- A prompt refused on purpose, by a [plugin](/docs/plugins#refuse-a-prompt) or by OpenCode itself, shows the whole message written for you.
+- A prompt refused on purpose, by a [plugin](/docs/plugins#refuse-a-prompt) or by OpenCode itself, shows the message written for you. Past 4,000 characters it is cut, and says so.
 - An error the server did not expect, after which the prompt is not in the session, shows a title and opens the error with **details**, as a failed turn does: its message, and the reference that finds it in the server log. `api.turnErrors` words it too: `describe` gets it without a `messageID`, and `newest` is `false`.
 
-When it isn't certain, there is no such box. A prompt whose answer was lost, or that a proxy gave up on, reads **UNCONFIRMED** (see [above](#when-a-prompt-fails-to-send)). A slash command or `!` command has no such check: its text comes back to the prompt with the note **It isn't known whether this was sent**, so look before you send it again.
+When it isn't certain, there is no such box. A prompt whose answer was lost, or that a proxy gave up on, reads **UNCONFIRMED** (see [above](#when-a-prompt-fails-to-send)). When the message is found in the session, only not with the text you sent because a plugin replaced it, it reads **ALREADY STORED**: there is nothing to resend, and **Restore text** below the prompt brings your text back. A slash command or `!` command has no such check: its text comes back to the prompt with the note **It isn't known whether this was sent**, so look before you send it again.
 
 The TUI keeps the last 20 of these boxes until it exits; they are not stored with the session. The **Errors** choice of Chat visibility and `footer.time` apply to them.
 
