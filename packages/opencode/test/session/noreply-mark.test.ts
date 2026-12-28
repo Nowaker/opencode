@@ -43,11 +43,13 @@ it.instance("marks only input admitted with noReply, in the row, the event and a
     const events = yield* EventV2Bridge.Service
     const { db } = yield* Database.Service
     const session = yield* sessions.create({ title: "Marks" })
-    const decode = Schema.decodeUnknownSync(SessionV1.Event.MessageUpdated.data)
-    const published = new Map<MessageID, ReturnType<typeof decode>["info"]>()
+    // What a client gets of the event. In memory its message is the object the engine works on, which can carry keys set to
+    // undefined (`vibeterm` on a machine without an identity) that the encoding leaves out.
+    const encode = Schema.encodeUnknownSync(SessionV1.Event.MessageUpdated.data)
+    const published = new Map<string, object>()
     const off = yield* events.listen((event) => Effect.sync(() => {
       if (event.type !== SessionV1.Event.MessageUpdated.type) return
-      const { info } = decode(event.data)
+      const { info } = encode(event.data)
       published.set(info.id, info)
     }))
     yield* Effect.addFinalizer(() => off)
@@ -66,6 +68,8 @@ it.instance("marks only input admitted with noReply, in the row, the event and a
     const row = (id: MessageID) => db.select({ data: MessageTable.data }).from(MessageTable).where(eq(MessageTable.id, id)).get()
     const ids = [ordinary, declined, held]
     expect(marks((yield* Effect.forEach(ids, row)).map((stored) => stored?.data ?? {}))).toEqual(["absent", true, "absent"])
+    // The events are published before their prompt returns. One that is missing is another fault than one without its mark.
+    expect(ids.filter((id) => !published.has(id))).toEqual([])
     expect(marks(ids.map((id) => published.get(id) ?? {}))).toEqual(["absent", true, "absent"])
     const forked = yield* sessions.messages({ sessionID: (yield* sessions.fork({ sessionID: session.id })).id })
     const copy = (text: string) => forked.find(({ parts }) => parts.some((part) => part.type === "text" && part.text === text))?.info ?? {}
