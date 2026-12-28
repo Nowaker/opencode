@@ -1,0 +1,48 @@
+# The chat says why a prompt was not sent
+
+## Identity
+
+- Workday: 2026-12-28
+- Session: `ses_d447e4b30ffeFTfT1bGTN6ZwN7`
+- Agent/platform: Sisyphus - ultraworker / Linux (nas)
+- Repository: `~/projects/webapps/opencode`
+- Integration branch: `dev-nowaker`
+- Development branch(es): `fix/refused-prompt-in-chat`; Oh My OpenAgent `fix/prompt-refusal-reason`
+- Upstream base: `f5019b302d`
+- Source result commit(s): `d4830bb835`, `433a43f06e`, `719efa3b94`; Oh My OpenAgent `2040a5d63e`
+- Forklog commit: this file's introducing commit
+
+## User requests
+
+Damian, 2026-12-15 (`msg_27762a646001EVPuVFQHrfjeMx`), relayed verbatim by the forks coordinator, [`ses_d63d4bd4cffe1wuhnRs1HsBQAu`](https://portal.vibeterm.mini.ts.nowaker.net/session/ses_d63d4bd4cffe1wuhnRs1HsBQAu):
+
+> tui improvement (maybe affects portal also): cannot just be a stupid error message telling me to check the logs. need an actual error in the chat log so the user can see what the issue is. an error message in opencode log would only be acceptable for real exceptions. not deliberate blocks like from omo.
+
+The coordinator: "one look for both, not two" (a refused prompt and a failed turn), and "An unread card or a refused prompt must not hide the text the person typed."
+
+## Work
+
+- `d4830bb835` is the accepted patch of [`ses_d53094934ffelXtLzkvjBJnk5j`](https://portal.vibeterm.mini.ts.nowaker.net/session/ses_d53094934ffelXtLzkvjBJnk5j) (sha256 `3e54e96f4fef...`), its tests run here for the first time. One test clicked a label that wraps at 50 columns; it is 60 wide now.
+- `433a43f06e` is `cb12fd20b7` rebased, with the SDK types generated anew.
+- `719efa3b94` replaces `44b67d0bba`: that one drew a box of its own and missed slash commands.
+- OMO `2040a5d63e` takes `7420ba8b01` and also marks a prompt that a `UserPromptSubmit` hook blocks.
+
+## Features touched
+
+| Feature | Outcome | Evidence |
+|---|---|---|
+| [A failed turn says what went wrong](../features/2026-12-25-turn-error-card.md) | added: `d4830bb835` | `turn-error.test.tsx`, `turn-errors.test.ts`, real tab |
+| [A chat.message hook can refuse one prompt](../features/2026-12-11-chat-message-prompt-refusal.md) | added: `433a43f06e`, `719efa3b94` | `prompt-admission.test.ts`, `refused-prompt.test.tsx`, real tab |
+
+## Verification
+
+- `packages/tui`: `bun typecheck` clean; the whole suite 1774 pass, 1 skip, 1 fail. The failure, "the auto-return toggle saves its own preference and keeps the draft", timed out on a loaded machine and passes alone, three times out of three. After it only the wording of the box's second line changed; its tests and those around it pass (31).
+- `packages/opencode`: `prompt-admission.test.ts` 14 pass, `plugin-lifecycle.test.ts` 7 pass; typecheck clean there and in `packages/plugin`.
+- The five tests of `refused-prompt.test.tsx` failed before `719efa3b94`.
+- Oh My OpenAgent: the hook tests 126 pass; the new one failed before the change; `packages/omo-opencode` typecheck clean.
+- Real tab on a throwaway tmux socket with scratch directories, the TUI run from this branch's source with opencode-tools `1ff470f68`: a turn the model refused, a prompt refused by OMO's own Hephaestus hook and a plugin that crashed show in one look at 120x40 and 60x40. The refused text is in the prompt, and **details** opens the stored error with its `ref`.
+
+## Build and install
+
+- Not built: the check ran from source.
+- Installed artifact: not installed

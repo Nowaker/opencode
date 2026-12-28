@@ -143,6 +143,7 @@ text vanished from the composer and was retyped.
 
 ## Timeline
 
+- 2026-12-28 [The chat says why a prompt was not sent](../sessions/2026-12-28-refused-prompt-in-chat.md) - `719efa3b94`: a rejected entry leaves a refusal behind when its draft goes back ([feature](./2026-12-11-chat-message-prompt-refusal.md)).
 - 2026-12-10 [Execution-home guard](../sessions/2026-12-10-execution-home-guard.md) - `ee4073c017`: restore definitively refused typed input, retain newer composer text, and expose the refusal and exact parts to a TUI plugin without authorizing a retry.
 - 2026-11-18 [Atomic prompt admission and pause handoff](../sessions/2026-11-18-atomic-prompt-admission.md) - commit the user message, initial parts and any pause hold together. A rejected second part rolls back the whole prompt; the same ID can be retried.
 - 2026-10-14 [`ses_ec6f8faa7ffeQU4hWGG3qv7cSp`](../sessions/2026-10-14-prompt-admission.md) -

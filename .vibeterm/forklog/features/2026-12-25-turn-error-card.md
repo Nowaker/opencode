@@ -4,11 +4,11 @@
 
 - Status: active
 - Integration branch: `dev-nowaker`
-- Development branch(es): `turn-error-card`
-- First local commit: TBD
-- Current local commit(s): TBD
-- Upstream base when introduced: TBD
-- Last checked against upstream: TBD
+- Development branch(es): `turn-error-card` (patch), `fix/refused-prompt-in-chat`
+- First local commit: `d4830bb835`
+- Current local commit(s): `d4830bb835`, `719efa3b94`
+- Upstream base when introduced: `f5019b302d`
+- Last checked against upstream: not checked
 
 ## Original request
 
@@ -43,15 +43,17 @@
 
 | Commit | Workday | Change | Stable seam |
 |---|---|---|---|
-| TBD | 2026-12-25 | The box, its details and the plugin hook | `TurnError` in `packages/tui/src/routes/session/index.tsx`, `packages/tui/src/plugin/turn-errors.ts`, `TuiTurnErrorsApi` in `packages/plugin/src/tui.ts` |
+| `d4830bb835` | 2026-12-25 | The box, its details and the plugin hook | `TurnError` in `packages/tui/src/routes/session/index.tsx`, `packages/tui/src/plugin/turn-errors.ts`, `TuiTurnErrorsApi` in `packages/plugin/src/tui.ts` |
+| `719efa3b94` | 2026-12-28 | The box itself is `ErrorBox`, which a prompt that was not sent uses too | `ErrorBox` in `packages/tui/src/routes/session/index.tsx` |
 
 ## Verification
 
-- TBD - no test has run yet
+- [2026-12-28](../sessions/2026-12-28-refused-prompt-in-chat.md#verification): its tests, the tests around it, types, and a real tab.
 
 ## Timeline
 
 - 2026-12-25 [`ses_d53094934ffelXtLzkvjBJnk5j`](../sessions/2026-12-25-turn-error-card.md) - initial build.
+- 2026-12-28 [`ses_d447e4b30ffeFTfT1bGTN6ZwN7`](../sessions/2026-12-28-refused-prompt-in-chat.md) - committed as `d4830bb835` and tested.
 
 ## Current maintenance notes
 

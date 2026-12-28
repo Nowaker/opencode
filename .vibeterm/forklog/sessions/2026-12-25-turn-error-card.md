@@ -8,8 +8,8 @@
 - Repository: `webapps/opencode`
 - Integration branch: `dev-nowaker`
 - Development branch(es): `turn-error-card`
-- Upstream base: TBD
-- Source result commit(s): TBD
+- Upstream base: `f5019b302d`
+- Source result commit(s): `d4830bb835`, committed by [`ses_d447e4b30ffeFTfT1bGTN6ZwN7`](https://portal.vibeterm.nas.ts.nowaker.net/session/ses_d447e4b30ffeFTfT1bGTN6ZwN7)
 - Forklog commit: this file's introducing commit
 
 ## User requests
@@ -29,11 +29,11 @@
 
 | Feature | Outcome | Evidence |
 |---|---|---|
-| [A failed turn says what went wrong](../features/2026-12-25-turn-error-card.md) | added | TBD |
+| [A failed turn says what went wrong](../features/2026-12-25-turn-error-card.md) | added | [2026-12-28](./2026-12-28-refused-prompt-in-chat.md#verification) |
 
 ## Verification
 
-- TBD - no test has run yet
+- Run on [2026-12-28](./2026-12-28-refused-prompt-in-chat.md#verification).
 
 ## Build and install
 
