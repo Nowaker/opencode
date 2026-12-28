@@ -53,6 +53,7 @@ carries every feature forward unchanged. That commit includes the full
 - [Canceled, held and interrupted turns keep their prompts in order](./features/2026-12-23-canceled-and-held-turns.md)
 - [A rejected permission ends the turn in a nearly full conversation](./features/2026-12-23-rejected-permission-ends-turn.md)
 - [Only a button unpauses, and a cut-off status message opens whole](./features/2026-12-23-status-row-messages.md)
+- [`key: value` text in the chat is colored as YAML](./features/2026-12-28-yaml-text.md)
 - [A running turn reads queued prompts on its own model](./features/2026-12-22-queued-prompt-match.md)
 - [A route lists one MCP server's tools as opencode holds them](./features/2026-12-22-mcp-tools-route.md)
 - [The file finder scans when searched, not on every file change](./features/2026-12-22-file-finder-on-demand.md)
