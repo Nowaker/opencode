@@ -1,10 +1,10 @@
-import { ScrollBoxRenderable, TextareaRenderable, TextAttributes, type BoxRenderable, type RGBA } from "@opentui/core"
+import { ScrollBoxRenderable, TextareaRenderable, TextAttributes, type BoxRenderable, type KeyEvent, type RGBA } from "@opentui/core"
 import { useTerminalDimensions } from "@opentui/solid"
-import { createSignal, For, onMount } from "solid-js"
+import { createSignal, For, onCleanup, onMount } from "solid-js"
 import { useTheme } from "../context/theme"
 import { useKV } from "../context/kv"
 import { useTuiConfig } from "../config"
-import { useBindings } from "../keymap"
+import { useBindings, useOpencodeKeymap } from "../keymap"
 import { useDialog } from "../ui/dialog"
 import { onClick } from "../ui/click"
 import { TuiLayout } from "../layout"
@@ -31,6 +31,10 @@ export type PasteResult = { text: string; inline: boolean; origin: PasteOrigin }
 
 const LABEL_WIDTH = Math.max(...PasteOptionList.map((option) => option.label.length))
 const HINT_WIDTH = Math.max(...PasteOptionList.map((option) => option.hint.length))
+// The widest label and key, the checkbox, the gap between them and the padding.
+const LIST_WIDTH = LABEL_WIDTH + HINT_WIDTH + 8
+const PANE_GAP = 2
+const EDITOR_MIN_WIDTH = 16
 
 // Backticks that follow each other within this time are one run (`backtickOption`).
 const BACKTICK_RUN_MS = 800
@@ -56,22 +60,43 @@ export function DialogPasteOptions(props: { origin: PasteOrigin; color: RGBA; on
   let textarea: TextareaRenderable
   let list: ScrollBoxRenderable | undefined
   let explanation: BoxRenderable
+  let panes: BoxRenderable
+
+  // Beside the options the editor needs this much width; with less, only the one with the focus shows.
+  const [width, setWidth] = createSignal(LIST_WIDTH + PANE_GAP + EDITOR_MIN_WIDTH)
+  const both = () => width() - LIST_WIDTH - PANE_GAP >= EDITOR_MIN_WIDTH
 
   // The dialog starts a quarter of the way down the screen (ui/dialog.tsx). Around the options and the
-  // editor it has 7 rows: its top padding, the title, a gap above and below the explanation, the hint row,
-  // its bottom padding and a one-row margin; plus the explanation, which wraps on a narrow screen. The
-  // editor is as tall as the paste once wrapped, and with its box at least as tall as the options beside
-  // it, up to the room left; longer text scrolls.
+  // editor it has 3 rows: its top padding, the title and the hint row; plus the explanation, which wraps
+  // on a narrow screen, and a gap above and below it. Below them come its bottom padding and a one-row
+  // margin. A short screen gives up those two first, then the gaps. The editor is as tall as the paste
+  // once wrapped, and with its box at least as tall as the options, up to the room left; longer text
+  // scrolls.
   const [explained, setExplained] = createSignal(1)
-  const roomBelow = () => dimensions().height - Math.ceil(dimensions().height / 4) - 7 - explained()
+  const least = promptFrameRows(true) + 1
+  const spare = () => dimensions().height - Math.ceil(dimensions().height / 4) - 3 - explained()
+  const gap = () => (spare() - 2 >= least ? 1 : 0)
+  const room = () => {
+    const rows = spare() - 2 * gap()
+    return Math.max(1, rows - 2, Math.min(rows, least))
+  }
+  const padded = () => room() >= least
   const editorHeight = () => {
-    const room = roomBelow() - promptFrameRows(true)
-    const beside = listHeight() - promptFrameRows(true)
-    return Math.max(1, Math.min(room, Math.max(beside, rows())))
+    const frame = promptFrameRows(padded())
+    return Math.max(1, Math.min(room() - frame, Math.max(listHeight() - frame, rows())))
   }
 
   // The options get the same rows as the editor's column; on a short screen they scroll.
-  const listHeight = () => Math.max(1, Math.min(PasteOptionList.length, roomBelow()))
+  const listHeight = () => Math.min(PasteOptionList.length, room())
+
+  const lines = () => `${text().split("\n").length} lines`
+  // What the paste goes in as, in fewer words where the title leaves it less room.
+  const outcome = () => {
+    if (options().inline) return "goes in as text"
+    const label = pasteLabel(text(), tuiConfig.prompt?.paste_summary)
+    const full = `goes in as ${label}`
+    return `Paste ${lines()}  ${full}`.length <= width() ? full : label
+  }
 
   function measure() {
     if (!textarea || textarea.isDestroyed) return
@@ -131,6 +156,7 @@ export function DialogPasteOptions(props: { origin: PasteOrigin; color: RGBA; on
   }
 
   function focusOn(next: "options" | "editor") {
+    ticks.press = 0
     setFocus(next)
     if (!textarea || textarea.isDestroyed) return
     if (next === "editor") return textarea.focus()
@@ -168,6 +194,16 @@ export function DialogPasteOptions(props: { origin: PasteOrigin; color: RGBA; on
     commands: [{ name: "input.submit", title: "Paste", category: "Dialog", run: paste }],
   }))
 
+  // An option's key is the character typed: a terminal that reports the keys themselves sends > as shift and the key
+  // it is on, which depends on the keyboard, together with that character.
+  onCleanup(
+    useOpencodeKeymap().appendEventMatchResolver((event, ctx) => {
+      if (focus() !== "options" || !event.shift || event.ctrl || event.meta || event.super) return
+      if (event.sequence.length !== 1) return
+      return [ctx.resolveKey({ name: event.sequence, ctrl: false, shift: false, meta: false, super: false })]
+    }),
+  )
+
   // While the options have focus the editor does not, so these keys are not tied to it.
   useBindings(() => ({
     enabled: focus() === "options",
@@ -177,9 +213,9 @@ export function DialogPasteOptions(props: { origin: PasteOrigin; color: RGBA; on
       ...tuiConfig.keybinds.get("input.submit").map((binding) => ({ ...binding, cmd: "dialog.paste.paste" })),
       { key: "right", desc: "To the editor", group: "Dialog", cmd: () => focusOn("editor") },
       ...PasteOptionList.flatMap((option) =>
-        option.keys.map((key) => ({ key, desc: option.label, group: "Dialog", cmd: () => press(option.key) })),
+        option.keys.map((key) => ({ key, desc: option.label, group: "Dialog", cmd: ({ event }: { event: KeyEvent }) => event.repeated || press(option.key) })),
       ),
-      { key: "`", desc: "Wrap with ` once, with ``` three times", group: "Dialog", cmd: backtick },
+      { key: "`", desc: "Wrap with ` once, with ``` three times", group: "Dialog", cmd: ({ event }: { event: KeyEvent }) => event.repeated || backtick() },
       { key: "up", desc: "Scroll the paste options up", group: "Dialog", cmd: () => scroll(-1) },
       { key: "down", desc: "Scroll the paste options down", group: "Dialog", cmd: () => scroll(1) },
     ],
@@ -192,13 +228,13 @@ export function DialogPasteOptions(props: { origin: PasteOrigin; color: RGBA; on
   })
 
   return (
-    <box paddingLeft={2} paddingRight={2} paddingBottom={1} gap={1}>
+    <box paddingLeft={2} paddingRight={2} paddingBottom={1} gap={gap()}>
       <box flexDirection="row" justifyContent="space-between" gap={2}>
         <text attributes={TextAttributes.BOLD} fg={theme.text} flexShrink={0}>
-          Paste <span style={{ fg: theme.textMuted }}>{text().split("\n").length} lines</span>
+          Paste <span style={{ fg: theme.textMuted }}>{lines()}</span>
         </text>
-        <text fg={theme.textMuted} wrapMode="none">
-          {options().inline ? "goes in as text" : `goes in as ${pasteLabel(text(), tuiConfig.prompt?.paste_summary)}`}
+        <text fg={theme.textMuted} wrapMode="none" truncate>
+          {outcome()}
         </text>
       </box>
       <box
@@ -210,13 +246,18 @@ export function DialogPasteOptions(props: { origin: PasteOrigin; color: RGBA; on
         </text>
       </box>
       <box>
-        <box flexDirection="row" gap={2}>
-          {/* A scroll box grows to fill the row unless told otherwise; this one is as wide as its rows:
-              the widest label and key, the checkbox, the gap between them and the padding. */}
+        <box
+          ref={(value: BoxRenderable) => (panes = value)}
+          onSizeChange={() => queueMicrotask(() => panes.isDestroyed || setWidth(panes.width))}
+          flexDirection="row"
+          gap={PANE_GAP}
+        >
+          {/* A scroll box grows to fill the row unless told otherwise; this one is as wide as its rows. */}
           <scrollbox
+            visible={both() || focus() === "options"}
             flexGrow={0}
             flexShrink={0}
-            width={LABEL_WIDTH + HINT_WIDTH + 8}
+            width={LIST_WIDTH}
             height={listHeight()}
             scrollbarOptions={{ visible: false }}
             ref={(value: ScrollBoxRenderable) => (list = value)}
@@ -248,8 +289,8 @@ export function DialogPasteOptions(props: { origin: PasteOrigin; color: RGBA; on
               }}
             </For>
           </scrollbox>
-          <box flexGrow={1} flexShrink={1}>
-            <PromptFrame color={props.color} padBottom>
+          <box visible={both() || focus() === "editor"} flexGrow={1} flexShrink={1}>
+            <PromptFrame color={props.color} padBottom={padded()}>
               <textarea
                 width="100%"
                 height={editorHeight()}
@@ -274,7 +315,7 @@ export function DialogPasteOptions(props: { origin: PasteOrigin; color: RGBA; on
         </box>
         {/* Placed like the prompt's own hints under its box, such as ctrl+p commands, but as wide as the dialog: beside
             the options a narrow terminal has no room for them. */}
-        <box flexDirection="row" justifyContent="flex-end" gap={TuiLayout.Prompt.statusGap}>
+        <box flexDirection="row" justifyContent="flex-end" gap={both() ? TuiLayout.Prompt.statusGap : 1}>
           <text fg={theme.text} {...onClick(() => focusOn(focus() === "editor" ? "options" : "editor"))}>
             {focus() === "editor" ? "tab" : "→/tab"}{" "}
             <span style={{ fg: theme.textMuted }}>{focus() === "editor" ? "options" : "edit"}</span>

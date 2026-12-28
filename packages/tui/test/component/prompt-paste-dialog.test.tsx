@@ -1,4 +1,4 @@
-import { expect, setDefaultTimeout, test } from "bun:test"
+import { expect, setDefaultTimeout, spyOn, test } from "bun:test"
 import { wait, withPrompt, type PromptRig } from "../fixture/prompt-app"
 
 // The first test in the file also pays for starting the whole app.
@@ -337,27 +337,123 @@ test("every option shows its key, below a line that explains the keys and the ba
     )
 })
 
+const wraps = (rig: PromptRig) => ["```", "` "].filter((ticks) => row(rig, `wrap with ${ticks}`).includes("[x]"))
+
+// Runs `body` on a clock that moves only when it says so, since a run of backticks ends by time.
+async function clocked(body: (pass: (ms: number) => void) => Promise<void>) {
+  let now = Date.now()
+  const clock = spyOn(Date, "now").mockImplementation(() => now)
+  try {
+    await body((ms) => (now += ms))
+  } finally {
+    clock.mockRestore()
+  }
+}
+
 test("one backtick is inline code, three are a code block, and the same keys take each back", async () => {
   await withPrompt(
     async (rig) => {
-      const toggle = options(rig)
-      const on = () => ["```", "` "].filter((ticks) => row(rig, `wrap with ${ticks}`).includes("[x]"))
       await paste(rig, "x")
-      await toggle("code")
-      expect(on()).toEqual(["` "])
-      await toggle("code")
-      expect(on()).toEqual([])
-      await toggle("fence")
-      expect(on()).toEqual(["```"])
-      await toggle("code")
-      expect(on()).toEqual(["` "])
-      await toggle("fence")
-      expect(on()).toEqual(["```"])
-      await toggle("fence")
-      expect(on()).toEqual([])
+      await clocked(async (pass) => {
+        const ticks = async (count: number) => {
+          pass(801)
+          for (let press = 0; press < count; press++) {
+            await rig.press("`")
+            pass(800)
+          }
+          return wraps(rig)
+        }
+        expect(await ticks(1)).toEqual(["` "])
+        expect(await ticks(1)).toEqual([])
+        expect(await ticks(3)).toEqual(["```"])
+        expect(await ticks(1)).toEqual(["` "])
+        expect(await ticks(3)).toEqual(["```"])
+        expect(await ticks(3)).toEqual([])
+      })
     },
     { config },
   )
+})
+
+test("another key, the editor or a held key makes no run of backticks", async () => {
+  await withPrompt(
+    async (rig) => {
+      await paste(rig, "x")
+      await clocked(async (pass) => {
+        const at = find(rig, "x ")
+        for (const between of [
+          () => rig.press("n"),
+          () => rig.press(TAB).then(() => rig.press(TAB)),
+          () => rig.press(RIGHT).then(() => rig.press(TAB)),
+          () => rig.click(at.x, at.y).then(() => rig.press(TAB)),
+        ]) {
+          pass(801)
+          await rig.press("`")
+          expect(wraps(rig)).toEqual(["` "])
+          await between()
+          await rig.press("`")
+          await rig.press("`")
+          expect(wraps(rig)).toEqual([])
+        }
+        pass(801)
+        await rig.press("\x1b[96;1:1u")
+        for (let held = 0; held < 4; held++) await rig.press("\x1b[96;1:2u")
+        expect(wraps(rig)).toEqual(["` "])
+        await rig.press("\x1b[105;1:2u")
+        expect(rig.frame()).toContain("[ ] insert inline")
+      })
+    },
+    { config },
+  )
+})
+
+test("quote takes the character that was typed, however the terminal and the keyboard send it", async () => {
+  await withPrompt(
+    async (rig) => {
+      await paste(rig, "x")
+      let on = false
+      // Typed as is, then as a report of shift and the key: ., . with what it types, < on a German keyboard, and >.
+      for (const bytes of [">", ".", "\x1b[46;2u", "\x1b[46:62;2u", "\x1b[60:62;2u", "\x1b[62;2u", "\x1b[27;2;62~"]) {
+        on = !on
+        await rig.press(bytes)
+        expect(rig.frame(), JSON.stringify(bytes)).toContain(`[${on ? "x" : " "}] quote with >`)
+      }
+      // Shift and ´ on a German keyboard type a backtick.
+      await rig.press("\x1b[180:96;2u")
+      expect(wraps(rig)).toEqual(["` "])
+    },
+    { config },
+  )
+})
+
+test("a terminal too narrow for both shows the options or the editor, whichever has the focus", async () => {
+  for (const height of [15, 40])
+    await withPrompt(
+      async (rig) => {
+        await paste(rig, "first\nsecond")
+        const shown = async () => {
+          await rig.settle()
+          const frame = rig.frame()
+          expect(frame).toContain("Paste 2 lines")
+          expect(frame.replace(/\s+/g, " ")).toContain("Press ` once for inline code, three times for a code block.")
+          expect(frame).toMatch(/enter paste +esc cancel/)
+          expect(frame).toContain("[Pasted ~2 lines]")
+          return { options: frame.includes("insert inline"), editor: frame.includes("first") }
+        }
+        expect(await shown()).toEqual({ options: true, editor: false })
+        await rig.press(TAB)
+        expect(await shown()).toEqual({ options: false, editor: true })
+        await rig.press("X")
+        expect(rig.frame()).toContain("Xfirst")
+        await rig.press(TAB)
+        expect(await shown()).toEqual({ options: true, editor: false })
+        await rig.press("i")
+        await rig.press(ENTER)
+        await closed(rig)
+        expect(rig.text()).toBe("Xfirst\nsecond")
+      },
+      { config, width: 40, height },
+    )
 })
 
 test("in the editor the keys type", async () => {

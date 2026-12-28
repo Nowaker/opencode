@@ -6,7 +6,7 @@ export const PasteOptionList = [
   { key: "inline", label: "insert inline", hint: "i", keys: ["i"] },
   { key: "fence", label: "wrap with ```", hint: "```", keys: [] },
   { key: "code", label: "wrap with `", hint: "`", keys: [] },
-  { key: "quote", label: "quote with >", hint: "> .", keys: [">", "shift+>", "."] },
+  { key: "quote", label: "quote with >", hint: "> .", keys: [">", "."] },
   { key: "trim", label: "trim whitespace", hint: "space", keys: ["space"] },
   { key: "dedent", label: "normalize indents", hint: "n", keys: ["n"] },
   { key: "unindent", label: "remove indents", hint: "r", keys: ["r"] },
