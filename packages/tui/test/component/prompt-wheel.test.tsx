@@ -224,6 +224,11 @@ test("a drag from the chat into the prompt leaves the caret where it was, also a
         await rig.press("Z")
         expect(rig.text()).toBe(`${words}Z`)
       },
-      { ...sizes, fetch: (url) => (url.pathname.endsWith("/message") && url.searchParams.has("limit") ? json([chat]) : undefined) },
+      {
+        ...sizes,
+        // The end of the drag copies, which must not reach the clipboard of the machine the test runs on.
+        clipboard: { write: async () => {} },
+        fetch: (url) => (url.pathname.endsWith("/message") && url.searchParams.has("limit") ? json([chat]) : undefined),
+      },
     )
 })
