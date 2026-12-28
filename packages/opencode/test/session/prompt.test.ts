@@ -5299,7 +5299,7 @@ it.instance("a prompt that arrives while another one is compacted for the second
     yield* llm.wait(5)
     const picture = yield* prompt.prompt(typedInput(sessionID, "look at this", { parts: [
       { type: "text", text: "look at this" },
-      { type: "file", mime: "image/png", filename: "large.png", url: `data:image/png;base64,${"A".repeat(4_000)}` },
+      { type: "file", mime: "image/png", filename: "large.png", url: `data:image/png;base64,${noisePNG(150).toString("base64")}` },
     ] })).pipe(Effect.forkChild)
     yield* pollWithTimeout(sessions.messages({ sessionID }).pipe(Effect.map((messages) =>
       messages.some((msg) => msg.parts.some((part) => part.type === "text" && part.text === "look at this")) || undefined)),
