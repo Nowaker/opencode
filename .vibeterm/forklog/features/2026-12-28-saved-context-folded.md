@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `feat/fold-saved-context`, on `copy-modes`
 - First local commit: `4ef8be75d5`
-- Current local commit(s): `4ef8be75d5`
+- Current local commit(s): `4ef8be75d5`, `0e3197df8c`
 - Upstream base when introduced: `f5019b302d`
 - Last checked against upstream: not checked
 
@@ -18,7 +18,7 @@ Damian, 2026-12-15 (`msg_277638766001ZT2nAzQdGZ5xhu`):
 
 ## Goals
 
-- The record Vibeterm adds to a compaction summary (opencode-tools `_lib/compaction-ledger`) shows as `▸ Saved context · N records`; a click opens and closes it.
+- The record Vibeterm adds to a compaction summary (opencode-tools `_lib/compaction-ledger`) shows as `▸ Saved context`; a click opens and closes it.
 - `transcript.collapse_saved_context` (default `true`); `false` starts it open. opencode-tools has a settings row for it on `feat/saved-context-setting`.
 - Find in chat looks into it and opens it on a match. A copy takes the line, an expanded copy the whole record.
 
@@ -32,6 +32,7 @@ Damian, 2026-12-15 (`msg_277638766001ZT2nAzQdGZ5xhu`):
 | Commit | Workday | Change | Stable seam |
 |---|---|---|---|
 | `4ef8be75d5` | 2026-12-28 | The folded line, its setting, find and copy | `splitSavedContext` in `packages/tui/src/util/saved-context.ts`; `TextPart` and `SpeechText` in `routes/session/index.tsx`; `savedContextRowID` in `routes/session/find-projection.ts`; `open` of `TranscriptDisclosure` |
+| `0e3197df8c` | 2026-12-28 | A click closes any fold find opened, until find goes to another match; find opens a hidden progress note around the saved context and scrolls to the match in it; no count in the line; a record without its end marker stays as written | `findReveal` and `closedAt` of `TranscriptDisclosure`; `revealing` in `find-session.ts`, `chosen` in `find-state.ts`; `savedContextPartID` in `find-projection.ts`, used by `matchY` in `find-jump.ts` |
 
 ## Verification
 
@@ -39,8 +40,8 @@ Damian, 2026-12-15 (`msg_277638766001ZT2nAzQdGZ5xhu`):
 
 ## Timeline
 
-- 2026-12-28 [`ses_d447e4b30ffeFTfT1bGTN6ZwN7`](../sessions/2026-12-28-saved-context-folded.md) - replaces `2aafa488a5` of `feat/tui-ui-batch`, which was never merged.
+- 2026-12-28 [`ses_d447e4b30ffeFTfT1bGTN6ZwN7`](../sessions/2026-12-28-saved-context-folded.md) - replaces `2aafa488a5` of `feat/tui-ui-batch`, which was never merged. `0e3197df8c` after the review.
 
 ## Current maintenance notes
 
-- The markers and the `### ` of each record come from opencode-tools `_lib/compaction-ledger/text.ts`. A change there needs one in `saved-context.ts`.
+- The markers come from opencode-tools `_lib/compaction-ledger/text.ts`. A change there needs one in `saved-context.ts`.
