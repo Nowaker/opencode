@@ -795,6 +795,23 @@ while [[ -e handoff-lease && ! -e exit-shell ]]; do sleep 0.02; done`,
   )
 
   it.live(
+    "a command moved before it printed anything shows no output, and only the model is told where it went",
+    () =>
+      inProject(
+        {},
+        Effect.gen(function* () {
+          const seen = yield* watch()
+          const result = yield* runShell({ command: "sleep 2; true", timeout: 300 })
+          const started = yield* seen.started
+          expect(result.output).toContain(`moved to the background as ${started.id}`)
+          expect(result.metadata).toMatchObject({ output: "", background: true, jobId: started.id })
+          yield* seen.exited
+        }),
+      ),
+    30_000,
+  )
+
+  it.live(
     "returns a foreground Bash error when the child exits without delivering completion",
     () =>
       inProject(

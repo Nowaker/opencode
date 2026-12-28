@@ -452,3 +452,106 @@ for (const [name, config, run] of [
         expect(read()).toEqual(before)
       })
     })
+
+const jobID = "bash_2bc4715f2001qAx4jV54LGlFbK"
+const moved = (index: number, output: string) =>
+  bash(index, output, { metadata: { output, exit: null, background: true, jobId: jobID, outputPath: "/tmp/tool_make" } }, "make")
+const told = (summary: string): Part =>
+  ({
+    id: "prt_msg_0006_0",
+    sessionID,
+    messageID: "msg_0006",
+    type: "text",
+    text: `[vibeterm_metadata]\ncall: vibeterm_bash_exit\n[/vibeterm_metadata]\n\n<task-notification>\n<task-id>${jobID}</task-id>\n<status>completed</status>\n<command>make</command>\n<summary>${summary}</summary>\n</task-notification>`,
+  }) as Part
+
+function tell(rig: Rig, summary: string) {
+  rig.emit({
+    id: "evt_msg_0006",
+    type: "message.updated",
+    properties: {
+      sessionID,
+      info: { id: "msg_0006", sessionID, role: "user", agent: "build", model: { providerID: "test", modelID: "model" }, time: { created: created + 20 } },
+    },
+  })
+  send(rig, told(summary))
+}
+
+/*
+ * 2026-12-15: "i clicked send to background in tui, and the output didn't seem to indicate sending to background
+ * actually happened. the call output looks like it finished cleanly [...] any id or anything to abort it."
+ */
+test("a command sent to the background says so in its box, with its ID, a stop button and how it ended", async () => {
+  await withApp({ width: 120, height: 60, config: collapsed }, async (rig) => {
+    await turn(rig, [moved(0, lines("result", 5).join("\n")), text(1, "After.")], "Sent to the background")
+    expect(drawn(rig, "$ make", "3ms").map((row) => row.replace(/ {3,}/, "   "))).toEqual([
+      "",
+      "  ┃",
+      "  ┃  $ make",
+      "  ┃",
+      "  ┃  result 1",
+      "  ┃  result 2",
+      "  ┃  …",
+      "  ┃",
+      "  ┃  Click to expand",
+      "  ┃",
+      `  ┃  Sent to the background  ${jobID}   Stop`,
+      "  ┃",
+      "  ┃  3ms   [ actions ]",
+      "  ┃",
+      "",
+    ])
+    tell(rig, "Background command completed with exit code 0 after 6m 47s")
+    await rig.until("the end", () => rig.frame().includes(`${jobID}  completed with exit code 0 after 6m 47s`))
+    expect(rig.frame()).not.toContain(" Stop ")
+  })
+})
+
+test("a command that printed nothing yet says so too, and at 60 columns nothing is cut", async () => {
+  await withApp({ width: 60, height: 60, config: collapsed }, async (rig) => {
+    await turn(rig, [moved(0, ""), text(1, "After.")], "Sent to the background")
+    expect(drawn(rig, "$ make", "3ms").map((row) => row.replace(/ {4,}/, "   "))).toEqual([
+      "",
+      "  ┃",
+      "  ┃  $ make",
+      "  ┃",
+      "  ┃  Sent to the background",
+      `  ┃  ${jobID}   Stop`,
+      "  ┃",
+      "  ┃  3ms   [ actions ]",
+      "  ┃",
+      "",
+    ])
+  })
+})
+
+test("Stop ends only that command, as a person: the agent still gets the exit notice", async () => {
+  await withApp({ width: 120, height: 60, config: collapsed }, async (rig) => {
+    await turn(rig, [moved(0, "result"), text(1, "After.")], "Sent to the background")
+    const path = `/experimental/background/${jobID}/cancel`
+    const held = rig.gate(path)
+    await rig.click("Stop")
+    await rig.until("the request", () => rig.frame().includes("Stopping"))
+    held.resolve(Response.json(true))
+    await rig.until("the answer", () => rig.frame().includes(`${jobID}  stopped`))
+    const sent = rig.queries(path)
+    expect(sent).toHaveLength(1)
+    // With `toolResultForSessionID` the engine takes the stop for the agent's own, and Vibeterm tells it nothing.
+    expect(sent[0].has("toolResultForSessionID")).toBe(false)
+  })
+})
+
+test("a command that is gone already says so, and a stop that failed can be tried again", async () => {
+  await withApp({ width: 120, height: 60, config: collapsed }, async (rig) => {
+    await turn(rig, [moved(0, "result"), text(1, "After.")], "Sent to the background")
+    const path = `/experimental/background/${jobID}/cancel`
+    const failing = rig.gate(path)
+    await rig.click("Stop")
+    failing.resolve(Response.json({ name: "UnknownError", data: { message: "broken" } }, { status: 500 }))
+    await rig.until("the failure", () => rig.frame().includes("Could not stop it"))
+    const gone = rig.gate(path)
+    await rig.click(" Stop ")
+    gone.resolve(Response.json(false))
+    await rig.until("the answer", () => rig.frame().includes(`${jobID}  not running any more`))
+  })
+})
