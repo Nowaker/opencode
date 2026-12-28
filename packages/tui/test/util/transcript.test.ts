@@ -88,6 +88,12 @@ describe("transcript", () => {
       expect(result).toBe("## Assistant (Build · Claude Sonnet 4 · 5.4s)\n\n")
     })
 
+    test("names the model that ran when it is not the one asked for", () => {
+      const ran = (effectiveModelID: string) => formatAssistantHeader({ ...baseMsg, effectiveModelID }, true, providers)
+      expect(ran("claude-regular")).toBe("## Assistant (Build · Claude Sonnet 4 (ran as claude-regular) · 5.4s)\n\n")
+      expect(ran(baseMsg.modelID)).toBe("## Assistant (Build · Claude Sonnet 4 · 5.4s)\n\n")
+    })
+
     test("excludes metadata when disabled", () => {
       const result = formatAssistantHeader(baseMsg, false)
       expect(result).toBe("## Assistant\n\n")

@@ -482,14 +482,20 @@ export const getUsage = (input: { model: Provider.Model; usage: Usage; metadata?
     },
   }
 
+  // Only the answer's own `usage.speed` proves that Claude fast mode ran, so an answer without it is priced as
+  // regular. It names no model either: what ran is recorded only when the answer said it.
+  const standard = input.model.standard
+  const answered = input.metadata?.["anthropic"]?.["usage"]
+  const speed = isRecord(answered) ? answered.speed : undefined
+  const cost = standard && speed !== "fast" ? standard.cost : input.model.cost
+  const effectiveModelID =
+    standard && (speed === "fast" ? input.model.id : speed === "standard" ? ModelV2.ID.make(standard.id) : undefined)
   const contextTokens = inputTokens
   const costInfo =
-    input.model.cost?.tiers
+    cost?.tiers
       ?.filter((item) => item.tier.type === "context" && contextTokens > item.tier.size)
       .sort((a, b) => b.tier.size - a.tier.size)[0] ??
-    (input.model.cost?.experimentalOver200K && contextTokens > 200_000
-      ? input.model.cost.experimentalOver200K
-      : input.model.cost)
+    (cost?.experimentalOver200K && contextTokens > 200_000 ? cost.experimentalOver200K : cost)
   const totalNanoAiu = input.metadata?.["copilot"]?.["totalNanoAiu"]
   return {
     cost:
@@ -507,6 +513,7 @@ export const getUsage = (input: { model: Provider.Model; usage: Usage; metadata?
               .toNumber(),
           ),
     tokens,
+    ...(effectiveModelID && { effectiveModelID }),
   }
 }
 

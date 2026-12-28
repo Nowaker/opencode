@@ -16,7 +16,7 @@ const creator = (machine: string | null, machineId = `id-${machine ?? "unnamed"}
 })
 
 // The transcript's second answer again, now carrying the stamp Vibeterm writes on every message.
-function stampAnswer(rig: Rig, stamp: ReturnType<typeof creator>, variant?: string) {
+function stampAnswer(rig: Rig, stamp: ReturnType<typeof creator>, variant?: string, effectiveModelID?: string) {
   rig.emit({
     id: `evt_stamp_${stamp.machineId}`,
     type: "message.updated",
@@ -37,6 +37,7 @@ function stampAnswer(rig: Rig, stamp: ReturnType<typeof creator>, variant?: stri
         time: { created: created + 5, completed: created + 6 },
         finish: "stop",
         ...(variant ? { variant } : {}),
+        ...(effectiveModelID ? { effectiveModelID } : {}),
         vibeterm: { creator: stamp },
       },
     },
@@ -74,6 +75,14 @@ test("an assistant footer names the machine that wrote the message, dim, after t
     // The name it was written under, not where the session lives now; an unnamed machine shows its id's start.
     stampAnswer(rig, creator(null, "8b1f2c3d-aaaa-bbbb"))
     await rig.until("the unnamed machine", () => rig.frame().includes("Build · Model · @8b1f2c3d · 2ms"))
+  })
+})
+
+test("an assistant footer names the model that ran when it is not the one asked for", async () => {
+  await withApp({ width: 100 }, async (rig) => {
+    await rig.ready("second answer")
+    stampAnswer(rig, creator("m4max"), undefined, "model-regular")
+    await rig.until("both models", () => rig.frame().includes("Build · Model (ran as model-regular) · @m4max · 2ms"))
   })
 })
 

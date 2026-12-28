@@ -1279,6 +1279,7 @@ const layer = Layer.effect(
             if (!draft) ctx.assistantMessage.finish = value.reason
             ctx.assistantMessage.cost += usage.cost
             ctx.assistantMessage.tokens = usage.tokens
+            ctx.assistantMessage.effectiveModelID = usage.effectiveModelID
             const finish = {
               id: PartID.ascending(),
               reason: value.reason,
@@ -1287,6 +1288,7 @@ const layer = Layer.effect(
               type: "step-finish",
               tokens: usage.tokens,
               cost: usage.cost,
+              ...(usage.effectiveModelID && { effectiveModelID: usage.effectiveModelID }),
             } satisfies SessionV1.StepFinishPart
             yield* session.updatePart(finish)
             yield* session.updateMessage(ctx.assistantMessage)

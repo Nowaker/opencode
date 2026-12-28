@@ -35,6 +35,7 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Active features
 
+- [A Claude fast mode step shows and costs the speed it really ran at](./features/2026-12-26-fast-mode-effective-speed.md)
 - [A stored command or /compact waits until a step answers it](./features/2026-12-23-stored-tasks-wait.md)
 - [An agent or model picked by hand stays until a prompt is sent on it](./features/2026-12-24-hand-pick-stays.md)
 - [A very long session can be compacted](./features/2026-12-23-summary-request-fits.md)
