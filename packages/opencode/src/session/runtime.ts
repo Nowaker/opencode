@@ -19,15 +19,23 @@ export type Step = {
   readonly completed?: number
 }
 
+/** The run in progress: when it started and the time to count its step up to. */
+export type Running = { readonly since: number; readonly now: number }
+
 // Milliseconds a session has spent working: each turn runs from its prompt to its last step's end, and
-// turns that overlap, as a prompt queued mid-turn does, count once. `now` ends a step still running;
-// without it, as when the session is idle, a step that never completed ends where it began.
-export function total(steps: readonly Step[], now?: number) {
+// turns that overlap, as a prompt queued mid-turn does, count once. A step that never completed ends where it
+// began, but for the one running now: the newest since `running.since`, when the current run started.
+export function total(steps: readonly Step[], running?: Running) {
+  const live = running
+    ? steps
+        .filter((x) => x.role === "assistant" && x.created >= running.since)
+        .toSorted((a, b) => b.created - a.created)[0]
+    : undefined
   const prompts = new Map(steps.filter((x) => x.role === "user").map((x) => [x.id, x.created]))
   const turns = new Map<string, { start: number; end: number }>()
   for (const step of steps) {
     if (step.role !== "assistant" || !step.parentID) continue
-    const end = step.completed ?? now ?? step.created
+    const end = step.completed ?? (step === live ? running?.now : undefined) ?? step.created
     const turn = turns.get(step.parentID)
     if (turn) {
       turn.end = Math.max(turn.end, end)
@@ -48,7 +56,7 @@ export function total(steps: readonly Step[], now?: number) {
 }
 
 // Reads only the timing fields of the session's messages, through the session's message index.
-export const read = Effect.fn("SessionRuntime.read")(function* (sessionID: SessionID, now?: number) {
+export const read = Effect.fn("SessionRuntime.read")(function* (sessionID: SessionID, running?: Running) {
   const { db } = yield* Database.Service
   const rows = yield* db
     .select({
@@ -75,7 +83,7 @@ export const read = Effect.fn("SessionRuntime.read")(function* (sessionID: Sessi
         ]
       : [],
   )
-  return { ms: total(steps, now) }
+  return { ms: total(steps, running) }
 })
 
 export * as SessionRuntime from "./runtime"

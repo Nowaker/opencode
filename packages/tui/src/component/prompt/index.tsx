@@ -611,8 +611,11 @@ export function Prompt(props: PromptProps) {
       () => [tuiConfig.prompt?.runtime && props.sessionID, status().type] as const,
       ([sessionID]) => {
         if (!sessionID) return setRuntimeRead(undefined)
+        // A reply that arrives after a later status or session asked again is out of date.
+        const asked = { stale: false }
+        onCleanup(() => (asked.stale = true))
         void sdk.client.session.runtime({ sessionID }).then((result) => {
-          if (props.sessionID !== sessionID) return
+          if (asked.stale) return
           setRuntimeRead(result.data ? { sessionID, ms: result.data.ms, at: Date.now() } : undefined)
         })
       },
@@ -3706,7 +3709,12 @@ export function Prompt(props: PromptProps) {
               >
                 <StatusMessage
                   title="Session paused"
-                  text={[pauseTools().deferred > 0 && `${pauseTools().deferred} deferred, /discard`, paused()?.reason]
+                  text={[
+                    pauseTools().deferred > 0 && `${pauseTools().deferred} deferred, /discard`,
+                    // The server holds what is sent here: the pause belongs to the parent.
+                    paused()?.root && "its parent is paused, so new prompts wait",
+                    paused()?.reason,
+                  ]
                     .filter(Boolean)
                     .join(" · ")}
                   fg={paused()?.error ? theme.error : theme.textMuted}

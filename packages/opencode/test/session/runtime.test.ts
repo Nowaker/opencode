@@ -31,7 +31,16 @@ describe("SessionRuntime.total", () => {
   })
 
   test("a running step counts up to now", () => {
-    expect(SessionRuntime.total([user("msg_1", 1_000), step("msg_2", "msg_1", 1_100)], 11_000)).toBe(10_000)
+    const steps = [user("msg_1", 1_000), step("msg_2", "msg_1", 1_100)]
+    expect(SessionRuntime.total(steps, { since: 1_050, now: 11_000 })).toBe(10_000)
+  })
+
+  test("an unfinished step of an earlier turn does not count the idle time after it", () => {
+    const before = [user("msg_1", 1_000), step("msg_2", "msg_1", 1_100), user("msg_3", 500_000)]
+    // The new turn has no step yet, then its first one.
+    expect(SessionRuntime.total(before, { since: 500_100, now: 501_000 })).toBe(100)
+    const running = [...before, step("msg_4", "msg_3", 500_200)]
+    expect(SessionRuntime.total(running, { since: 500_100, now: 501_000 })).toBe(100 + 1_000)
   })
 
   test("a step that never completed counts nothing past its start once the session is idle", () => {
@@ -49,7 +58,7 @@ describe("SessionRuntime.total", () => {
   })
 
   test("nothing run yet is zero", () => {
-    expect(SessionRuntime.total([user("msg_1", 1_000)], 5_000)).toBe(0)
+    expect(SessionRuntime.total([user("msg_1", 1_000)], { since: 1_000, now: 5_000 })).toBe(0)
   })
 })
 

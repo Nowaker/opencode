@@ -824,7 +824,7 @@ export const Subagent = Schema.Struct({
   }),
   order: Schema.optional(Schema.Literals(["created", "activity"])).annotate({
     description: [
-      "The order the subagent previous/next keys walk a parent's subagents in: 'created' (default), newest first;",
+      "The order the subagent previous/next keys walk a parent's subagents in: 'created' (default), oldest to newest;",
       "'activity' the running ones first, oldest to newest, then the finished ones by last activity, most recent",
       "first. Under 'activity' the first-subagent key opens the newest running one",
     ].join(" "),
