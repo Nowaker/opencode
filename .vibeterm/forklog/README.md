@@ -175,6 +175,7 @@ carries every feature forward unchanged. That commit includes the full
 - [Keep a scrolled-up reader's place in a long session](./features/2026-10-04-scroll-anchor.md)
 - [Subagent screen with the session prompt and sidebar, runtime and state badge](./features/2026-12-15-subagent-screen.md)
 - [Order, hide and drag session sidebar sections](./features/2026-10-04-sidebar-section-order.md)
+- [A short side bar floats over the chat](./features/2026-12-28-sidebar-float.md)
 - [Per-status MCP counts in the sidebar heading](./features/2026-10-04-sidebar-mcp-summary.md)
 - [Todo counts after the sidebar Todo heading](./features/2026-10-04-sidebar-todo-summary.md)
 - [Side bar headings select as text, and sections move by a grip or with ctrl](./features/2026-12-20-sidebar-heading-selection.md)
