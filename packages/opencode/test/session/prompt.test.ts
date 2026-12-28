@@ -4200,6 +4200,27 @@ it.instance("an approved action's outcome that arrives when the conversation is 
   30_000,
 )
 
+it.instance("an approved action's outcome brings canceled work that is still owed back, also when a later turn was ended", () =>
+  Effect.gen(function* () {
+    const { llm, prompt, sessionID, requests } = yield* canceledCompaction({ usage: 95_000 })
+    const sessions = yield* Session.Service
+    const step = (yield* sessions.messages({ sessionID })).findLast(({ info }) => info.role === "assistant" && !info.summary)?.info
+    if (step?.role !== "assistant") return yield* Effect.die(new Error("no step was stored"))
+    yield* sessions.updateMessage({ ...step, ended: "cancel" })
+    yield* receipt(sessionID)
+    yield* llm.text("summary of everything")
+    yield* llm.text("the answer")
+
+    yield* prompt.loop({ sessionID })
+
+    const last = (yield* requests).at(-1)!
+    expect(last).toContain("summary of everything")
+    expect(occurrences(last, goOn)).toBe(1)
+    expect(last).not.toContain("Do not take that work up again")
+  }),
+  30_000,
+)
+
 it.instance("a turn that read two wakes and is compacted answers both after the summary", () =>
   Effect.gen(function* () {
     const { llm, ask, compaction, sessionID, wake, step, requests } = yield* canceledCompaction({})
@@ -8871,6 +8892,38 @@ for (const [name, input] of [
       expect(sent[1]!.text).toContain("the summary")
       expect(sent[1]!.text).toContain("the next input")
       expect(sent[1]!.text).not.toContain(goOn)
+    }),
+    30_000,
+  )
+}
+
+// An approved action's outcome cannot move behind the summary, so a continuation asks for its answer, but not for the
+// rejected work. A command's result brings its own request behind the summary and needs none.
+for (const name of ["an approved action's outcome", "a command"] as const) {
+  it.instance(`${name} after a rejected permission is answered in a conversation that needs a compaction, without the rejected work`, () =>
+    Effect.gen(function* () {
+      const { llm, prompt, sessions, sessionID, requests } = yield* rejectedTurn(95_000)
+      const command = name === "a command"
+      if (command) {
+        const { id: messageID } = yield* sessions.createMessage({
+          id: MessageID.ascending(), sessionID, role: "user", agent: "build", model: ref, time: { created: Date.now() },
+        })
+        yield* sessions.updatePart({
+          id: PartID.ascending(), messageID, sessionID, type: "subtask", command: "inspect", agent: "general", model: ref,
+          prompt: "look into the cache key path", description: "inspect bug",
+        })
+        yield* llm.text("subagent answer")
+      } else yield* receipt(sessionID)
+      for (const text of ["the summary", "the answer"]) yield* llm.text(text)
+
+      const result = yield* prompt.loop({ sessionID })
+
+      expect(result.parts.some((part) => part.type === "text" && part.text === "the answer")).toBe(true)
+      const last = (yield* requests).at(-1)!.text
+      expect(last).toContain("the summary")
+      expect(last).not.toContain(goOn)
+      expect(occurrences(last, "Do not take that work up again")).toBe(command ? 0 : 1)
+      expect(occurrences(last, "Summarize the task tool output above")).toBe(command ? 1 : 0)
     }),
     30_000,
   )

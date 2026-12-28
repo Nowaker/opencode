@@ -4483,7 +4483,8 @@ const layer = Layer.effect(
             const unread = last ? unreadAfter(history, last) : []
             // Once a person ended the turn, that goes without a continuation, which would take the ended work up again.
             // Input that cannot move behind the summary still needs one to be answered.
-            const ended = stopped && !owed?.resume && !unreadContinuation && unread.every(isRequeueable)
+            const over = stopped && !owed?.resume && !unreadContinuation
+            const ended = over && unread.every(isRequeueable)
             const profileDeferred = new Set(held.flatMap((msg) => !rule.turnEnd || (override && compareMessageTime(msg.info, override.info) >= 0)
               ? [msg.info.id] : []))
             // A request left pending, as by an abort or a revert, is older than what a person typed since: that waits
@@ -4528,6 +4529,7 @@ const layer = Layer.effect(
               resume: resume || meanwhile !== undefined,
               needed: task.overflow === true || rejected,
               ended,
+              answersOnly: over,
               // A command or an approved action's outcome cannot move behind the summary. A turn that has one to answer
               // goes on at once, and the canceled work with it, as nothing else would have it answered.
               owes: meanwhile?.every(isQueuedInput) ? owed?.owner : undefined,
