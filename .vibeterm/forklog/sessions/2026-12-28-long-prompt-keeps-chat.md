@@ -1,0 +1,48 @@
+# A long prompt keeps the chat visible
+
+## Identity
+
+- Workday: 2026-12-28
+- Session: `ses_d447e4b30ffeFTfT1bGTN6ZwN7`
+- Agent/platform: Sisyphus - ultraworker / Linux (nas)
+- Repository: `~/projects/webapps/opencode`
+- Integration branch: `dev-nowaker`
+- Development branch(es): `fix/prompt-keeps-chat-visible`
+- Upstream base: `f5019b302d`
+- Source result commit(s): `cd4432e8a8`
+- Forklog commit: this file's introducing commit
+
+## User requests
+
+Damian, 2026-12-14 (`msg_276e08614001cr1cxKAa6w37ud`), relayed verbatim by the forks coordinator, [`ses_d63d4bd4cffe1wuhnRs1HsBQAu`](https://portal.vibeterm.mini.ts.nowaker.net/session/ses_d63d4bd4cffe1wuhnRs1HsBQAu):
+
+> this prompt i am typing now just got so large i don't see ANY chat log. there is no max-height for prompt field size here. heck, when reaching the size of the whole opencode window, typing the prompt conitnues in a glitchy way. i no longer see my text showing as i type, but it moves the block cursor in the last line left to right. it probably gets deliverd, just not showing correctly.and there is no scroll up/down to see the prompt.
+
+## Findings
+
+- The fork's default was already a third of the terminal and at least 6 rows. The chat vanished because `tui.json` had `prompt.max_height: 999`; since 2026-12-28 it is `"50%"` on all machines.
+- `1.19.6-vt-1420-f5019b302d` with `"50%"` keeps the last answer visible at 120x40, 120x24, 60x24 and 80x14. With `999` it hides it at all four, and with the default at 80x14.
+- The wheel did nothing over one long wrapped paragraph. Over many lines it took the caret along, so the next letter landed in the middle of the text.
+- Text that stops showing while the cursor moves did not reproduce, here or in the session of 2026-12-14.
+
+## Taken from `fix/composer-max-height`
+
+- `6b8445ba1c` parks the caret while the wheel holds the view. `cd4432e8a8` keeps that and scrolls by wrapped rows.
+- Left out: its compact layout for terminals of about 9 rows, and its cap at half the column, which also overrode a larger `max_height`.
+
+## Features touched
+
+| Feature | Outcome | Evidence |
+|---|---|---|
+| [Prompt start height, percentage sizes and home screen layout](../features/2026-10-12-home-screen-layout.md) | changed: `cd4432e8a8` | `layout.test.ts`, `home-layout.test.tsx`, `prompt-wheel.test.tsx`, real tab |
+
+## Verification
+
+- `packages/tui`: `bun typecheck` clean; the whole suite 1765 pass, 1 skip, 0 fail. The new tests failed before the change.
+- Real tab on a throwaway tmux socket with scratch directories, the TUI run from this branch's source: with `"50%"`, the default and `999`, the last answer and the end of the draft are visible at 120x40, 120x24, 60x24 and 80x14.
+- The same tab with an 800-word paragraph at 120x40, 60x40, 120x24, 60x24, 170x40 with the side bar and 80x14, and on the home screen at 120x40 and 60x24: typed letters show as they are typed, the wheel scrolls the paragraph, a letter typed after the wheel lands at the old caret, and a raw paste of 200 lines shows its end. The 80x14 wheel was checked with a pasted 300-word paragraph.
+
+## Build and install
+
+- Not built: the check ran from source.
+- Installed artifact: not installed
