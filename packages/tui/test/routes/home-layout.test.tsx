@@ -5,10 +5,39 @@ import { InstantEditor } from "../../src/instant/editor"
 import { InstantFrame } from "../../src/instant/frame"
 import type { InstantConfig } from "../../src/instant/config"
 import type { Info } from "../../src/config"
+import { TuiLayout } from "../../src/layout"
 import { withPrompt } from "../fixture/prompt-app"
+import type { BuiltinTuiPlugin } from "../../src/feature-plugins/builtins"
 import { directory } from "../fixture/tui-sdk"
 
-type Options = { width: number; height: number; config?: Info; lines?: number; kv?: Record<string, unknown> }
+type Options = {
+  width: number
+  height: number
+  config?: Info
+  lines?: number
+  kv?: Record<string, unknown>
+  plugins?: BuiltinTuiPlugin[]
+}
+
+// As Oh My OpenAgent does for a session: the screen's own prompt gives way to one the plugin draws.
+const ownPrompt: BuiltinTuiPlugin = {
+  id: "internal:own-prompt",
+  tui: async (api) => {
+    api.slots.register({
+      slots: {
+        home_prompt: (_context, value) => api.ui.Prompt({ ref: value.ref }),
+        session_prompt: (_context, value) =>
+          api.ui.Prompt({
+            sessionID: value.session_id,
+            visible: value.visible,
+            disabled: value.disabled,
+            onSubmit: value.on_submit,
+            ref: value.ref,
+          }),
+      },
+    })
+  },
+}
 
 // Where the screen put the logo, the prompt and the footer, read off the rendered frame.
 function measure(frame: string) {
@@ -46,7 +75,7 @@ async function home(options: Options, screen: "home" | "session" = "home") {
       height: options.height,
       config: options.config,
       kv: options.kv,
-      plugins: [HomeTips, HomeFooter],
+      plugins: [HomeTips, HomeFooter, ...(options.plugins ?? [])],
     },
   )
   if (!result) throw new Error("the TUI did not render")
@@ -99,6 +128,17 @@ describe("home screen layout", () => {
     expect(screen.status).toBe(screen.footer - 2)
     expect(screen.textRows).toBe(16)
   }, 30_000)
+
+  test("a prompt a plugin draws gets the same rows as the screen's own", async () => {
+    for (const height of [16, 24, 50])
+      for (const max_height of [999, "50%", undefined])
+        for (const screen of ["home", "session"] as const) {
+          const options = { width: 100, height, lines: 80, config: { prompt: { max_height } } }
+          const own = await home(options, screen)
+          const plugin = await home({ ...options, plugins: [ownPrompt] }, screen)
+          expect([screen, height, max_height, plugin.prompt, plugin.textRows]).toEqual([screen, height, max_height, own.prompt, own.textRows])
+        }
+  }, 120_000)
 
   test("a small terminal keeps the prompt on screen at its default height", async () => {
     const screen = await home({ width: 60, height: 16, lines: 20 })
@@ -265,16 +305,21 @@ describe("home screen layout", () => {
 })
 
 describe("session prompt layout", () => {
-  test("a prompt taller than the screen stays on it", async () => {
-    const screen = await home({ width: 100, height: 24, lines: 40, config: { prompt: { max_height: 999 } } }, "session")
-    const last = screen.rows.findLastIndex((row) => row.includes("interrupt"))
-    expect(last).toBe(24 - 2)
-    expect(screen.prompt).toBe(1)
-  }, 30_000)
+  test("a prompt taller than the screen stays on it and leaves the transcript its rows", async () => {
+    for (const max_height of [999, "100%", undefined])
+      for (const height of [40, 24, 14]) {
+        const screen = await home({ width: 100, height, lines: 60, config: { prompt: { max_height } } }, "session")
+        const last = screen.rows.findLastIndex((row) => row.includes("interrupt"))
+        expect(last).toBe(height - 2)
+        // The gap above the prompt, then at least four rows of transcript.
+        expect(screen.prompt).toBeGreaterThanOrEqual(1 + TuiLayout.Session.transcriptMinRows)
+      }
+  }, 60_000)
 
   test("the instant session screen sizes the prompt the same way", async () => {
     for (const options of [
       { width: 100, height: 24, lines: 40, config: { prompt: { max_height: 999 } } },
+      { width: 100, height: 14, lines: 40, config: {} },
       { width: 100, height: 24, lines: 2, config: { prompt: { min_height: "30%", max_height: "50%" } } },
     ] satisfies Options[]) {
       const screen = await home(options, "session")

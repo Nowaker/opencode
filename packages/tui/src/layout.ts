@@ -45,6 +45,9 @@ export const Session = {
   paddingBottom: 1,
   gap: 1,
   logPaddingTop: 1,
+  // The transcript keeps these rows, where there is room, above a prompt of any height, tui.json's prompt.max_height
+  // included. One row to type in comes first.
+  transcriptMinRows: 4,
   wideWidth: 120,
 } as const
 
@@ -161,12 +164,13 @@ export function optionsSummaryRows(shown: boolean) {
 // The text area starts `min` rows tall and grows with its text up to `max`, then scrolls. `space`
 // is the rows it has on screen: neither bound exceeds it, so the prompt never grows past the
 // screen, and a percentage is of it. Where the space is not known yet, a percentage is of the
-// terminal height and only the configured rows bound the text area.
-export function promptRows(input: { min?: Size; max?: Size; terminalHeight: number; space?: number }) {
+// terminal height and only the configured rows bound the text area. `keep` rows of the space stay
+// with the transcript, down to one row to type in.
+export function promptRows(input: { min?: Size; max?: Size; terminalHeight: number; space?: number; keep?: number }) {
   const space = input.space === undefined ? undefined : Math.max(1, input.space)
   const fallback = Math.max(Prompt.minMaxHeight, Math.floor(input.terminalHeight * Prompt.maxHeightRatio))
   const configured = size(input.max, space ?? input.terminalHeight) ?? fallback
-  const max = Math.max(1, Math.min(configured, space ?? configured))
+  const max = Math.max(1, Math.min(configured, space === undefined ? configured : space - (input.keep ?? 0)))
   return { min: Math.min(max, Math.max(1, size(input.min, space ?? input.terminalHeight) ?? 1)), max }
 }
 

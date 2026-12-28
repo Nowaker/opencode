@@ -1171,7 +1171,7 @@ A command run through `sudo`, `env`, `timeout`, `ssh`, `docker exec` or `kubectl
 
 ### Prompt size
 
-The prompt starts `prompt.min_height` rows tall, grows with what you type up to `prompt.max_height` rows, and scrolls after that. The home screen prompt uses `home.prompt_min_height` and `home.prompt_max_height` instead where they are set; see [Home screen](#home-screen). It never grows past the screen: on the home screen the logo keeps one row above it, and in a session the transcript gives up its rows. `prompt.max_width` caps the home screen prompt's width; the session prompt always spans the transcript.
+The prompt starts `prompt.min_height` rows tall, grows with what you type up to `prompt.max_height` rows, and scrolls after that. The home screen prompt uses `home.prompt_min_height` and `home.prompt_max_height` instead where they are set; see [Home screen](#home-screen). It never grows past the screen: on the home screen the logo keeps one row above it, and in a session, whatever `max_height` says, it keeps four rows of the chat where there is room, and always one row to type in. `prompt.max_width` caps the home screen prompt's width; the session prompt always spans the transcript.
 
 ```json title="tui.json"
 {
@@ -1187,7 +1187,9 @@ The prompt starts `prompt.min_height` rows tall, grows with what you type up to 
 - `max_height` - Rows the prompt grows to before it scrolls. Defaults to a third of the terminal height, and at least `6`.
 - `max_width` - Columns the home screen prompt is at most. Defaults to `75`. `"auto"` scales it with the terminal: 70% of its width, and at least `75`.
 
-Each also takes a percentage from `"1%"` to `"100%"`. A height percentage is of the rows the prompt can have once everything else on the screen has the room it always keeps: the footer, the logo and the row above it, and the prompt's own padding, agent and status rows. `"100%"` lets the prompt fill all of that. A width percentage is of the home screen's width inside its margins.
+Each also takes a percentage from `"1%"` to `"100%"`. A height percentage is of the rows the prompt can have once everything else on the screen has the room it always keeps: the footer, the logo and the row above it, and the prompt's own padding, agent and status rows. `"100%"` lets the home screen prompt fill all of that; in a session the four rows of the chat stay where there is room. A width percentage is of the home screen's width inside its margins.
+
+The arrow keys and the mouse wheel scroll a prompt taller than its rows. The wheel leaves the caret where it was. The cursor can be hidden until the next key, which brings it back into view, or until its row is back.
 
 ### Home screen
 
