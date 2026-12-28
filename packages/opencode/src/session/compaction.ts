@@ -229,6 +229,7 @@ type ProcessInput = {
   readonly claimQueued?: (messages: SessionV1.WithParts[], commit: boolean) => SessionV1.WithParts[]
   readonly onContinuation?: (part: SessionV1.TextPart) => void
   readonly onMoved?: (moves: ReadonlyMap<string, MessageID>) => void
+  readonly onReplayed?: (from: MessageID, to: MessageID) => void
   /** There is work to go on with: continue it after the summary even though the compaction was manual. */
   readonly resume?: boolean
   /** Whose canceled work is still owed: its continuation waits for a person's next prompt instead of resuming now. */
@@ -801,6 +802,7 @@ const layer = Layer.effect(
           claim: input.claimQueued,
           onContinuation: input.onContinuation,
           onMoved: input.onMoved,
+          onReplayed: input.onReplayed,
           linked: input.linked,
           onCommit: () => { committed = true },
           boundary: {

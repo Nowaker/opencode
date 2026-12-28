@@ -5283,6 +5283,39 @@ for (const tools of [true, false]) {
   )
 }
 
+it.instance("a prompt that arrives while another one is compacted for the second time gets compactions of its own", () =>
+  Effect.gen(function* () {
+    const { llm, prompt, sessions, sessionID } = yield* imageTurn()
+    yield* llm.text("earlier answer")
+    yield* prompt.prompt(typedInput(sessionID, "an earlier prompt"))
+    const gate = yield* Deferred.make<void>()
+    yield* llm.error(413, tooLarge)
+    yield* llm.text("the first summary")
+    yield* llm.error(413, tooLarge)
+    yield* llm.push(reply().wait(deferredAsPromise(gate)).text("the second summary").stop())
+    yield* llm.error(413, tooLarge)
+    for (const text of ["the third summary", "the answer", "unexpected extra response"]) yield* llm.text(text)
+    const first = yield* prompt.prompt(typedInput(sessionID, "send it")).pipe(Effect.forkChild)
+    yield* llm.wait(5)
+    const picture = yield* prompt.prompt(typedInput(sessionID, "look at this", { parts: [
+      { type: "text", text: "look at this" },
+      { type: "file", mime: "image/png", filename: "large.png", url: `data:image/png;base64,${"A".repeat(4_000)}` },
+    ] })).pipe(Effect.forkChild)
+    yield* pollWithTimeout(sessions.messages({ sessionID }).pipe(Effect.map((messages) =>
+      messages.some((msg) => msg.parts.some((part) => part.type === "text" && part.text === "look at this")) || undefined)),
+      "the picture was never stored")
+    yield* Deferred.succeed(gate, undefined)
+    for (const turn of [first, picture]) yield* awaitWithTimeout(Fiber.await(turn), "a turn never ended", "20 seconds")
+
+    const stored = yield* sessions.messages({ sessionID })
+    expect(stored.flatMap(({ info }) => info.role === "assistant" && info.error ? [info.error.name] : [])).toEqual([])
+    expect(stored.at(-1)?.parts.some((part) => part.type === "text" && part.text === "the answer")).toBe(true)
+    expect(yield* llm.calls).toBe(8)
+  }),
+  { git: true },
+  30_000,
+)
+
 it.instance("a turn that goes on between its compactions may need more than two", () =>
   Effect.gen(function* () {
     const { llm, prompt, sessionID } = yield* imageTurn()

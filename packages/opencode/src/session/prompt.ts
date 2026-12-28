@@ -3971,8 +3971,12 @@ const layer = Layer.effect(
         // how many in all, which do not use up the agent's steps.
         let failures = 0
         let brokenSteps = 0
-        // Compactions made because the provider refused a step as too large, since the last step it answered.
-        let overflows = 0
+        // The prompt whose steps the provider refused as too large since the last one it answered, by its newest ID, and how
+        // often. A prompt that came in meanwhile was never compacted, so it starts at one.
+        let overflowed: { readonly prompt: MessageID; readonly times: number } | undefined
+        const onReplayed = (from: string, to: MessageID) => {
+          if (overflowed?.prompt === from) overflowed = { ...overflowed, prompt: to }
+        }
         let nextInput: MessageID | undefined
         let activeRelease: MessageID | undefined
         let childHandoff: ParkedChildResubmission.Receipt | undefined
@@ -3994,7 +3998,12 @@ const layer = Layer.effect(
         })
         const behind = new Set<MessageID>()
         const moved = new Map<string, MessageID>()
-        const onMoved = (moves: ReadonlyMap<string, MessageID>) => { for (const [from, to] of moves) moved.set(from, to) }
+        const onMoved = (moves: ReadonlyMap<string, MessageID>) => {
+          for (const [from, to] of moves) {
+            moved.set(from, to)
+            onReplayed(from, to)
+          }
+        }
         const wasRead = (id: MessageID): boolean => {
           const copy = moved.get(id)
           return copy ? wasRead(copy) : run.withdrawn.has(id) || (run.seen.has(id) && !behind.has(id))
@@ -4520,6 +4529,7 @@ const layer = Layer.effect(
               claimQueued: claimQueued(run),
               onContinuation: (part) => { run.continuation = part },
               onMoved,
+              onReplayed,
               part: linkedTask,
               sessionID,
               deferQueued: inflight || takesUp !== undefined,
@@ -4944,7 +4954,7 @@ const layer = Layer.effect(
               }
               if (handle.refusal) return "park" as const
 
-              if (handle.message.finish && !handle.message.error) overflows = 0
+              if (handle.message.finish && !handle.message.error) overflowed = undefined
               const finished = handle.message.finish && !["tool-calls", "unknown"].includes(handle.message.finish)
               if (finished && !handle.message.error) {
                 // Surface any content-filter finish (e.g. Anthropic stop_reason:
@@ -4994,12 +5004,19 @@ const layer = Layer.effect(
                     return yield* Effect.die(new AdmissionRejected({ message: "Parked child handoff changed while its step ran" }))
                   childHandoff = undefined
                 }
-                if (!handle.message.finish && ++overflows > 2) {
-                  handle.message.error = tooLarge(history, handle.message.parentID, "compacting it twice did not help")
-                  handle.message.finish = "error"
-                  yield* sessions.updateMessage(handle.message)
-                  yield* events.publish(Session.Event.Error, { sessionID, error: handle.message.error })
-                  return "continue" as const
+                if (!handle.message.finish) {
+                  // Work that goes on after a compaction does so under a continuation, which counts as the same prompt.
+                  const prompt = handle.message.parentID
+                  const again = overflowed && (overflowed.prompt === prompt ||
+                    history.some((msg) => msg.info.id === prompt && !!continuationPart(msg)))
+                  overflowed = { prompt, times: again && overflowed ? overflowed.times + 1 : 1 }
+                  if (overflowed.times > 2) {
+                    handle.message.error = tooLarge(history, prompt, "compacting it twice did not help")
+                    handle.message.finish = "error"
+                    yield* sessions.updateMessage(handle.message)
+                    yield* events.publish(Session.Event.Error, { sessionID, error: handle.message.error })
+                    return "continue" as const
+                  }
                 }
                 yield* compactionDebug({
                   event: "assistant_result_compact",
