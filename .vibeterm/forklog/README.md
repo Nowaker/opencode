@@ -173,6 +173,7 @@ carries every feature forward unchanged. That commit includes the full
 - [Pin the session title at the top of the sidebar](./features/2026-10-04-sidebar-pin-title.md)
 - [Compact sidebar Context display](./features/2026-10-04-sidebar-context-compact.md)
 - [Keep a scrolled-up reader's place in a long session](./features/2026-10-04-scroll-anchor.md)
+- [Subagent screen with the session prompt and sidebar, runtime and state badge](./features/2026-12-15-subagent-screen.md)
 - [Order, hide and drag session sidebar sections](./features/2026-10-04-sidebar-section-order.md)
 - [Per-status MCP counts in the sidebar heading](./features/2026-10-04-sidebar-mcp-summary.md)
 - [Todo counts after the sidebar Todo heading](./features/2026-10-04-sidebar-todo-summary.md)
