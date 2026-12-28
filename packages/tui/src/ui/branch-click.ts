@@ -33,7 +33,7 @@ async function open(api: TuiPluginApi, branch: string) {
 
 function noPage(page: VcsBranchPage | undefined, branch: string) {
   if (page?.branch && page.branch !== branch) return `The checkout is on ${page.branch} now, not on ${branch}`
-  if (page?.alias) return `${page.alias} is an SSH alias, so the web address of ${page.remote} is not known`
+  if (page?.alias) return `${page.alias} looks like an SSH alias, so the web address of ${page.remote} is not known`
   if (page?.remote) return `${page.remote} has no page for ${branch}. Is it pushed?`
   return `${branch} has no remote`
 }

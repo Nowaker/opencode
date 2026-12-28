@@ -252,7 +252,7 @@ export const BranchPageInfo = Schema.Struct({
     description: "The branch's page on GitLab, GitHub or another forge; absent when its remote does not have it",
   }),
   alias: Schema.optional(Schema.String).annotate({
-    description: "The remote's host when it is only an SSH alias, which names no web address; there is no url then",
+    description: "The remote's host when it looks like an SSH alias, which names no web address; there is no url then",
   }),
 }).annotate({ identifier: "VcsBranchPage" })
 export type BranchPageInfo = Schema.Schema.Type<typeof BranchPageInfo>

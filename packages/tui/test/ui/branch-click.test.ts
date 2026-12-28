@@ -78,9 +78,9 @@ test("a checkout that moved to another branch opens nothing", async () => {
   })
 })
 
-test("a remote on an SSH alias says so", async () => {
+test("a remote on what looks like an SSH alias says so", async () => {
   await withFooter({ open: true, home: true, page: { alias: "work" } }, async (rig) => {
-    expect(await click(rig, "too-long")).toContain("work is an SSH alias")
+    expect(await click(rig, "too-long")).toContain("work looks like an SSH alias")
     expect(opened).toEqual([])
   })
 })
