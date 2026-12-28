@@ -1,7 +1,7 @@
 export * as BranchPage from "./branch-page"
 
 // The web page of a branch on the forge a git remote URL points to. There is none for a remote with no page, such as a
-// local path, and for an SSH host that is a name from ~/.ssh/config, given as `alias`: it says nothing about the web
+// local path, and for an SSH host that looks like a name from ~/.ssh/config, given as `alias`: it says nothing about the web
 // address. A forge this does not know by its host is taken for a self-hosted GitLab. The page is always http(s), and
 // credentials in the remote URL never reach it.
 export function find(remote: string, branch: string): { url?: string; alias?: string } {
@@ -19,7 +19,8 @@ export function find(remote: string, branch: string): { url?: string; alias?: st
   return { url: `${web ? url.origin : `https://${host}`}/${path}${prefix(host)}${name}` }
 }
 
-// A name with a dot and a top-level domain, or an IP address. `work` and `github.com-work` are aliases.
+// A rule of thumb: a name with a dot and a top-level domain, or an IP address, is taken for a host, so `work` and
+// `github.com-work` count as aliases. An alias spelled like a host, such as `git.work`, cannot be told from one here.
 const PUBLIC_NAME = /^[\p{L}\p{N}.-]+\.(?:\p{L}{2,}|xn--[a-z0-9-]+|\d{1,3})$/iu
 
 // The repository's path with every part encoded, or undefined when a part cannot stand in a web address.
