@@ -1,5 +1,5 @@
 import type { TuiPluginApi, TuiSlotContext, TuiSlotMap, TuiSlotProps } from "@opencode-ai/plugin/tui"
-import { MouseButton, type PluginContext } from "@opentui/core"
+import { CliRenderEvents, MouseButton, type PluginContext } from "@opentui/core"
 import { createSlot, createSolidSlotRegistry, type JSX, type SolidPlugin } from "@opentui/solid"
 import { children, createEffect, createRoot, createSignal } from "solid-js"
 import type { TuiConfig } from "../config"
@@ -160,14 +160,19 @@ export function createSlots() {
           })
       }
 
+      // The release after a lost focus still reaches a section as a drop, wherever the pointer is by then.
+      const cancel = () => {
+        pressed = undefined
+        setDragging(undefined)
+        api.renderer.off(CliRenderEvents.BLUR, cancel)
+      }
+
       // OpenTUI releases the captured origin before delivering the drop to its target.
       const release = () => {
         const gesture = pressed
         if (!gesture) return
         queueMicrotask(() => {
-          if (pressed !== gesture) return
-          pressed = undefined
-          setDragging(undefined)
+          if (pressed === gesture) cancel()
         })
       }
 
@@ -185,11 +190,11 @@ export function createSlots() {
               }
               onMouseDown={function (event) {
                 if (event.button !== MouseButton.LEFT) return
-                pressed = undefined
-                setDragging(undefined)
+                cancel()
                 if (event.y !== this.y) return
                 if (!event.modifiers.ctrl && event.x !== this.x + this.width - 1) return
                 pressed = { name }
+                api.renderer.once(CliRenderEvents.BLUR, cancel)
                 event.preventDefault()
                 api.renderer.clearSelection()
                 api.renderer.setCapturedRenderable(this)
