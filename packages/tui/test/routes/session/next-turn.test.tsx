@@ -152,6 +152,18 @@ test("the override is set from the modal, waits at the bottom of the transcript,
   })
 })
 
+test("a used override says when, as footer.time selects", async () => {
+  for (const [time, line] of [["user", /Next turn override used · .*\d\d:\d\d:\d\d/], ["assistant", /Next turn override used *$/m]] as const) {
+    const fake = owner({ agent: "plan" })
+    const config = { datetime_format: { time: "HH:mm:ss" }, footer: { time } }
+    await withApp({ width: 120, choices: true, nextTurn: fake.source, config }, async (rig) => {
+      await rig.ready("second answer")
+      fake.use(rig, "msg_0101")
+      await rig.until("the used event", () => line.test(rig.frame()))
+    })
+  }
+})
+
 test("Clear drops the override through the owner and the waiting item goes", async () => {
   const fake = owner({ agent: "plan" })
   await withApp({ width: 120, choices: true, nextTurn: fake.source }, async (rig) => {

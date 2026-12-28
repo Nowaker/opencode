@@ -273,7 +273,8 @@ export const Footer = Schema.Struct({
   ),
   duration: footerElement(
     [
-      "How long an entry took. Applies to: assistant (the turn's own message), reasoning (the thinking block),",
+      "How long an entry took. Applies to: user (how long a prompt waited until a turn or step took it, from 10 seconds up),",
+      "assistant (the turn's own message), reasoning (the thinking block),",
       "tool (every tool call: while it runs, a stopwatch in whole seconds; once finished, tenths of a second up to 11 minutes).",
       "Default: reasoning; turns follow /turn-durations (turn_timing.duration); tool calls when the legacy",
       "timestamps list includes 'tool'.",
