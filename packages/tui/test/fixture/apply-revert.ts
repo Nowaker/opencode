@@ -133,7 +133,7 @@ export async function withApp(
     messages: transcript,
   }
   const events = createEventSource()
-  const requests: { method: string; path: string; body?: string }[] = []
+  const requests: { method: string; path: string; search: string; body?: string }[] = []
   const gates = new Map<string, PromiseWithResolvers<Response>[]>()
   const checks = new Set<() => void>()
   const check = () => checks.forEach((run) => run())
@@ -204,6 +204,7 @@ export async function withApp(
       const call = {
         method: request.method,
         path: new URL(request.url).pathname,
+        search: new URL(request.url).search,
         ...(written(request.method) ? { body: await request.clone().text() } : {}),
       }
       requests.push(call)
@@ -308,7 +309,7 @@ function createRig(input: {
   api: TuiPluginApi
   setup: Awaited<ReturnType<typeof createTestRenderer>>
   server: { session: Session; messages: typeof transcript }
-  requests: { method: string; path: string; body?: string }[]
+  requests: { method: string; path: string; search: string; body?: string }[]
   gates: Map<string, PromiseWithResolvers<Response>[]>
   checks: Set<() => void>
   copied: string[]
@@ -374,6 +375,9 @@ function createRig(input: {
       input.requests.filter((call) => call.method === method && call.path === path).length,
     bodies: (path: string, method = "POST") =>
       input.requests.flatMap((call) => (call.method === method && call.path === path ? [JSON.parse(call.body ?? "null")] : [])),
+    /** The query of each POST to `path`. */
+    queries: (path: string) =>
+      input.requests.flatMap((call) => (call.method === "POST" && call.path === path ? [new URLSearchParams(call.search)] : [])),
     /** Holds the next POST or PUT to `path` until the scenario answers it. */
     gate(path: string) {
       const gate = Promise.withResolvers<Response>()

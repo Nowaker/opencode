@@ -8903,6 +8903,7 @@ export type ExperimentalBackgroundCancelData = {
     directory?: string
     workspace?: string
     toolResultForSessionID?: string
+    requestedBySessionID?: string
   }
   url: "/experimental/background/{jobID}/cancel"
 }
@@ -8912,6 +8913,10 @@ export type ExperimentalBackgroundCancelErrors = {
    * BadRequest | InvalidRequestError
    */
   400: EffectHttpApiErrorBadRequest | InvalidRequestError
+  /**
+   * ConflictError
+   */
+  409: ConflictError
 }
 
 export type ExperimentalBackgroundCancelError =

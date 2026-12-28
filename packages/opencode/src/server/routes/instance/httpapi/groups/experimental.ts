@@ -7,6 +7,7 @@ import { Worktree } from "@/worktree"
 import { NonNegativeInt } from "@opencode-ai/core/schema"
 import { Schema } from "effect"
 import { HttpApi, HttpApiEndpoint, HttpApiError, HttpApiGroup, HttpApiSchema, OpenApi } from "effect/unstable/httpapi"
+import { ConflictError } from "../errors"
 import { Authorization } from "../middleware/authorization"
 import { InstanceContextMiddleware } from "../middleware/instance-context"
 import {
@@ -63,6 +64,7 @@ export const ToolListQuery = Schema.Struct({
 export const BackgroundCancelQuery = Schema.Struct({
   ...WorkspaceRoutingQueryFields,
   toolResultForSessionID: Schema.optionalKey(SessionID),
+  requestedBySessionID: Schema.optionalKey(SessionID),
 })
 
 const WorktreeList = Schema.Array(Schema.String)
@@ -255,13 +257,13 @@ export const ExperimentalApi = HttpApi.make("experimental")
           params: { jobID: Schema.String },
           query: BackgroundCancelQuery,
           success: described(Schema.Boolean, "Whether a running job was stopped"),
-          error: HttpApiError.BadRequest,
+          error: [HttpApiError.BadRequest, ConflictError],
         }).annotateMerge(
           OpenApi.annotations({
             identifier: "experimental.background.cancel",
             summary: "Cancel a background job",
             description:
-              "Stop a running background job. An optional toolResultForSessionID scopes the stop to a running background Bash job of that session and marks a winning stop as reported by background_cancel. Returns true only when this request stopped the job.",
+              "Stop a running background job. An optional toolResultForSessionID scopes the stop to a running background Bash job of that session and marks a winning stop as reported by background_cancel. For a person's stop, an optional requestedBySessionID scopes it to a running background Bash job of that session without that mark; a job of another session answers 409. Returns true only when this request stopped the job.",
           }),
         ),
         HttpApiEndpoint.get("resource", ExperimentalPaths.resource, {

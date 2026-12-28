@@ -457,6 +457,11 @@ test("an expanded copy has the todos, questions, subagent and error that opening
     { part: tool(1, "question", { questions: [{ question: "Which one?" }] }, {}), label: "Question call", shown: ["# Questions", "Which one?"] },
     { part: tool(1, "task", { description: "Look around" }, {}), label: "Subagent task", shown: ["General Task — Look around"] },
     { part: failed(bash(1, "make", ""), "It broke."), label: "Tool failed: bash", shown: ["$ make", "It broke."] },
+    {
+      part: tool(1, "bash", { command: "make" }, { metadata: { output: "", exit: null, background: true, jobId: "bash_one" } }),
+      label: "Tool call: bash",
+      shown: ["$ make", "Sent to the background  bash_one"],
+    },
   ]
   for (const item of cases)
     await withApp({ width: 80, height: 60, config }, async (rig) => {

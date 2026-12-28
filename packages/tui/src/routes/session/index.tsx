@@ -26,12 +26,17 @@ import { compareMessage, useSync, type HiddenEdge } from "../../context/sync"
 import { HiddenMessagesDivider, loadAllNote } from "./hidden-divider"
 import { HistoryErrorRow } from "./history-error"
 import {
+  BackgroundCommandLine,
   BashBackgroundAction,
   BashBackgroundButton,
+  backgroundCommand,
+  backgroundCommandText,
   bashBackgroundWidth,
   useBashBackground,
+  type BackgroundCommand,
   type BashBackground,
 } from "./bash-background-action"
+import { createBackgroundEnds } from "./background-ends"
 import type { ApprovedActionActivity } from "@opencode-ai/plugin"
 import { activityShown, approvedPreviewLines, describeActivity, isReceipt } from "./approved-action"
 import { useEvent } from "../../context/event"
@@ -326,6 +331,8 @@ const context = createContext<{
   sync: ReturnType<typeof useSync>
   tui: ReturnType<typeof useTuiConfig>
   messageActions: (messageID: string, partID?: string) => void
+  /** How the background command with this ID ended, once the session was told. */
+  backgroundEnd: ReturnType<typeof createBackgroundEnds>
 }>()
 
 function use() {
@@ -496,6 +503,8 @@ export function Session(props: {
     for (const group of positions.values()) group.sort((a, b) => compareMessage(position(a), position(b)))
     return { positions, pending }
   })
+
+  const backgroundEnd = createBackgroundEnds(messagesBeforeRevert, (messageID) => sync.data.part[messageID] ?? [])
 
   const lastAssistant = createMemo(() => {
     return messages().findLast((x) => x.role === "assistant")
@@ -2058,6 +2067,7 @@ export function Session(props: {
           sync,
           tui: tuiConfig,
           messageActions,
+          backgroundEnd,
         }}
       >
         <box flexDirection="row" flexGrow={1} minHeight={0}>
@@ -3343,6 +3353,8 @@ type ToolBox = {
   readonly endsWithHint: () => boolean
   /** What a running Bash command offers in the last row, where its actions come once it has ended. */
   readonly background: () => BashBackground | undefined
+  /** The command the call left in the background, told above the last row. */
+  readonly sent: () => BackgroundCommand | undefined
 }
 const toolBox = createContext<ToolBox>()
 
@@ -3358,6 +3370,7 @@ function ToolBoxProvider(props: {
   held?: boolean
   hint?: boolean
   background?: BashBackground
+  sent?: BackgroundCommand
   children: JSX.Element
 }) {
   const ctx = use()
@@ -3366,7 +3379,7 @@ function ToolBoxProvider(props: {
   const callCompact = () => call?.compact() === true
   const outputCompact = () => outputIsCompact(ctx, props.part, callCompact(), props.held)
   const joined = createMemo(() => props.output && !(callCompact() && outputCompact()))
-  const endsWithHint = () => props.hint === true && !outputCompact() && props.part.state.status !== "error"
+  const endsWithHint = () => props.hint === true && !props.sent && !outputCompact() && props.part.state.status !== "error"
   // Beside the button the hint and the button stay whole: the message ID gives way first, then the time, then the
   // stopwatch. Decided by the widest stopwatch of a call under an hour, so nothing comes and goes as the seconds count.
   const kept = createMemo(() => {
@@ -3389,7 +3402,7 @@ function ToolBoxProvider(props: {
     return formatToolTimestamp(props.part.state, { ...footer, messageID: undefined, time: footer.time && kept() === "time" })
   })
   return (
-    <toolBox.Provider value={{ part: () => props.part, joined, callCompact, outputCompact, hover, setHover, timestamp, endsWithHint, background: () => props.background }}>
+    <toolBox.Provider value={{ part: () => props.part, joined, callCompact, outputCompact, hover, setHover, timestamp, endsWithHint, background: () => props.background, sent: () => props.sent }}>
       {props.children}
     </toolBox.Provider>
   )
@@ -3427,6 +3440,12 @@ function ToolBoxLines(props: { children: JSX.Element }) {
   )
 }
 
+// The same line in a call's own block, for a call without a box of joined pieces.
+function ToolBoxSent() {
+  const box = useContext(toolBox)
+  return <Show when={!box?.joined() && box?.sent()}>{(sent) => <BackgroundCommandLine {...sent()} />}</Show>
+}
+
 function ToolBoxEnd(props: { box: ToolBox }) {
   const { theme } = useTheme()
   return (
@@ -3435,6 +3454,13 @@ function ToolBoxEnd(props: { box: ToolBox }) {
         <ToolBoxPiece>
           <ToolError part={props.box.part()} />
         </ToolBoxPiece>
+      </Show>
+      <Show when={props.box.sent()}>
+        {(sent) => (
+          <ToolBoxPiece>
+            <BackgroundCommandLine {...sent()} />
+          </ToolBoxPiece>
+        )}
       </Show>
       {/* There from the first output on, so a call that finishes moves nothing: its time and actions fill the row. */}
       <Show when={!props.box.endsWithHint()}>
@@ -4641,6 +4667,15 @@ function Shell(props: ToolProps) {
       }),
     )
   })
+  const backgroundID = createMemo(() => backgroundCommand(props.part)?.id)
+  const told = createMemo(() => {
+    const id = backgroundID()
+    return id ? ctx.backgroundEnd(id) : undefined
+  })
+  const sent = createMemo((): BackgroundCommand | undefined => {
+    const id = backgroundID()
+    return id ? { id, sessionID: props.part.sessionID, ended: told()?.() ?? backgroundCommand(props.part)?.ended } : undefined
+  })
   const output = createMemo(() => stripAnsi(stringValue(props.metadata.output)?.trim() ?? ""))
   const [commandExpanded, setCommandExpanded] = createSignal(false)
   const [outputExpanded, setOutputExpanded] = createSignal(false)
@@ -4676,6 +4711,8 @@ function Shell(props: ToolProps) {
   const [commandClipped, setCommandClipped] = createSignal(false)
   const commandOverflow = () => (commandLimit() === 0 ? command().length > 0 : commandClipped())
   const outputCompact = () => props.part.state.status === "completed" && !ctx.filter().tool_outputs.shown
+  // With its output in full, the line stands in the box below a call kept to one line, and is copied from there.
+  const drawnBelow = () => Boolean(output()) && !outputCompact()
   const expandableOutput = () => !outputCompact() && collapsed().overflow
   const toggleCall = () => {
     const next = commandOverflow() ? !commandExpanded() : !outputExpanded()
@@ -4693,10 +4730,10 @@ function Shell(props: ToolProps) {
   }
 
   return (
-    <ToolBoxProvider part={props.part} output={Boolean(output())} hint={collapsed().overflow} background={background()}>
+    <ToolBoxProvider part={props.part} output={Boolean(output())} hint={collapsed().overflow} background={background()} sent={sent()}>
       <ToolCallDisclosure
         part={props.part}
-        copyText={() => [summary.text(), `$ ${command()}`, stringValue(props.metadata.output) === undefined ? "" : toolErrorText(props.part)].filter(Boolean).join("\n\n")}
+        copyText={() => [summary.text(), `$ ${command()}`, stringValue(props.metadata.output) === undefined ? "" : toolErrorText(props.part), !drawnBelow() && sent() ? backgroundCommandText(sent()!) : ""].filter(Boolean).join("\n\n")}
       >
         <Show
           when={stringValue(props.metadata.output) !== undefined}
@@ -4727,6 +4764,7 @@ function Shell(props: ToolProps) {
                 <ShellCommand command={command()} running={isRunning()} findRef={shellRef} runningRef={inlineRef} />
               </Show>
             </ClippedRows>
+            <ToolBoxSent />
           </BlockTool>
         </Show>
       </ToolCallDisclosure>
