@@ -102,6 +102,11 @@ describe("promptDeliveries", () => {
     expect(states(messages, false)).toEqual({ p: "started", q: "started" })
   })
 
+  test.each(["reject", "cancel"] as const)("a prompt sent after a person ended the turn at a tool call (%s) started a turn", (ended) => {
+    const stopped = { ...assistant("a1", "p", "tool-calls"), ended } as Message
+    expect(states([user("p"), stopped, user("q"), assistant("a2", "q")], true)).toEqual({ p: "started", q: "started" })
+  })
+
   test("the prompt that starts a turn is never queued, and nothing is queued while idle", () => {
     expect(states([user("p"), assistant("a1", "p", "stop"), user("q")], true)).toEqual({ p: "started" })
     expect(states([user("p"), assistant("a1", "p"), user("q")], false)).toEqual({ p: "started" })
