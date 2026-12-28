@@ -67,6 +67,8 @@ export type StreamInput = {
   readonly validateRequest?: (request: PreparedRequest) => Effect.Effect<boolean>
   readonly beforeDispatch?: () => Effect.Effect<boolean>
   readonly preferredReturn?: true
+  /** Have Meridian replay the whole history instead of going on from its own copy of the session. */
+  readonly replayHistory?: boolean
   /** Leave thinking with a fixed budget out of this request. Adaptive thinking stays. */
   readonly withoutManualThinking?: boolean
   readonly autoSwitch?: AutoSwitchContext
@@ -128,13 +130,11 @@ const live: Layer.Layer<
       }
       const trust = yield* MeridianRouting.resolvedTrust()
       const routeProvider = MeridianRouting.routeProvider(input.model.providerID)
-      const target = beforeDispatch && routeProvider && {
-        effort: MeridianRouting.wireEffort({
-          provider: routeProvider,
-          model: input.model,
-          variant: input.user.model.variant ?? null,
-        }),
-      }
+      const target = beforeDispatch && routeProvider && MeridianRouting.requestEffort({
+        provider: routeProvider,
+        model: input.model,
+        variant: input.user.model.variant ?? null,
+      })
       const item = yield* provider.getProvider(input.model.providerID)
       const source = beforeDispatch ? undefined : MeridianRouting.transportFor(trust, input.model, undefined, item.options.baseURL)
       const attribution = input.meridianPurpose
@@ -189,7 +189,7 @@ const live: Layer.Layer<
         options: prepared.params.options,
       }) ?? Effect.succeed(true)
       const fenced = (() => {
-        if (!beforeDispatch || !target || target.effort === undefined) return undefined
+        if (!beforeDispatch || !target) return undefined
         const fence = {
           effort: target.effort,
           singleDispatch: input.retries === 0,
@@ -213,8 +213,13 @@ const live: Layer.Layer<
       const base = item.options.baseURL ?? input.model.api.url
       const meridian = source || fenced || MeridianAttribution.matchesBase(base, input.model.api.npm) ||
         MeridianAttribution.matchesPreservationBase(base, input.model.api.npm)
-      const headers = meridian && !Object.keys(prepared.headers).some((key) => key.toLowerCase() === "x-request-id")
-        ? { ...prepared.headers, "x-request-id": input.requestID ?? crypto.randomUUID() }
+      const named = Object.keys(prepared.headers).some((key) => key.toLowerCase() === "x-request-id")
+      const headers = meridian
+        ? {
+            ...prepared.headers,
+            ...(!named && { "x-request-id": input.requestID ?? crypto.randomUUID() }),
+            ...(input.replayHistory && { "x-meridian-system-prompt-reset": "1" }),
+          }
         : prepared.headers
       if (language instanceof GitLabWorkflowLanguageModel) {
         const workflowModel = language as GitLabWorkflowLanguageModel & {

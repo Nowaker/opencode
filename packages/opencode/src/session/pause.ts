@@ -178,7 +178,8 @@ export function parkReason(message: string, code: Refusal["code"] = REFUSAL_CODE
 }
 
 /** An automatic switch to another provider stopped the step for `cause`. */
-export function switchParkReason(cause: string) {
+export function switchParkReason(reason: string) {
+  const cause = reason === "context-budget" ? "the conversation is too large for it" : reason
   return `opencode paused this session because the automatic switch to another provider could not carry its step over: ${cause}. Send a new prompt to try again, or choose another model.`
 }
 

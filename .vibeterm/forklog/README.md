@@ -36,10 +36,13 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Active features
 
+- [A switched turn goes on after its own tool calls](./features/2026-12-25-switched-turn-goes-on.md)
+- [Long sessions can switch to the other provider and come back](./features/2026-12-23-switch-long-sessions.md)
 - [A stored command or /compact waits until a step answers it](./features/2026-12-23-stored-tasks-wait.md)
 - [An agent or model picked by hand stays until a prompt is sent on it](./features/2026-12-24-hand-pick-stays.md)
 - [A very long session can be compacted](./features/2026-12-23-summary-request-fits.md)
 - [A session back from an automatic switch is ordinary again](./features/2026-12-23-switched-session-home.md)
+- [Claude gets the steps ChatGPT made in between](./features/2026-12-25-claude-full-history.md)
 - [Stored session events count the excluded todo texts instead of repeating them](./features/2026-12-23-counted-todo-exclusions.md)
 - [Closing a tab ends its file watchers before the worker](./features/2026-12-23-watchers-end-first.md)
 - [Undo finds files under any spelling and keeps what it cannot place](./features/2026-12-23-undo-keeps-unclear-files.md)
