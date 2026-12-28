@@ -54,7 +54,7 @@ Follow-up, not done: the text of a slash or shell command goes back to the compo
 - The five tests of `refused-prompt.test.tsx` failed before `719efa3b94`.
 - Oh My OpenAgent: the hook tests 126 pass; the new one failed before the change; `packages/omo-opencode` typecheck clean.
 - `4a841a91c8`: the whole `packages/tui` suite 1782 pass, 1 skip, 1 fail; the failing test answered with a body OpenCode never sends, and passes with a real refusal. `prompt-admission.test.ts` 15 pass, typechecks clean. Eight tests and the image test failed before it.
-- `b2b67af99e`: the whole `packages/tui` suite 1784 pass, 1 skip, 2 fail, with another suite running beside it; the two files pass alone, three times out of three. Typecheck clean.
+- `b2b67af99e`: the whole `packages/tui` suite 1784 pass, 1 skip, 2 fail. The two, in `app-lifecycle.test.tsx`, time out at their 5 seconds on this machine at a load above 60, alone too, and on `fix/prompt-keeps-chat-visible` as well. With a limit of 20 seconds both branches pass 4 of 4. Typecheck clean.
 - Real tab on a throwaway tmux socket with scratch directories, the TUI run from this branch's source with opencode-tools `1ff470f68`: a turn the model refused, a prompt refused by OMO's own Hephaestus hook and a plugin that crashed show in one look at 120x40 and 60x40. The refused text is in the prompt, and **details** opens the stored error with its `ref`.
 
 ## Build and install
