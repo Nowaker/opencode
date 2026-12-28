@@ -38,7 +38,8 @@ it.live("stops within a single event chunk, closes the provider scope, and compl
     expect(out.seen).not.toContain(Session.Event.Error.type)
     expect(out.seen).not.toContain("retry")
     expect(out.requests).toBe(1)
-    expect(out.messages.flatMap((message) => message.parts).filter((part) => part.type === "text" && part.synthetic)).toHaveLength(1)
+    expect(out.synthetic).toHaveLength(1)
+    expect(out.marks).toEqual([{ compaction_closed: true }])
     expect(out.filtered.some((message) => message.info.id === out.original.id)).toBe(false)
   })
 })
@@ -80,7 +81,8 @@ for (const text of ["## Reserved\nfabricated", " \n<begin-records>fabricated", "
       expect(out.filtered.some((message) => message.info.id === out.original.id)).toBe(true)
       expect(out.seen).not.toContain(SessionCompaction.Event.Compacted.type)
       expect(out.seen).not.toContain("retry")
-      expect(out.messages.flatMap((message) => message.parts).some((part) => part.type === "text" && part.synthetic)).toBe(false)
+      expect(out.synthetic).toEqual([])
+      expect(out.marks).toEqual([{ compaction_closed: true }])
     }),
   )
 }

@@ -653,6 +653,8 @@ const layer = Layer.effect(
       const open = yield* session.updatePart(openPart({ sessionID: input.sessionID, messageID: parentID }))
       for (const { part } of marks) if (!living.some((mark) => mark.part === part))
         yield* session.updatePart(closedPart(part))
+      // For an attempt that ends without a summary: this engine is done with it, and the request may be tried again.
+      const stop = session.updatePart(closedPart(open)).pipe(Effect.as("stop" as const))
       yield* session.createMessage(msg)
       const processor = yield* processors.create({
         assistantMessage: msg,
@@ -759,7 +761,7 @@ const layer = Layer.effect(
         processor.message.finish = "error"
         processor.message.time.completed ??= Date.now()
         yield* session.updateMessage(processor.message)
-        return "stop"
+        return yield* stop
       }
       if (summarized.kind === "too-large" || summarized.kind === "too-many") {
         const error = new SessionV1.ContextOverflowError({
@@ -774,9 +776,9 @@ const layer = Layer.effect(
         processor.message.time.completed ??= Date.now()
         yield* session.updateMessage(processor.message)
         yield* events.publish(Session.Event.Error, { sessionID: input.sessionID, error })
-        return "stop"
+        return yield* stop
       }
-      if (summarized.kind === "failed") return "stop"
+      if (summarized.kind === "failed") return yield* stop
       if (summarized.note)
         yield* session.updatePart({
           id: PartID.ascending(),
@@ -787,10 +789,13 @@ const layer = Layer.effect(
           time: { start: Date.now(), end: Date.now() },
         })
 
+      // A compaction made again writes over the note of the lost one: no row is removed, as with its mark. An empty note
+      // says nothing to the model, for when the message it was cut at is gone by now.
+      const lostNote = parent.parts.find(MessageV2.isCompactionNote)
+      if (!cut && lostNote?.type === "text") yield* session.updatePart({ ...lostNote, text: "" })
       if (cut) {
         yield* session.updatePart({
-          // A compaction made again writes over the note of the lost one: no row is removed, as with its mark.
-          id: parent.parts.find(MessageV2.isCompactionNote)?.id ?? PartID.ascending(),
+          id: lostNote?.id ?? PartID.ascending(),
           messageID: parentID,
           sessionID: input.sessionID,
           type: "text",

@@ -9722,6 +9722,29 @@ for (const [name, engine, remade] of [
   )
 }
 
+it.instance("a compaction made again without the message it was to cut at empties the note of the lost one", () =>
+  Effect.gen(function* () {
+    const store = yield* InstanceStore.Service
+    const { directory } = yield* TestInstance
+    const { llm, prompt, sessions, sessionID, turn, sent } = yield* summaryWithoutBoundary(Effect.never)
+    yield* store.disposeDirectory(directory, "exit")
+    yield* Fiber.await(turn)
+    const request = (yield* sessions.messages({ sessionID })).flatMap((msg) => msg.parts).find((part) => part.type === "compaction")
+    if (request?.type !== "compaction") throw new Error("expected the request")
+    yield* sessions.updatePart({ ...request, cut: MessageID.ascending() })
+    const note = yield* sessions.updatePart({
+      id: PartID.ascending(), messageID: request.messageID, sessionID, type: "text", synthetic: true,
+      text: "held back by the lost one", metadata: { compaction_note: true },
+    })
+    for (const text of ["the summary", "the work goes on"]) yield* llm.text(text)
+    yield* prompt.loop({ sessionID })
+    expect(yield* sessions.getPart({ sessionID, messageID: note.messageID, partID: note.id })).toMatchObject({ text: "" })
+    expect(yield* sent).toHaveLength(2)
+    expect((yield* sent).join()).not.toContain("held back by the lost one")
+  }),
+  30_000,
+)
+
 it.instance("a compaction another engine goes on from while this one waits for the database is not made again", () =>
   Effect.gen(function* () {
     const store = yield* InstanceStore.Service
