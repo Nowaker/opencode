@@ -94,6 +94,8 @@ export const Info = Schema.Struct({
     machineId: optional(Schema.String),
     /** The waiting engine's process start time (epoch ms): a reused pid started at another time is another process. */
     startedAt: optional(NonNegativeInt),
+    /** The same on Linux, as the kernel counts it: from this boot, so that setting the clock does not move it. */
+    boot: optional(Schema.Struct({ id: Schema.String, startTicks: NonNegativeInt })),
   })),
 }).annotate({ identifier: "SessionPause" })
 

@@ -7,6 +7,7 @@ import { Effect, Option } from "effect"
 import { execFileSync } from "node:child_process"
 import { randomUUID } from "node:crypto"
 import { hostname } from "node:os"
+import { Engine } from "@/owner/engine"
 import { OwnerQuiescence } from "@/owner/quiescence"
 import { currentFence, sameAuthority, writeExactOwner, type ExactOwnerFence } from "./exact-owner-fence"
 import { MessageHistoryState } from "./message-history-state"
@@ -65,8 +66,9 @@ const START_TOLERANCE_MS = 10_000
 export function localOwner(): NonNullable<SessionPause.Info["waiter"]> {
   const machineId = process.env.VIBETERM_MACHINE_ID?.trim()
   const startedAt = ownStart()
+  const { boot } = Engine.self()
   return { owner: OwnerQuiescence.status().ownerID, pid: process.pid, host: hostname(), ...(machineId && { machineId }),
-    ...(startedAt !== undefined && { startedAt }) }
+    ...(startedAt !== undefined && { startedAt }), ...(boot && { boot }) }
 }
 
 // Elapsed time as `ps` prints it: [[dd-]hh:]mm:ss.
@@ -93,24 +95,32 @@ export const ownStart = () => (readStart ??= { at: processStartedAt(process.pid)
 /**
  * Whether the engine named in a receipt or pause is proven gone. Only an owner on this machine can be judged: by
  * machine identity, or by hostname for an owner written before identities were recorded. Its own process counts as
- * gone for the caller to check that no local loop or waiter still holds the session.
+ * gone for the caller to check that no local loop or waiter still holds the session. An owner whose number is in use and
+ * whose start cannot be compared may live: it is left alone until that process ends.
  */
 export function ownerGone(owner: SessionPause.Info["waiter"]) {
   if (!owner) return false
   const machineId = process.env.VIBETERM_MACHINE_ID?.trim()
   if (owner.machineId !== undefined ? !machineId || owner.machineId !== machineId : owner.host !== hostname()) return false
-  if (owner.pid === process.pid) {
-    if (owner.owner === OwnerQuiescence.status().ownerID) return true
-    const startedAt = ownStart()
-    return owner.startedAt !== undefined && startedAt !== undefined && Math.abs(owner.startedAt - startedAt) > START_TOLERANCE_MS
+  const own = owner.pid === process.pid
+  if (own && owner.owner === OwnerQuiescence.status().ownerID) return true
+  if (!own) {
+    try {
+      process.kill(owner.pid, 0)
+    } catch (error) {
+      if (error instanceof Error && "code" in error && error.code === "ESRCH") return true
+    }
   }
-  try {
-    process.kill(owner.pid, 0)
-  } catch (error) {
-    if (error instanceof Error && "code" in error && error.code === "ESRCH") return true
+  if (process.platform === "linux") {
+    // `ps` counts from a boot time that moves when the clock is set, so it would take a living owner for a later process.
+    const here = Engine.self().boot
+    if (!owner.boot || !here) return false
+    if (owner.boot.id !== here.id) return true
+    const running = own ? here : Engine.bootOf(owner.pid)
+    return running !== undefined && running.startTicks !== owner.boot.startTicks
   }
   if (owner.startedAt === undefined) return false
-  const running = processStartedAt(owner.pid)
+  const running = own ? ownStart() : processStartedAt(owner.pid)
   return running !== undefined && Math.abs(running - owner.startedAt) > START_TOLERANCE_MS
 }
 

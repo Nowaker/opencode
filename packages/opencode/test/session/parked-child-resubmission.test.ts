@@ -18,6 +18,7 @@ import { Cause, Clock, Context, Deferred, Effect, Exit, Fiber, Latch, Layer, Opt
 import { TestClock } from "effect/testing"
 import { BackgroundJob } from "@/background/job"
 import { Config } from "@/config/config"
+import { Engine } from "@/owner/engine"
 import { OwnerQuiescence } from "@/owner/quiescence"
 import { Permission } from "@/permission"
 import { RuntimeFlags } from "@/effect/runtime-flags"
@@ -177,7 +178,8 @@ test("a receipt owner is identified by machine and process start, never by hostn
   const exited = Bun.spawnSync(["true"]).pid
   expect(ParkedChildRecovery.ownerGone({ ...owner, pid: exited, startedAt: Date.now() })).toBe(true)
   expect(ParkedChildRecovery.ownerGone({ ...owner, pid: exited, machineId: "another-machine", startedAt: Date.now() })).toBe(false)
-  expect(ParkedChildRecovery.ownerGone({ ...owner, pid: 1, startedAt: Date.now() })).toBe(true)
+  // Its number has gone to a process that started at another time. On Linux only the boot tells, which this owner lacks.
+  expect(ParkedChildRecovery.ownerGone({ ...owner, pid: 1, startedAt: Date.now() })).toBe(process.platform !== "linux")
   const running = Bun.spawn(["sleep", "30"])
   const startedAt = Date.now()
   expect(ParkedChildRecovery.ownerGone({ ...owner, pid: running.pid, startedAt })).toBe(false)
@@ -185,6 +187,36 @@ test("a receipt owner is identified by machine and process start, never by hostn
   await running.exited
   expect(ParkedChildRecovery.ownerGone({ ...owner, pid: running.pid, startedAt })).toBe(true)
   expect(ParkedChildRecovery.ownerGone({ owner: "legacy", host: "a-hostname-from-another-boot", pid: exited })).toBe(false)
+})
+
+test.skipIf(process.platform !== "linux")("on Linux the clock does not decide whether a receipt owner is gone", async () => {
+  const running = Bun.spawn(["sleep", "30"])
+  const engine = (pid: number) => {
+    const boot = Engine.bootOf(pid)
+    if (!boot) throw new Error("the kernel did not tell when the process started")
+    return { owner: "replaced-owner", host: "a-hostname-from-another-boot", machineId, pid, startedAt: Date.now(), boot }
+  }
+  const other = engine(running.pid)
+  try {
+    // Another process, and an earlier engine that had this process's own number.
+    for (const owner of [other, engine(process.pid)]) {
+      // The clock was set by minutes since the owner was stored.
+      for (const minutes of [-10, 10]) {
+        const startedAt = owner.startedAt + minutes * 60_000
+        expect(ParkedChildRecovery.ownerGone({ ...owner, startedAt })).toBe(false)
+        // One stored without the boot may live.
+        expect(ParkedChildRecovery.ownerGone({ ...owner, startedAt, boot: undefined })).toBe(false)
+      }
+      // The number has gone to another process, in this boot or in another one.
+      expect(ParkedChildRecovery.ownerGone({ ...owner, boot: { ...owner.boot, startTicks: owner.boot.startTicks - 1 } })).toBe(true)
+      expect(ParkedChildRecovery.ownerGone({ ...owner, boot: { ...owner.boot, id: "another-boot" } })).toBe(true)
+    }
+  } finally {
+    running.kill()
+    await running.exited
+  }
+  expect(ParkedChildRecovery.ownerGone(other)).toBe(true)
+  expect(ParkedChildRecovery.ownerGone({ ...other, boot: undefined })).toBe(true)
 })
 
 for (const state of ["pending", "claimed"] as const) {
@@ -247,11 +279,20 @@ it.instance("recovery leaves a receipt whose owner still runs on this machine al
     const pauses = yield* SessionPause.Service
     const { child, handoff } = yield* lostBeforeDispatch(fixture, "living-owner")
     const session = yield* sessions.get(child.id)
+    const stored = sessions.get(child.id).pipe(Effect.map((session) =>
+      ParkedChildResubmission.receipts(session)?.find((entry) => entry.messageID === handoff.messageID)?.waiterOwner))
+    // The receipt names the engine as the pause did, on Linux with the boot.
+    expect(yield* stored).toEqual(ParkedChildRecovery.localOwner())
+    expect((yield* stored)?.boot).toEqual(Engine.bootOf(process.pid))
     const living = Bun.spawn(["sleep", "30"])
     yield* Effect.addFinalizer(() => Effect.sync(() => living.kill()))
-    const owner = { owner: "living-owner", pid: living.pid, host: "this-machine", machineId, startedAt: Date.now() }
+    const boot = Engine.bootOf(living.pid)
+    // Where the kernel tells the start, the clock was set forward by ten minutes since.
+    const owner = { owner: "living-owner", pid: living.pid, host: "this-machine", machineId,
+      startedAt: Date.now() - (boot ? 600_000 : 0), ...(boot && { boot }) }
     yield* ParkedChildResubmission.write(sessions, session, (ParkedChildResubmission.receipts(session) ?? []).map((entry) =>
       entry.messageID === handoff.messageID ? { ...entry, waiterOwner: owner } : entry))
+    expect(yield* stored).toEqual(owner)
     expect(yield* prompts.recoverParkedChildren()).toBe(0)
     expect(yield* prompts.recoverParkedChild({ sessionID: child.id, fence: { ...handoff.fence, deadlineMs: Date.now() + 10_000 } }))
       .toEqual({ kind: "refused", code: "owner-alive" })
@@ -275,7 +316,7 @@ test("an owner started in a worker records its process start, not the worker's",
   }
 })
 
-test("an owner whose process start cannot be read records none and is never judged gone by start time", () => {
+test("an owner whose process start `ps` does not tell records none, and off Linux is never judged gone by it", () => {
   const run = (path: string) => {
     const child = Bun.spawnSync([process.execPath, new URL("../fixture/owner-start-cli.ts", import.meta.url).pathname],
       { cwd: new URL("../..", import.meta.url).pathname, env: { ...process.env, PATH: path, VIBETERM_MACHINE_ID: machineId } })
@@ -287,7 +328,8 @@ test("an owner whose process start cannot be read records none and is never judg
   }
   const unreadable = run(`${new URL("../fixture/failing-ps", import.meta.url).pathname}:${process.env.PATH ?? ""}`)
   expect(unreadable.owner.startedAt).toBeUndefined()
-  expect(unreadable.replaced).toBe(false)
+  // Linux tells the start without `ps`.
+  expect(unreadable.replaced).toBe(process.platform === "linux")
   const readable = run(process.env.PATH ?? "")
   expect(readable.owner.startedAt).toEqual(expect.any(Number))
   expect(readable.replaced).toBe(true)

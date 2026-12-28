@@ -797,6 +797,10 @@ export type SessionPause = {
     host: string
     machineId?: string
     startedAt?: number
+    boot?: {
+      id: string
+      startTicks: number
+    }
   }
 }
 

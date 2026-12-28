@@ -8,5 +8,6 @@ const calls = () => {
 }
 const loaded = calls()
 const owner = ParkedChildRecovery.localOwner()
-const replaced = ParkedChildRecovery.ownerGone({ ...owner, owner: "a-replaced-owner", startedAt: Date.now() - 3_600_000 })
+const replaced = ParkedChildRecovery.ownerGone({ ...owner, owner: "a-replaced-owner", startedAt: Date.now() - 3_600_000,
+  ...(owner.boot && { boot: { ...owner.boot, startTicks: owner.boot.startTicks - 1 } }) })
 console.log(JSON.stringify({ owner, replaced, again: ParkedChildRecovery.localOwner(), lookups: { loaded, used: calls() } }))
