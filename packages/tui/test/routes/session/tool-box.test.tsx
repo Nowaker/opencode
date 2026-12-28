@@ -442,6 +442,8 @@ for (const [name, config, run] of [
             await frame(rig)
           }
           expect(rig.frame()).toContain(target)
+          // The command is measured once it scrolls into view, and the hint that it is cut comes a frame later.
+          if (place === "at the command" && run === command) await rig.until("the hint", () => rig.frame().includes("Click to expand"))
         }
         const read = () => rows(rig).flatMap((row, y) => (/result \d+/.test(row) ? [`${y} ${row}`] : []))
         const before = read()
