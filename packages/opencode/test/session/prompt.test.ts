@@ -2,6 +2,7 @@ import { ConfigV1 } from "@opencode-ai/core/v1/config/config"
 import { OwnerQuiescence } from "@/owner/quiescence"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { Database } from "@opencode-ai/core/database/database"
+import { DatabaseTransaction } from "@opencode-ai/core/database/transaction"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { Global } from "@opencode-ai/core/global"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
@@ -14,8 +15,10 @@ import { Cause, Clock, Deferred, Duration, Effect, Exit, Fiber, Layer, Schema, S
 import { TestClock } from "effect/testing"
 import type { ModelMessage } from "ai"
 import { ChildProcessSpawner } from "effect/unstable/process"
+import os from "node:os"
 import path from "path"
 import { closeSync, constants, openSync } from "fs"
+import { chmod, mkdtemp, rm } from "fs/promises"
 import { randomBytes } from "crypto"
 import { crc32, deflateSync } from "zlib"
 import { fileURLToPath, pathToFileURL } from "url"
@@ -9375,6 +9378,58 @@ for (const [name, behind] of [["a second cut-off step", "step"], ["a notice", "n
   )
 }
 
+it.instance("a tool a pause held back never runs when another one of its step is rejected", () =>
+  Effect.gen(function* () {
+    const { llm, dir } = yield* useServerConfig(twoModelCfg)
+    const permission = yield* Permission.Service
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const { id: sessionID } = yield* sessions.create({
+      title: "Pinned",
+      permission: [...allowAll, { permission: "glob", pattern: "*", action: "ask" }],
+    })
+    const paused = yield* Deferred.make<void>()
+    const marker = path.join(dir, "ran-after-rejection")
+    const step = reply()
+      .tool("glob", { pattern: "**/*.txt" })
+      .tool("bash", { command: `touch '${marker}'`, description: "mark" })
+      .wait(deferredAsPromise(paused))
+      .item()
+    if (step.type !== "sse") throw new Error("expected a streamed step")
+    // The first tool call arrives before the pause, the second after it.
+    yield* llm.push({ ...step, head: [...step.head, ...step.tail.slice(0, 2)], tail: step.tail.slice(2) })
+    const turn = yield* prompt.prompt(typedInput(sessionID, "rejected work")).pipe(Effect.forkChild)
+    const request = yield* pollWithTimeout(
+      permission.list().pipe(Effect.map((items) => items.find((item) => item.sessionID === sessionID))),
+      "permission was never asked",
+    )
+    yield* prompt.pause({ sessionID })
+    yield* Deferred.succeed(paused, undefined)
+    const held = Effect.map(sessions.messages({ sessionID }), (msgs) =>
+      msgs.flatMap((msg) => msg.parts).find((part) => part.type === "tool" && part.tool === "bash"))
+    yield* pollWithTimeout(
+      held.pipe(Effect.map((part) => (part && SessionPause.isDeferred(part as SessionV1.ToolPart) ? true : undefined))),
+      "the pause never held the second tool back",
+    )
+    const pending = (yield* held)!
+    const notRun = { state: { status: "error", error: "not run: another tool call of its step was rejected" } }
+    yield* permission.reply({ requestID: request.id, reply: "reject" })
+    yield* Fiber.await(turn)
+    expect(yield* held).toMatchObject(notRun)
+
+    expect((yield* prompt.unpause({ sessionID })).deferred).toBe(0)
+    // What an engine leaves that died between the rejection and that record.
+    yield* sessions.updatePart(pending)
+    yield* llm.text("the answer")
+    yield* prompt.prompt(typedInput(sessionID, "do this instead"))
+    expect(yield* held).toMatchObject(notRun)
+    expect(yield* llm.calls).toBe(2)
+    expect(yield* Effect.promise(() => Bun.file(marker).exists())).toBe(false)
+  }),
+  { git: true },
+  30_000,
+)
+
 it.instance("a /compact canceled before it starts does not bring rejected work back", () =>
   Effect.gen(function* () {
     const { llm, compaction, prompt, sessionID, requests } = yield* rejectedTurn()
@@ -9459,32 +9514,271 @@ for (const cancels of [1, 2]) {
   )
 }
 
-it.instance("a prompt waiting for an automatic compaction is answered when a killed engine cut off the summary", () =>
+/** The mark of a compaction that another engine is making, with a process that is there. */
+const openElsewhere = Effect.fn("test.openElsewhere")(function* (startedAt = Date.now()) {
+  const other = yield* Effect.acquireRelease(
+    Effect.sync(() => Bun.spawn(["sleep", "60"])),
+    (child) => Effect.sync(() => child.kill()),
+  )
+  return { compaction_open: { owner: "another engine", pid: other.pid, host: os.hostname(), startedAt } }
+})
+
+/** Puts a `ps` first on the path that fails, as on a machine out of processes. */
+const failingPs = Effect.acquireRelease(
+  Effect.promise(async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "ps-"))
+    await Bun.write(path.join(dir, "ps"), "#!/bin/sh\nexit 1\n")
+    await chmod(path.join(dir, "ps"), 0o755)
+    const before = process.env.PATH
+    process.env.PATH = `${dir}:${before}`
+    return { dir, before }
+  }),
+  ({ dir, before }) => Effect.promise(async () => {
+    process.env.PATH = before
+    await rm(dir, { recursive: true, force: true })
+  }),
+)
+
+for (const lives of [false, true, "maybe"] as const) {
+  const writer = { false: "a killed engine cut off", true: "another engine still writes", maybe: "an engine that may live left" }[`${lives}`]
+  it.instance(`a prompt waiting for an automatic compaction is answered when ${writer} the summary`, () =>
+    Effect.gen(function* () {
+      if (lives === "maybe") yield* failingPs
+      const { llm } = yield* useServerConfig((url) => takeoverConfig(url, "next_step"))
+      const compaction = yield* SessionCompaction.Service
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const { id: sessionID } = yield* sessions.create({ title: "Pinned", permission: allowAll })
+      for (const text of ["the first answer", "the summary", "the second answer", "unexpected extra response"]) yield* llm.text(text)
+      yield* prompt.prompt(typedInput(sessionID, "the first prompt"))
+      // What the engine leaves: the prompt, the compaction it needed, and a summary that never finished.
+      yield* prompt.prompt({ ...typedInput(sessionID, "the waiting prompt"), noReply: true })
+      yield* compaction.create({ sessionID, agent: "build", model: ref, auto: true })
+      const request = (yield* sessions.messages({ sessionID })).at(-1)!
+      const cutOff = yield* sessions.createMessage({
+        id: MessageID.ascending(), sessionID, role: "assistant", parentID: request.info.id, summary: true,
+        mode: "compaction", agent: "compaction", modelID: takeover.modelID, providerID: takeover.providerID, cost: 0,
+        path: { cwd: "/", root: "/" }, tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+        time: { created: Date.now() },
+      })
+      yield* sessions.updatePart({
+        id: PartID.ascending(), messageID: cutOff.id, sessionID, type: "text", text: "half a summary",
+      })
+      if (lives) yield* sessions.updatePart({
+        id: PartID.ascending(), messageID: request.info.id, sessionID, type: "text", text: "", synthetic: true, ignored: true,
+        metadata: yield* openElsewhere(),
+      })
+      const { db } = yield* Database.Service
+      const updatedAt = (id: MessageID) => db.select({ at: MessageTable.time_updated }).from(MessageTable)
+        .where(eq(MessageTable.id, id)).get().pipe(Effect.orDie, Effect.map((row) => row!.at))
+      yield* db.update(MessageTable).set({ time_updated: 1 }).where(eq(MessageTable.id, cutOff.id)).run().pipe(Effect.orDie)
+      yield* prompt.loop({ sessionID })
+
+      const sent = (yield* llm.inputs).slice(1).map((body) => JSON.stringify(body))
+      expect(sent).toHaveLength(2)
+      expect(sent[0]).not.toContain("the waiting prompt")
+      for (const body of sent) expect(body).not.toContain("half a summary")
+      // Session sync copies a changed row to other machines only when its time moved.
+      if (!lives) expect(yield* updatedAt(cutOff.id)).toBeGreaterThan(1)
+      const half = (yield* sessions.messages({ sessionID })).find((msg) => msg.info.id === cutOff.id)!
+      expect(half.info.role === "assistant" && summaryState({ info: half.info, parts: half.parts }))
+        .toEqual(["half a summary", lives ? undefined : "MessageAbortedError", undefined, !lives])
+      expect(sent[1]).toContain("the waiting prompt")
+      expect((yield* llm.hits).at(-1)?.body.model).toBe(ref.modelID)
+    }),
+    30_000,
+  )
+}
+
+const summaryState = ({ info, parts }: { info: SessionV1.Assistant; parts: SessionV1.Part[] }) => [
+  parts.flatMap((part) => (part.type === "text" ? [part.text] : [])).join(""), info.error?.name, info.finish, info.time.completed !== undefined,
+]
+
+/** A turn whose automatic compaction, with a prompt queued behind it, meets `hook` just after the summary is stored. */
+const summaryWithoutBoundary = Effect.fn("test.summaryWithoutBoundary")(function* (
+  hook: Effect.Effect<void>,
+  answer?: string,
+) {
+  const compaction = yield* SessionCompaction.Service
+  const prompt = yield* SessionPrompt.Service
+  const sessions = yield* Session.Service
+  const plugin = yield* Plugin.Service
+  const trigger = plugin.trigger
+  const reached = yield* Deferred.make<void>()
+  const asked = spyOn(plugin, "trigger").mockImplementation((name, input, output) => {
+    if (name !== "experimental.compaction.autocontinue" || Deferred.isDoneUnsafe(reached)) return trigger(name, input, output)
+    return Deferred.succeed(reached, undefined).pipe(Effect.andThen(hook), Effect.andThen(trigger(name, input, output)))
+  })
+  yield* Effect.addFinalizer(() => Effect.sync(() => asked.mockRestore()))
+  const { llm } = yield* useServerConfig(twoModelCfg)
+  const { id: sessionID } = yield* sessions.create({ title: "Pinned", permission: allowAll })
+  const step = yield* Deferred.make<void>()
+  yield* llm.push(
+    reply().tool("first", { value: "a" }).wait(deferredAsPromise(step)),
+    reply().text("the lost summary").stop(),
+    ...(answer ? [reply().text(answer).stop()] : []),
+  )
+  const turn = yield* prompt.prompt(typedInput(sessionID, "do the work")).pipe(Effect.forkChild)
+  yield* llm.wait(1)
+  yield* prompt.prompt({ ...typedInput(sessionID, "the queued prompt"), noReply: true })
+  yield* compaction.create({ sessionID, agent: "build", model: ref, auto: true })
+  yield* Deferred.succeed(step, undefined)
+  yield* awaitWithTimeout(Deferred.await(reached), "the summary was never settled", "20 seconds")
+  const sent = Effect.map(llm.inputs, (bodies) => bodies.slice(2).map((body) => JSON.stringify(body)))
+  const open = Effect.map(sessions.messages({ sessionID }), (msgs) =>
+    msgs.flatMap((msg) => msg.parts).filter((part) => part.type === "text" && part.metadata?.compaction_open))
+  const summaries = Effect.map(sessions.messages({ sessionID }), (msgs) => msgs.flatMap(({ info, parts }) =>
+    info.role === "assistant" && info.summary ? [summaryState({ info, parts })] : []))
+  return { llm, prompt, sessions, sessionID, turn, sent, open, summaries }
+})
+
+for (const next of ["the engine's next run", "a new prompt"] as const) {
+  it.instance(`${next} finishes a compaction whose engine went away between the summary and its continuation`, () =>
+    Effect.gen(function* () {
+      const store = yield* InstanceStore.Service
+      const { directory } = yield* TestInstance
+      const { llm, prompt, sessionID, turn, sent: requests, open, summaries } = yield* summaryWithoutBoundary(Effect.never)
+      yield* store.disposeDirectory(directory, "exit")
+      yield* Fiber.await(turn)
+      expect(yield* open).toHaveLength(1)
+      for (const text of ["the summary", "the work goes on", "unexpected extra response"]) yield* llm.text(text)
+      yield* next === "a new prompt" ? prompt.prompt(typedInput(sessionID, "the new prompt")) : prompt.loop({ sessionID })
+
+      const sent = yield* requests
+      expect(sent).toHaveLength(2)
+      expect(sent[0]).not.toContain("the queued prompt")
+      for (const body of sent) expect(body).not.toContain("the lost summary")
+      expect(sent[1]).toContain("the summary")
+      expect(occurrences(sent[1]!, "the queued prompt")).toBe(1)
+      expect(occurrences(sent[1]!, goOn)).toBe(1)
+      if (next === "a new prompt") expect(sent[1]!.indexOf("the new prompt")).toBeGreaterThan(sent[1]!.indexOf("the queued prompt"))
+      expect(yield* open).toEqual([])
+      // Another machine can hold a copy of the lost summary, so it is not deleted.
+      expect(yield* summaries).toEqual([["the lost summary", "MessageAbortedError", undefined, true], ["the summary", undefined, "stop", true]])
+    }),
+    30_000,
+  )
+}
+
+it.instance("a compaction an older engine completed stays completed, though its request is still marked", () =>
   Effect.gen(function* () {
-    const { llm } = yield* useServerConfig((url) => takeoverConfig(url, "next_step"))
-    const compaction = yield* SessionCompaction.Service
-    const prompt = yield* SessionPrompt.Service
-    const sessions = yield* Session.Service
-    const { id: sessionID } = yield* sessions.create({ title: "Pinned", permission: allowAll })
-    for (const text of ["the first answer", "the summary", "the second answer", "unexpected extra response"]) yield* llm.text(text)
-    yield* prompt.prompt(typedInput(sessionID, "the first prompt"))
-    // What the engine leaves: the prompt, the compaction it needed, and a summary that never finished.
-    yield* prompt.prompt({ ...typedInput(sessionID, "the waiting prompt"), noReply: true })
-    yield* compaction.create({ sessionID, agent: "build", model: ref, auto: true })
-    const request = (yield* sessions.messages({ sessionID })).at(-1)!
+    const store = yield* InstanceStore.Service
+    const { directory } = yield* TestInstance
+    const { llm, prompt, sessions, sessionID, turn, sent: requests, open } = yield* summaryWithoutBoundary(Effect.never)
+    yield* store.disposeDirectory(directory, "exit")
+    yield* Fiber.await(turn)
+    expect(yield* open).toHaveLength(1)
+    // The older engine went on with the conversation and knew nothing of the mark.
+    const queued = (yield* sessions.messages({ sessionID })).findLast((msg) => msg.info.role === "user")!
     yield* sessions.createMessage({
-      id: MessageID.ascending(), sessionID, role: "assistant", parentID: request.info.id, summary: true,
-      mode: "compaction", agent: "compaction", modelID: takeover.modelID, providerID: takeover.providerID, cost: 0,
+      id: MessageID.ascending(), sessionID, role: "assistant", parentID: queued.info.id, finish: "stop",
+      mode: "build", agent: "build", modelID: ref.modelID, providerID: ref.providerID, cost: 0,
       path: { cwd: "/", root: "/" }, tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
-      time: { created: Date.now() },
+      time: { created: Date.now(), completed: Date.now() },
     })
+    for (const text of ["the answer", "unexpected extra response"]) yield* llm.text(text)
+    yield* prompt.prompt(typedInput(sessionID, "the new prompt"))
+
+    const sent = yield* requests
+    expect(sent).toHaveLength(1)
+    expect(sent[0]).toContain("the lost summary")
+    expect(sent[0]).not.toContain("do the work")
+  }),
+  30_000,
+)
+
+for (const [name, startedAt, remade, ps] of [
+  ["leaves a compaction alone whose engine lives", () => Date.now(), false],
+  ["leaves a compaction alone whose engine may live", () => Date.now(), false, failingPs],
+  ["makes a compaction again whose engine died and left its process number to a new process", () => Date.now() - 3_600_000, true],
+] as const) {
+  it.instance(`a run ${name}`, () =>
+    Effect.gen(function* () {
+      const store = yield* InstanceStore.Service
+      const { directory } = yield* TestInstance
+      const { llm, prompt, sessions, sessionID, turn, sent, open, summaries } = yield* summaryWithoutBoundary(Effect.never)
+      yield* store.disposeDirectory(directory, "exit")
+      yield* Fiber.await(turn)
+      const [mark] = yield* open
+      if (mark?.type !== "text") throw new Error("expected the mark")
+      yield* sessions.updatePart({ ...mark, metadata: yield* openElsewhere(startedAt()) })
+      if (ps) yield* ps
+      for (const text of ["the summary", "the work goes on"]) yield* llm.text(text)
+      yield* prompt.loop({ sessionID })
+      expect(yield* sent).toHaveLength(remade ? 2 : 0)
+      expect((yield* summaries)[0]).toEqual(["the lost summary", remade ? "MessageAbortedError" : undefined, remade ? undefined : "stop", true])
+      expect(yield* open).toHaveLength(remade ? 0 : 1)
+    }),
+    30_000,
+  )
+}
+
+it.instance("a compaction another engine goes on from while this one waits for the database is not made again", () =>
+  Effect.gen(function* () {
+    const store = yield* InstanceStore.Service
+    const { directory } = yield* TestInstance
+    const { prompt, sessions, sessionID, turn, sent, summaries } = yield* summaryWithoutBoundary(Effect.never)
+    yield* store.disposeDirectory(directory, "exit")
+    yield* Fiber.await(turn)
+    const queued = (yield* sessions.messages({ sessionID })).findLast((msg) => msg.info.role === "user")!
+    const requireHome = sessions.requireExecutionHome
+    let steps = 0
+    const home = spyOn(sessions, "requireExecutionHome").mockImplementation((id) => Effect.gen(function* () {
+      // Outside a transaction this runs at once. Inside one, the check has just got the write lock.
+      let locked = true
+      yield* DatabaseTransaction.afterCommit(Effect.sync(() => { locked = false }))
+      if (locked && steps++ === 0) yield* sessions.updateMessage({
+        id: MessageID.ascending(), sessionID, role: "assistant", parentID: queued.info.id, finish: "stop",
+        mode: "build", agent: "build", modelID: ref.modelID, providerID: ref.providerID, cost: 0,
+        path: { cwd: "/", root: "/" }, tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+        time: { created: Date.now(), completed: Date.now() },
+      })
+      return yield* requireHome(id)
+    }))
+    yield* Effect.addFinalizer(() => Effect.sync(() => home.mockRestore()))
     yield* prompt.loop({ sessionID })
 
-    const sent = (yield* llm.inputs).slice(1).map((body) => JSON.stringify(body))
-    expect(sent).toHaveLength(2)
-    expect(sent[0]).not.toContain("the waiting prompt")
-    expect(sent[1]).toContain("the waiting prompt")
-    expect((yield* llm.hits).at(-1)?.body.model).toBe(ref.modelID)
+    expect(steps).toBeGreaterThan(0)
+    expect(yield* sent).toEqual([])
+    expect(yield* summaries).toEqual([["the lost summary", undefined, "stop", true]])
+  }),
+  30_000,
+)
+
+it.instance("a plugin that fails after a summary does not keep the queued prompt from being answered", () =>
+  Effect.gen(function* () {
+    const { turn, sent: requests, open } = yield* summaryWithoutBoundary(
+      Effect.die(new Error("the plugin failed")), "the work goes on",
+    )
+    expect(Exit.isSuccess(yield* Fiber.await(turn))).toBe(true)
+
+    const sent = yield* requests
+    expect(sent).toHaveLength(1)
+    expect(sent[0]).toContain("the lost summary")
+    expect(occurrences(sent[0]!, "the queued prompt")).toBe(1)
+    expect(occurrences(sent[0]!, goOn)).toBe(1)
+    expect(yield* open).toEqual([])
+  }),
+  30_000,
+)
+
+it.instance("a continuation that cannot be stored does not have the conversation summarized again", () =>
+  Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const removePart = sessions.removePart
+    const { llm, prompt, sessionID, turn, sent: requests, open } = yield* summaryWithoutBoundary(Effect.gen(function* () {
+      const broken = spyOn(sessions, "removePart").mockImplementationOnce(() => Effect.die(new Error("disk full")))
+      broken.mockImplementation(removePart)
+    }))
+    expect(Exit.isSuccess(yield* Fiber.await(turn))).toBe(false)
+    expect(yield* open).toEqual([])
+    for (const text of ["the answer", "unexpected extra response"]) yield* llm.text(text)
+    yield* prompt.prompt(typedInput(sessionID, "the new prompt"))
+
+    const sent = yield* requests
+    expect(sent).toHaveLength(1)
+    expect(sent[0]).toContain("the lost summary")
+    expect(sent[0]).toContain("the new prompt")
   }),
   30_000,
 )

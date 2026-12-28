@@ -36,6 +36,7 @@ import {
   isLinkedContinuation,
   isQueuedInput,
   isRequeueable,
+  openSummary,
   owedContinuation,
   pendingCompactions,
   recoveredHistory,
@@ -114,6 +115,7 @@ import { NotFoundError } from "@/storage/storage"
 import { SessionTools } from "./tools"
 import { LLMEvent } from "@opencode-ai/llm"
 import { OwnerQuiescence } from "@/owner/quiescence"
+import { Engine } from "@/owner/engine"
 import { Runner } from "@/effect/runner"
 import { ParkedChildResubmission, type ParkedChildResubmissionInput, type ParkedChildResubmissionResult } from "./parked-child-resubmission"
 import { ParkedChildRecovery } from "./parked-child-recovery"
@@ -747,6 +749,7 @@ class SupersededPauseNotice extends AdmissionRejected {}
 // The history moved between its read and the write lock; the unpause reads it again outside the lock and retries.
 class HistoryMoved extends SessionPause.ChangedError {}
 const HISTORY_OBSERVATIONS = 3
+const REJECTED_STEP = "another tool call of its step was rejected"
 // One wait for the write lock takes up to a minute. The subagents of one unpause share these: how long it goes on
 // without releasing any, and how long at all.
 const RELEASE_STALL_MS = 60_000
@@ -2938,7 +2941,7 @@ const layer = Layer.effect(
      * the task that launched it would have delivered it.
      */
     const orphaned = Effect.fnUntraced(function* (sessionID: SessionID, pause: SessionPause.Info, inherited: boolean) {
-      if (pause.stoppedAt === undefined || runs.has(sessionID) || waiterElsewhere(pause.waiter)) return false
+      if (pause.stoppedAt === undefined || runs.has(sessionID) || Engine.processElsewhere(pause.waiter)) return false
       if (inherited) return true
       return (yield* sessions.get(sessionID).pipe(Effect.orDie)).parentID !== undefined
     })
@@ -3132,6 +3135,20 @@ const layer = Layer.effect(
       // A caller that goes away halfway, as Portal on a phone does, would leave subagents paused and their work idle.
     }, handingOver, Effect.uninterruptible)
 
+    const neverRun = Effect.fnUntraced(function* (parts: DeferredToolPart[], reason: string, at: number) {
+      for (const part of parts)
+        yield* sessions.updatePart({
+          ...part,
+          state: {
+            status: "error",
+            input: part.state.input,
+            error: `not run: ${reason}`,
+            metadata: { ...part.state.metadata, discarded: true },
+            time: { start: at, end: at },
+          },
+        } satisfies SessionV1.ToolPart)
+    })
+
     const discard = Effect.fn("SessionPrompt.discard")(function* (input: DiscardInput) {
       const observed = yield* observeHistory(input.sessionID)
       const { count, at } = yield* pauses.mutate(input, (current) =>
@@ -3141,18 +3158,7 @@ const layer = Layer.effect(
             msg.parts.filter(isDeferredToolPart),
           )
           const at = Date.now()
-          for (const part of parts) {
-            yield* sessions.updatePart({
-              ...part,
-              state: {
-                status: "error",
-                input: part.state.input,
-                error: "not run: discarded by /discard",
-                metadata: { ...part.state.metadata, discarded: true },
-                time: { start: at, end: at },
-              },
-            } satisfies SessionV1.ToolPart)
-          }
+          yield* neverRun(parts, "discarded by /discard", at)
           return { count: parts.length, at }
         }),
       )
@@ -3935,6 +3941,22 @@ const layer = Layer.effect(
         Busy.track("retry.wait", { session: sessionID, detail: `attempt ${attempt}` }),
       )
 
+    // The engine that wrote this summary died before it stored what follows it. Cut off, the summary leaves its request
+    // pending, so the compaction runs once more and leaves out the same prompts. The history was read before the write lock,
+    // so another run or machine may have gone on since.
+    const reopenCompaction = Effect.fnUntraced(function* (sessionID: SessionID, marks: readonly PartID[]) {
+      yield* DatabaseTransaction.batch(db, Effect.gen(function* () {
+        yield* sessions.requireExecutionHome(sessionID)
+        const open = openSummary(yield* MessageV2.filterCompactedEffect(sessionID).pipe(
+          Effect.provideService(Database.Service, database),
+        ))
+        if (!open || open.marks.some(({ part }) => !marks.includes(part.id))) return
+        for (const part of open.request.parts.filter(MessageV2.isCompactionNote))
+          yield* sessions.removePart({ sessionID, messageID: open.request.info.id, partID: part.id })
+        yield* sessions.updateMessage(MessageV2.cutOffSummary(open.summary))
+      })).pipe(Effect.catchTag("SqlError", Effect.die))
+    })
+
     const runLoop = Effect.fn("SessionPrompt.run")(
       function* (sessionID: SessionID, run: Run) {
         const takesUp = takingUp.get(sessionID)
@@ -4019,6 +4041,13 @@ const layer = Layer.effect(
           const rule = queueRule(yield* config.get())
           const paused = yield* pauses.get(sessionID)
           if (resume !== run?.resume || released !== releasedInput.get(sessionID)) continue
+          // An engine that lives still stores what follows its summary. The next step asks again about one that may live.
+          const open = openSummary(storedHistory)
+          if (open && !(yield* Effect.filter(open.marks, ({ engine }) =>
+            Engine.livesElsewhere(engine).pipe(Effect.map((lives) => lives !== false)))).length) {
+            yield* reopenCompaction(sessionID, open.marks.map(({ part }) => part.id))
+            continue
+          }
           const unwithdrawn = storedHistory.filter((msg) => !run.withdrawn.has(msg.info.id))
           // A subtask command whose step a killed engine left running may have done its work, so it never runs again. A run
           // finishes the subtask it starts before it reads history again, so one still running here is not this run's: its
@@ -4246,6 +4275,11 @@ const layer = Layer.effect(
           activeRelease = released
           const deferred = lastAssistantMsg?.parts.filter(isDeferredToolPart) ?? []
           if (lastAssistantMsg && deferred.length > 0) {
+            // An engine that died right after the rejection left them pending.
+            if (lastAssistant?.ended === "reject") {
+              yield* neverRun(deferred, REJECTED_STEP, Date.now())
+              continue
+            }
             ranDeferredTools = true
             if (lastAssistant?.parentID === lastUser.id) input?.select(lastUser.id, resumed)
             const outcome = yield* runDeferred({ sessionID, session, message: lastAssistantMsg, parts: deferred, msgs })
@@ -4953,7 +4987,17 @@ const layer = Layer.effect(
                 }
               }
 
-              if (result === "stop") return "break" as const
+              if (result === "stop") {
+                // The rejection ended the turn, so what a pause held back of the same step has nothing to go on with.
+                if (handle.message.ended === "reject") {
+                  const { parts } = yield* MessageV2.get({ sessionID, messageID: handle.message.id }).pipe(
+                    Effect.provideService(Database.Service, database),
+                    Effect.orDie,
+                  )
+                  yield* neverRun(parts.filter(isDeferredToolPart), REJECTED_STEP, Date.now())
+                }
+                return "break" as const
+              }
               if (result === "compact") {
                 if (input.projectHistory) return "break" as const
                 if (handle.message.finish && !mayCompact(handle.message.tokens, handle.message)) return "continue" as const
@@ -6085,18 +6129,3 @@ export const node = LayerNode.make({
 })
 
 export * as SessionPrompt from "./prompt"
-
-/*
- * Whether another living engine on this host waits in the pause: it resumes the turn itself once it sees the pause
- * cleared, so it must not be driven here too.
- */
-function waiterElsewhere(waiter: SessionPause.Info["waiter"]) {
-  if (!waiter || waiter.owner === OwnerQuiescence.status().ownerID) return false
-  if (waiter.host !== os.hostname() || waiter.pid === process.pid) return false
-  try {
-    process.kill(waiter.pid, 0)
-    return true
-  } catch (error) {
-    return error instanceof Error && "code" in error && error.code === "EPERM"
-  }
-}

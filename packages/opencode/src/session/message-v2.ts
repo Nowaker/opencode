@@ -1156,15 +1156,14 @@ export function isCompactionNote(part: Part) {
   return part.type === "text" && part.metadata?.compaction_note === true
 }
 
-/** Drops every compaction that failed, its request with its attempt: neither says anything about the conversation. */
+/**
+ * Drops every compaction that failed, its request with its attempt: neither says anything about the conversation. So does
+ * one without a finish, which another engine may still be writing.
+ */
 export function withoutFailedCompactions(msgs: WithParts[]) {
-  const failed = new Set(
-    msgs.flatMap((msg) =>
-      msg.info.role === "assistant" && msg.info.summary && msg.info.error ? [msg.info.id, msg.info.parentID] : [],
-    ),
-  )
-  for (const msg of msgs)
-    if (msg.info.role === "assistant" && msg.info.summary && !msg.info.error) failed.delete(msg.info.parentID)
+  const attempts = msgs.flatMap(({ info }) => (info.role === "assistant" && info.summary ? [info] : []))
+  const failed = new Set(attempts.flatMap((info) => (info.error || !info.finish ? [info.id, info.parentID] : [])))
+  for (const info of attempts) if (info.finish && !info.error) failed.delete(info.parentID)
   return failed.size === 0 ? msgs : msgs.filter((msg) => !failed.has(msg.info.id))
 }
 
@@ -1225,6 +1224,15 @@ export function hasOutstandingTurn(msg: SessionV1.WithParts) {
 /** Whether a person stopped this step, rather than an engine that shut down or a request that broke off. */
 export function isCanceled(info: Assistant) {
   return AbortedError.isInstance(info.error) && info.error.data.cause === "cancel"
+}
+
+/** A summary whose engine died, in the state of one whose engine shut down: over, without a result, to be made again. */
+export function cutOffSummary({ finish: _, ...info }: Assistant): Assistant {
+  return {
+    ...info,
+    error: new AbortedError({ message: "OpenCode stopped before this compaction was complete" }).toObject(),
+    time: { ...info.time, completed: info.time.completed ?? Date.now() },
+  }
 }
 
 export function filterCompacted(msgs: Iterable<WithParts>) {
