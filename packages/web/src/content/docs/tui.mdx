@@ -134,7 +134,7 @@ Start a message with `!` to run a shell command.
 
 The output of the command is added to the conversation as a tool result.
 
-A Bash command that goes to the background, because you clicked **Send to background**, because it reached its timeout or because the agent asked for it, ends its tool call at once and runs on. The call's box then says **Sent to the background** with the command's ID and a **Stop** button. Once the session is told how the command ended, that stands there instead of the button. A stop from here is published like any other end of a command, so a plugin that tells the agent when its commands end tells it of this one too.
+A Bash command that goes to the background, because you clicked **Send to background**, because it reached its timeout or because the agent asked for it, ends its tool call at once and runs on. The call's box then says **Sent to the background** with the command's ID and a **Stop** button. Once the session is told how the command ended, that stands there instead of the button. A fork shows the line as well, but the command belongs to the session that ran it, so **Stop** in the fork says so and leaves it running. A stop from here is published like any other end of a command, so a plugin that tells the agent when its commands end tells it of this one too.
 
 ---
 

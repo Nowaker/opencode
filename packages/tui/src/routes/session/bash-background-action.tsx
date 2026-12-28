@@ -161,7 +161,12 @@ export function BashBackgroundAction(props: { readonly background: BashBackgroun
 
 const SENT = "Sent to the background"
 
-export type BackgroundCommand = { readonly id: string; readonly ended: string | undefined }
+export type BackgroundCommand = {
+  readonly id: string
+  /** The session the call stands in; in a fork not the one the command belongs to. */
+  readonly sessionID: string
+  readonly ended: string | undefined
+}
 
 /** The command a finished Bash call left running: the call was over as soon as its command went to the background. */
 export function backgroundCommand(part: ToolPart): BackgroundCommand | undefined {
@@ -169,7 +174,7 @@ export function backgroundCommand(part: ToolPart): BackgroundCommand | undefined
   const { jobId, exit } = part.state.metadata
   if (typeof jobId !== "string") return
   // It ended while the call still waited for it to get ready.
-  return { id: jobId, ended: typeof exit === "number" ? `exited with code ${exit}` : undefined }
+  return { id: jobId, sessionID: part.sessionID, ended: typeof exit === "number" ? `exited with code ${exit}` : undefined }
 }
 
 /** The line as an expanded copy takes it. */
@@ -184,18 +189,27 @@ export function backgroundCommandText(command: BackgroundCommand) {
 export function BackgroundCommandLine(props: BackgroundCommand) {
   const { theme } = useTheme()
   const sdk = useSDK()
-  const [stop, setStop] = createSignal<"stopping" | "stopped" | "gone" | "failed">()
-  // Without `toolResultForSessionID`, which would mark this as the agent's own stop: the agent gets the exit notice
-  // and so learns that a person stopped its command.
+  const [stop, setStop] = createSignal<"stopping" | "stopped" | "gone" | "elsewhere" | "failed">()
+  // Not with `toolResultForSessionID`, which would mark this as the agent's own stop: the agent gets the exit notice and
+  // so learns that a person stopped its command.
   const run = () => {
     setStop("stopping")
     void sdk.client.experimental.background
-      .cancel({ jobID: props.id })
-      .then((result) => setStop(result.error ? "failed" : result.data ? "stopped" : "gone"))
+      .cancel({ jobID: props.id, requestedBySessionID: props.sessionID })
+      .then((result) => {
+        // A sealed owner answers 409 as well, with another body.
+        if (result.error && "_tag" in result.error && result.error._tag === "ConflictError") return setStop("elsewhere")
+        setStop(result.error ? "failed" : result.data ? "stopped" : "gone")
+      })
       .catch(() => setStop("failed"))
   }
-  const ended = () =>
-    props.ended ?? (stop() === "stopped" ? "stopped" : stop() === "gone" ? "not running any more" : undefined)
+  const ended = () => {
+    const answer = stop()
+    if (props.ended !== undefined) return props.ended
+    if (answer === "stopped") return "stopped"
+    if (answer === "gone") return "not running any more"
+    if (answer === "elsewhere") return "belongs to another session"
+  }
   return (
     <box flexDirection="row" flexWrap="wrap" columnGap={2} flexShrink={0}>
       <text fg={theme.textMuted}>{SENT}</text>

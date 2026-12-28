@@ -36,7 +36,7 @@ import {
   type BackgroundCommand,
   type BashBackground,
 } from "./bash-background-action"
-import { backgroundEnds } from "./background-ends"
+import { createBackgroundEnds } from "./background-ends"
 import type { ApprovedActionActivity } from "@opencode-ai/plugin"
 import { activityShown, approvedPreviewLines, describeActivity, isReceipt } from "./approved-action"
 import { useEvent } from "../../context/event"
@@ -331,8 +331,8 @@ const context = createContext<{
   sync: ReturnType<typeof useSync>
   tui: ReturnType<typeof useTuiConfig>
   messageActions: (messageID: string, partID?: string) => void
-  /** How a background command ended, by its ID, once the session was told. */
-  backgroundEnds: () => ReadonlyMap<string, string>
+  /** How the background command with this ID ended, once the session was told. */
+  backgroundEnd: ReturnType<typeof createBackgroundEnds>
 }>()
 
 function use() {
@@ -504,7 +504,7 @@ export function Session(props: {
     return { positions, pending }
   })
 
-  const ended = createMemo(() => backgroundEnds(messages(), (messageID) => sync.data.part[messageID] ?? []))
+  const backgroundEnd = createBackgroundEnds(messagesBeforeRevert, (messageID) => sync.data.part[messageID] ?? [])
 
   const lastAssistant = createMemo(() => {
     return messages().findLast((x) => x.role === "assistant")
@@ -2067,7 +2067,7 @@ export function Session(props: {
           sync,
           tui: tuiConfig,
           messageActions,
-          backgroundEnds: ended,
+          backgroundEnd,
         }}
       >
         <box flexDirection="row" flexGrow={1} minHeight={0}>
@@ -4667,9 +4667,14 @@ function Shell(props: ToolProps) {
       }),
     )
   })
+  const backgroundID = createMemo(() => backgroundCommand(props.part)?.id)
+  const told = createMemo(() => {
+    const id = backgroundID()
+    return id ? ctx.backgroundEnd(id) : undefined
+  })
   const sent = createMemo((): BackgroundCommand | undefined => {
-    const command = backgroundCommand(props.part)
-    return command && { ...command, ended: ctx.backgroundEnds().get(command.id) ?? command.ended }
+    const id = backgroundID()
+    return id ? { id, sessionID: props.part.sessionID, ended: told()?.() ?? backgroundCommand(props.part)?.ended } : undefined
   })
   const output = createMemo(() => stripAnsi(stringValue(props.metadata.output)?.trim() ?? ""))
   const [commandExpanded, setCommandExpanded] = createSignal(false)

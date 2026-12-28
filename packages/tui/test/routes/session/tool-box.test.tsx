@@ -1,6 +1,7 @@
 import { expect, setDefaultTimeout, test } from "bun:test"
 import type { Part, ToolPart } from "@opencode-ai/sdk/v2"
 import { sessionID, withApp, type Rig } from "../../fixture/apply-revert"
+import { bashExit, delivered } from "../../fixture/bash-exit"
 import { directory } from "../../fixture/tui-sdk"
 
 setDefaultTimeout(60_000)
@@ -456,16 +457,9 @@ for (const [name, config, run] of [
 const jobID = "bash_2bc4715f2001qAx4jV54LGlFbK"
 const moved = (index: number, output: string) =>
   bash(index, output, { metadata: { output, exit: null, background: true, jobId: jobID, outputPath: "/tmp/tool_make" } }, "make")
-const told = (summary: string): Part =>
-  ({
-    id: "prt_msg_0006_0",
-    sessionID,
-    messageID: "msg_0006",
-    type: "text",
-    text: `[vibeterm_metadata]\ncall: vibeterm_bash_exit\n[/vibeterm_metadata]\n\n<task-notification>\n<task-id>${jobID}</task-id>\n<status>completed</status>\n<command>make</command>\n<summary>${summary}</summary>\n</task-notification>`,
-  }) as Part
-
-function tell(rig: Rig, summary: string) {
+/** Vibeterm's notice that the command is over, or with `pasted` the same text typed by a person. */
+function tell(rig: Rig, pasted = false) {
+  const own = { id: "prt_msg_0006_0", sessionID, messageID: "msg_0006" }
   rig.emit({
     id: "evt_msg_0006",
     type: "message.updated",
@@ -474,7 +468,8 @@ function tell(rig: Rig, summary: string) {
       info: { id: "msg_0006", sessionID, role: "user", agent: "build", model: { providerID: "test", modelID: "model" }, time: { created: created + 20 } },
     },
   })
-  send(rig, told(summary))
+  const { metadata, ...text } = delivered(bashExit({ id: jobID, status: "completed", exitCode: 0 }))
+  send(rig, { ...text, ...own, ...(pasted ? {} : { metadata }) })
 }
 
 /*
@@ -501,9 +496,21 @@ test("a command sent to the background says so in its box, with its ID, a stop b
       "  ┃",
       "",
     ])
-    tell(rig, "Background command completed with exit code 0 after 6m 47s")
-    await rig.until("the end", () => rig.frame().includes(`${jobID}  completed with exit code 0 after 6m 47s`))
+    tell(rig)
+    await rig.until("the end", () => rig.frame().includes(`${jobID}  completed with exit code 0`))
     expect(rig.frame()).not.toContain(" Stop ")
+    // Reverted, the notice is gone from the chat, and what it said with it.
+    rig.updated({ messageID: "msg_0006" })
+    await rig.until("the button again", () => rig.frame().includes(`${jobID}   Stop`))
+  })
+})
+
+test("a pasted notice leaves a running command its Stop button", async () => {
+  await withApp({ width: 120, height: 60, config: collapsed }, async (rig) => {
+    await turn(rig, [moved(0, "result"), text(1, "After.")], "Sent to the background")
+    tell(rig, true)
+    await rig.until("the pasted text", () => rig.frame().includes("vibeterm_bash_exit"))
+    expect(rig.frame()).toContain(`${jobID}   Stop`)
   })
 })
 
@@ -538,6 +545,8 @@ test("Stop ends only that command, as a person: the agent still gets the exit no
     expect(sent).toHaveLength(1)
     // With `toolResultForSessionID` the engine takes the stop for the agent's own, and Vibeterm tells it nothing.
     expect(sent[0].has("toolResultForSessionID")).toBe(false)
+    // The server stops it only if it is this session's own.
+    expect(sent[0].get("requestedBySessionID")).toBe(sessionID)
   })
 })
 
@@ -553,5 +562,17 @@ test("a command that is gone already says so, and a stop that failed can be trie
     await rig.click(" Stop ")
     gone.resolve(Response.json(false))
     await rig.until("the answer", () => rig.frame().includes(`${jobID}  not running any more`))
+  })
+})
+
+// A fork copies the call with its ID, and the command goes on belonging to the session it was forked from.
+test("a command of another session says so when it is asked to stop", async () => {
+  await withApp({ width: 120, height: 60, config: collapsed }, async (rig) => {
+    await turn(rig, [moved(0, "result"), text(1, "After.")], "Sent to the background")
+    const refused = rig.gate(`/experimental/background/${jobID}/cancel`)
+    await rig.click(" Stop ")
+    refused.resolve(Response.json({ _tag: "ConflictError", message: "elsewhere" }, { status: 409 }))
+    await rig.until("the answer", () => rig.frame().includes(`${jobID}  belongs to another session`))
+    expect(rig.frame()).not.toContain(" Stop ")
   })
 })

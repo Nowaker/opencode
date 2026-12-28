@@ -943,7 +943,7 @@ export class Background extends HeyApiClient {
   /**
    * Cancel a background job
    *
-   * Stop a running background job. An optional toolResultForSessionID scopes the stop to a running background Bash job of that session and marks a winning stop as reported by background_cancel. Returns true only when this request stopped the job.
+   * Stop a running background job. An optional toolResultForSessionID scopes the stop to a running background Bash job of that session and marks a winning stop as reported by background_cancel. For a person's stop, an optional requestedBySessionID scopes it to a running background Bash job of that session without that mark; a job of another session answers 409. Returns true only when this request stopped the job.
    */
   public cancel<ThrowOnError extends boolean = false>(
     parameters: {
@@ -951,6 +951,7 @@ export class Background extends HeyApiClient {
       directory?: string
       workspace?: string
       toolResultForSessionID?: string
+      requestedBySessionID?: string
     },
     options?: Options<never, ThrowOnError>,
   ) {
@@ -963,6 +964,7 @@ export class Background extends HeyApiClient {
             { in: "query", key: "directory" },
             { in: "query", key: "workspace" },
             { in: "query", key: "toolResultForSessionID" },
+            { in: "query", key: "requestedBySessionID" },
           ],
         },
       ],

@@ -1,25 +1,64 @@
-import type { Part } from "@opencode-ai/sdk/v2"
+import { splitVibetermHead } from "@opencode-ai/core/util/vibeterm-head"
+import type { Part, TextPart } from "@opencode-ai/sdk/v2"
+import { createMemo, createSignal, onCleanup, untrack } from "solid-js"
+import { readPartProvenance } from "../../util/vibeterm-provenance"
 
-// The fields of Vibeterm's exit notice, in the order it writes them. Its notices of matching lines have no status.
-const EXIT = /<task-id>(bash_\w+)<\/task-id>\n<status>(\w+)<\/status>[\s\S]*?<summary>(?:Background command (?:was )?)?([^<]+)<\/summary>/g
-const ID = /\bbash_\w+/g
+type Messages = readonly { readonly id: string; readonly role: string }[]
+type PartsOf = (messageID: string) => readonly Part[]
+
+// Vibeterm's exit notice up to the command. From there on it holds the command's own text and output, which can say
+// anything, another notice included. Its notices of matching lines have no status.
+const EXIT = /<task-notification>\n<task-id>(bash_\w+)<\/task-id>\n<status>(\w+)<\/status>\n(?:<exit-code>(-?\d+)<\/exit-code>\n)?<command>/
+// The two answers of the agent's `background_cancel` to a stopped command, each from its start: what follows quotes
+// commands and descriptions.
+const STOPPED_ONE = /^Background command stopped\n\nCommand ID: (bash_\w+)(?:\n|$)/
+const STOPPED_ALL = /^(?:Stopped \d+ monitor\(s\): [^\n]*\n\n)?Stopped \d+ background command\(s\): ([^\n]*)/
 
 /**
- * How each background command of a session ended, by its ID, as far as the session was told: by Vibeterm's exit
- * notice, or by the agent's own `background_cancel`, after which no notice comes.
+ * How each background command of a session ended, by its ID, as far as the session was told: by an exit notice Vibeterm
+ * delivered, or by the agent's own `background_cancel`, after which no notice comes.
  */
-export function backgroundEnds(
-  messages: readonly { readonly id: string; readonly role: string }[],
-  partsOf: (messageID: string) => readonly Part[],
-): ReadonlyMap<string, string> {
+export function backgroundEnds(messages: Messages, partsOf: PartsOf): ReadonlyMap<string, string> {
   const ends = new Map<string, string>()
   for (const message of messages)
     for (const part of partsOf(message.id)) {
-      if (message.role === "user" && part.type === "text" && part.text.includes("call: vibeterm_bash_exit"))
-        for (const [, id, , summary] of part.text.matchAll(EXIT)) ends.set(id, summary.trim())
-      if (part.type !== "tool" || part.tool !== "background_cancel" || part.state.status !== "completed") continue
-      if (part.state.output.startsWith("[ERROR]")) continue
-      for (const [id] of part.state.output.matchAll(ID)) if (!ends.has(id)) ends.set(id, "stopped by the agent")
+      if (message.role === "user" && part.type === "text") {
+        const exit = exitOf(part)
+        if (exit) ends.set(exit.id, exit.ended)
+      }
+      if (part.type === "tool" && part.tool === "background_cancel" && part.state.status === "completed")
+        for (const id of stoppedBy(part.state.output)) if (!ends.has(id)) ends.set(id, "stopped by the agent")
     }
   return ends
+}
+
+// Only a delivery still bound to its record counts, so a notice somebody pasted or quoted says nothing.
+function exitOf(part: TextPart) {
+  const call = readPartProvenance(part)?.entries.find((entry) => entry.key === "call")?.value
+  if (call?.kind !== "scalar" || call.value !== "vibeterm_bash_exit") return
+  const [, id, status, code] = EXIT.exec(splitVibetermHead(part.text)?.body ?? "") ?? []
+  if (!id) return
+  if (status === "cancelled") return { id, ended: "stopped" }
+  if (status === "timeout") return { id, ended: "stopped at its time limit" }
+  return { id, ended: code === undefined ? status : `${status} with exit code ${code}` }
+}
+
+function stoppedBy(output: string) {
+  const one = STOPPED_ONE.exec(output)?.[1]
+  return one ? [one] : (STOPPED_ALL.exec(output)?.[1].match(/\bbash_\w+/g) ?? [])
+}
+
+/**
+ * The end of one command, for the row of its call. The session is read only while such a row is on screen, once for all
+ * of them, and a row hears of it only when its own command ends.
+ */
+export function createBackgroundEnds(messages: () => Messages, partsOf: PartsOf) {
+  const [rows, setRows] = createSignal(0)
+  const asked = createMemo(() => rows() > 0)
+  const ends = createMemo(() => (asked() ? backgroundEnds(messages(), partsOf) : undefined))
+  return (id: string) => {
+    untrack(() => setRows((count) => count + 1))
+    onCleanup(() => setRows((count) => count - 1))
+    return createMemo(() => ends()?.get(id))
+  }
 }
