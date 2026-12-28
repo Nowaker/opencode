@@ -335,6 +335,8 @@ test("Send to background is a button, not text: a copy leaves it out and a drag 
   const moved: string[] = []
   await withApp({ width: 80, height: 60, config: collapsed, bashBackground: owner(moved) }, async (rig) => {
     await turn(rig, [running("so far")], "Send to background")
+    // It comes a frame after the button and pushes it down.
+    await rig.until("the hint", () => rig.frame().includes("Click to expand"))
     const button = { x: rows(rig)[rowOf(rig, "Send to background")].indexOf("Send"), y: rowOf(rig, "Send to background") }
     const drag = async (from: { x: number; y: number }, to: { x: number; y: number }) => {
       await rig.mouse.pressDown(from.x, from.y)
