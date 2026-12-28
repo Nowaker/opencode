@@ -434,12 +434,24 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
   yield* Effect.sync(() => {
     win32FlushInputBuffer()
     if (result.reason !== undefined) {
+      ignoreClosedTerminal(process.stderr)
       process.stderr.write((cliErrorMessage(result.reason) ?? errorFormat(result.reason)) + "\n")
       process.exitCode = 1
     }
-    if (result.epilogue) process.stdout.write(result.epilogue + "\n")
+    if (result.epilogue) {
+      ignoreClosedTerminal(process.stdout)
+      process.stdout.write(result.epilogue + "\n")
+    }
   })
 })
+
+// A tab that was closed has no terminal left for its last words. Without a listener Bun reports the failed write as an
+// unhandled rejection, one for every closed tab.
+function ignoreClosedTerminal(stream: NodeJS.WriteStream) {
+  stream.on("error", (error: NodeJS.ErrnoException) => {
+    if (error.code !== "EIO") throw error
+  })
+}
 
 function App(props: { instant: Accessor<boolean>; onSnapshot?: () => Promise<string[]>; pluginHost: TuiPluginHost }) {
   const startup = useTuiStartup()
