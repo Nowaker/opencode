@@ -1,6 +1,6 @@
 import { expect } from "bun:test"
 import { Effect } from "effect"
-import { sql } from "drizzle-orm"
+import { eq, sql } from "drizzle-orm"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { Database } from "@opencode-ai/core/database/database"
 import { SlowStatement } from "@opencode-ai/core/database/slow-statement"
@@ -11,6 +11,7 @@ import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { MessageV2 } from "@/session/message-v2"
+import { ParkedChildResubmission } from "@/session/parked-child-resubmission"
 import { Session } from "@/session/session"
 import { SessionRevert } from "@/session/revert"
 import { SessionSummary } from "@/session/summary"
@@ -193,5 +194,60 @@ it.instance("revert cleanup reads the reverted tail, not the whole history", () 
     expect(left.map((msg) => msg.info.id)).not.toContain(target)
     expect(left.at(-1)?.info.role).toBe("assistant")
     expect((yield* sessions.get(session.id)).revert).toBeUndefined()
+  }),
+)
+
+it.instance("revert cleanup looks for a linked input's replies only among the rows since that input", () =>
+  Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const revert = yield* SessionRevert.Service
+    const { db } = yield* Database.Service
+    const session = yield* sessions.create({})
+    const users = yield* longHistory(session.id, 1500, 100)
+    const target = users.at(-2)!
+    const { info: source } = yield* MessageV2.get({ sessionID: session.id, messageID: target })
+    if (source.role !== "user") throw new Error("the target is no prompt")
+    // Rows from long before the linked input, which any JSON function over them would fail on.
+    const early = Array.from({ length: 20 }, () => MessageID.ascending())
+    for (const [at, id] of early.entries())
+      yield* db
+        .run(sql`insert into message (id, session_id, time_created, time_updated, data)
+          values (${id}, ${session.id}, ${at}, ${at}, ${"not json"})`)
+        .pipe(Effect.orDie)
+    // A copy of the session can bring a linked input in front of its original, so that the reverted tail has it not.
+    const created = source.time.created - 5
+    const linked = yield* sessions.createMessage({ ...source, id: MessageID.ascending(), summary: undefined, time: { created }, resubmittedFrom: target })
+    const { info: answer } = yield* MessageV2.get({ sessionID: session.id, messageID: (yield* sessions.messages({ sessionID: session.id, limit: 1 }))[0]!.info.id })
+    if (answer.role !== "assistant") throw new Error("the history ends without an answer")
+    const reply = yield* sessions.updateMessage({ ...answer, id: MessageID.ascending(), parentID: linked.id, time: { created, completed: created } })
+    yield* ParkedChildResubmission.write(sessions, yield* sessions.get(session.id), [{
+      operationID: "linked", fingerprint: "linked", messageID: linked.id, retryUserID: target, sourceID: target,
+      selection: { agent: "build", model: ref }, sourceDigest: "digest", constraintsDigest: "constraints", waiterID: "waiter",
+      admittedAt: created, state: "settled",
+      fence: { machineId: "revert-fixture", authority: { kind: "execution", epoch: 0 }, deadlineMs: 1 },
+    }])
+    yield* sessions.setRevert({
+      sessionID: session.id,
+      revert: { messageID: target },
+      summary: { additions: 0, deletions: 0, files: 0 },
+    })
+    const ids = Effect.map(
+      db.select({ id: MessageTable.id }).from(MessageTable).where(eq(MessageTable.session_id, session.id)).all().pipe(Effect.orDie),
+      (rows) => new Set(rows.map(({ id }) => id)),
+    )
+    const before = yield* ids
+
+    const cleanup = yield* statements(revert.cleanup(yield* sessions.get(session.id)))
+    // The reverted tail as above, and one lookup that finds the linked input and its reply.
+    const history = cleanup.seen.filter((item) => item.label === "select message" || item.label === "select json_each")
+    expect(history.length).toBeLessThanOrEqual(5)
+    expect(history.reduce((sum, item) => sum + item.rows, 0)).toBeLessThanOrEqual(10)
+
+    const after = yield* ids
+    const removed = [...before].filter((id) => !after.has(id))
+    expect(removed).toHaveLength(6)
+    expect(removed).toEqual(expect.arrayContaining([target, users.at(-1)!, linked.id, reply.id]))
+    expect(early.every((id) => after.has(id))).toBe(true)
+    expect(ParkedChildResubmission.receipts(yield* sessions.get(session.id))).toEqual([])
   }),
 )

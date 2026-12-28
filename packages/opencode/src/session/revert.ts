@@ -3,7 +3,7 @@ import { Effect, Layer, Context, Option, Schema } from "effect"
 import { Database } from "@opencode-ai/core/database/database"
 import { MessageTable, SessionTable } from "@opencode-ai/core/session/sql"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
-import { and, eq, sql } from "drizzle-orm"
+import { and, eq, or, sql } from "drizzle-orm"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { OwnerQuiescence } from "@/owner/quiescence"
 import { MessageHistoryState } from "@/session/message-history-state"
@@ -14,6 +14,7 @@ import { TuiEvent } from "@/server/tui-event"
 import { Storage } from "@/storage/storage"
 import { Session } from "./session"
 import { MessageV2 } from "./message-v2"
+import { ParkedChildRecovery } from "./parked-child-recovery"
 import { ParkedChildResubmission } from "./parked-child-resubmission"
 import { SessionID, MessageID, PartID } from "./schema"
 import { SessionRunState } from "./run-state"
@@ -301,22 +302,21 @@ const layer = Layer.effect(
       )
       const remove = target ? [...(session.revert.partID ? [] : [target]), ...(yield* newerThan(sessionID, messageID))] : []
       const removedIDs = new Set(remove.map(({ info }) => info.id))
-      const removedUsers = remove.flatMap(({ info }) => info.role === "user" ? [info.id] : [])
-      if (removedUsers.length) {
-        const links = database.db.select({ id: MessageTable.id }).from(MessageTable).where(and(
-          eq(MessageTable.session_id, sessionID),
-          sql`json_extract(${MessageTable.data}, '$.resubmittedFrom') IN (SELECT value FROM json_each(${JSON.stringify(removedUsers)}))`,
-        ))
-        const dependents = yield* database.db.select({ id: MessageTable.id }).from(MessageTable).where(and(
-          eq(MessageTable.session_id, sessionID),
-          sql`(${MessageTable.id} IN (${links}) OR json_extract(${MessageTable.data}, '$.parentID') IN (${links}))`,
+      // A linked input is stored behind its original, so the tail has it already. Should a copy of the session have brought one in
+      // front of it, its receipt names it: left behind, it would fail every later turn of the session. A fork has no receipts,
+      // but refuses such a row. Only the rows since that input are asked for replies, never the whole history.
+      const journal = ParkedChildResubmission.receipts(session)
+      const strays = target ? journal?.filter(({ sourceID, messageID }) => removedIDs.has(sourceID) && !removedIDs.has(messageID)) ?? [] : []
+      for (const receipt of strays) {
+        const rows = yield* database.db.select({ id: MessageTable.id }).from(MessageTable).where(and(
+          ParkedChildRecovery.storedSince(sessionID, receipt),
+          or(eq(MessageTable.id, receipt.messageID), sql`json_extract(${MessageTable.data}, '$.parentID') = ${receipt.messageID}`),
         )).all().pipe(Effect.orDie)
-        for (const { id } of dependents) removedIDs.add(id)
+        for (const { id } of rows) removedIDs.add(id)
       }
       for (const id of removedIDs) {
         yield* sessions.removeMessage({ sessionID, messageID: id })
       }
-      const journal = ParkedChildResubmission.receipts(session)
       if (journal?.some(({ messageID }) => removedIDs.has(messageID)))
         yield* ParkedChildResubmission.write(sessions, yield* sessions.get(sessionID).pipe(Effect.orDie),
           journal.filter(({ messageID }) => !removedIDs.has(messageID)))
