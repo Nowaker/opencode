@@ -80,11 +80,17 @@ const decodeExactAbort = Schema.decodeUnknownOption(ExactAbortPayload, { onExces
 const preservationUnavailable = () =>
   new ServiceUnavailableError({ message: "Session cybersec preservation owner unavailable" })
 
+// MessageV2 gives every message and part all of its keys, absent ones as undefined, to keep object shapes few. The
+// success schema would encode those as null, which no client's types allow.
+function withoutAbsent<T extends object>(value: T): T {
+  return Object.fromEntries(Object.entries(value).filter(([, field]) => field !== undefined)) as T
+}
+
 function projectHistory(message: SessionV1.WithParts): SessionV1.WithParts {
-  if (message.info.role !== "user") return message
-  const promptOrigin = MessageV2.storedPromptOrigin(message.info)
-  if (!promptOrigin && message.info.promptOrigin === undefined) return message
-  return { ...message, info: { ...message.info, promptOrigin } }
+  const info = message.info.role === "user"
+    ? { ...message.info, promptOrigin: MessageV2.storedPromptOrigin(message.info) }
+    : message.info
+  return { info: withoutAbsent(info), parts: message.parts.map(withoutAbsent) }
 }
 
 export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", (handlers) =>
