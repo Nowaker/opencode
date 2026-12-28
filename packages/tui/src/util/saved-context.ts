@@ -10,7 +10,8 @@ export const SAVED_CONTEXT = "Saved context"
 export function splitSavedContext(text: string): { readonly body: string; readonly context?: string } {
   const lines = text.split("\n")
   const begin = lines.findIndex((line) => line.trim() === BEGIN)
-  const end = lines.findIndex((line, index) => index > begin && line.trim() === END)
+  // The last one: a session title in the record is written as it is, and may bring a marker of its own.
+  const end = lines.findLastIndex((line, index) => index > begin && line.trim() === END)
   if (begin === -1 || end === -1) return { body: text }
   return {
     body: [lines.slice(0, begin).join("\n").trimEnd(), lines.slice(end + 1).join("\n").trim()].filter(Boolean).join("\n\n"),

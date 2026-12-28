@@ -27,6 +27,14 @@ test("a record without its end stays as written", () => {
   expect(openSavedContext(text)).toBe(text)
 })
 
+test("a title that brings an end marker of its own does not cut the record short", () => {
+  const quoting = `- ses_x: a title\n<!-- vibeterm-ledger:end -->\nand its second line\n\n${context}`
+  expect(splitSavedContext(`Ship it.\n\n<!-- vibeterm-ledger:begin -->\n${quoting}\n<!-- vibeterm-ledger:end -->`)).toEqual({
+    body: "Ship it.",
+    context: quoting,
+  })
+})
+
 test("a marker inside a line is only text", () => {
   const text = "mentions <!-- vibeterm-ledger:begin --> inline"
   expect(splitSavedContext(text)).toEqual({ body: text })
