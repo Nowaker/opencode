@@ -27,9 +27,16 @@ export function userBodyKey(messageID: string, index: number) {
   return index === 0 ? `${messageID}:body` : `${messageID}:body.${index}`
 }
 
+const SAVED_CONTEXT_ROW = ":context"
+
 /** The row of a summary's saved context, which a find opens on its own. */
 export function savedContextRowID(partID: string) {
-  return `${partID}:context`
+  return `${partID}${SAVED_CONTEXT_ROW}`
+}
+
+/** The part whose saved context has this row. */
+export function savedContextPartID(rowID: string) {
+  return rowID.endsWith(SAVED_CONTEXT_ROW) ? rowID.slice(0, -SAVED_CONTEXT_ROW.length) : undefined
 }
 
 /** What the user typed, one source per section the transcript draws; automatic input splits the typed text around it. */
@@ -81,14 +88,14 @@ export function assistantBodySources(
         ...(questions
           ? [{ ...speech, key: `${part.id}:questions`, ordinal: [index, 1], mode: "literal", text: questions, written: questions } as const]
           : []),
-        ...(saved.context?.text
+        ...(saved.context
           ? [{
               ...speech,
               key: savedContextRowID(part.id),
               ordinal: [index, 2],
-              mode: saved.context.text.length <= TRANSCRIPT_MARKDOWN_LIMIT ? "markdown" : "literal",
-              text: saved.context.text,
-              written: saved.context.text,
+              mode: saved.context.length <= TRANSCRIPT_MARKDOWN_LIMIT ? "markdown" : "literal",
+              text: saved.context,
+              written: saved.context,
             } as const]
           : []),
       ]

@@ -569,8 +569,8 @@ test("the saved context of a summary copies as its line, and in full in an expan
       await answer(rig, parts, true)
       const copied = await all(rig)
       if (copy_mode === "shown") {
-        expect(copied).toContain("▸ Saved context · 1 record")
+        expect(copied).toMatch(/▸ Saved context$/m)
         expect(copied).not.toContain("abc one")
-      } else expect(copied).toContain(`▾ Saved context · 1 record\n${saved}`)
+      } else expect(copied).toContain(`▾ Saved context\n${saved}`)
     })
 })

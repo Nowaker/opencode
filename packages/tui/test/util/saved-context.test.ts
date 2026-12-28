@@ -16,16 +16,15 @@ const block = `<!-- vibeterm-ledger:begin -->\n\n${context}\n\n<!-- vibeterm-led
 test("the record at the end of a summary comes apart from its text", () => {
   expect(splitSavedContext(`  ## Goal\n\nShip it.\n\n${block}\n`)).toEqual({
     body: "  ## Goal\n\nShip it.",
-    context: { label: "Saved context · 2 records", text: context },
+    context,
   })
   expect(splitSavedContext(`before\n\n${block}\n\nafter\n`).body).toBe("before\n\nafter")
 })
 
-test("a record still being written runs to the end of the text", () => {
-  expect(splitSavedContext("before\n<!-- vibeterm-ledger:begin -->\n### one")).toEqual({
-    body: "before",
-    context: { label: "Saved context · 1 record", text: "### one" },
-  })
+test("a record without its end stays as written", () => {
+  const text = "before\n<!-- vibeterm-ledger:begin -->\n### one"
+  expect(splitSavedContext(text)).toEqual({ body: text })
+  expect(openSavedContext(text)).toBe(text)
 })
 
 test("a marker inside a line is only text", () => {
@@ -35,5 +34,5 @@ test("a marker inside a line is only text", () => {
 })
 
 test("the open summary has the record below its label", () => {
-  expect(openSavedContext(`Ship it.\n\n${block}`)).toBe(`Ship it.\n\n▾ Saved context · 2 records\n${context}`)
+  expect(openSavedContext(`Ship it.\n\n${block}`)).toBe(`Ship it.\n\n▾ Saved context\n${context}`)
 })

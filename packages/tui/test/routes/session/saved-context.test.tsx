@@ -44,7 +44,7 @@ async function answer(rig: Rig, text: string, summary: boolean) {
 test("the saved context of a summary is one line until it is clicked", async () => {
   await withApp({ width: 100, height: 60 }, async (rig) => {
     await answer(rig, written, true)
-    await rig.until("the line", () => rig.frame().includes("▸ Saved context · 2 records"))
+    await rig.until("the line", () => /▸ Saved context *$/m.test(rig.frame()))
     expect(rig.frame()).not.toContain("first wish")
     expect(rig.frame()).not.toContain("vibeterm-ledger")
     await rig.click("Saved context")
@@ -81,6 +81,63 @@ test("find in chat looks into it and opens it on a match", async () => {
     await rig.until("the match in the record", () => rig.frame().includes("1 match"))
     await rig.press("\r")
     await rig.until("the open record", () => rig.frame().includes("▾ Saved context") && rig.frame().includes("first wish"))
+  })
+})
+
+async function find(rig: Rig, query: string, status: string) {
+  await rig.press("\x06")
+  await rig.until("find", () => rig.filterFocused() && rig.frame().includes("Find in chat"))
+  await rig.press(query)
+  await rig.until("the matches", () => rig.frame().includes(status))
+  await rig.press("\r")
+}
+
+const open = (rig: Rig) => rig.frame().includes("▾ Saved context") && rig.frame().includes("first wish")
+const closed = (rig: Rig) => rig.frame().includes("▸ Saved context") && !rig.frame().includes("first wish")
+
+test("a click closes what find opened, until find goes to another match", async () => {
+  await withApp({ width: 100, height: 60 }, async (rig) => {
+    await answer(rig, written, true)
+    await rig.until("the line", () => closed(rig))
+    await find(rig, "wish", "2 matches")
+    await rig.until("the match", () => open(rig))
+    await rig.click("▾ Saved context")
+    await rig.until("the line again", () => closed(rig))
+    await rig.click("▸ Saved context")
+    await rig.until("the record by hand", () => open(rig))
+    await rig.click("▾ Saved context")
+    await rig.until("the line once more", () => closed(rig))
+    // The other match is in the same record.
+    await rig.click("Prev")
+    await rig.until("the other match", () => open(rig))
+  })
+})
+
+test("find opens the hidden progress note around a match in the saved context", async () => {
+  await withApp({ width: 100, height: 60 }, async (rig) => {
+    await answer(rig, written, true)
+    rig.api.keymap.dispatchCommand("session.transcript_filter")
+    await rig.until("the filter", () => rig.frame().includes("[x] Progress notes"))
+    await rig.click("Progress notes")
+    await rig.until("the notes unticked", () => rig.frame().includes("[ ] Progress notes"))
+    rig.api.ui.dialog.clear()
+    await rig.until("the hidden note", () => rig.frame().includes("▸ Progress note") && !rig.frame().includes("[ ] Progress"))
+    expect(rig.frame()).not.toContain("Saved context")
+    await find(rig, "second wish", "1 match")
+    await rig.until("the match", () => rig.frame().includes("▾ Progress note") && open(rig))
+    // Closing the record leaves the note around it open.
+    await rig.click("▾ Saved context")
+    await rig.until("the line in the open note", () => rig.frame().includes("▾ Progress note") && closed(rig))
+  })
+})
+
+test("find scrolls to a match deep in a long record", async () => {
+  const wishes = Array.from({ length: 60 }, (_, index) => `### msg_${index}\n> wish ${index + 100}`).join("\n\n")
+  await withApp({ width: 100, height: 40 }, async (rig) => {
+    await answer(rig, `The goal is to ship.\n\n${marked(wishes)}`, true)
+    await rig.until("the line", () => rig.frame().includes("▸ Saved context"))
+    await find(rig, "wish 110", "1 match")
+    await rig.until("the match on screen", () => rig.frame().split("\n").filter((row) => row.includes("wish 110")).length === 2)
   })
 })
 

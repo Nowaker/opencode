@@ -210,7 +210,7 @@ import { findAffixedDisplay, type FindDisplay } from "./find-preview-render"
 import { findBodyKey, findBodyOrdinal, indexLoadedFindBodies, projectOlderFindBody } from "./find-body-index"
 import { savedContextRowID, userBodyKey, userBodySources } from "./find-projection"
 import { shownOpenQuestions, splitOpenQuestions } from "../../util/open-questions"
-import { openSavedContext, splitSavedContext } from "../../util/saved-context"
+import { openSavedContext, SAVED_CONTEXT, splitSavedContext } from "../../util/saved-context"
 import { toolBodySources, type ToolBodySource } from "./find-tool-body"
 import { toolCallText } from "./tool-call-text"
 import type { createSessionChatVisibility } from "./session-chat-visibility"
@@ -2651,7 +2651,7 @@ function UserMessage(props: {
           compact={compact()}
           label={filterKind() === "machine_prompts" && kind() === "notices" ? "Machine notice" : filterLabel[filterKind()]}
           id={props.message.id}
-          findReveal={ctx.find.revealed() === props.message.id}
+          findReveal={ctx.find.revealing(props.message.id)}
           copyText={() =>
             [
               head()?.fields,
@@ -2942,7 +2942,7 @@ function AssistantMessage(props: { message: AssistantMessage; parts: Part[]; las
                 compact={compact()}
                 label={kind() === "answers" ? "Final answer" : "Progress note"}
                 id={part.id}
-                findReveal={ctx.find.revealed() === part.id}
+                findReveal={ctx.find.revealing(part.id, savedContextRowID(part.id))}
                 copyText={() => shownOpenQuestions(props.message.summary ? openSavedContext(part.text) : part.text).trim()}
               >
                 <TextPart part={part} message={props.message} id={compact() ? undefined : part.id} findOrdinal={index()} />
@@ -2983,7 +2983,7 @@ function AssistantMessage(props: { message: AssistantMessage; parts: Part[]; las
         </box>
       </Show>
       <Show when={props.message.error && props.message.error.name !== "MessageAbortedError"}>
-        <TranscriptDisclosure compact={!ctx.filter().errors.shown} label="Turn error" id={`${props.message.id}:error`} findReveal={ctx.find.revealed() === `${props.message.id}:error`} copyText={() => errorMessage(props.message.error)}>
+        <TranscriptDisclosure compact={!ctx.filter().errors.shown} label="Turn error" id={`${props.message.id}:error`} findReveal={ctx.find.revealing(`${props.message.id}:error`)} copyText={() => errorMessage(props.message.error)}>
           <box
             id={ctx.filter().errors.shown ? `${props.message.id}:error` : undefined}
             ref={(el: BoxRenderable) => alwaysSeparate.add(el)}
@@ -3121,7 +3121,7 @@ function ReasoningPart(props: { active: boolean; part: ReasoningPart; message: A
         label={opaque() ? "Thinking unavailable" : "Thinking"}
         id={props.part.id}
         expandable={!opaque() && Boolean(content())}
-        findReveal={findActive()}
+        findReveal={ctx.find.revealing(props.part.id)}
         copyText={() => [summary().title === null ? "Thought" : `Thought: ${summary().title}`, summary().body].filter(Boolean).join("\n\n")}
       >
         <box
@@ -3270,15 +3270,15 @@ function TextPart(props: { part: TextPart; message: AssistantMessage; id?: strin
               <TranscriptDisclosure
                 compact
                 open={ctx.tui.transcript?.collapse_saved_context === false}
-                label={context().label}
+                label={SAVED_CONTEXT}
                 id={contextRow}
-                findReveal={ctx.find.revealed() === contextRow}
-                copyText={() => context().text}
+                findReveal={ctx.find.revealing(contextRow)}
+                copyText={context}
               >
                 <box marginTop={1} flexShrink={0}>
                   <SpeechText
-                    text={context().text}
-                    written={context().text}
+                    text={context()}
+                    written={context()}
                     message={props.message}
                     anchorID={contextRow}
                     findKey={contextRow}
@@ -3562,7 +3562,7 @@ function ToolCallDisclosure(props: { part: ToolPart; copyText?: () => string | u
   const path = usePathFormatter()
   const copyText = () => props.copyText?.() ?? toolCallText(props.part, path.format)
   return (
-    <TranscriptDisclosure compact={scope?.compact() ?? false} label={scope?.label() ?? "Tool call"} id={props.part.id} findReveal={ctx.find.revealed() === props.part.id} copyText={copyText} frame={box?.joined() ? (label) => <ToolBoxPiece first>{label}</ToolBoxPiece> : undefined}>
+    <TranscriptDisclosure compact={scope?.compact() ?? false} label={scope?.label() ?? "Tool call"} id={props.part.id} findReveal={ctx.find.revealing(props.part.id)} copyText={copyText} frame={box?.joined() ? (label) => <ToolBoxPiece first>{label}</ToolBoxPiece> : undefined}>
       {props.children}
     </TranscriptDisclosure>
   )
@@ -3694,7 +3694,7 @@ function ToolPart(props: { part: ToolPart; findOrdinal: number }) {
       </toolCallScope.Provider>
       <Show when={answers()}>
         {(answers) => (
-          <TranscriptDisclosure compact={!ctx.filter().question_answers.shown} label="Question answer" id={toolOutputRowID(props.part.id)} findReveal={ctx.find.revealed() === toolOutputRowID(props.part.id)} copyText={() => [questionAnswersTitle(answers()), ...answers().map((answer, index) => questionAnswerText(answers(), answer, index))].join("\n")}>
+          <TranscriptDisclosure compact={!ctx.filter().question_answers.shown} label="Question answer" id={toolOutputRowID(props.part.id)} findReveal={ctx.find.revealing(toolOutputRowID(props.part.id))} copyText={() => [questionAnswersTitle(answers()), ...answers().map((answer, index) => questionAnswerText(answers(), answer, index))].join("\n")}>
             <QuestionAnswers answers={answers()} part={props.part} findOrdinal={props.findOrdinal} />
           </TranscriptDisclosure>
         )}
@@ -3740,7 +3740,7 @@ function ToolOutputDisclosure(props: { part: ToolPart; copyText: () => string | 
       <TranscriptDisclosure
         compact={compact()}
         label="Tool output"
-        findReveal={ctx.find.revealed() === toolOutputRowID(props.part.id)}
+        findReveal={ctx.find.revealing(toolOutputRowID(props.part.id))}
         copyText={props.copyText}
         frame={box?.joined() ? (label) => <ToolBoxPiece>{label}</ToolBoxPiece> : undefined}
       >
@@ -5087,7 +5087,7 @@ function FoundToolPreview(props: {
   readonly children: JSX.Element
 }) {
   return (
-    <TranscriptDisclosure compact={props.held} label="File preview" findReveal={props.found.findReveal()} copyText={props.copyText}>
+    <TranscriptDisclosure compact={props.held} label="File preview" findReveal={props.found.revealing()} copyText={props.copyText}>
       <BlockTool
         hint={props.found.expanded() ? COLLAPSE_HINT : undefined}
         onClick={props.found.expanded() ? props.found.toggle() : undefined}
@@ -5118,12 +5118,13 @@ function useFoundOutput(props: ToolProps) {
   // Read and grep are on demand even when outputs are shown. Keep their output reachable when
   // the call row (normally the expand target) is itself compact.
   const held = () => reachable() && !expanded() && call?.compact() === true
-  const findReveal = () => ctx.find.revealed() === toolOutputRowID(props.part.id)
+  const revealing = () => ctx.find.revealing(toolOutputRowID(props.part.id))
+  const findReveal = () => revealing() !== undefined
   return {
     available: () => compact() || reachable(),
     held,
     outputShown: () => compact() || held() || (reachable() && (expanded() || findReveal())),
-    findReveal,
+    revealing,
     expanded: () => reachable() && expanded(),
     /** Whether what the call found shows as a block, rather than as a label or not at all. */
     previewOpen: () => reachable() && (expanded() || findReveal()),

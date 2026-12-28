@@ -4,29 +4,22 @@
 const BEGIN = "<!-- vibeterm-ledger:begin -->"
 const END = "<!-- vibeterm-ledger:end -->"
 
-export type SavedContext = {
-  /** The line that stands for it. */
-  readonly label: string
-  readonly text: string
-}
+/** The line that stands for it. */
+export const SAVED_CONTEXT = "Saved context"
 
-export function splitSavedContext(text: string): { readonly body: string; readonly context?: SavedContext } {
+export function splitSavedContext(text: string): { readonly body: string; readonly context?: string } {
   const lines = text.split("\n")
   const begin = lines.findIndex((line) => line.trim() === BEGIN)
-  if (begin === -1) return { body: text }
-  // While the summary is still being written the end is missing.
   const end = lines.findIndex((line, index) => index > begin && line.trim() === END)
-  const context = lines.slice(begin + 1, end === -1 ? lines.length : end)
-  const after = end === -1 ? [] : lines.slice(end + 1)
-  const records = context.filter((line) => line.startsWith("### ")).length
+  if (begin === -1 || end === -1) return { body: text }
   return {
-    body: [lines.slice(0, begin).join("\n").trimEnd(), after.join("\n").trim()].filter(Boolean).join("\n\n"),
-    context: { label: `Saved context · ${records} ${records === 1 ? "record" : "records"}`, text: context.join("\n").trim() },
+    body: [lines.slice(0, begin).join("\n").trimEnd(), lines.slice(end + 1).join("\n").trim()].filter(Boolean).join("\n\n"),
+    context: lines.slice(begin + 1, end).join("\n").trim(),
   }
 }
 
 /** A summary with everything open, as text. */
 export function openSavedContext(text: string) {
   const { body, context } = splitSavedContext(text)
-  return context ? [body.trim(), `▾ ${context.label}\n${context.text}`].filter(Boolean).join("\n\n") : text
+  return context ? [body.trim(), `▾ ${SAVED_CONTEXT}\n${context}`].filter(Boolean).join("\n\n") : text
 }
