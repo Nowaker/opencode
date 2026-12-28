@@ -24,7 +24,7 @@ Relayed by `ses_fe8a27c6effe6KEx3TRNvOLgUo`:
 ## Non-goals
 
 - ChatGPT's `-fast` models. Their answers carry no `usage.speed`; they keep their name and price.
-- Rewriting stored messages. Past costs are corrected by Vibeterm's cost backfill in opencode-tools. A message without the field looks as it did.
+- Rewriting stored messages. A past fast message keeps its stored price and is put right when shown (see below). What still shows the stored price is listed under Rationale.
 
 ## Rationale and constraints
 
@@ -36,6 +36,13 @@ Relayed by `ses_fe8a27c6effe6KEx3TRNvOLgUo`:
 - `modelID` stays the model asked for, because auto-switch and pins compare it.
 - Every step is priced on its own. The message's `cost` is their sum, and its `effectiveModelID` names the latest step's model, as `tokens` holds the latest step's.
 - Titles, compaction and subtasks go through the same `getUsage`; a title stores no cost.
+- Past messages: `messageAsItRan` in `packages/core/src/session/past-fast.ts` recognizes a Claude `-fast` message without the field, created before 2026-12-26 23:00 UTC on provider `anthropic`, that was charged exactly double the regular price of its time. That date lies before the first Meridian code that could pass the fast speed on (written 23:06 UTC) and before any opencode that prices a step by its real speed. An exact double price alone proves nothing: a message that really ran fast, or two rightly priced steps, can look the same. Later messages without the field stay as stored.
+- The footer and the transcript use the rule for `ran as`; `opencode stats` uses it for the model usage. It sits in the display code, not where messages are read, so opencode never saves the corrected values back.
+- In `opencode stats` the total and the average per day stay as stored: nobody knows which messages a stored total counted, and a copied session has messages it never paid for. A line under the model usage says by how much the models were corrected.
+- Still at the stored price: the total and average in `opencode stats`, the session total in the sidebar, prompt line and subagent footer, the usage line and the asked model's name in the summary of `opencode run`, the Web App's context totals, the API and the JSON export.
+- Normally not recognized, so shown as stored: messages of several steps (the price is compared with the last step's tokens), messages at a long-context or changed rate, other providers and model ids, messages with a missing or invalid creation time or token count, and messages that cost nothing, such as the copies in a fork.
+- A message whose steps ran at different speeds counts in `opencode stats` with its whole cost under the latest step's model.
+- The same rule is in opencode-tools, `_lib/effective-model/past-fast.ts`. Both run the same `past-fast-cases.json`, kept byte for byte equal, so don't format it here. `PAST_FAST_BEFORE_MS` is the same in both. `0` switches the rule off; the steps are in `_lib/effective-model/README.md` there.
 - Older readers ignore the field: v1 rebuilds a message from the fields it knows. Session fork and whole-row copies keep it.
 
 ## Changes
@@ -43,6 +50,7 @@ Relayed by `ses_fe8a27c6effe6KEx3TRNvOLgUo`:
 | Commit | Workday | Change | Stable seam |
 |---|---|---|---|
 | this file's first commit | 2026-12-26 | `standard` (regular model id and price) on Claude fast mode models; optional `effectiveModelID` on the assistant message and `step-finish`; both prices chosen in `getUsage`; footer and transcript text | `Provider.Model.standard`, `pairFastModels` and `fromModelsDevProvider` in `provider/provider.ts`; the `experimentalNativeLlm` condition in `session/llm.ts`; `getUsage` in `session/session.ts`; `step-finish` in `session/processor.ts`; `buildAssistantInfo` and `buildPart` in `session/message-v2.ts`; `StepFinishPart` and `Assistant` in `packages/schema/src/v1/session.ts`; `ranAs` in `packages/tui/src/util/model.ts`; SDK v2 `types.gen.ts` and `packages/sdk/openapi.json` |
+| `feat/fast-mode-past-messages` | 2026-12-27 | past fast messages shown at the speed they ran at | `packages/core/src/session/past-fast.ts`; `ranAs` in `packages/tui/src/util/model.ts`; `packages/opencode/src/cli/cmd/stats.ts` |
 
 ## Verification
 
@@ -50,10 +58,12 @@ Relayed by `ses_fe8a27c6effe6KEx3TRNvOLgUo`:
 - With `session.ts` from `e351c93275` the price tests in `processor-meridian.test.ts` and `compaction.test.ts` fail.
 - Typechecks pass in `schema`, `opencode`, `core`, `client`, `sdk/js` and `tui`. `packages/client` generation changes nothing.
 - Not run: a built binary, because m1pro was short of disk space.
+- Past messages: `packages/core` `session-past-fast.test.ts` 34 pass; `packages/tui` `transcript.test.ts` 21 pass, `model.test.ts` 2 pass, `machine-footer.test.tsx` 3 pass. `opencode stats --models` has no test; run by hand on a scratch database with six messages it showed the expected total and model costs.
 
 ## Timeline
 
 - 2026-12-26 `ses_d4b719946ffe8C0A0RwZsBsRQc` - initial build.
+- 2026-12-27 `ses_d4b719946ffe8C0A0RwZsBsRQc` - past messages.
 
 ## Current maintenance notes
 

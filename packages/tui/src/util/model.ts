@@ -1,4 +1,5 @@
-import type { Provider } from "@opencode-ai/sdk/v2"
+import { messageAsItRan } from "@opencode-ai/core/session/past-fast"
+import type { AssistantMessage, Provider } from "@opencode-ai/sdk/v2"
 
 export function parse(value: string) {
   const [providerID, ...modelID] = value.split("/")
@@ -30,10 +31,10 @@ export function name(
 /** What to add to a message's model when the provider ran another one than was asked for, else nothing. */
 export function ranAs(
   list: Provider[] | ReadonlyMap<string, Provider> | undefined,
-  message: { providerID: string; modelID: string; effectiveModelID?: string },
+  message: AssistantMessage,
   style: "name" | "id" | undefined,
 ) {
-  const ran = message.effectiveModelID
+  const ran = messageAsItRan(message).effectiveModelID
   if (!ran || ran === message.modelID) return ""
   return ` (ran as ${style === "id" ? ran : name(list, message.providerID, ran)})`
 }
