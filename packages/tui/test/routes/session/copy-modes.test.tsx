@@ -230,15 +230,32 @@ for (const [name, config] of [
     })
   })
 
-test("an expanded copy that starts or ends inside a collapsed part copies that part as shown", async () => {
+test("an expanded copy copies a part that is only partly selected as shown, with its hint", async () => {
   await withApp({ width: 80, height: 60, config: { ...collapsed, copy_mode: "expanded" } }, async (rig) => {
     await answer(rig, (index) => [bash(index, command, output)])
     const inside = at(rig, "echo step 1")
     const result = at(rig, "result 2")
     expect(await drag(rig, inside, { x: result.end, y: result.y })).toBe(
-      ["echo step 1", "echo step 2", "", "result 1", "result 2"].join("\n"),
+      // The command is copied as shown, so its hint stays: it is what says that something is missing.
+      ["echo step 1", "echo step 2", "", "Click to expand", "", "result 1", "result 2"].join("\n"),
     )
     expect(rig.frame()).toContain("without 7 hidden lines")
+  })
+})
+
+test("a part is copied in full once all of what shows of it is selected, from its first character too", async () => {
+  await withApp({ width: 80, height: 60, config: { ...collapsed, copy_mode: "expanded" } }, async (rig) => {
+    await answer(rig, (index) => [bash(index, command, output)])
+    const end = at(rig, "End here.")
+    expect(await drag(rig, at(rig, "result 1"), { x: end.end, y: end.y })).toBe(`${output}\n\nEnd here.`)
+    // From its second line on it is only partly selected, and from the hint on not at all.
+    expect(await drag(rig, at(rig, "result 2"), { x: end.end, y: end.y })).toBe(
+      ["result 2", "result 3", "…", "", "Click to expand", "", "End here."].join("\n"),
+    )
+    const hint = at(rig, "Click to expand")
+    const row = at(rig, "echo step 2")
+    expect(await drag(rig, hint, { x: hint.end, y: hint.y })).toBe("Click to expand")
+    expect(hint.y).toBe(row.y + 2)
   })
 })
 
@@ -329,6 +346,9 @@ test("a Vibeterm section copies the fields it shows, and the whole record in an 
       },
     })
     await rig.until("the section", () => rig.frame().includes("in the full record") && rig.frame().includes("Look at the"))
+    return copy(rig)
+  }
+  const copy = (rig: Rig) => {
     const end = at(rig, "Look at the inbox.")
     return drag(rig, at(rig, "call: vibeterm_prompt_session"), { x: end.end, y: end.y })
   }
@@ -340,11 +360,84 @@ test("a Vibeterm section copies the fields it shows, and the whole record in an 
     ])
   })
   await withApp({ width: 80, config: { copy_mode: "expanded" } }, async (rig) => {
-    expect((await prompt(rig))?.split("\n").filter(Boolean)).toEqual([
+    const closed = (await prompt(rig))?.split("\n").filter(Boolean)
+    expect(closed).toEqual(["call: vibeterm_prompt_session", "sent_at_local: 10:00", "Look at the inbox."])
+    // Those are the fields a click on the section shows.
+    await rig.click("Click to expand")
+    await rig.until("the whole record", () => rig.frame().includes("sent_at_local: 10:00"))
+    expect((await copy(rig))?.split("\n").filter(Boolean)).toEqual(closed)
+    await rig.click("Click to collapse")
+    // Kept to one line by Chat visibility, the prompt opens to the short section, so that is what it stands for.
+    await untick(rig, "VT-forwarded prompts")
+    const line = rows(rig).findIndex((row) => /▸ (Forwarded|Machine) prompt/.test(row))
+    if (line === -1) throw new Error(`no prompt on one line:\n${rig.frame()}`)
+    expect((await drag(rig, { x: rows(rig)[line].indexOf("▸"), y: line }, { x: 70, y: line }))?.split("\n").filter(Boolean).slice(1)).toEqual([
       "call: vibeterm_prompt_session",
-      "sent_at_local: 10:00",
       "Look at the inbox.",
     ])
+  })
+})
+
+/** Unticks an entry of Chat visibility and closes it. */
+async function untick(rig: Rig, name: string) {
+  rig.api.keymap.dispatchCommand("session.transcript_filter")
+  await rig.until("the filter", () => rig.frame().includes(`[x] ${name}`))
+  await rig.click(name)
+  await rig.until("the entry unticked", () => rig.frame().includes(`[ ] ${name}`))
+  rig.api.ui.dialog.clear()
+  await rig.until("the filter to close", () => !rig.frame().includes(`[ ] ${name}`))
+}
+
+const rows = (rig: Rig) => rig.frame().split("\n")
+
+/** The copy of the last entry on one line, whose label is `label`. */
+async function one(rig: Rig, label: string) {
+  await rig.until(`"${label}"`, () => rig.frame().includes(`▸ ${label}`))
+  const y = rows(rig).findLastIndex((row) => row.includes(`▸ ${label}`))
+  const x = rows(rig)[y].indexOf("▸")
+  return (await drag(rig, { x, y }, { x: x + label.length + 2, y }))?.split("\n").filter(Boolean)
+}
+
+test("an expanded copy takes what opening an entry shows, never what is stored behind it", async () => {
+  const config: Config = { ...collapsed, copy_mode: "expanded" }
+  const questions = "<!-- vibeterm-questions:begin -->\n- qst_a Which one?\n<!-- vibeterm-questions:end -->"
+  await withApp({ width: 80, height: 60, config }, async (rig) => {
+    await answer(rig, () => [])
+    rig.emit({
+      id: "evt_questions",
+      type: "message.part.updated",
+      properties: { sessionID, time: created, part: text(1, `End here.\n\n${questions}`) },
+    })
+    await rig.until("the questions", () => rig.frame().includes("1. qst_a Which one?"))
+    await untick(rig, "Final answers")
+    expect(await one(rig, "Final answer")).toEqual(["▾ Final answer", "End here.", "Questions:", "1. qst_a Which one?"])
+  })
+  const patch = (name: string, body: string[]) => ({
+    relativePath: name,
+    filePath: `${directory}/${name}`,
+    patch: [`--- ${name}`, `+++ ${name}`, ...body].join("\n"),
+  })
+  const files = [
+    { ...patch("kept.txt", ["@@ -1 +1 @@", "-old", "+new"]), type: "update", deletions: 1 },
+    { ...patch("gone.txt", ["@@ -1,2 +0,0 @@", "-withheld 1", "-withheld 2"]), type: "delete", deletions: 2 },
+  ]
+  await withApp({ width: 80, height: 60, config }, async (rig) => {
+    await answer(rig, (index) => [tool(index, "apply_patch", {}, { output: "done", metadata: { files } })])
+    await untick(rig, "Tool outputs")
+    expect(await one(rig, "Tool output")).toEqual(["▾ Tool output", "kept.txt", "old", "new", "gone.txt", "-2 lines"])
+  })
+  await withApp({ width: 80, height: 60, config }, async (rig) => {
+    const failed = Array.from({ length: 9 }, (_, index) => `failure ${index + 1}`).join("\n")
+    await answer(rig, (index) => [tool(index, "execute", {}, { output: failed, metadata: { error: true, toolCalls: [] } })])
+    await untick(rig, "Tool outputs")
+    const copied = await one(rig, "Tool output")
+    expect(copied?.join("\n")).toContain("failure 4")
+    expect(copied?.join("\n")).not.toContain("failure 5")
+  })
+  const show = { transcript: { show: { tools: false, file_actions: false } } }
+  await withApp({ width: 80, height: 60, config: { ...config, ...show } }, async (rig) => {
+    await answer(rig, (index) => [tool(index, "write", { filePath: `${directory}/never.txt`, content: "never written" }, {})])
+    expect(await one(rig, "Tool call: write")).toEqual(["▾ Tool call: write", "Write never.txt"])
   })
 })
 
@@ -361,5 +454,52 @@ test("the command palette switches the copy mode of this TUI and says which one 
     await rig.press("\r")
     await rig.until("the switch back", () => rig.frame().includes("Copying what the screen shows until opencode exits"))
     expect(await all(rig)).toContain("Click to expand")
+  })
+})
+
+test("a drag that begins on a plugin tool's line goes on when the call gets its output", async () => {
+  const config: Config = { tool_output: { collapse: { generic: 5 } } }
+  await withApp({ width: 80, height: 60, config }, async (rig) => {
+    const call = (state: ToolPart["state"]): ToolPart => ({ ...tool(1, "plugin_probe", { key: "value" }, {}), state })
+    const time = { start: created + 12, end: created + 15 }
+    await answer(rig, () => [call({ status: "running", input: { key: "value" }, time: { start: time.start } })])
+    const from = at(rig, "plugin_probe")
+    await rig.mouse.pressDown(from.x, from.y)
+    await frame(rig)
+    await rig.mouse.moveTo(from.x + 5, from.y)
+    await frame(rig)
+    const done = call({ status: "completed", input: { key: "value" }, output: "found it", title: "", metadata: {}, time })
+    rig.emit({ id: "evt_done", type: "message.part.updated", properties: { sessionID, part: done, time: created } })
+    await rig.until("the output", () => rig.frame().includes("found it"))
+    const to = at(rig, "found it")
+    await rig.mouse.moveTo(to.end, to.y)
+    await frame(rig)
+    await rig.mouse.release(to.end, to.y)
+    await frame(rig)
+    expect(rig.copied.at(-1)?.split("\n").filter(Boolean)).toEqual(["plugin_probe [key=value]", "found it"])
+  })
+})
+
+test("a drag upwards goes on through what scrolls by while output arrives", async () => {
+  const config: Config = { tool_output: { collapse: { bash: "never" } } }
+  await withApp({ width: 80, height: 40, config }, async (rig) => {
+    const running = (count: number): ToolPart => ({
+      ...bash(1, "make", ""),
+      state: { status: "running", input: { command: "make" }, metadata: { output: lines("line", count).join("\n") }, time: { start: created } },
+    })
+    await answer(rig, () => [running(60)])
+    const from = at(rig, "line 60")
+    await rig.mouse.pressDown(from.end, from.y)
+    await frame(rig)
+    await rig.mouse.moveTo(from.end, from.y - 3)
+    await frame(rig)
+    rig.emit({ id: "evt_more", type: "message.part.updated", properties: { sessionID, part: running(63), time: created } })
+    await rig.until("more output", () => rig.frame().includes("line 63"))
+    const to = at(rig, "line 40")
+    await rig.mouse.moveTo(to.x, to.y)
+    await frame(rig)
+    await rig.mouse.release(to.x, to.y)
+    await frame(rig)
+    expect(rig.copied.at(-1)).toBe(lines("line", 60).slice(39).join("\n"))
   })
 })

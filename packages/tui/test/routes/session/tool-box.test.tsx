@@ -326,6 +326,85 @@ test("a click on Send to background only sends it there and leaves the output be
   })
 })
 
+test("Send to background is a button, not text: a copy leaves it out and a drag from it runs nothing", async () => {
+  const moved: string[] = []
+  await withApp({ width: 80, height: 60, config: collapsed, bashBackground: owner(moved) }, async (rig) => {
+    await turn(rig, [running("so far")], "Send to background")
+    const button = { x: rows(rig)[rowOf(rig, "Send to background")].indexOf("Send"), y: rowOf(rig, "Send to background") }
+    const drag = async (from: { x: number; y: number }, to: { x: number; y: number }) => {
+      await rig.mouse.pressDown(from.x, from.y)
+      await frame(rig)
+      await rig.mouse.moveTo(to.x, to.y)
+      await frame(rig)
+      await rig.mouse.release(to.x, to.y)
+      await frame(rig)
+      return rig.copied.at(-1)
+    }
+    expect(await drag({ x: 5, y: rowOf(rig, "so far") }, { x: button.x + 18, y: button.y })).not.toContain("background")
+    expect(rig.copied.at(-1)).toContain("so far")
+    await drag({ x: button.x + 2, y: button.y }, { x: 5, y: rowOf(rig, "so far") })
+    expect(rig.copied.at(-1) ?? "").not.toContain("background")
+    expect(moved).toEqual([])
+  })
+})
+
+test("only a running command registers keys and commands for Send to background", async () => {
+  await withApp({ width: 60, height: 60, config: collapsed, bashBackground: owner() }, async (rig) => {
+    await turn(rig, [bash(0, "done")], "done")
+    const register = rig.api.keymap.registerLayer.bind(rig.api.keymap)
+    const layers = { count: 0 }
+    rig.api.keymap.registerLayer = (layer) => {
+      layers.count++
+      return register(layer)
+    }
+    send(rig, bash(1, "second"))
+    send(rig, bash(2, "third"))
+    await rig.until("both", () => rig.frame().includes("second") && rig.frame().includes("third"))
+    expect(layers.count).toBe(0)
+    send(rig, tool(3, "bash", { command: "make" }, { status: "running", metadata: { output: "fourth", ...movable } }))
+    await rig.until("the button", () => rig.frame().includes("Send to background"))
+    expect(layers.count).toBeGreaterThan(0)
+  })
+})
+
+test("a file preview opened from a read or a search is in one box with its call", async () => {
+  const config: Config = { syntax: { file_output: true }, footer: { duration: "tool" } }
+  const read = ["<path>a.txt</path>", "<type>file</type>", "<content>", "1: read line", "</content>"].join("\n")
+  await withApp({ width: 60, height: 60, config }, async (rig) => {
+    const parts = [
+      tool(0, "read", { filePath: `${directory}/a.txt` }, { output: read, metadata: { loaded: [`${directory}/b.md`] } }),
+      tool(1, "grep", { pattern: "needle" }, { output: "Found 1 matches\na.txt:\n  Line 1: needle", metadata: { matches: 1 } }),
+      text(2, "After."),
+    ]
+    await turn(rig, parts, "After.")
+    const closed = rows(rig).filter((row) => /Read a.txt|Grep|Loaded|match\)/.test(row))
+    expect(closed.every((row) => !row.includes("┃"))).toBe(true)
+    await click(rig, rowOf(rig, "Read a.txt"))
+    await rig.until("the file", () => rig.frame().includes("read line"))
+    expect(drawn(rig, "Read a.txt", "Click to collapse")).toEqual([
+      "",
+      "  ┃",
+      "  ┃  → Read a.txt",
+      "  ┃",
+      "  ┃     ↳ Loaded b.md",
+      "  ┃",
+      "  ┃  1: read line",
+      "  ┃",
+      "  ┃  Click to collapse · 3ms                   [ actions ]",
+      "  ┃",
+      "",
+    ])
+    await click(rig, rowOf(rig, "Click to collapse"))
+    await rig.until("the file folded", () => !rig.frame().includes("read line"))
+    await click(rig, rowOf(rig, "Grep"))
+    await rig.until("the matches", () => rig.frame().includes("Line 1: needle"))
+    const box = drawn(rig, "Grep", "Click to collapse")
+    expect(box.slice(1, -1).every((row) => row.startsWith("  ┃"))).toBe(true)
+    expect(box.join("\n")).toContain("(1 match)")
+    expect(box.at(-3)).toBe("  ┃  Click to collapse · 3ms                   [ actions ]")
+  })
+})
+
 test("a move that fails says so below the last row", async () => {
   const failing = { ...owner(), move: async () => undefined }
   await withApp({ width: 60, height: 60, config: collapsed, bashBackground: failing }, async (rig) => {
