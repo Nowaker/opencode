@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `copy-modes`
 - First local commit: `7fd44e7a1c`
-- Current local commit(s): `7fd44e7a1c`, `032188c326`, `09d5980f39`, `b00d2c0645`
+- Current local commit(s): `7fd44e7a1c`, `032188c326`, `09d5980f39`, `b00d2c0645`, `3bc2b916a9`
 - Upstream base when introduced: `f5019b302d` (upstream `v1`)
 - Last checked against upstream: not checked
 - Upstream: none
@@ -42,7 +42,7 @@ Damian, 2026-12-27, relayed verbatim by coordinator [`ses_d63d4bd4cffe1wuhnRs1Hs
 - On a narrow row the message ID gives way first, then the time, then the stopwatch; the hint and the button stay whole.
 - `useBashBackground` belongs to the call rather than the button, which changes place when the first output arrives. It exists only while the command runs: each one is a keymap layer and a question to the owner, and a chat has hundreds of finished commands.
 - `InlineToolRow` stays the same renderable when the box comes around it. Drawing it anew ended a selection that had begun on the line.
-- The label of **Send to background** can't be selected, like **[ actions ]**: it is a button.
+- The label of **Send to background** can't be selected, like **[ actions ]**: it is a button. Its mouse-down prevents the default, or OpenTUI begins a selection there and a drag from it copies the output it passes.
 - In a clipped box a row box is measured no higher than the limit, so a cut running command reported nothing hidden. `RunningCommand` places its spinner beside the text without a row box.
 
 ## Changes
@@ -61,11 +61,12 @@ See the [session record](../sessions/2026-12-27-copy-modes-tool-box.md).
 ## Timeline
 
 - 2026-12-27 [`ses_d463a755effeU7X1RHV7y8gnde`](../sessions/2026-12-27-copy-modes-tool-box.md) - introduced. Evidence: the commits above; `test/routes/session/tool-box.test.tsx`.
-- 2026-12-28 same session - corrected after an outside review. Evidence: `b00d2c0645`.
+- 2026-12-28 same session - corrected after an outside review. Evidence: `b00d2c0645`; after a second one: `3bc2b916a9`.
 
 ## Follow-ups
 
 - **[ actions ]** of an edit takes back the message, not that one edit. Older than this box.
+- A drag that begins on **[ actions ]** still selects what it passes, unlike one from **Send to background**. Older than this box.
 
 ## Current maintenance notes
 
