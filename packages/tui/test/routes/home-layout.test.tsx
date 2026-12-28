@@ -7,9 +7,37 @@ import type { InstantConfig } from "../../src/instant/config"
 import type { Info } from "../../src/config"
 import { TuiLayout } from "../../src/layout"
 import { withPrompt } from "../fixture/prompt-app"
+import type { BuiltinTuiPlugin } from "../../src/feature-plugins/builtins"
 import { directory } from "../fixture/tui-sdk"
 
-type Options = { width: number; height: number; config?: Info; lines?: number; kv?: Record<string, unknown> }
+type Options = {
+  width: number
+  height: number
+  config?: Info
+  lines?: number
+  kv?: Record<string, unknown>
+  plugins?: BuiltinTuiPlugin[]
+}
+
+// As Oh My OpenAgent does for a session: the screen's own prompt gives way to one the plugin draws.
+const ownPrompt: BuiltinTuiPlugin = {
+  id: "internal:own-prompt",
+  tui: async (api) => {
+    api.slots.register({
+      slots: {
+        home_prompt: (_context, value) => api.ui.Prompt({ ref: value.ref }),
+        session_prompt: (_context, value) =>
+          api.ui.Prompt({
+            sessionID: value.session_id,
+            visible: value.visible,
+            disabled: value.disabled,
+            onSubmit: value.on_submit,
+            ref: value.ref,
+          }),
+      },
+    })
+  },
+}
 
 // Where the screen put the logo, the prompt and the footer, read off the rendered frame.
 function measure(frame: string) {
@@ -47,7 +75,7 @@ async function home(options: Options, screen: "home" | "session" = "home") {
       height: options.height,
       config: options.config,
       kv: options.kv,
-      plugins: [HomeTips, HomeFooter],
+      plugins: [HomeTips, HomeFooter, ...(options.plugins ?? [])],
     },
   )
   if (!result) throw new Error("the TUI did not render")
@@ -100,6 +128,17 @@ describe("home screen layout", () => {
     expect(screen.status).toBe(screen.footer - 2)
     expect(screen.textRows).toBe(16)
   }, 30_000)
+
+  test("a prompt a plugin draws gets the same rows as the screen's own", async () => {
+    for (const height of [16, 24, 50])
+      for (const max_height of [999, "50%", undefined])
+        for (const screen of ["home", "session"] as const) {
+          const options = { width: 100, height, lines: 80, config: { prompt: { max_height } } }
+          const own = await home(options, screen)
+          const plugin = await home({ ...options, plugins: [ownPrompt] }, screen)
+          expect([screen, height, max_height, plugin.prompt, plugin.textRows]).toEqual([screen, height, max_height, own.prompt, own.textRows])
+        }
+  }, 120_000)
 
   test("a small terminal keeps the prompt on screen at its default height", async () => {
     const screen = await home({ width: 60, height: 16, lines: 20 })
