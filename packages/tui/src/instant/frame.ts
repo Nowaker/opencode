@@ -5,7 +5,7 @@ import { logo } from "../logo"
 import { displayPath } from "../runtime"
 import { InstantEditor } from "./editor"
 import { fitStartupProgress } from "./progress-label"
-import { optionsSummary, showsOptionsSummary } from "../component/prompt/prompt-options"
+import { advancedLine, advancedWidth, showsOptionsSummary } from "../component/prompt/prompt-options"
 import { AgentDisplay } from "../util/agent-display"
 import type { InstantCache } from "./cache"
 import type { InstantConfig } from "./config"
@@ -123,7 +123,7 @@ function promptGeometry(input: Input, promptWidth: number, space: number) {
   const textWidth = promptWidth - P.borderWidth - 2 * P.paddingX
   const lines = InstantEditor.layout(input.editor.text, textWidth)
   const status = statusRow(input, promptWidth)
-  const chrome = TuiLayout.promptChromeRows(status.rows, optionsRows(input))
+  const chrome = TuiLayout.promptChromeRows(status.rows)
   const rows = TuiLayout.promptRows({
     min: (input.session ? undefined : input.config.homePromptMinHeight) ?? input.config.promptMinHeight,
     max: (input.session ? undefined : input.config.homePromptMaxHeight) ?? input.config.promptMaxHeight,
@@ -150,7 +150,7 @@ export function layout(input: Input) {
   const promptX = Math.round(H.paddingX + (inner - promptWidth) / 2)
   const logoShown =
     input.config.homeLogo !== false &&
-    TuiLayout.homeLogoFits({ height: homeHeight, logo: logo.left.length, notice: 0, optionsRows: optionsRows(input) })
+    TuiLayout.homeLogoFits({ height: homeHeight, logo: logo.left.length, notice: 0 })
   const logoHeight = logoShown ? logo.left.length : 0
   const geometry = promptGeometry(
     input,
@@ -236,10 +236,12 @@ function canvas(input: Input) {
     target(x: number, y: number, end: number, command: string) {
       if (end > x) targets.push({ x, y, width: end - x, command })
     },
-    put(x: number, y: number, value: string, style: Omit<Cell, "ch"> = {}) {
+    // Text from x on, whole characters only up to `end`. Returns the cell after it.
+    put(x: number, y: number, value: string, style: Omit<Cell, "ch"> = {}, end?: number) {
       if (y < 0 || y >= input.height) return x
-      for (const char of value) {
+      for (const { segment: char } of InstantEditor.graphemes(value)) {
         const w = width(char)
+        if (end !== undefined && x + w > end) return Math.min(x, end)
         if (x >= 0 && x + w <= input.width) {
           grid[y][x] = { ...style, bg: style.bg ?? grid[y][x].bg, ch: char, wide: w > 1 }
           if (w > 1) grid[y][x + 1] = { ch: "", bg: grid[y][x].bg }
@@ -273,9 +275,7 @@ function paintPrompt(c: Canvas, input: Input, prompt: PromptBox, selected: Insta
   const contentX = prompt.x + P.borderWidth
   const contentWidth = prompt.width - P.borderWidth
   const metaY = prompt.y + P.paddingTop + prompt.textRows + P.metaPaddingTop
-  const summaryRows = optionsRows(input)
-  const optionsY = metaY + summaryRows
-  for (let y = prompt.y; y <= optionsY; y++) {
+  for (let y = prompt.y; y <= metaY; y++) {
     c.put(prompt.x, y, "┃", { fg: border })
     c.fill(contentX, y, contentWidth, element)
   }
@@ -296,6 +296,10 @@ function paintPrompt(c: Canvas, input: Input, prompt: PromptBox, selected: Insta
     }
   }
 
+  const lineEnd = contentX + contentWidth - P.paddingX
+  const identity = (x: number, value: string, style: Omit<Cell, "ch" | "bg">) =>
+    c.put(x, metaY, value, { ...style, bg: element }, lineEnd)
+  let identityEnd = prompt.textX - P.advancedGap
   if (selected?.agent) {
     // As the TUI's row draws it under tui.json agent_display.prompt: square, name, both or nothing.
     const agentDisplay = input.config.agentPrompt ?? AgentDisplay.resolve(undefined).prompt
@@ -309,40 +313,36 @@ function paintPrompt(c: Canvas, input: Input, prompt: PromptBox, selected: Insta
     ]
       .filter(Boolean)
       .join(" ")
-    let x = agentText ? c.put(prompt.textX, metaY, agentText, { fg: border, bg: element }) : prompt.textX - P.metaGap
+    let x = agentText ? identity(prompt.textX, agentText, { fg: border }) : prompt.textX - P.metaGap
     if (agentText) c.target(prompt.textX, metaY, x, "agent.list")
-    if (selected.auto) x = c.put(x + P.metaGap, metaY, "auto", { fg: muted, bg: element })
+    if (selected.auto) x = identity(x + P.metaGap, "auto", { fg: muted })
     if (selected.model) {
-      if (agentText || selected.auto) x = c.put(x + P.metaGap, metaY, "·", { fg: muted, bg: element })
+      if (agentText || selected.auto) x = identity(x + P.metaGap, "·", { fg: muted })
       const modelX = x + P.metaGap
-      x = c.put(modelX, metaY, selected.model.label, { fg: text, bg: element })
-      x = c.put(x + P.metaGap, metaY, selected.model.provider, { fg: muted, bg: element })
+      x = identity(modelX, selected.model.label, { fg: text })
+      x = identity(x + P.metaGap, selected.model.provider, { fg: muted })
       c.target(modelX, metaY, x, "model.list")
-      if (selected.variant) {
-        x = c.put(x + P.metaGap, metaY, "·", { fg: muted, bg: element })
+      const variant = selected.variant ?? selected.defaultVariant
+      if (variant) {
+        x = identity(x + P.metaGap, "·", { fg: muted })
         const variantX = x + P.metaGap
-        c.target(
-          variantX,
-          metaY,
-          c.put(variantX, metaY, selected.variant, { fg: warning, bg: element, bold: true }),
-          "variant.list",
-        )
+        x = identity(variantX, variant, selected.variant ? { fg: warning, bold: true } : { fg: muted })
+        c.target(variantX, metaY, x, "variant.list")
       }
     }
+    identityEnd = x
   }
 
-  // Nothing has been chosen before the TUI loads, so the summary names no option. Clipped at the prompt's
-  // right padding, as the TUI's row is.
-  if (summaryRows > 0) {
-    const optionsRoom = Math.max(0, contentX + contentWidth - P.paddingX - prompt.textX)
-    const summary = optionsSummary([], input.optionsKey)
-    const optionsLabel = summary.lead.slice(0, optionsRoom)
-    const optionsHint = summary.hint.slice(0, optionsRoom - optionsLabel.length)
-    const optionsEnd = c.put(prompt.textX, optionsY, optionsLabel, { fg: text, bg: element })
-    c.target(prompt.textX, optionsY, c.put(optionsEnd, optionsY, optionsHint, { fg: muted, bg: element }), "prompt.options")
+  // Nothing has been chosen before the TUI loads, so Advanced names no change.
+  if (showsOptionsSummary(input.config.optionsSummary, [])) {
+    const parts = advancedLine([], input.optionsKey, lineEnd - identityEnd - P.advancedGap, width)
+    const start = lineEnd - advancedWidth(parts, width)
+    let x = start
+    for (const part of parts) x = c.put(x, metaY, part.text, { fg: part.tone === "key" ? text : muted, bg: element }) + 1
+    c.target(start, metaY, lineEnd, "prompt.options")
   }
 
-  const bottomY = optionsY + 1
+  const bottomY = metaY + 1
   c.put(prompt.x, bottomY, element ? "╹" : " ", { fg: border })
   for (let x = contentX; x < contentX + contentWidth; x++) c.put(x, bottomY, element ? "▀" : " ", { fg: element })
 
@@ -565,8 +565,4 @@ export function spinnerFrame(output: Output, frame: number) {
   return (
     output.spinner.map((at) => `\x1b[${at.y + 1};${at.x + 1}H${at.style}${spinnerGlyph(frame)}`).join("") + "\x1b[0m"
   )
-}
-
-function optionsRows(input: Input) {
-  return TuiLayout.optionsSummaryRows(showsOptionsSummary(input.config.optionsSummary, []))
 }

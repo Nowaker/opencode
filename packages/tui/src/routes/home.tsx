@@ -12,7 +12,6 @@ import { usePluginRuntime } from "../plugin/runtime"
 import { useEditorContext } from "../context/editor"
 import { useTerminalDimensions } from "@opentui/solid"
 import { useTuiConfig } from "../config"
-import { showsOptionsSummary } from "../component/prompt/prompt-options"
 import { HomeSessionDestinationProvider } from "./home/session-destination"
 import { useUpdateNotification } from "../context/update-notification"
 import { useTheme } from "../context/theme"
@@ -50,7 +49,6 @@ export function Home() {
       height,
       logo: logoHeight() || logo.left.length,
       notice: notice(),
-      optionsRows: TuiLayout.optionsSummaryRows(showsOptionsSummary(tuiConfig.prompt?.options_summary, [])),
     })
   })
   const position = () => tuiConfig.home?.prompt_position ?? "middle"

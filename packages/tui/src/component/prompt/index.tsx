@@ -94,6 +94,7 @@ import type { SessionArchive } from "@opencode-ai/schema/session-archive"
 import { useArgs } from "../../context/args"
 import { OPENCODE_BASE_MODE, useBindings, useCommandShortcut, useCommandSlashes, useLeaderActive, useOpencodeKeymap } from "../../keymap"
 import { useTuiConfig } from "../../config"
+import { AdvancedLine } from "./advanced-line"
 import { StatusButton, StatusMessage } from "./status-message"
 import { usePromptWorkspace } from "./workspace"
 import { usePromptMove } from "./move"
@@ -102,7 +103,6 @@ import {
   DefaultPromptPriority,
   changedPromptOptions,
   changedSessionOptions,
-  optionsSummary,
   promptOptionsRequest,
   readPromptOptions,
   showsOptionsSummary,
@@ -423,6 +423,7 @@ export function Prompt(props: PromptProps) {
   })
   const currentProviderLabel = createMemo(() => local.model.parsed().provider)
   const hasRightContent = createMemo(() => Boolean(props.right))
+  const [rightWidth, setRightWidth] = createSignal(0)
 
   function promptModelWarning() {
     toast.show({
@@ -539,8 +540,7 @@ export function Prompt(props: PromptProps) {
     ...changedNextTurn(nextTurnState(), (agent) => local.agent.label(agent, "notices") ?? "agent changed"),
     ...(props.sessionID ? changedSessionOptions(modalOptions()) : []),
   ])
-  const summary = createMemo(() => optionsSummary(changedOptions(), promptOptionsKey()))
-  const showSummary = createMemo(() => showsOptionsSummary(tuiConfig.prompt?.options_summary, changedOptions()))
+  const showAdvanced = createMemo(() => showsOptionsSummary(tuiConfig.prompt?.options_summary, changedOptions()))
   // A save can be refused after another session was opened, so it then says whose it was.
   function refusal(sessionID: string, error: unknown) {
     const message = errorMessage(error)
@@ -2787,12 +2787,7 @@ export function Prompt(props: PromptProps) {
     return local.agent.color(agent.name)
   })
 
-  const showVariant = createMemo(() => {
-    const variants = local.model.variant.list()
-    if (variants.length === 0) return false
-    const current = local.model.variant.current()
-    return !!current
-  })
+  const shownVariant = createMemo(() => local.model.variant.shown())
 
   // Enter pressed on the instant startup prompt submits once the TUI has
   // resolved the agent, model and variant, and only if they are the ones the
@@ -3166,9 +3161,14 @@ export function Prompt(props: PromptProps) {
       agent: agent.name,
       providerID: model.providerID,
       modelID: model.modelID,
-      variant: showVariant() ? local.model.variant.current() : undefined,
+      variant: local.model.variant.current(),
+      defaultVariant: shownVariant()?.picked === false ? shownVariant()?.name : undefined,
     }
   })
+  // What the instant screen named without a pick. A cache from before that was recorded named none.
+  function sameDefaultVariant(cached: InstantCache.Selection, current: InstantCache.Selection) {
+    return cached.defaultVariant === undefined || cached.defaultVariant === current.defaultVariant
+  }
   function sameStartupSelection(expected: InstantCache.Selection, current: ReturnType<typeof startupSelection>) {
     return current !== undefined && current.agent === expected.agent && current.providerID === expected.providerID &&
       current.modelID === expected.modelID && current.variant === expected.variant
@@ -3234,7 +3234,7 @@ export function Prompt(props: PromptProps) {
       (explicit.model.providerID !== cached.providerID || explicit.model.modelID !== cached.modelID))
     const cachedMatches = cached ? (explicit?.agent !== undefined || current.agent === cached.agent) &&
       (otherModel || explicit?.model !== undefined || (current.providerID === cached.providerID && current.modelID === cached.modelID)) &&
-      (otherModel || explicit?.variant !== undefined || current.variant === cached.variant) : !!request
+      (otherModel || explicit?.variant !== undefined || (current.variant === cached.variant && sameDefaultVariant(cached, current))) : !!request
     const same = cachedMatches && (notice.mountedEnter === "settled" ||
       (!startupPickUnknown() && profileReady && (!request?.profile || (!!appliedProfile && matches(appliedProfile)))))
     if (!same || !optionsReady) {
@@ -3309,6 +3309,7 @@ export function Prompt(props: PromptProps) {
         provider: currentProviderLabel(),
       },
       variant: selection.variant,
+      defaultVariant: selection.defaultVariant,
       auto: local.permission.mode === "auto",
     }
     const session = props.sessionID ? sync.session.get(props.sessionID) : undefined
@@ -3353,7 +3354,7 @@ export function Prompt(props: PromptProps) {
   }
   const modelMetaAlpha = createFadeIn(() => !!local.agent.current() && store.mode === "normal", animationsEnabled)
   const variantMetaAlpha = createFadeIn(
-    () => !!local.agent.current() && store.mode === "normal" && showVariant(),
+    () => !!local.agent.current() && store.mode === "normal" && !!shownVariant(),
     animationsEnabled,
   )
   const borderHighlight = createMemo(() => tint(theme.border, highlight(), agentMetaAlpha()))
@@ -3377,7 +3378,7 @@ export function Prompt(props: PromptProps) {
   })
   // Rows the prompt takes around its text area, measured once it is laid out: the status row can
   // wrap. Sizes change one renderable at a time during a layout pass, so it reads them after it.
-  const [chrome, setChrome] = createSignal(TuiLayout.promptChromeRows(1, TuiLayout.optionsSummaryRows(showSummary())))
+  const [chrome, setChrome] = createSignal(TuiLayout.promptChromeRows(1))
   const measureChrome = () =>
     queueMicrotask(() => {
       if (!anchor || !input || anchor.isDestroyed || input.isDestroyed || props.visible === false) return
@@ -3559,9 +3560,8 @@ export function Prompt(props: PromptProps) {
             flexShrink={0}
             paddingTop={TuiLayout.Prompt.metaPaddingTop}
             gap={TuiLayout.Prompt.metaGap}
-            justifyContent="space-between"
           >
-            <box flexDirection="row" gap={1}>
+            <box flexDirection="row" gap={1} flexGrow={1} flexShrink={1} minWidth={0} overflow="hidden">
               <Show when={local.agent.current()} fallback={<box height={1} />}>
                 {(agent) => (
                   <>
@@ -3581,6 +3581,8 @@ export function Prompt(props: PromptProps) {
                     <Show when={agentMeta(agent().name)}>
                       {(text) => (
                         <text
+                          wrapMode="none"
+                          flexShrink={0}
                           fg={fadeColor(highlight(), agentMetaAlpha())}
                           {...onClick(() => keymap.dispatchCommand("agent.list"))}
                         >
@@ -3589,31 +3591,41 @@ export function Prompt(props: PromptProps) {
                       )}
                     </Show>
                     <Show when={store.mode === "normal" && local.permission.mode === "auto"}>
-                      <text fg={fadeColor(theme.textMuted, agentMetaAlpha())}>auto</text>
+                      <text wrapMode="none" flexShrink={0} fg={fadeColor(theme.textMuted, agentMetaAlpha())}>auto</text>
                     </Show>
                     <Show when={store.mode === "normal"}>
                       <box flexDirection="row" gap={1}>
                         <Show when={agentMeta(agent().name) || local.permission.mode === "auto"}>
-                          <text fg={fadeColor(theme.textMuted, modelMetaAlpha())}>·</text>
+                          <text flexShrink={0} fg={fadeColor(theme.textMuted, modelMetaAlpha())}>·</text>
                         </Show>
-                        <box flexDirection="row" gap={1} {...onClick(() => keymap.dispatchCommand("model.list"))}>
+                        <box flexDirection="row" gap={1} flexShrink={0} {...onClick(() => keymap.dispatchCommand("model.list"))}>
                           <text
+                            wrapMode="none"
                             flexShrink={0}
                             fg={fadeColor(leader() ? theme.textMuted : theme.text, modelMetaAlpha())}
                           >
                             {currentModelID() ?? local.model.parsed().model}
                           </text>
                           <Show when={!currentModelID()}>
-                            <text flexShrink={0} fg={fadeColor(theme.textMuted, modelMetaAlpha())}>{currentProviderLabel()}</text>
+                            <text wrapMode="none" flexShrink={0} fg={fadeColor(theme.textMuted, modelMetaAlpha())}>{currentProviderLabel()}</text>
                           </Show>
                         </box>
-                        <Show when={showVariant()}>
-                          <text fg={fadeColor(theme.textMuted, variantMetaAlpha())}>·</text>
-                          <text {...onClick(() => keymap.dispatchCommand("variant.list"))}>
-                            <span style={{ fg: fadeColor(theme.warning, variantMetaAlpha()), bold: true }}>
-                              {local.model.variant.current()}
-                            </span>
-                          </text>
+                        <Show when={shownVariant()}>
+                          {(variant) => (
+                            <>
+                              <text flexShrink={0} fg={fadeColor(theme.textMuted, variantMetaAlpha())}>·</text>
+                              <text wrapMode="none" flexShrink={0} {...onClick(() => keymap.dispatchCommand("variant.list"))}>
+                                <span
+                                  style={{
+                                    fg: fadeColor(variant().picked ? theme.warning : theme.textMuted, variantMetaAlpha()),
+                                    bold: variant().picked,
+                                  }}
+                                >
+                                  {variant().name}
+                                </span>
+                              </text>
+                            </>
+                          )}
                         </Show>
                         <Show when={props.sessionID ? autoSwitch.view().notice : undefined}>
                           {(notice) => (
@@ -3630,20 +3642,29 @@ export function Prompt(props: PromptProps) {
               <text fg={theme.warning}>archived</text>
             </Show>
             <Show when={hasRightContent()}>
-              <box flexDirection="row" gap={1} alignItems="center">
+              <box
+                flexDirection="row"
+                gap={1}
+                alignItems="center"
+                // A plugin slot that draws nothing takes no gap either.
+                marginLeft={rightWidth() ? 0 : -TuiLayout.Prompt.metaGap}
+                onSizeChange={function () {
+                  // `width` reads 1 for an empty box; the layout knows it is 0.
+                  setRightWidth(this.getLayoutNode().getComputedLayout().width)
+                }}
+              >
                 {props.right}
               </box>
             </Show>
+            <Show when={store.mode === "normal" && showAdvanced()}>
+              <AdvancedLine
+                changed={changedOptions()}
+                shortcut={promptOptionsKey()}
+                fade={(color) => fadeColor(color, modelMetaAlpha())}
+                onOpen={openAdvancedOptions}
+              />
+            </Show>
           </box>
-          <Show when={store.mode === "normal" && showSummary()}>
-            <box flexDirection="row" flexShrink={0} overflow="hidden">
-              <text wrapMode="none" {...onClick(openAdvancedOptions)}>
-                <span style={{ fg: fadeColor(theme.text, modelMetaAlpha()) }}>{summary().lead}</span>
-                <span style={{ fg: fadeColor(theme.warning, modelMetaAlpha()) }}>{summary().changed}</span>
-                <span style={{ fg: fadeColor(theme.textMuted, modelMetaAlpha()) }}>{summary().hint}</span>
-              </text>
-            </box>
-          </Show>
           <Show when={props.sessionID && store.mode === "normal" ? autoSwitch.view().active : undefined}>
             {(active) => (
               <box flexDirection="column" flexShrink={0}>

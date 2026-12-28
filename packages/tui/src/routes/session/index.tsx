@@ -681,7 +681,6 @@ export function Session(props: {
       min: tuiConfig.prompt?.min_height,
       max: tuiConfig.prompt?.max_height,
       height: dimensions().height,
-      optionsRows: TuiLayout.optionsSummaryRows(tuiConfig.prompt?.options_summary === "always"),
     })
   })
   const contentWidth = createMemo(() =>

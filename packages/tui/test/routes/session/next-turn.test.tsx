@@ -101,6 +101,22 @@ test("an engine without the override shows no Next turn row and nothing in the t
   })
 })
 
+test("a waiting override is named by Advanced alone: the line keeps the session's own choice, which a click on it edits", async () => {
+  const pending = { agent: "plan", model: { providerID: "test", modelID: "other" }, variant: "max" }
+  const row = (rig: Rig) => lines(rig.frame()).findLast((line) => line.includes("Build · Model Test"))?.replace(/[┃│█]/g, "").trim()
+  await withApp({ width: 120, choices: true, nextTurn: owner(pending).source }, async (rig) => {
+    await rig.ready("second answer")
+    await rig.until("the override", () => /^Build · Model Test {2,}≡ Advanced next turn Plan · test\/other max ctrl\+o$/.test(row(rig) ?? ""))
+  })
+  // Without room for more, what is left says that something is changed, and still opens the options.
+  await withApp({ width: 34, choices: true, nextTurn: owner(pending).source }, async (rig) => {
+    await rig.ready("second answer")
+    await rig.until("the mark", () => /^Build · Model Test {2,}≡ …$/.test(row(rig) ?? ""))
+    await rig.click("≡ …")
+    await rig.until("the options", () => rig.frame().includes("Next turn"))
+  })
+})
+
 test("the override is set from the modal, waits at the bottom of the transcript, and becomes the used event", async () => {
   const fake = owner()
   await withApp({ width: 120, choices: true, nextTurn: fake.source }, async (rig) => {
