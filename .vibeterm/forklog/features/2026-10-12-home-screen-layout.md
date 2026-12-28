@@ -8,7 +8,7 @@
   `prompt-fit-screen` (PR #54948) and `home-layout-options` (PR #54949,
   stacked on #54948), both off `github/v1`
 - First local commit: `7a377b7324`
-- Current local commit(s): `7a377b7324`, `f77943745f`, `cd4432e8a8`, `b8a8939518`
+- Current local commit(s): `7a377b7324`, `f77943745f`, `cd4432e8a8`, `b8a8939518`, `9c9d0e1649`
 - Upstream base when introduced: `dfb56f76c7` (`v1.19.0`)
 - Last checked against upstream: `dfb56f76c7` (`v1.19.0`)
 
@@ -82,6 +82,7 @@ Relayed by coordinator `ses_ef8235798ffejGr4sa22eXmVNv` as item 34:
 | `f77943745f` | 2026-10-12 | `home.tips` wins over kv `tips_hidden`; bottom puts the tips above the logo so the prompt sits on the footer; `home.prompt_min_height`/`prompt_max_height` | `TuiLayout.homeTipsShown`, `homeStack` (`tipsAbove`, `logoTop`, `promptTop`) in `layout.ts`; `toggle` in `feature-plugins/home/tips.tsx`; `tips()` in `routes/home.tsx`; `rows` in `component/prompt/index.tsx`; `homePromptMinHeight`/`MaxHeight` in `instant/config.ts` and `promptGeometry` in `instant/frame.ts`; `Home` in `config/index.tsx` |
 | `cd4432e8a8` | 2026-12-28 | Four rows of the chat kept above a session prompt where there is room; wheel scrolling that leaves the caret | `Session.transcriptMinRows` and `keep` of `promptRows` in `layout.ts`, passed by `component/prompt/index.tsx` and `promptGeometry` in `instant/frame.ts`; `handleScroll`, `parked`, `unpark`, `release` in `component/prompt/textarea.ts`; `test/component/prompt-wheel.test.tsx` |
 | `b8a8939518` | 2026-12-28 | Only a press that places a caret drops the parked one; the cursor is hidden while its row is out of view beside a selection | `updatePromptSelection` and `leftBehind` in `component/prompt/textarea.ts` |
+| `9c9d0e1649` | 2026-12-28 | A prompt a plugin draws in the `session_prompt` or `home_prompt` slot gets the same room; replaces `PromptProps.space` | `PromptSpace` in `component/prompt/index.tsx`, provided in `routes/session/index.tsx` and `routes/home.tsx` |
 
 ## Verification
 
@@ -112,7 +113,7 @@ Relayed by coordinator `ses_ef8235798ffejGr4sa22eXmVNv` as item 34:
 - 2026-10-12 [`ses_ecd4cb9a4ffexYnAMRzHjPZDUp`](../sessions/2026-10-12-tui-config-precedence.md) -
   [tui.json over remembered toggles](./2026-10-12-tui-config-toggle-precedence.md): the tips toggle toasts when `home.tips` makes it last only until exit.
   Evidence: `d6e2c3dff0`; branch `home-layout-options` `ef4c5a02cf` (PR #54949).
-- 2026-12-28 [`ses_d447e4b30ffeFTfT1bGTN6ZwN7`](../sessions/2026-12-28-long-prompt-keeps-chat.md) - `max_height: 999` hid the whole chat, and the wheel moved the caret. Evidence: `cd4432e8a8`, and `b8a8939518` after the review.
+- 2026-12-28 [`ses_d447e4b30ffeFTfT1bGTN6ZwN7`](../sessions/2026-12-28-long-prompt-keeps-chat.md) - `max_height: 999` hid the whole chat, and the wheel moved the caret. Evidence: `cd4432e8a8`, `b8a8939518` after the review, and `9c9d0e1649` for the prompt Oh My OpenAgent draws.
 
 ## Current maintenance notes
 
