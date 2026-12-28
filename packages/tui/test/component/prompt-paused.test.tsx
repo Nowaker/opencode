@@ -1,6 +1,8 @@
 import { expect, setDefaultTimeout, test } from "bun:test"
 import { directory, json } from "../fixture/tui-sdk"
 import { wait, withPrompt, type PromptRig } from "../fixture/prompt-app"
+import { localizeText } from "../../src/ui/in-text-time"
+import { setViewerTimeZone } from "../../src/util/viewer-time-zone"
 
 setDefaultTimeout(30_000)
 
@@ -132,6 +134,32 @@ test("a cut-off reason opens whole in a dialog that copies it", async () => {
     },
     { width: 100, copied },
   )
+})
+
+test("a time in the reason is on the viewer's clock, in the row and the dialog, and copies as written", async () => {
+  const copied: string[] = []
+  const timed = "Meant to stay closed until 2999-01-02T03:04Z, but nothing starts it then: someone has to unpause it."
+  setViewerTimeZone("Asia/Kathmandu")
+  try {
+    const local = localizeText(timed).text
+    expect(local).not.toContain("03:04Z")
+    await whilePaused(
+      async (rig) => {
+        const line = footer(await rig.settle())
+        expect(line).toContain(local.slice(0, 50))
+        expect(line).toContain("…")
+        await clickOn(rig, "Meant")
+        expect((await rig.settle()).replace(/\s+/g, " ")).toContain(local)
+        await rig.press("\r")
+        expect(copied).toEqual([timed])
+        rig.renderer.resize(240, 24)
+        expect(footer(await rig.settle())).toContain(local)
+      },
+      { width: 120, reason: timed, copied },
+    )
+  } finally {
+    setViewerTimeZone(undefined)
+  }
 })
 
 test("an open reason stays whole when the session is unpaused elsewhere", async () => {
