@@ -16,7 +16,7 @@ type Input = {
   // The text as written, untrimmed, when the view draws it trimmed; OpenTUI splits it into blocks.
   written?: () => string | undefined
   // Recolors a block of prose, given its markdown, before its times are converted.
-  recolor?: (chunks: TextChunk[], source: string) => TextChunk[]
+  recolor?: (chunks: TextChunk[], source: string, block: CodeRenderable) => TextChunk[]
 }
 
 // Converts the times in a markdown `<code>` (reasoning) or every prose block of a `<markdown>`. A
@@ -40,7 +40,7 @@ export function localizeMarkdown(input: Input) {
     hooked.set(code, generation)
     code.onChunks = async function (this: CodeRenderable, chunks, context) {
       const drawn = (base ? await base.call(this, chunks, context) : undefined) ?? chunks
-      const linked = input.recolor?.(drawn, context.content) ?? drawn
+      const linked = input.recolor?.(drawn, context.content, this) ?? drawn
       const written = input.written?.() ?? ""
       const lead = opensText(this) ? written.slice(0, written.length - written.trimStart().length) : ""
       const result = isWholeJsonPayload(written)
