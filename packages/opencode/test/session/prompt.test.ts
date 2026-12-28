@@ -8540,6 +8540,49 @@ for (const [name, auto, answered] of [
   )
 }
 
+// An engine that is killed before it reads a prompt leaves it at rest, and the next thing a person sends can be /compact.
+for (const [name, waiting, answered, stopped] of [
+  ["a prompt nothing has read is answered after a /compact at rest", ["prompt"], true],
+  ["a prompt nothing has read and the note behind it are read in order after a /compact at rest", ["prompt", "note"], true],
+  ["a /compact at rest starts no turn on a note nothing has read", ["note"], false],
+  ["a /compact at rest starts no turn on a prompt nothing has read when a person stopped the step before it", ["prompt"], false, true],
+] as const) {
+  it.instance(name, () =>
+    Effect.gen(function* () {
+      const { llm } = yield* useServerConfig(providerCfg)
+      const compaction = yield* SessionCompaction.Service
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const { id: sessionID } = yield* sessions.create({ title: "Pinned", permission: allowAll })
+      for (const text of ["first answer", "the summary", "answered", "unexpected extra response"]) yield* llm.text(text)
+      const first = yield* prompt.prompt(typedInput(sessionID, "first question"))
+      if (stopped && first.info.role === "assistant") yield* sessions.updateMessage({
+        ...first.info, error: MessageV2.fromError(new DOMException("Aborted", "AbortError"), {
+          providerID: ref.providerID, aborted: true, abort: { cause: "cancel" },
+        }),
+      })
+      for (const kind of waiting) {
+        const { info } = yield* prompt.prompt(typedInput(sessionID, `the waiting ${kind}`, { noReply: true }))
+        if (info.role !== "user") throw new Error("expected the stored input")
+        const { noReply, ...sent } = info
+        if (kind === "prompt") yield* sessions.updateMessage(sent)
+      }
+      yield* compaction.create({ sessionID, agent: "build", model: ref, auto: false })
+      yield* prompt.loop({ sessionID })
+
+      const inputs = (yield* llm.inputs).map((body) => JSON.stringify(body))
+      expect(inputs).toHaveLength(answered ? 3 : 2)
+      const texts = waiting.map((kind) => `the waiting ${kind}`)
+      if (!answered) return expect(inputs[1]).toContain(texts[0])
+      for (const text of texts) expect(inputs[1]).not.toContain(text)
+      const at = ["the summary", ...texts].map((text) => inputs[2]!.indexOf(text))
+      expect(at[0]).toBeGreaterThan(0)
+      expect(at).toEqual(at.toSorted((left, right) => left - right))
+    }),
+    30_000,
+  )
+}
+
 it.instance("a prompt held while the session is paused at rest is answered after a /compact sent with it", () =>
   Effect.gen(function* () {
     const { llm } = yield* useServerConfig(providerCfg)
@@ -10180,6 +10223,78 @@ test("a cancel covers what its run had read ahead of the clock, and nothing that
   expect(SessionAbort.canceledUntil(early.canceled!, [{ created: ahead }])).toBe(ahead)
   expect(SessionAbort.canceledUntil(early.canceled!, [{ created: 1 }])).toBe(early.canceled!.at)
 })
+
+for (const rule of ["next_step", "turn_end"] as const) for (const model of [ref, other]) {
+  it.instance(`a prompt after a ! command gets the only request, on ${model === ref ? "the same" : "another"} model, with ${rule}`, () =>
+    Effect.gen(function* () {
+      const { llm } = yield* useServerConfig((url) => ({ ...twoModelCfg(url), queued_prompts: rule }))
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const { id: sessionID } = yield* sessions.create({ title: "Pinned", permission: allowAll })
+      yield* prompt.shell({ sessionID, agent: "build", model: ref, command: "echo ran" })
+      for (const answer of ["the answer", "asked again"]) yield* llm.text(answer)
+      const last = yield* prompt.prompt(typedInput(sessionID, "the prompt", { model }))
+      expect((yield* llm.hits).map((hit) => [hit.body.model, JSON.stringify(hit.body).includes("the prompt")])).toEqual([[model.modelID, true]])
+      expect(last.parts.some((part) => part.type === "text" && part.text === "the answer")).toBe(true)
+    }),
+    { git: true },
+    30_000,
+  )
+}
+
+for (const rule of ["next_step", "turn_end"] as const) {
+  it.instance(`a turn cut before a ! command goes on before a prompt for another model, with ${rule}`, () =>
+    Effect.gen(function* () {
+      const { llm } = yield* useServerConfig((url) => ({ ...twoModelCfg(url), queued_prompts: rule }))
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const { id: sessionID } = yield* sessions.create({ title: "Pinned", permission: allowAll })
+      const asked = yield* prompt.prompt(typedInput(sessionID, "the cut work", { noReply: true }))
+      yield* sessions.createMessage({
+        id: MessageID.ascending(), sessionID, role: "assistant", parentID: asked.info.id, mode: "build", agent: "build",
+        modelID: ref.modelID, providerID: ref.providerID, cost: 0, path: { cwd: "/", root: "/" }, finish: "tool-calls",
+        tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }, time: { created: Date.now(), completed: Date.now() },
+      })
+      yield* prompt.shell({ sessionID, agent: "build", model: ref, command: "echo ran" })
+      for (const answer of ["the work is done", "the answer", "asked again"]) yield* llm.text(answer)
+      yield* prompt.prompt(typedInput(sessionID, "the prompt", { model: other }))
+      expect((yield* llm.hits).map((hit) => [hit.body.model, JSON.stringify(hit.body).includes("the prompt")])).toEqual([
+        [ref.modelID, false], [other.modelID, true],
+      ])
+    }),
+    { git: true },
+    30_000,
+  )
+}
+
+for (const rule of ["next_step", "turn_end"] as const) {
+  it.instance(`a prompt whose step a killed engine left empty goes to its own model again before a newer one on another, with ${rule}`, () =>
+    Effect.gen(function* () {
+      const { llm } = yield* useServerConfig((url) => ({ ...twoModelCfg(url), queued_prompts: rule }))
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const { id: sessionID } = yield* sessions.create({ title: "Pinned", permission: allowAll })
+      yield* llm.text("the first answer")
+      yield* prompt.prompt(typedInput(sessionID, "the first prompt"))
+      const left = yield* prompt.prompt(typedInput(sessionID, "for the other model", { model: other, noReply: true }))
+      yield* prompt.prompt(typedInput(sessionID, "for the first model", { noReply: true }))
+      yield* sessions.createMessage({
+        id: MessageID.ascending(), sessionID, role: "assistant", parentID: left.info.id, mode: "build", agent: "build",
+        modelID: other.modelID, providerID: other.providerID, cost: 0, path: { cwd: "/", root: "/" },
+        tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }, time: { created: Date.now() },
+      })
+      for (const text of ["from the other model", "from the first model", "asked again"]) yield* llm.text(text)
+      yield* prompt.prompt(typedInput(sessionID, "the new prompt"))
+      const texts = ["for the other model", "for the first model", "the new prompt"]
+      expect((yield* llm.hits).slice(1).map((hit) => [hit.body.model, ...texts.map((text) => JSON.stringify(hit.body).includes(text))])).toEqual([
+        [other.modelID, true, false, false],
+        [ref.modelID, true, true, true],
+      ])
+    }),
+    { git: true },
+    30_000,
+  )
+}
 
 /** Puts every row the session has ahead of this machine's clock, by a minute if not told otherwise. */
 const moveAhead = Effect.fn("test.moveAhead")(function* (sessionID: SessionID, by = 60_000) {
