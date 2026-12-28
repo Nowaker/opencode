@@ -26,9 +26,11 @@ Two gaps the reviews of [canceled and held turns](./2026-12-23-canceled-and-held
 | `806b3bf469` | 2026-12-23 | A held-back call next to a rejected one is recorded as not run | `neverRun` in `prompt.ts` |
 | `dbe283a6c2` | 2026-12-23 | The same for one an engine that died left pending | `runLoop`, before `runDeferred`, in `prompt.ts` |
 | `2eeda9c963` | 2026-12-23 | A compaction request stays marked as open until its continuation and queued prompts are stored; cut-off summaries are marked as such | `openPart`, `openSummary` and `Input.open` in `compaction-continuation.ts`; `cutOff` in `processCompaction` in `compaction.ts`; `reopenCompaction` in `prompt.ts`; `cutOffSummary` in `message-v2.ts` |
+| the commit that adds this row | 2026-12-28 | The mark is closed instead of removed, and a cut note is written over | `closedPart` in `compaction-continuation.ts`; `cutNote` in `compaction.ts` |
 | `5a42ff868f` | 2026-12-26 | The mark names its engine, and an open compaction is left to it while it lives | `Engine` in `packages/opencode/src/owner/engine.ts`; `openParts`, `openSummary`; `withoutFailedCompactions` in `message-v2.ts` |
 
-- The mark is an ignored, synthetic text part on the request with `metadata.compaction_open`, which holds the engine's owner ID, process number, host and start time, on Linux also the boot's ID and the start in clock ticks since that boot. It is removed in the transaction that stores the continuation. A finished summary whose request still carries it gets the state of one whose engine shut down: a `MessageAbortedError`, `time.completed` and no `finish`. So the compaction runs again.
+- The mark is an ignored, synthetic text part on the request with `metadata.compaction_open`, which holds the engine's owner ID, process number, host and start time, on Linux also the boot's ID and the start in clock ticks since that boot. The transaction that stores the continuation closes it: `compaction_closed` takes the place of `compaction_open`. A finished summary whose request still carries it gets the state of one whose engine shut down: a `MessageAbortedError`, `time.completed` and no `finish`. So the compaction runs again.
+- No row of the request is ever removed. A copy of the session made while the mark was open would keep it, and session sync, which never removes a row only the copy has, would refuse every later move (`ses_d702ffa6fffe3UKPPYHReIhpw0`, 2026-12-28). So a closed mark stays, empty and ignored, one for each attempt, and a compaction made again writes over the lost one's cut note.
 - The old summary is not deleted. Another machine can hold a copy, and session sync would bring it back or take the two for diverged. Agreed with session sync (`ses_d702ffa6fffe3UKPPYHReIhpw0`), which copies a changed message without a change on its side. In the chat the old one stays, marked as interrupted.
 - The check runs again under the write lock, with the session's home, as another run or machine may have gone on meanwhile.
 - A step or a continuation after the summary says that the compaction is settled, whatever the mark says. An OpenCode from before this change ignores the mark and leaves it. Compactions stored without one are taken as complete.
@@ -37,7 +39,7 @@ Two gaps the reviews of [canceled and held turns](./2026-12-23-canceled-and-held
 - When the start cannot be told, the engine may live and is left alone: `ps` fails, as on a machine short of memory, `/proc` hides the process, or a mark on Linux has no boot. Each step asks again until one is answered; then the compaction counts as settled, and the prompts it hid stay unanswered, as before this change.
 - `Engine.processElsewhere` is the check a paused session's waiter already had, moved out of `prompt.ts`.
 - A summary without a finish is never sent to a model.
-- When the continuation cannot be stored, the mark is cleared: otherwise every run would summarize the conversation again. A plugin's autocontinue hook that throws counts as "go on".
+- When the continuation cannot be stored, the mark is closed: otherwise every run would summarize the conversation again. A plugin's autocontinue hook that throws counts as "go on".
 
 ## Release note
 

@@ -109,6 +109,14 @@ export function openPart(input: { sessionID: SessionID; messageID: MessageID }):
   }
 }
 
+/**
+ * The mark once its request is settled. The row stays: a copy of the session made while it was open keeps it, and session
+ * sync, which never removes a row only the copy has, would refuse to move the session from then on.
+ */
+export function closedPart(mark: SessionV1.TextPart): SessionV1.TextPart {
+  return { ...mark, metadata: { compaction_closed: true } }
+}
+
 const isOpenMark = Schema.is(Schema.Struct({ compaction_open: Engine.Identity }))
 
 /** What keeps a compaction's request open, each with the engine that is making the compaction. */
@@ -273,7 +281,7 @@ type Input = {
   readonly onCommit?: () => void
   /** The continuation of a linked turn: it stays on that turn's route, and no prompt waiting behind it takes it over. */
   readonly linked?: boolean
-  /** What keeps the compaction's request open; it goes with the commit. */
+  /** What keeps the compaction's request open; the commit closes it. */
   readonly open?: SessionV1.TextPart
   readonly boundary: Boundary
 }
@@ -340,9 +348,7 @@ export const settleContinuation = Effect.fnUntraced(function* (input: Input) {
     const carry = boundary.kind === "canceled" || (resumed && waiting) || (continues && enabled !== false)
     const requeue = boundary.kind === "summarized" && !boundary.resume && boundary.queued.length === 0 ? [] : queue
     const tailStart = boundary.kind === "summarized" ? boundary.tailStart : undefined
-    const close = input.open
-      ? session.removePart({ sessionID, messageID: input.open.messageID, partID: input.open.id })
-      : Effect.void
+    const close = input.open ? session.updatePart(closedPart(input.open)) : Effect.void
     if (!carry && !replay && !requeue.length && !tailStart) {
       yield* close
       input.onCommit?.()

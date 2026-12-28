@@ -9754,6 +9754,40 @@ it.instance("a compaction another engine goes on from while this one waits for t
   30_000,
 )
 
+for (const outcome of ["finished", "failed", "cancelled", "made again"] as const) {
+  it.instance(`a compaction that is ${outcome} keeps every part of its request, for copies of the session`, () =>
+    Effect.gen(function* () {
+      const store = yield* InstanceStore.Service
+      const { directory } = yield* TestInstance
+      const service = yield* Session.Service
+      const release = yield* Deferred.make<void>()
+      const { llm, prompt, sessions, sessionID, turn, open } = yield* summaryWithoutBoundary(Deferred.await(release))
+      const request = Effect.map(sessions.messages({ sessionID }), (msgs) =>
+        msgs.find((msg) => msg.parts.some((part) => part.type === "compaction"))!.parts)
+      const before = yield* request
+      const [mark] = yield* open
+      if (outcome === "failed") {
+        const updatePart = service.updatePart
+        const broken = spyOn(service, "updatePart").mockImplementationOnce(() => Effect.die(new Error("disk full")))
+        broken.mockImplementation(updatePart)
+        yield* Effect.addFinalizer(() => Effect.sync(() => broken.mockRestore()))
+      }
+      for (const text of ["the summary", "the answer", "unexpected extra response"]) yield* llm.text(text)
+      if (outcome === "cancelled") yield* prompt.cancel(sessionID, { requester: "tui", endsTurn: true })
+      else if (outcome === "made again") yield* store.disposeDirectory(directory, "exit")
+      else yield* Deferred.succeed(release, undefined)
+      yield* awaitWithTimeout(Fiber.await(turn), "the turn never ended", "20 seconds")
+      if (outcome === "made again") yield* prompt.loop({ sessionID })
+
+      const after = yield* request
+      expect(after.map((part) => part.id)).toEqual(expect.arrayContaining(before.map((part) => part.id)))
+      expect(after.find((part) => part.id === mark?.id)).toMatchObject({ text: "", ignored: true, metadata: { compaction_closed: true } })
+      expect(yield* open).toEqual([])
+    }),
+    30_000,
+  )
+}
+
 it.instance("a plugin that fails after a summary does not keep the queued prompt from being answered", () =>
   Effect.gen(function* () {
     const { turn, sent: requests, open } = yield* summaryWithoutBoundary(
@@ -9774,10 +9808,10 @@ it.instance("a plugin that fails after a summary does not keep the queued prompt
 it.instance("a continuation that cannot be stored does not have the conversation summarized again", () =>
   Effect.gen(function* () {
     const sessions = yield* Session.Service
-    const removePart = sessions.removePart
+    const updatePart = sessions.updatePart
     const { llm, prompt, sessionID, turn, sent: requests, open } = yield* summaryWithoutBoundary(Effect.gen(function* () {
-      const broken = spyOn(sessions, "removePart").mockImplementationOnce(() => Effect.die(new Error("disk full")))
-      broken.mockImplementation(removePart)
+      const broken = spyOn(sessions, "updatePart").mockImplementationOnce(() => Effect.die(new Error("disk full")))
+      broken.mockImplementation(updatePart)
     }))
     expect(Exit.isSuccess(yield* Fiber.await(turn))).toBe(false)
     expect(yield* open).toEqual([])

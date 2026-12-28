@@ -3951,8 +3951,6 @@ const layer = Layer.effect(
           Effect.provideService(Database.Service, database),
         ))
         if (!open || open.marks.some(({ part }) => !marks.includes(part.id))) return
-        for (const part of open.request.parts.filter(MessageV2.isCompactionNote))
-          yield* sessions.removePart({ sessionID, messageID: open.request.info.id, partID: part.id })
         yield* sessions.updateMessage(MessageV2.cutOffSummary(open.summary))
       })).pipe(Effect.catchTag("SqlError", Effect.die))
     })

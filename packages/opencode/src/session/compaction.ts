@@ -28,7 +28,7 @@ import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
 import { buildPrompt } from "@opencode-ai/core/session/compaction"
 import { SessionCompactionEvent } from "@opencode-ai/schema/session-compaction-event"
-import { canceledPart, isPersonsInput, isQueuedInput, openPart, openParts, settleContinuation } from "./compaction-continuation"
+import { canceledPart, closedPart, isPersonsInput, isQueuedInput, openPart, openParts, settleContinuation } from "./compaction-continuation"
 import { compareMessageTime, isMachineInput, queueRule, type Profile } from "./prompt-profile"
 import { LiveEvents } from "./live-events"
 import { SessionPause } from "./pause"
@@ -652,7 +652,7 @@ const layer = Layer.effect(
       }
       const open = yield* session.updatePart(openPart({ sessionID: input.sessionID, messageID: parentID }))
       for (const { part } of marks) if (!living.some((mark) => mark.part === part))
-        yield* session.removePart({ sessionID: input.sessionID, messageID: parentID, partID: part.id })
+        yield* session.updatePart(closedPart(part))
       yield* session.createMessage(msg)
       const processor = yield* processors.create({
         assistantMessage: msg,
@@ -789,7 +789,8 @@ const layer = Layer.effect(
 
       if (cut) {
         yield* session.updatePart({
-          id: PartID.ascending(),
+          // A compaction made again writes over the note of the lost one: no row is removed, as with its mark.
+          id: parent.parts.find(MessageV2.isCompactionNote)?.id ?? PartID.ascending(),
           messageID: parentID,
           sessionID: input.sessionID,
           type: "text",
@@ -843,7 +844,7 @@ const layer = Layer.effect(
         // in every run, and each would summarize again.
         committed || Cause.hasInterrupts(cause)
           ? Effect.void
-          : session.removePart({ sessionID: input.sessionID, messageID: open.messageID, partID: open.id })))
+          : session.updatePart(closedPart(open))))
       return "continue" as const
     })
 
