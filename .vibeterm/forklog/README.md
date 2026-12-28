@@ -176,6 +176,7 @@ carries every feature forward unchanged. That commit includes the full
 - [Order, hide and drag session sidebar sections](./features/2026-10-04-sidebar-section-order.md)
 - [Per-status MCP counts in the sidebar heading](./features/2026-10-04-sidebar-mcp-summary.md)
 - [Todo counts after the sidebar Todo heading](./features/2026-10-04-sidebar-todo-summary.md)
+- [Side bar headings select as text, and sections move by a grip or with ctrl](./features/2026-12-20-sidebar-heading-selection.md)
 - [Color context usage and cost by thresholds](./features/2026-10-04-sidebar-context-colors.md)
 - [Keep a completed todo list in the sidebar](./features/2026-10-05-sidebar-todo-completed.md)
 - [Compact sidebar MCP rows without status text](./features/2026-10-04-sidebar-mcp-list.md)

@@ -114,20 +114,24 @@ test("the sidebar.context.toggle command switches the Context layout", async () 
   }
 })
 
-test("the compact Context values select as text while its arrow drags the section", async () => {
+test("at narrow width the compact Context arrow and values select while its grip reorders", async () => {
   await using tmp = await tmpdir()
   const view = await mountSidebar({
     root: tmp.path,
     plugins: [SidebarContext, SidebarMcp],
+    width: 26,
     config: { sidebar: { context: "compact" } },
     state: { ...usage(175_019, 1_000_000, 1215.2), mcp: () => mcpServers },
   })
   try {
-    expect(await view.select(2, 0, 9, 0)).toBe("175,019")
+    const grip = view.lines()[0].indexOf("⠿")
+    expect(grip).toBe(25)
+    expect(view.text()[0]).toBe("▶ 175K · 18% · $1,215")
+    expect(await view.select(0, 0, 6, 0)).toBe("▶ 175K")
     expect(view.kv().get(SIDEBAR_ORDER_KEY)).toBeUndefined()
     view.app.renderer.clearSelection()
     const mcp = view.lines().findIndex((line) => line.includes("MCP"))
-    await view.app.mockMouse.drag(0, 0, 0, mcp)
+    await view.app.mockMouse.drag(grip, 0, grip, mcp)
     expect(view.kv().get(SIDEBAR_ORDER_KEY)).toEqual(["mcp", "context"])
   } finally {
     view.destroy()
@@ -299,7 +303,6 @@ test("a selection across the Todo section copies its arrow, heading and counts w
   try {
     const shown = ["▼ Todo 1+1/3", "[✓] Task 1", "[•] Task 2", "[ ] Task 3"]
     expect(view.text()).toEqual(shown)
-    // The heading row is the section's drag handle, so the selection is dragged up onto it.
     expect(await view.select(shown[3].length, 3, 0, 0)).toBe(shown.join("\n"))
     expect(view.kv().get(SIDEBAR_ORDER_KEY)).toBeUndefined()
   } finally {
@@ -361,7 +364,8 @@ test("sidebar.order in tui.json beats a remembered drag, and a drag then lasts u
   const heading = (name: string) => view.lines().findIndex((line) => line.includes(name))
   try {
     expect(heading("Context") === -1 ? heading("175,019") : heading("Context")).toBeLessThan(heading("MCP"))
-    await view.app.mockMouse.drag(0, 0, 0, heading("MCP"))
+    const grip = view.lines()[0].indexOf("⠿")
+    await view.app.mockMouse.drag(grip, 0, grip, heading("MCP"))
     await view.app.renderOnce()
     expect(heading("MCP")).toBe(0)
     expect(view.kv().get(SIDEBAR_ORDER_KEY)).toEqual(["mcp", "context"])

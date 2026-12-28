@@ -1,3 +1,16 @@
+diff --git a/Renderable.d.ts b/Renderable.d.ts
+index 0b2014b451c41c846533fae4d957ef4a2529335e..fbd064916e1769e32af3fffdfd273342f0c13ca6 100644
+--- a/Renderable.d.ts
++++ b/Renderable.d.ts
+@@ -284,6 +284,8 @@ export declare abstract class Renderable extends BaseRenderable {
+     destroyRecursively(): void;
+     protected destroySelf(): void;
+     processMouseEvent(event: MouseEvent): void;
++    /** Takes a ctrl press that would extend the selection, for a gesture of its own; answers whether it did. */
++    onSelectionPress?: (event: MouseEvent) => boolean;
+     protected onMouseEvent(event: MouseEvent): void;
+     set onMouse(handler: ((event: MouseEvent) => void) | undefined);
+     set onMouseDown(handler: ((event: MouseEvent) => void) | undefined);
 diff --git a/chunk-bun-t2myhmwd.js b/chunk-bun-t2myhmwd.js
 index 701d70dea2174e98ab56f4d614e678e868561479..e32e737fcbec0b12b2433302046ef956f562aa67 100644
 --- a/chunk-bun-t2myhmwd.js
@@ -153,7 +166,7 @@ index 701d70dea2174e98ab56f4d614e678e868561479..e32e737fcbec0b12b2433302046ef956
 +  }
    setDefaultFg(fg2) {
 diff --git a/chunk-bun-tkm837n2.js b/chunk-bun-tkm837n2.js
-index e5e5874f758a2e8c622ca8e9301f20c60c245546..d0bd2a46283bf16c0ad2838b14f471b53fab7b19 100644
+index e5e5874f758a2e8c622ca8e9301f20c60c245546..9a80058d67155ab697e52d8793f70a004c4cdafc 100644
 --- a/chunk-bun-tkm837n2.js
 +++ b/chunk-bun-tkm837n2.js
 @@ -1258,7 +1258,7 @@ class Renderable extends BaseRenderable {
@@ -478,7 +491,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..d0bd2a46283bf16c0ad2838b14f471b5
          this.dispatchMouseEvent(maybeRenderable, mouseEvent);
          return true;
        }
-@@ -8951,11 +9033,18 @@ Captured external output:
+@@ -8951,20 +9033,32 @@ Captured external output:
        }
        return true;
      }
@@ -499,7 +512,21 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..d0bd2a46283bf16c0ad2838b14f471b5
          });
          maybeRenderable.processMouseEvent(event2);
        }
-@@ -9014,7 +9103,7 @@ Captured external output:
+       this.finishSelection();
+       return true;
+     }
+     if (mouseEvent.type === "down" && mouseEvent.button === 0 /* LEFT */ && this.currentSelection) {
+       if (mouseEvent.modifiers.ctrl) {
++        // Extends the selection, unless what is under the press registered a ctrl gesture of its own and takes it.
++        for (let target = maybeRenderable; target; target = target.parent) {
++          if (target.onSelectionPress?.(new MouseEvent(target, mouseEvent)))
++            return true;
++        }
+         this.currentSelection.isDragging = true;
+         this.updateSelection(maybeRenderable, mouseEvent.x, mouseEvent.y);
+         return true;
+       }
+@@ -9014,7 +9108,7 @@ Captured external output:
      }
      let event;
      if (maybeRenderable) {
@@ -508,7 +535,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..d0bd2a46283bf16c0ad2838b14f471b5
          this.setCapturedRenderable(maybeRenderable);
        } else {
          this.setCapturedRenderable(undefined);
-@@ -9027,6 +9116,9 @@ Captured external output:
+@@ -9027,6 +9121,9 @@ Captured external output:
      if (!event?.defaultPrevented && mouseEvent.type === "down" && this.currentSelection) {
        this.clearSelection();
      }
@@ -518,7 +545,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..d0bd2a46283bf16c0ad2838b14f471b5
      return true;
    }
    recheckHoverState() {
-@@ -9338,6 +9430,8 @@ Captured external output:
+@@ -9338,6 +9435,8 @@ Captured external output:
      this.stdinParser?.reset();
      this.stdin.removeListener("data", this.stdinListener);
      this.themeModeState.cancelRefresh();
@@ -527,7 +554,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..d0bd2a46283bf16c0ad2838b14f471b5
      this.lib.suspendRenderer(this.rendererPtr);
      if (this.stdin.setRawMode) {
        this.stdin.setRawMode(false);
-@@ -9364,6 +9458,8 @@ Captured external output:
+@@ -9364,6 +9463,8 @@ Captured external output:
        this.lib.resumeRenderer(this.rendererPtr);
      }
      this.suspendedNonAltSurfacePreserved = false;
@@ -536,7 +563,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..d0bd2a46283bf16c0ad2838b14f471b5
      this.flushPendingSplitOutputBeforeTransition(false, { allowSuspended: true, allowPassthrough: true });
      if (this._screenMode === "split-footer" && this._splitHeight > 0) {
        this.syncSplitFooterState();
-@@ -9425,6 +9521,8 @@ Captured external output:
+@@ -9425,6 +9526,8 @@ Captured external output:
      if (this._destroyCleanupPrepared)
        return;
      this._destroyCleanupPrepared = true;
@@ -545,7 +572,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..d0bd2a46283bf16c0ad2838b14f471b5
      if (this._usesProcessStdout) {
        process.removeListener("SIGWINCH", this.sigwinchHandler);
      }
-@@ -9650,7 +9748,7 @@ Captured external output:
+@@ -9650,7 +9753,7 @@ Captured external output:
              this.collectStatSample(overallFrameTime);
            }
            if (this._isRunning || this.immediateRerenderRequested) {
@@ -554,7 +581,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..d0bd2a46283bf16c0ad2838b14f471b5
              const delay = Math.max(1, targetFrameTime - Math.floor(overallFrameTime));
              this.immediateRerenderRequested = false;
              this.renderTimeout = this.clock.setTimeout(() => {
-@@ -9664,7 +9762,7 @@ Captured external output:
+@@ -9664,7 +9767,7 @@ Captured external output:
          } else if (nativeStatus === "blocked") {
            const overallFrameTime = performance.now() - overallStart;
            if (this._isRunning || this.immediateRerenderRequested) {
@@ -563,7 +590,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..d0bd2a46283bf16c0ad2838b14f471b5
              const delay = Math.max(1, targetFrameTime - Math.floor(overallFrameTime));
              this.immediateRerenderRequested = false;
              this.renderTimeout = this.clock.setTimeout(() => {
-@@ -9792,6 +9890,9 @@ Captured external output:
+@@ -9792,6 +9895,9 @@ Captured external output:
    startSelection(renderable, x, y) {
      if (!renderable.selectable)
        return;
@@ -573,7 +600,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..d0bd2a46283bf16c0ad2838b14f471b5
      this.clearSelection();
      this.selectionContainers.push(renderable.parent || this.root);
      this.currentSelection = new Selection(renderable, { x, y }, { x, y });
-@@ -9808,8 +9909,11 @@ Captured external output:
+@@ -9808,8 +9914,11 @@ Captured external output:
        if (this.selectionContainers.length > 0) {
          const currentContainer = this.selectionContainers[this.selectionContainers.length - 1];
          if (!currentRenderable || !this.isWithinContainer(currentRenderable, currentContainer)) {
@@ -587,7 +614,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..d0bd2a46283bf16c0ad2838b14f471b5
          } else if (currentRenderable && this.selectionContainers.length > 1) {
            let containerIndex = this.selectionContainers.indexOf(currentRenderable);
            if (containerIndex === -1) {
-@@ -9824,6 +9928,10 @@ Captured external output:
+@@ -9824,6 +9933,10 @@ Captured external output:
        this.notifySelectablesOfSelectionChange();
      }
    }
@@ -598,7 +625,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..d0bd2a46283bf16c0ad2838b14f471b5
    requestSelectionUpdate() {
      if (this.currentSelection?.isDragging) {
        const pointer = this._latestPointer;
-@@ -9832,6 +9940,17 @@ Captured external output:
+@@ -9832,6 +9945,17 @@ Captured external output:
        this.updateSelection(maybeRenderable, pointer.x, pointer.y);
      }
    }
@@ -617,7 +644,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..d0bd2a46283bf16c0ad2838b14f471b5
      let current = renderable;
      while (current) {
 diff --git a/chunk-node-51kpf0mz.js b/chunk-node-51kpf0mz.js
-index 4a2cb78c73179cc55c06dad549345a3145680120..96662a171e47e2ec3250e761335e54be4c81740e 100644
+index 4a2cb78c73179cc55c06dad549345a3145680120..b6e7a631614115025772cf547501d14a1b3b12fe 100644
 --- a/chunk-node-51kpf0mz.js
 +++ b/chunk-node-51kpf0mz.js
 @@ -1257,7 +1257,7 @@ class Renderable extends BaseRenderable {
@@ -819,7 +846,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..96662a171e47e2ec3250e761335e54be
          this.dispatchMouseEvent(maybeRenderable, mouseEvent);
          return true;
        }
-@@ -8950,11 +9032,18 @@ Captured external output:
+@@ -8950,20 +9032,32 @@ Captured external output:
        }
        return true;
      }
@@ -840,7 +867,21 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..96662a171e47e2ec3250e761335e54be
          });
          maybeRenderable.processMouseEvent(event2);
        }
-@@ -9013,7 +9102,7 @@ Captured external output:
+       this.finishSelection();
+       return true;
+     }
+     if (mouseEvent.type === "down" && mouseEvent.button === 0 /* LEFT */ && this.currentSelection) {
+       if (mouseEvent.modifiers.ctrl) {
++        // Extends the selection, unless what is under the press registered a ctrl gesture of its own and takes it.
++        for (let target = maybeRenderable; target; target = target.parent) {
++          if (target.onSelectionPress?.(new MouseEvent(target, mouseEvent)))
++            return true;
++        }
+         this.currentSelection.isDragging = true;
+         this.updateSelection(maybeRenderable, mouseEvent.x, mouseEvent.y);
+         return true;
+       }
+@@ -9013,7 +9107,7 @@ Captured external output:
      }
      let event;
      if (maybeRenderable) {
@@ -849,7 +890,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..96662a171e47e2ec3250e761335e54be
          this.setCapturedRenderable(maybeRenderable);
        } else {
          this.setCapturedRenderable(undefined);
-@@ -9026,6 +9115,9 @@ Captured external output:
+@@ -9026,6 +9120,9 @@ Captured external output:
      if (!event?.defaultPrevented && mouseEvent.type === "down" && this.currentSelection) {
        this.clearSelection();
      }
@@ -859,7 +900,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..96662a171e47e2ec3250e761335e54be
      return true;
    }
    recheckHoverState() {
-@@ -9337,6 +9429,8 @@ Captured external output:
+@@ -9337,6 +9434,8 @@ Captured external output:
      this.stdinParser?.reset();
      this.stdin.removeListener("data", this.stdinListener);
      this.themeModeState.cancelRefresh();
@@ -868,7 +909,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..96662a171e47e2ec3250e761335e54be
      this.lib.suspendRenderer(this.rendererPtr);
      if (this.stdin.setRawMode) {
        this.stdin.setRawMode(false);
-@@ -9363,6 +9457,8 @@ Captured external output:
+@@ -9363,6 +9462,8 @@ Captured external output:
        this.lib.resumeRenderer(this.rendererPtr);
      }
      this.suspendedNonAltSurfacePreserved = false;
@@ -877,7 +918,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..96662a171e47e2ec3250e761335e54be
      this.flushPendingSplitOutputBeforeTransition(false, { allowSuspended: true, allowPassthrough: true });
      if (this._screenMode === "split-footer" && this._splitHeight > 0) {
        this.syncSplitFooterState();
-@@ -9424,6 +9520,8 @@ Captured external output:
+@@ -9424,6 +9525,8 @@ Captured external output:
      if (this._destroyCleanupPrepared)
        return;
      this._destroyCleanupPrepared = true;
@@ -886,7 +927,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..96662a171e47e2ec3250e761335e54be
      if (this._usesProcessStdout) {
        process.removeListener("SIGWINCH", this.sigwinchHandler);
      }
-@@ -9649,7 +9747,7 @@ Captured external output:
+@@ -9649,7 +9752,7 @@ Captured external output:
              this.collectStatSample(overallFrameTime);
            }
            if (this._isRunning || this.immediateRerenderRequested) {
@@ -895,7 +936,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..96662a171e47e2ec3250e761335e54be
              const delay = Math.max(1, targetFrameTime - Math.floor(overallFrameTime));
              this.immediateRerenderRequested = false;
              this.renderTimeout = this.clock.setTimeout(() => {
-@@ -9663,7 +9761,7 @@ Captured external output:
+@@ -9663,7 +9766,7 @@ Captured external output:
          } else if (nativeStatus === "blocked") {
            const overallFrameTime = performance.now() - overallStart;
            if (this._isRunning || this.immediateRerenderRequested) {
@@ -904,7 +945,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..96662a171e47e2ec3250e761335e54be
              const delay = Math.max(1, targetFrameTime - Math.floor(overallFrameTime));
              this.immediateRerenderRequested = false;
              this.renderTimeout = this.clock.setTimeout(() => {
-@@ -9791,6 +9889,9 @@ Captured external output:
+@@ -9791,6 +9894,9 @@ Captured external output:
    startSelection(renderable, x, y) {
      if (!renderable.selectable)
        return;
@@ -914,7 +955,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..96662a171e47e2ec3250e761335e54be
      this.clearSelection();
      this.selectionContainers.push(renderable.parent || this.root);
      this.currentSelection = new Selection(renderable, { x, y }, { x, y });
-@@ -9807,8 +9908,11 @@ Captured external output:
+@@ -9807,8 +9913,11 @@ Captured external output:
        if (this.selectionContainers.length > 0) {
          const currentContainer = this.selectionContainers[this.selectionContainers.length - 1];
          if (!currentRenderable || !this.isWithinContainer(currentRenderable, currentContainer)) {
@@ -928,7 +969,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..96662a171e47e2ec3250e761335e54be
          } else if (currentRenderable && this.selectionContainers.length > 1) {
            let containerIndex = this.selectionContainers.indexOf(currentRenderable);
            if (containerIndex === -1) {
-@@ -9823,6 +9927,10 @@ Captured external output:
+@@ -9823,6 +9932,10 @@ Captured external output:
        this.notifySelectablesOfSelectionChange();
      }
    }
@@ -939,7 +980,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..96662a171e47e2ec3250e761335e54be
    requestSelectionUpdate() {
      if (this.currentSelection?.isDragging) {
        const pointer = this._latestPointer;
-@@ -9831,6 +9939,17 @@ Captured external output:
+@@ -9831,6 +9944,17 @@ Captured external output:
        this.updateSelection(maybeRenderable, pointer.x, pointer.y);
      }
    }
@@ -1188,7 +1229,7 @@ diff --git a/renderables/TextBufferRenderable.d.ts b/renderables/TextBufferRende
      get fg(): RGBA;
      set fg(value: RGBA | string | undefined);
 diff --git a/renderer.d.ts b/renderer.d.ts
-index 56a8dc98d3697f8fa9748c18bf761301b0002267..0672d49074e4d6ae59b90c6f762e6aef6f3d8606 100644
+index 56a8dc98d3697f8fa9748c18bf761301b0002267..321853ca95a2fa3b4fb1ce836caf90404ec413bb 100644
 --- a/renderer.d.ts
 +++ b/renderer.d.ts
 @@ -25,6 +25,7 @@ export interface CliRendererConfig {
@@ -1242,6 +1283,15 @@ index 56a8dc98d3697f8fa9748c18bf761301b0002267..0672d49074e4d6ae59b90c6f762e6aef
      private sequenceHandlers;
      private prependedInputHandlers;
      private shouldRestoreModesOnNextFocus;
+@@ -373,7 +382,7 @@ export declare class CliRenderer extends EventEmitter implements RenderContext {
+     private getElapsedMs;
+     focusRenderable(renderable: Renderable): void;
+     blurRenderable(renderable: Renderable): void;
+-    private setCapturedRenderable;
++    setCapturedRenderable(renderable: Renderable | undefined): void;
+     addToHitGrid(x: number, y: number, width: number, height: number, id: number): void;
+     pushHitGridScissorRect(x: number, y: number, width: number, height: number): void;
+     popHitGridScissorRect(): void;
 @@ -402,6 +411,8 @@ export declare class CliRenderer extends EventEmitter implements RenderContext {
      get terminalHeight(): number;
      get useThread(): boolean;

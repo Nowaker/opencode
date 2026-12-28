@@ -729,7 +729,7 @@ No key is shared between the prompt and conversation scrolling, so each one does
 - `sidebar.order` - Session sidebar sections in display order, for example `["todo", "context"]`. Built-in sections are `context`, `mcp`, `lsp`, `todo`, and `files`; plugin sections use their plugin id. Sections you do not list follow in their default order. The session title always stays first.
 - `sidebar.hidden` - Session sidebar sections to hide, using the same names as `sidebar.order`.
 
-You can also drag a sidebar section by its header to a new place with the mouse. **Reset sidebar order** in the command palette drops a dragged order. See [Settings with a toggle](#settings-with-a-toggle).
+To reorder a sidebar section, drag the `⠿` grip at the right of its heading, or hold Ctrl while dragging anywhere on the heading. Dragging the heading without Ctrl selects text. Clicking it still toggles sections that can collapse. **Reset sidebar order** in the command palette drops a dragged order. See [Settings with a toggle](#settings-with-a-toggle).
 
 - `startup` - Controls what happens while OpenCode starts. See [Startup](#startup).
 
@@ -746,7 +746,7 @@ Several settings can also be flipped while OpenCode runs, from the command palet
 | `sidebar.context` | Click the Context arrow, or **Compact sidebar context** / **Expand sidebar context** |
 | `sidebar.pin_title` | `/pin-title` |
 | `sidebar.session_id` | `/session-id` |
-| `sidebar.order` | Drag a section header; **Reset sidebar order** |
+| `sidebar.order` | Drag a section grip or Ctrl-drag its heading; **Reset sidebar order** |
 | `keep_scroll_on_submit` | `/keep-scroll` |
 | `footer.time`, `footer.duration`, `timestamps`, `turn_timing` | `/timestamps`, `/turn-times`, `/turn-durations` |
 | `tool_output.collapse.generic` | **Show generic tool output** / **Hide generic tool output** |

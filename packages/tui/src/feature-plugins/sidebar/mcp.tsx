@@ -1,6 +1,6 @@
 import type { TuiPlugin, TuiPluginApi } from "@opencode-ai/plugin/tui"
 import type { BuiltinTuiPlugin } from "../builtins"
-import { headingText, onHeaderClick } from "./click"
+import { onHeaderClick } from "./click"
 import { createMemo, For, Match, Show, Switch, createSignal, useContext } from "solid-js"
 import { useTuiConfig } from "../../config"
 import { LocalContext } from "../../context/local"
@@ -49,11 +49,9 @@ function View(props: { api: TuiPluginApi }) {
       <box>
         <box flexDirection="row" gap={1} {...onHeaderClick(() => list().length > 2 && setOpen((x) => !x))}>
           <Show when={list().length > 2}>
-            <text fg={theme().text} ref={headingText}>
-              {open() ? "▼" : "▶"}
-            </text>
+            <text fg={theme().text}>{open() ? "▼" : "▶"}</text>
           </Show>
-          <text fg={theme().text} ref={headingText}>
+          <text fg={theme().text}>
             <b>MCP</b>
           </text>
           <Show when={summary() === "default" && !open()}>

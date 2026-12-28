@@ -153,8 +153,10 @@ export function Sidebar(props: { sessionID: string; overlay?: boolean }) {
             },
           }}
         >
-          <box flexShrink={0} gap={TuiLayout.Sidebar.gap} paddingRight={TuiLayout.Sidebar.contentPaddingRight}>
-            <Show when={!pinned()}>{title()}</Show>
+          <box flexShrink={0} gap={TuiLayout.Sidebar.gap}>
+            <Show when={!pinned()}>
+              <box paddingRight={TuiLayout.Sidebar.contentPaddingRight}>{title()}</box>
+            </Show>
             <pluginRuntime.Slot name="sidebar_content" session_id={props.sessionID} />
           </box>
         </scrollbox>
