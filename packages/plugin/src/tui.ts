@@ -732,7 +732,8 @@ export type TuiSessionOptionRow = {
   /** Differs from what the session gets without anyone choosing. */
   changed: boolean
   editable: boolean
-  choices?: { value: string; label: string }[]
+  /** `detail` says what a choice comes to that has no value of its own, such as `inherit`; shown dimmed behind the label. */
+  choices?: { value: string; label: string; detail?: string }[]
   details?: { label: string; value: string }[]
 }
 
@@ -740,8 +741,10 @@ export type TuiSessionOptions = { sessionID: string | null; rows: TuiSessionOpti
 
 /** Where the prompt's advanced options modal reads its session rows. Without one, it shows the prompt's own options only. */
 export type TuiSessionOptionsSource = {
+  /** Older sources reject a home target's directory. Send it only after they opt in. */
+  supportsHomeDirectory?: true
   /** A home prompt has no `sessionID` and names the agent and model it will start on. Undefined: nothing to show. */
-  read: (target: { sessionID?: string; agent?: string; model?: string; variant?: string }) => Promise<TuiSessionOptions | undefined>
+  read: (target: { sessionID?: string; agent?: string; model?: string; variant?: string; directory?: string }) => Promise<TuiSessionOptions | undefined>
   /** Sets one editable session row and answers the new options; a refusal rejects with a message to show. */
   write?: (input: { sessionID: string; key: string; value: string }) => Promise<TuiSessionOptions | undefined>
 }

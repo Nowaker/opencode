@@ -2,8 +2,8 @@ import { createMemo, type Accessor } from "solid-js"
 import { useLocal } from "../context/local"
 import { useSync } from "../context/sync"
 import { useTheme } from "../context/theme"
-import { useDialog } from "../ui/dialog"
-import { DialogSelect } from "../ui/dialog-select"
+import { DialogSelect, type DialogSelectRef } from "../ui/dialog-select"
+import { useSessionDialog } from "../ui/session-dialog"
 import { useToast } from "../ui/toast"
 import { Locale } from "../util/locale"
 import { hasProfile, type NextTurnProfile, type NextTurnState } from "./prompt/next-turn"
@@ -14,9 +14,13 @@ type Props = {
   state: Accessor<NextTurnState | undefined>
   /** Sets or clears the override through the session's owner; nothing runs until a turn uses it. */
   write: (profile: NextTurnProfile | null) => Promise<unknown>
-  /** Back to the advanced options, on the Next turn row. */
+  /** One step back to the advanced options, as they were when this screen was opened from them. */
   onBack: () => void
+  /** The override was cleared here, so there is nothing left to choose. */
+  onCleared: () => void
   cursor?: Field
+  /** The search this screen opens with, when a step back returns to it. */
+  filter?: string
 }
 
 const SESSION = ""
@@ -27,21 +31,33 @@ const SESSION = ""
 export function DialogNextTurn(props: Props) {
   const local = useLocal()
   const sync = useSync()
-  const dialog = useDialog()
+  const dialog = useSessionDialog()
   const toast = useToast()
   const { theme } = useTheme()
   const pending = createMemo(() => props.state()?.pending ?? {})
-  const reopen = (cursor: Field) => dialog.replace(() => <DialogNextTurn {...props} cursor={cursor} />)
+  let list: DialogSelectRef<Field> | undefined
+  const reopen = (cursor: Field, filter = "") =>
+    dialog.replace(() => <DialogNextTurn {...props} cursor={cursor} filter={filter} />, undefined, props.onBack)
+  const backTo = (cursor: Field) => {
+    const filter = list?.filter
+    return () => reopen(cursor, filter)
+  }
 
-  function save(profile: NextTurnProfile, cursor: Field) {
-    void props.write(hasProfile(profile) ? profile : null).then(
-      () => reopen(cursor),
+  // Saves a choice made in the open dialog. The owner can take a while; whoever left that dialog or its session
+  // meanwhile stays where they went, and the save goes on.
+  function write(profile: NextTurnProfile | null, then: { saved: () => void; failed?: () => void }) {
+    const from = dialog.stack.at(-1)
+    const go = (next?: () => void) => dialog.stack.at(-1) === from && next?.()
+    void props.write(profile).then(
+      () => go(then.saved),
       (error: unknown) => {
         toast.show({ message: error instanceof Error ? error.message : String(error), variant: "error", duration: 5000 })
-        reopen(cursor)
+        go(then.failed)
       },
     )
   }
+  const save = (profile: NextTurnProfile, cursor: Field) =>
+    write(hasProfile(profile) ? profile : null, { saved: () => reopen(cursor), failed: () => reopen(cursor) })
   const without = <K extends keyof NextTurnProfile>(key: K, value: NextTurnProfile[K] | undefined): NextTurnProfile => {
     const { [key]: _, ...rest } = pending()
     return value === undefined ? rest : { ...rest, [key]: value }
@@ -71,7 +87,7 @@ export function DialogNextTurn(props: Props) {
         ]}
         onSelect={(option) => save(without("agent", option.value || undefined), "agent")}
       />
-    ))
+    ), undefined, backTo("agent"))
   }
 
   function pickModel() {
@@ -100,7 +116,7 @@ export function DialogNextTurn(props: Props) {
           save(keep ? next : withoutVariant, "model")
         }}
       />
-    ))
+    ), undefined, backTo("model"))
   }
 
   function pickVariant() {
@@ -114,7 +130,7 @@ export function DialogNextTurn(props: Props) {
         ]}
         onSelect={(option) => save(without("variant", option.value || undefined), "variant")}
       />
-    ))
+    ), undefined, backTo("variant"))
   }
 
   const options = createMemo(() => {
@@ -147,17 +163,15 @@ export function DialogNextTurn(props: Props) {
   return (
     <DialogSelect<Field>
       title="Next turn"
+      ref={(ref) => (list = ref)}
       initialCursor={props.cursor}
+      initialFilter={props.filter}
       options={options()}
       onSelect={(option) => {
         if (option.value === "agent") return pickAgent()
         if (option.value === "model") return pickModel()
         if (option.value === "variant") return pickVariant()
-        void props.write(null).then(
-          () => props.onBack(),
-          (error: unknown) =>
-            toast.show({ message: error instanceof Error ? error.message : String(error), variant: "error", duration: 5000 }),
-        )
+        write(null, { saved: props.onCleared })
       }}
     />
   )

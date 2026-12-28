@@ -18,6 +18,7 @@ import {
   terminalMode,
   tint,
   upsertTheme,
+  weakerText,
   type ThemeJson,
 } from "../theme"
 import { toolCodeTheme } from "../theme/tool-code"
@@ -76,6 +77,7 @@ export {
   terminalMode,
   tint,
   upsertTheme,
+  weakerText,
   type Theme,
   type ThemeJson,
   type SyntaxStyleOverrides,
