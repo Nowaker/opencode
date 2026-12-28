@@ -252,7 +252,7 @@ const footerElement = (description: string) =>
 export const Footer = Schema.Struct({
   agent: footerElement("The agent that ran a turn, in assistant footers. Applies to: assistant. Default: all."),
   model: footerElement(
-    "The model a turn ran on, in assistant footers; model_label picks its name or id. Applies to: assistant. Default: all.",
+    "The model a turn ran on, in assistant footers and in the box of a failed turn; model_label picks its name or id. Applies to: assistant, error. Default: all.",
   ),
   variant: footerElement(
     "The variant a turn ran with, such as its reasoning effort ('high'), after the model; turns without a variant show nothing. Applies to: assistant. Default: none, or all with the legacy footer_variant: true.",
@@ -268,7 +268,7 @@ export const Footer = Schema.Struct({
       "error (turn failed, in its error box),",
       "compaction (compaction started, in its divider).",
       "Default: the legacy timestamps list when set; otherwise prompts and turns follow /timestamps and /turn-times",
-      "(turn_timing.time for turns) and the other types are hidden.",
+      "(turn_timing.time for turns), a failed turn shows its time, and the other types are hidden.",
     ].join(" "),
   ),
   duration: footerElement(
@@ -373,6 +373,7 @@ export function footerSelections(
         : pick([
             saved.timestamps === true && "user",
             (config.turn_timing?.time ?? saved.turnTime) === true && "assistant",
+            "error",
           ]),
     ),
     duration: element(

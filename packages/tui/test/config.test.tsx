@@ -193,14 +193,14 @@ describe("footer elements", () => {
     expect(() => decodeInfo({ footer: { message_id: 1 } })).toThrow()
   })
 
-  // machine shows only on a message Vibeterm stamped, which an upstream server never does.
+  // machine shows only on a message Vibeterm stamped, which an upstream server never does. A failed turn shows its time.
   test("defaults keep the upstream footer", () => {
     expect(types(footerSelections({}, {}))).toEqual({
       agent: all,
       model: all,
       variant: [],
       machine: ["assistant"],
-      time: [],
+      time: ["error"],
       duration: ["reasoning"],
       total: all,
       message_id: [],
@@ -217,12 +217,12 @@ describe("footer elements", () => {
       ),
     ).toMatchObject({ variant: all, time: ["user", "tool"], duration: ["assistant", "reasoning", "tool"] })
     expect(types(footerSelections({ turn_timing: { time: true } }, { timestamps: true }))).toMatchObject({
-      time: ["user", "assistant"],
+      time: ["user", "assistant", "error"],
     })
     expect(types(footerSelections({ turn_timing: { time: true, duration: true } }, { turnTime: false, turnDuration: false })))
-      .toMatchObject({ time: ["assistant"], duration: ["assistant", "reasoning"] })
+      .toMatchObject({ time: ["assistant", "error"], duration: ["assistant", "reasoning"] })
     expect(types(footerSelections({}, { turnTime: true, turnDuration: true }))).toMatchObject({
-      time: ["assistant"],
+      time: ["assistant", "error"],
       duration: ["assistant", "reasoning"],
     })
   })

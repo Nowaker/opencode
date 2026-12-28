@@ -1,7 +1,9 @@
 import { splitVibetermHead } from "@opencode-ai/core/util/vibeterm-head"
+import type { TuiTurnErrorCard } from "@opencode-ai/plugin/tui"
 import type { AssistantMessage, Part, TextPart, UserMessage } from "@opencode-ai/sdk/v2"
 import { reasoningSummary } from "../../context/thinking"
-import { errorMessage } from "../../util/error"
+import { plainTurnError } from "../../plugin/turn-errors"
+import { errorSize } from "../../util/error"
 import { splitOpenQuestions } from "../../util/open-questions"
 import { TRANSCRIPT_MARKDOWN_LIMIT } from "../../util/user-markdown"
 import { AutomaticInput } from "./automatic-input"
@@ -20,6 +22,8 @@ export type FindBodySource = BodySource & {
   readonly key: string
   readonly ordinal: readonly [part: number, leaf: number]
   readonly text: string
+  /** Roughly how long `text` is, where building it is worth avoiding: a search asks this first. */
+  readonly size?: number
 }
 
 export function userBodyKey(messageID: string, index: number) {
@@ -53,6 +57,7 @@ export function userBodySources(
 export function assistantBodySources(
   message: Pick<AssistantMessage, "id" | "time" | "error">,
   parts: readonly Part[],
+  card: Pick<TuiTurnErrorCard, "title" | "details"> | undefined = message.error && plainTurnError(message.error),
 ): FindBodySource[] {
   const createdAt = message.time.created
   const leaves = parts.flatMap((part, index): FindBodySource[] => {
@@ -104,14 +109,21 @@ export function assistantBodySources(
     }
     return result
   })
-  if (message.error && message.error.name !== "MessageAbortedError") {
-    leaves.push({
-      kind: "error",
-      key: `${message.id}:error`,
-      ordinal: [parts.length, 0],
-      mode: "literal",
-      text: errorMessage(message.error),
-    })
+  if (card && message.error && message.error.name !== "MessageAbortedError") {
+    const error = { kind: "error", mode: "literal" } as const
+    leaves.push(
+      { ...error, key: `${message.id}:error`, ordinal: [parts.length, 0], text: card.title },
+      {
+        ...error,
+        key: `${message.id}:error.details`,
+        ordinal: [parts.length, 1],
+        size: errorSize(message.error),
+        // Read only within the search's budget: it can hold a whole response.
+        get text() {
+          return card.details()
+        },
+      },
+    )
   }
   return leaves
 }

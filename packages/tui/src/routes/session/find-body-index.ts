@@ -1,3 +1,4 @@
+import type { TuiTurnErrorCard } from "@opencode-ai/plugin/tui"
 import type { AssistantMessage, Message, Part, UserMessage } from "@opencode-ai/sdk/v2"
 import { createEffect, onCleanup, untrack } from "solid-js"
 import type { FindLeaf } from "./find-corpus"
@@ -30,7 +31,7 @@ export function findBodyAnchor(id: string) {
   const owner = block[0].slice(0, split)
   const kind = block[0].slice(split + 1)
   if (kind === "output" || kind.startsWith("output.")) return toolOutputRowID(owner)
-  if (kind === "error" && leaf[0] === owner) return block[0]
+  if ((kind === "error" || kind === "error.details") && leaf[0] === owner) return `${owner}:error`
   return owner
 }
 
@@ -49,10 +50,16 @@ export function findBodyOrdinal(part: number, body = 0, leaf = 0) {
 }
 
 type ProjectTool = (part: Extract<Part, { type: "tool" }>) => readonly ToolBodySource[]
+type ProjectTurnError = (message: AssistantMessage) => TuiTurnErrorCard | undefined
 
-export function chatBodySources(message: FindMessageBody, localizeUser: (message: UserMessage, parts: readonly Part[]) => boolean, tool?: ProjectTool) {
+export function chatBodySources(
+  message: FindMessageBody,
+  localizeUser: (message: UserMessage, parts: readonly Part[]) => boolean,
+  tool?: ProjectTool,
+  turnError?: ProjectTurnError,
+) {
   if (message.info.role === "assistant") {
-    const bodies = assistantBodySources(message.info, message.parts)
+    const bodies = assistantBodySources(message.info, message.parts, turnError?.(message.info))
     if (!tool) return bodies
     const tools = message.parts.flatMap((part, index): FindBodySource[] => part.type === "tool"
       ? tool(part).map((body) => ({ ...body, ordinal: [index, body.ordinal], mode: "literal" })) : [])
@@ -66,6 +73,7 @@ type Options = {
   readonly messages: () => readonly FindMessageBody[]
   readonly localizeUser: Parameters<typeof chatBodySources>[1]
   readonly tool?: ProjectTool
+  readonly turnError?: ProjectTurnError
   readonly hasUnindexedToolText?: (part: Extract<Part, { type: "tool" }>) => boolean
   readonly preparation: () => Omit<FindPrepareOptions, "signal" | "budget">
   readonly register: (leaf: Omit<FindLeaf, "target">) => () => void
@@ -113,7 +121,11 @@ export function indexLoadedFindBodies(options: Options) {
       }
       const message = messages[index]
       if (unindexedTools(message, options.hasUnindexedToolText)) complete = false
-      for (const body of chatBodySources(message, options.localizeUser, options.tool).toReversed()) {
+      for (const body of chatBodySources(message, options.localizeUser, options.tool, options.turnError).toReversed()) {
+        if ((body.size ?? 0) > sourceBudget) {
+          complete = false
+          continue
+        }
         const size = Math.max(body.text.length, "written" in body ? body.written?.length ?? 0 : 0)
         if (size > sourceBudget || sources.length >= loadedLeafLimit) {
           complete = false
@@ -191,6 +203,7 @@ export async function projectOlderFindBody(
   input: {
     readonly localizeUser: Parameters<typeof chatBodySources>[1]
     readonly tool?: ProjectTool
+    readonly turnError?: ProjectTurnError
     readonly hasUnindexedToolText?: Options["hasUnindexedToolText"]
     readonly preparation: Omit<FindPrepareOptions, "signal" | "budget">
   },
@@ -198,7 +211,8 @@ export async function projectOlderFindBody(
 ) {
   const leaves: { id: string; text: string }[] = []
   let remaining = budget.maxCharacters
-  for (const body of chatBodySources(entry, input.localizeUser, input.tool)) {
+  for (const body of chatBodySources(entry, input.localizeUser, input.tool, input.turnError)) {
+    if ((body.size ?? 0) > remaining) return { complete: false, leaves }
     const projected = await prepareFindBody(body, { ...input.preparation, budget: remaining, signal: budget.signal })
     if (projected.coverage !== "complete") return { complete: false, leaves }
     for (const shown of projected.leaves) {

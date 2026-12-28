@@ -751,6 +751,50 @@ export type TuiSessionOptionsApi = {
   register: (source: TuiSessionOptionsSource) => () => void
 }
 
+/** A failed turn, or an error opencode reports without a message. */
+export type TuiTurnErrorInput = {
+  sessionID?: string
+  messageID?: string
+  providerID?: string
+  modelID?: string
+  /** The error as stored: its `name`, and `data` with the message and whatever else came with it. */
+  error: { name: string; data?: unknown }
+  /** The session's newest turn, with nothing after it. The card is described again when that ends. */
+  newest: boolean
+  /** Aborts when the card leaves the screen or is described again; a later answer is ignored after that. */
+  signal: AbortSignal
+}
+
+export type TuiTurnErrorAction = { id: string; label: string }
+
+export type TuiTurnErrorCard = {
+  /** What went wrong, on one line. */
+  title: string
+  /** What happens next. */
+  next?: string
+  /** The provider's request ID, copied on a click once the details are open. */
+  requestID?: string
+  /** The complete error, shown as written. Called once, when the user first opens, copies or searches it. */
+  details: () => string
+  /** Shown before "details"; a click hands the ID to `act`. */
+  actions?: TuiTurnErrorAction[]
+}
+
+/** Words for the card of a failed turn. Without a source, opencode shows the error's own first sentence. */
+export type TuiTurnErrorSource = {
+  /**
+   * Called once per card and again when its input, the stored error included, changes, never on a repaint. It answers synchronously; `change`
+   * replaces the answer later, until `input.signal` aborts.
+   */
+  describe: (input: TuiTurnErrorInput, change: (card: TuiTurnErrorCard) => void) => TuiTurnErrorCard
+  act?: (input: { sessionID: string; messageID: string; actionID: string }) => void
+}
+
+export type TuiTurnErrorsApi = {
+  /** The newest registration wins; disposing it restores the one before. */
+  register: (source: TuiTurnErrorSource) => () => void
+}
+
 export type TuiActivityEvent = {
   readonly kind: "prompt-draft" | "transcript-scroll"
   readonly sessionID: string | null
@@ -782,6 +826,7 @@ export type TuiPluginApi = {
   click: TuiClick
   blocks: TuiMessageBlocks
   sessionOptions: TuiSessionOptionsApi
+  turnErrors: TuiTurnErrorsApi
   keys: TuiKeys
   keymap: TuiKeymap
   mode: TuiModeApi
