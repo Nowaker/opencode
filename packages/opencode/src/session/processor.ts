@@ -1443,7 +1443,7 @@ const layer = Layer.effect(
             foreground.clear()
           }),
         )
-        ctx.assistantMessage.time.completed = Date.now()
+        ctx.assistantMessage.time.completed = Math.max(Date.now(), ctx.assistantMessage.time.created)
         yield* recordCompletion(
           mutate(
             DatabaseTransaction.boundedBatch(

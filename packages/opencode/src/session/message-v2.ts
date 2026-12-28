@@ -1475,6 +1475,19 @@ function ranSubtask({ info, parts }: WithParts, msgs: readonly WithParts[], find
     msg.info.role === "assistant" && msg.info.parentID === info.parentID && isAfter(info, msg.info))
 }
 
+/** The time for a row stored behind one from `newest`: this machine's clock, or just after that row once the clock was set back. */
+export function timeAfter(newest = 0) {
+  return Math.max(Date.now(), newest + 1)
+}
+
+/** The same behind everything the session has stored, for a compaction's rows: rare, and stored without a history at hand. */
+export const nextTime = Effect.fnUntraced(function* (sessionID: SessionID) {
+  const { db } = yield* Database.Service
+  const row = yield* db.select({ created: MessageTable.time_created }).from(MessageTable).where(eq(MessageTable.session_id, sessionID))
+    .orderBy(desc(MessageTable.time_created)).limit(1).get().pipe(Effect.orDie)
+  return timeAfter(row?.created)
+})
+
 // The user messages after the newest assistant message: prompts and notes no step has read yet. Notices are left
 // out, since the model never sees them.
 export function unread(msgs: WithParts[]) {

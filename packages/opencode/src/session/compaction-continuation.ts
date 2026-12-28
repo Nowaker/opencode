@@ -299,15 +299,16 @@ export const settleContinuation = Effect.fnUntraced(function* (input: Input) {
       if (committed) yield* DatabaseTransaction.afterCommit(Effect.sync(committed))
       if (tailStart) yield* session.updatePart({ ...tailStart.part, tail_start_id: tailStart.id })
       const copies = new Map<string, MessageID>()
+      const created = yield* MessageV2.nextTime(sessionID)
       let continuation: SessionV1.TextPart | undefined
-      if (replay) yield* copyPrompt(replay, replacement, true)
+      if (replay) yield* copyPrompt(replay, created, replacement, true)
       for (const msg of requeue) {
-        if (carry && msg.info.id === explicit?.info.id) continuation = yield* writeContinuation(input, profile, asked, waiting)
-        const movedID = yield* copyPrompt(msg)
+        if (carry && msg.info.id === explicit?.info.id) continuation = yield* writeContinuation(input, profile, asked, waiting, created)
+        const movedID = yield* copyPrompt(msg, created)
         copies.set(msg.info.id, movedID)
         yield* session.removeMessage({ sessionID, messageID: msg.info.id })
       }
-      if (carry && !explicit) continuation = yield* writeContinuation(input, profile, asked, waiting)
+      if (carry && !explicit) continuation = yield* writeContinuation(input, profile, asked, waiting, created)
       if (continuation) {
         const tail = requeue.findLast((msg) => isExplicitInput(msg) && !sameProfile(msg.info, profile))
         const end = tail && copies.get(tail.info.id)
@@ -346,7 +347,7 @@ export const settleContinuation = Effect.fnUntraced(function* (input: Input) {
   return (yield* write(output.enabled)) === "written"
 })
 
-const copyPrompt = Effect.fnUntraced(function* (msg: UserMessage, profile?: Profile, stripMedia = false) {
+const copyPrompt = Effect.fnUntraced(function* (msg: UserMessage, created: number, profile?: Profile, stripMedia = false) {
   const session = yield* Session.Service
   const id = MessageID.ascending()
   yield* session.updateMessage({
@@ -355,7 +356,7 @@ const copyPrompt = Effect.fnUntraced(function* (msg: UserMessage, profile?: Prof
     id,
     vibeterm: MachineProvenance.copy(msg.info, id),
     promptOrigin: MessageV2.storedPromptOrigin(msg.info),
-    time: { ...msg.info.time, created: Date.now() },
+    time: { ...msg.info.time, created },
   })
   const parts = msg.parts.filter((part) => part.type !== "compaction").map((part) => ({ part, id: PartID.ascending() }))
   const ids = new Map<string, PartID>(parts.map((item) => [item.part.id, item.id]))
@@ -378,12 +379,12 @@ function rebindReceipt(part: SessionV1.Part, ids: ReadonlyMap<string, PartID>): 
   } } }
 }
 
-const writeContinuation = Effect.fnUntraced(function* (input: Input, profile: Profile, asked: Asked | undefined, waits: boolean) {
+const writeContinuation = Effect.fnUntraced(function* (input: Input, profile: Profile, asked: Asked | undefined, waits: boolean,
+  created: number) {
   const session = yield* Session.Service
-  const now = Date.now()
   const { sessionID, boundary } = input
   const message = yield* session.createMessage({
-    id: MessageID.ascending(), role: "user", sessionID, time: { created: now },
+    id: MessageID.ascending(), role: "user", sessionID, time: { created },
     agent: profile.agent, model: profile.model, promptOrigin: input.origin,
     ...(asked?.promptOptions !== undefined && { promptOptions: asked.promptOptions }),
     ...(asked?.format !== undefined && { format: asked.format }),
@@ -402,6 +403,6 @@ const writeContinuation = Effect.fnUntraced(function* (input: Input, profile: Pr
       ...(waits && { [WAITING]: true }),
     },
     text: overflow + "Continue if you have next steps, or stop and ask for clarification if you are unsure how to proceed.",
-    time: { start: now, end: now },
+    time: { start: created, end: created },
   })
 })
