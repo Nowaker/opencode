@@ -9,7 +9,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `fix/refused-prompt-in-chat`, `fix/command-text-follows-session` on top of it; Oh My OpenAgent `fix/prompt-refusal-reason`
 - Upstream base: `f5019b302d`
-- Source result commit(s): `d4830bb835`, `433a43f06e`, `719efa3b94`, `4a841a91c8`, `b2b67af99e`, `700e4dafcf`; Oh My OpenAgent `2040a5d63e`
+- Source result commit(s): `d4830bb835`, `433a43f06e`, `719efa3b94`, `4a841a91c8`, `b2b67af99e`, `700e4dafcf`, `bd806f40e9`; Oh My OpenAgent `2040a5d63e`
 - Forklog commit: this file's introducing commit
 
 ## User requests
@@ -40,6 +40,14 @@ The forks coordinator found in `4a841a91c8`, fixed in `b2b67af99e`: a 408 with a
 
 Follow-up, asked for by the coordinator, `700e4dafcf` on `fix/command-text-follows-session`: when a slash or shell command was refused after another screen had been opened, its text was lost with an unhandled "EditBuffer is destroyed". It now waits for the prompt of its session, as a refused prompt does. While at it: a refused draft of any kind that came back dropped what had been typed on the other screen; both stay now.
 
+The review of `008ed47d23` found, fixed in `bd806f40e9`: a command that came back stood above the text already in the prompt, so Enter ran it with that text among its arguments, and a shell line lost its `!`. It goes below now, as it was typed, and what the prompt then holds is always sent as a message. Found on the way:
+
+- A refused prompt that joined a shell line still being typed left the prompt in shell mode, so Enter ran both in the shell.
+- Two commands that come back to an empty prompt would run the first with the second in its arguments. The text on top gets a `--` line above it when it would run.
+- Several refused prompts came back in reverse order.
+
+Limits, accepted by the coordinator: nobody is told on the other screen that a text waits, and closing the tab loses it.
+
 ## Features touched
 
 | Feature | Outcome | Evidence |
@@ -49,6 +57,7 @@ Follow-up, asked for by the coordinator, `700e4dafcf` on `fix/command-text-follo
 
 ## Verification
 
+- `bd806f40e9`: the whole `packages/tui` suite 1796 pass, 1 skip, 0 fail; typecheck clean; its tests, which press Enter after the join and check the request, failed before it. In the same real tab the command comes back below the text from the home screen, and Enter sends both as one message.
 - `700e4dafcf`: the whole `packages/tui` suite 1791 pass, 1 skip, 0 fail; typecheck clean; its five tests failed before it. Real tab from source at 120x40 with Oh My OpenAgent's TUI plugin and a plugin that refuses a slash command after 6 seconds, with the home screen opened and typed on meanwhile. Back in the session, `9ebf9d3d3b` shows only what was typed on the home screen; with the fix the command stands above it and the chat says why it was not sent.
 - `packages/tui`: `bun typecheck` clean; the whole suite 1774 pass, 1 skip, 1 fail. The failure, "the auto-return toggle saves its own preference and keeps the draft", timed out on a loaded machine and passes alone, three times out of three. After it only the wording of the box's second line changed; its tests and those around it pass (31).
 - `packages/opencode`: `prompt-admission.test.ts` 14 pass, `plugin-lifecycle.test.ts` 7 pass; typecheck clean there and in `packages/plugin`.

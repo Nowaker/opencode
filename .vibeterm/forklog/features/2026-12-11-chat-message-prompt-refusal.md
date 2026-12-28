@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `chat-message-prompt-refusal`, `fix/tui-transcript-visibility`, `fix/refused-prompt-in-chat`
 - First local commit: `5adb691d96`
-- Current local commit(s): `433a43f06e` (`cb12fd20b7` rebased), `719efa3b94` (replaces `44b67d0bba`), `4a841a91c8`, `b2b67af99e`, `700e4dafcf`
+- Current local commit(s): `433a43f06e` (`cb12fd20b7` rebased), `719efa3b94` (replaces `44b67d0bba`), `4a841a91c8`, `b2b67af99e`, `700e4dafcf`, `bd806f40e9`
 - Upstream base when introduced: `006d837c50` (upstream `v1`, `v1.19.5`), on `dev-nowaker` `015c3a223e`
 - Last checked against upstream: `006d837c50`
 
@@ -34,6 +34,7 @@ Damian, 2026-12-14, verbatim: "tui improvement (maybe affects portal also): cann
 
 - Other hook errors keep today's behavior: `prompt_async` 400 with the error message and a `session.error` carrying `Cause.pretty`; synchronous routes 500 `UnknownError`.
 - No session-wide state and no retry.
+- Telling the person on another screen that a refused text waits in its session, or keeping it when the tab closes.
 - A refusal undoes nothing that ran before it: the shell parts of a slash command's template, and hooks of plugins loaded earlier.
 
 ## Rationale and constraints
@@ -50,6 +51,7 @@ Damian, 2026-12-14, verbatim: "tui improvement (maybe affects portal also): cann
 | `4a841a91c8` | 2026-12-28 | What counts as proof that nothing was stored; an unreadable or too large image is refused with its reason; a kept answer holds named fields only | `serverAnswer` and `reconcile` in `packages/tui/src/prompt/admission.tsx`; `actionUnknown` in `component/prompt/index.tsx`; `mapPromptRequest` |
 | `b2b67af99e` | 2026-12-28 | Answers recognized by name and status; no resend of a stored message; the cut is marked | `ANSWERS`, `REFUSALS` and `stored` in `packages/tui/src/prompt/admission.tsx`; `restoreUnconfirmed` in `component/prompt/index.tsx` |
 | `700e4dafcf` | 2026-12-28 | A failed slash or shell command waits for the prompt of its session; text typed on another screen survives a draft that comes back | `FailedRun`, `failRun` and `takeFailedRuns` in `packages/tui/src/prompt/admission.tsx`; `sendRun`, `runFailed` and the two effects after the mount in `component/prompt/index.tsx`; `test/component/prompt-command-return.test.tsx` |
+| `bd806f40e9` | 2026-12-28 | Text that joins other text in the prompt is always a message: commands and shell lines go below, as typed; several keep their order | `mergeFailedPrompt` with `place` and `runs` in `packages/tui/src/prompt/merge.ts`; `giveBack`, `giveBackAll`, `isServerCommand` in `component/prompt/index.tsx` |
 | `44b67d0bba` (not merged, replaced) | 2026-12-14 | NOT SENT transcript row for a definitely refused prompt; docs "When a prompt fails to send"; time behind `entry_details.refusal_time` (`371b6449b6`) | `createPromptAdmission` `refusals()` / `release()` in `packages/tui/src/prompt/admission.tsx`; `RefusedPrompt` and `refused` memo in `routes/session/index.tsx`; `test/component/prompt-preview.test.tsx` "a prompt a plugin refused" |
 
 Oh My OpenAgent: `7420ba8b01` on `hephaestus-prompt-refusal` (cut from OMO `dev-nowaker` `d2fe93e157`) adds `promptRefusal = true` to `HephaestusRequiresGptError` (`packages/omo-opencode/src/hooks/no-hephaestus-non-gpt/hook.ts`).
@@ -67,7 +69,7 @@ Oh My OpenAgent: `7420ba8b01` on `hephaestus-prompt-refusal` (cut from OMO `dev-
 
 - 2026-12-11 [`ses_d993c49b7ffeFf3svUruAdx0Xz`](../sessions/2026-12-11-chat-message-prompt-refusal.md) - initial build on `chat-message-prompt-refusal`. Evidence: `5adb691d96`.
 - 2026-12-14 [`ses_d885410d8ffel83H6dWMFM5Kqc`](https://portal.vibeterm.hania-arch.ts.nowaker.net/session/ses_d885410d8ffel83H6dWMFM5Kqc) - cherry-picked onto `fix/tui-transcript-visibility`, the transcript's NOT SENT row, OMO's Hephaestus refusal marked as a prompt refusal. Evidence: `cb12fd20b7`, `44b67d0bba`, OMO `7420ba8b01`.
-- 2026-12-28 [`ses_d447e4b30ffeFTfT1bGTN6ZwN7`](../sessions/2026-12-28-refused-prompt-in-chat.md) - rebased, and one look with a failed turn. Evidence: `433a43f06e`, `719efa3b94`, `4a841a91c8` and `b2b67af99e` after the review, `700e4dafcf` for commands after a session switch, OMO `2040a5d63e`.
+- 2026-12-28 [`ses_d447e4b30ffeFTfT1bGTN6ZwN7`](../sessions/2026-12-28-refused-prompt-in-chat.md) - rebased, and one look with a failed turn. Evidence: `433a43f06e`, `719efa3b94`, `4a841a91c8` and `b2b67af99e` after the review, `700e4dafcf` and `bd806f40e9` for commands after a session switch, OMO `2040a5d63e`.
 
 ## Current maintenance notes
 
