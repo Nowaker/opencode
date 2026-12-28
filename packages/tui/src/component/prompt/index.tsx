@@ -26,7 +26,7 @@ import path from "path"
 import { fileURLToPath } from "url"
 import { useLocal, type SessionPick } from "../../context/local"
 import { Flag } from "@opencode-ai/core/flag/flag"
-import { tint, useTheme } from "../../context/theme"
+import { selectedForeground, tint, useTheme } from "../../context/theme"
 import { useTuiPaths, useTuiTerminalEnvironment } from "../../context/runtime"
 import { useClipboard } from "../../context/clipboard"
 import { Spinner } from "../spinner"
@@ -66,9 +66,12 @@ import type {
 } from "@opencode-ai/sdk/v2"
 import { Locale } from "../../util/locale"
 import { AgentDisplay } from "../../util/agent-display"
+import { displayPath } from "../../runtime"
 import { errorMessage } from "../../util/error"
 import { formatDuration } from "../../util/format"
 import { formatStage } from "../../prompt/stage"
+import { secondTicker } from "../../util/ticker"
+import { sessionOutcome } from "../../util/session"
 import { usageColors } from "../../util/usage-color"
 import { busyIndicator } from "../../ui/spinner"
 import { useDialog } from "../../ui/dialog"
@@ -135,6 +138,10 @@ registerOpencodeSpinner()
  * Offered to whatever stands in the prompt's place, because a plugin can draw its own there through `api.ui.Prompt`.
  */
 export const PromptSpace = createContext<() => number | undefined>(() => undefined)
+
+// A subagent's place among its parent's subagents, shown before its agent with the parent/previous/next keys. The
+// session's screen provides it rather than passing it, so a plugin that puts a prompt of its own there has it too.
+export const SubagentPlace = createContext<() => { index: number; total: number } | undefined>(() => undefined)
 
 export type PromptProps = {
   sessionID?: string
@@ -299,6 +306,7 @@ const pasteOrigins = new Map<string, PasteOrigin>()
 let lastPaste: { input: string; origin: PasteOrigin } | undefined
 
 export function Prompt(props: PromptProps) {
+  const subagent = useContext(SubagentPlace)
   let input: PromptTextareaRenderable
   let anchor: BoxRenderable
   const [inputTarget, setInputTarget] = createSignal<TextareaRenderable | undefined>()
@@ -320,6 +328,14 @@ export function Prompt(props: PromptProps) {
   const sessionDialog = useSessionDialog()
   const toast = useToast()
   const status = createMemo(() => sync.data.session_status?.[props.sessionID ?? ""] ?? { type: "idle" })
+  const paused = createMemo(() => status().paused)
+  // A subagent under the very pause its parent is under. Sending would lift it here only, so Enter keeps the text until
+  // either is unpaused. A pause of its own, or one its parent has left behind, ends with the next prompt as in any session.
+  const pausedWithParent = createMemo(() => {
+    const own = paused()
+    const above = own?.root ? sync.data.session_status?.[own.root]?.paused : undefined
+    return own !== undefined && above?.at === own.at
+  })
   // What the running turn is doing, beside the spinner; its clock ticks only while a stage is shown.
   const stage = createMemo(() => {
     const value = status()
@@ -341,6 +357,9 @@ export function Prompt(props: PromptProps) {
   const agentShortcut = useCommandShortcut("agent.cycle")
   const paletteShortcut = useCommandShortcut("command.palette.show")
   const slashes = useCommandSlashes()
+  const parentShortcut = useCommandShortcut("session.parent")
+  const previousShortcut = useCommandShortcut("session.child.previous")
+  const nextShortcut = useCommandShortcut("session.child.next")
   const renderer = useRenderer()
   const exit = useExit()
   const composerSeal = useComposerSeal()
@@ -626,6 +645,58 @@ export function Prompt(props: PromptProps) {
     }
   })
 
+  // The server's total as of its reply, plus the time since while a turn runs.
+  const [runtimeRead, setRuntimeRead] = createSignal<{ sessionID: string; ms: number; at: number }>()
+  createEffect(
+    on(
+      () => [tuiConfig.prompt?.runtime && props.sessionID, status().type] as const,
+      ([sessionID]) => {
+        if (!sessionID) return setRuntimeRead(undefined)
+        // A reply that arrives after a later status or session asked again is out of date.
+        const asked = { stale: false }
+        onCleanup(() => (asked.stale = true))
+        void sdk.client.session.runtime({ sessionID }).then((result) => {
+          if (asked.stale) return
+          setRuntimeRead(result.data ? { sessionID, ms: result.data.ms, at: Date.now() } : undefined)
+        })
+      },
+    ),
+  )
+  const runtime = createMemo(() => {
+    const read = runtimeRead()
+    if (!read || read.sessionID !== props.sessionID) return
+    const running = status().type === "idle" ? 0 : Math.max(0, secondTicker.watch() - read.at)
+    const text = formatDuration(Math.floor((read.ms + running) / 1000))
+    return text ? `${text} total` : undefined
+  })
+  const [statusWidth, setStatusWidth] = createSignal(0)
+  const pausedAbove = "Paused with its parent. /unpause to send."
+  const usageWidth = createMemo(() =>
+    Bun.stringWidth([runtime(), usage()?.context, usage()?.cost].filter(Boolean).join(" · ")),
+  )
+  // The keys after the usage. A subagent's and the runtime need more room than the row always has, so there
+  // the keys that no longer fit are left out: the siblings' first, then commands, the parent's last.
+  const statusKeys = createMemo(() => {
+    const commands = { command: "command.palette.show", shortcut: paletteShortcut(), label: "commands" }
+    if (!subagent() && !runtime()) return [commands]
+    const parent = { command: "session.parent", shortcut: parentShortcut(), label: "parent" }
+    const previous = { command: "session.child.previous", shortcut: previousShortcut(), label: "prev" }
+    const next = { command: "session.child.next", shortcut: nextShortcut(), label: "next" }
+    // Why Enter does not send goes before the keys.
+    const state = pausedWithParent() ? Bun.stringWidth(`    /unpause   ${pausedAbove} `) : 0
+    const room =
+      statusWidth() - Math.max(TuiLayout.Prompt.stateMinWidth, state) - TuiLayout.Prompt.statusGap - usageWidth()
+    const needed = (keys: (typeof commands)[]) =>
+      keys.reduce((sum, key) => sum + TuiLayout.Prompt.statusGap + Bun.stringWidth(`${key.shortcut} ${key.label}`), 0)
+    const choices = subagent() ? [[parent, previous, next, commands], [parent, commands], [parent]] : [[commands]]
+    return choices.find((keys) => needed(keys) <= room) ?? []
+  })
+  const outcome = createMemo(() =>
+    props.sessionID && tuiConfig.prompt?.state_badge
+      ? sessionOutcome(sync.data.message[props.sessionID] ?? [])
+      : undefined,
+  )
+
   const [store, setStore] = createStore<{
     prompt: PromptInfo
     mode: "normal" | "shell"
@@ -714,7 +785,6 @@ export function Prompt(props: PromptProps) {
     })
   }
 
-  const paused = createMemo(() => status().paused)
   const approvedRunning = createMemo(
     () => !!props.sessionID && sdk.approvedAction?.get(props.sessionID)?.phase === "running",
   )
@@ -2098,6 +2168,24 @@ export function Prompt(props: PromptProps) {
     }
   })
 
+  // opencode binds the parent and previous/next keys to plain arrows, for a screen without a prompt. Here an empty
+  // prompt leaves the arrows to them, as the row below it says, and one with text keeps them for editing it.
+  useBindings(() => ({
+    target: inputTarget,
+    priority: 1,
+    enabled: inputTarget() !== undefined && !!subagent() && store.prompt.input === "",
+    bindings: ["session.parent", "session.child.previous", "session.child.next"].flatMap((command) =>
+      tuiConfig.keybinds.get(command),
+    ),
+  }))
+  useBindings(() => ({
+    target: inputTarget,
+    enabled: inputTarget() !== undefined && !!subagent() && store.prompt.input !== "" && !auto()?.visible,
+    bindings: ["input.move.left", "input.move.right", "input.move.up", "input.move.down"].flatMap((command) =>
+      tuiConfig.keybinds.get(command),
+    ),
+  }))
+
   let submitting = false
   async function submit(options: PromptSubmission = {}) {
     // Prevent overlapping invocations (e.g. a double-pressed Enter, or the
@@ -2149,6 +2237,7 @@ export function Prompt(props: PromptProps) {
       void exit()
       return true
     }
+    if (pausedWithParent()) return false
     const selectedModel = local.model.current()
     if (!selectedModel) {
       void promptModelWarning()
@@ -3245,7 +3334,7 @@ export function Prompt(props: PromptProps) {
               entry: {
                 ...selected,
                 title: session.title,
-                child: !!session.parentID,
+                child: !!session.parentID && !tuiConfig.subagent?.sidebar,
                 usage: used ? [used.context, used.cost].filter(Boolean).join(" · ") : undefined,
               },
             }
@@ -3475,6 +3564,19 @@ export function Prompt(props: PromptProps) {
               <Show when={local.agent.current()} fallback={<box height={1} />}>
                 {(agent) => (
                   <>
+                    <Show when={subagent()}>
+                      {(place) => (
+                        <>
+                          <text fg={fadeColor(theme.text, agentMetaAlpha())}>
+                            Subagent{" "}
+                            <span style={{ fg: fadeColor(theme.textMuted, agentMetaAlpha()) }}>
+                              {place().index} of {place().total}
+                            </span>
+                          </text>
+                          <text fg={fadeColor(theme.textMuted, agentMetaAlpha())}>·</text>
+                        </>
+                      )}
+                    </Show>
                     <Show when={agentMeta(agent().name)}>
                       {(text) => (
                         <text
@@ -3576,7 +3678,14 @@ export function Prompt(props: PromptProps) {
             )}
           </Show>
         </PromptFrame>
-        <box width="100%" flexDirection="row" justifyContent="space-between">
+        <box
+          width="100%"
+          flexDirection="row"
+          justifyContent="space-between"
+          onSizeChange={function () {
+            setStatusWidth(this.width)
+          }}
+        >
           <Switch>
             <Match when={sealed()}>
               <box paddingLeft={3} flexGrow={1} flexShrink={1}>
@@ -3658,9 +3767,14 @@ export function Prompt(props: PromptProps) {
                       setStageWidth(this.width)
                     }}
                   >
-                    <text fg={theme.textMuted} wrapMode="none">
-                      {stageText()}
-                    </text>
+                    <Show
+                      when={!pausedWithParent()}
+                      fallback={<StatusMessage title="Session paused" text={pausedAbove} fg={theme.warning} />}
+                    >
+                      <text fg={theme.textMuted} wrapMode="none">
+                        {stageText()}
+                      </text>
+                    </Show>
                   </box>
                 </Show>
                 {/* Only a notice gives way here; the interrupt hint stays whole beside a stage or a retry error. */}
@@ -3696,7 +3810,9 @@ export function Prompt(props: PromptProps) {
             </Match>
             <Match when={paused()}>
               <box flexDirection="row" gap={TuiLayout.Prompt.statusGap} paddingLeft={3} flexShrink={0}>
-                <text fg={theme.warning}>paused</text>
+                <Show when={!pausedWithParent()}>
+                  <text fg={theme.warning}>paused</text>
+                </Show>
                 <StatusButton label="/unpause" onPress={() => pauseAction("unpause")} />
               </box>
               {/* Only the message gives way, down to its ellipsis. /discard drops work, so it is named here but only typed. */}
@@ -3710,7 +3826,11 @@ export function Prompt(props: PromptProps) {
               >
                 <StatusMessage
                   title="Session paused"
-                  text={[pauseTools().deferred > 0 && `${pauseTools().deferred} deferred, /discard`, paused()?.reason]
+                  text={[
+                    pausedWithParent() && pausedAbove,
+                    pauseTools().deferred > 0 && `${pauseTools().deferred} deferred, /discard`,
+                    paused()?.reason,
+                  ]
                     .filter(Boolean)
                     .join(" · ")}
                   fg={paused()?.error ? theme.error : theme.textMuted}
@@ -3783,6 +3903,20 @@ export function Prompt(props: PromptProps) {
                 <text fg={theme.accent}>(new working copy)</text>
               </box>
             </Match>
+            <Match when={!props.hint && outcome()}>
+              {(state) => {
+                const color = () => (state() === "finished" ? theme.success : theme.textMuted)
+                return (
+                  <box marginLeft={TuiLayout.Prompt.statusInset}>
+                    <text>
+                      <span style={{ bg: color(), fg: selectedForeground(theme, color()), bold: true }}>
+                        {state() === "finished" ? " FINISHED " : " IDLE "}
+                      </span>
+                    </text>
+                  </box>
+                )
+              }}
+            </Match>
             <Match when={true}>
               {props.hint ?? (
                 <Show when={props.sessionID} fallback={<text />}>
@@ -3791,7 +3925,7 @@ export function Prompt(props: PromptProps) {
                       fg={theme.textMuted}
                       {...onClick(() => copyText(clipboard, toast.show, location()?.directory ?? paths.cwd))}
                     >
-                      {location()?.directory ?? paths.cwd}
+                      {displayPath(location()?.directory ?? paths.cwd, paths.home, tuiConfig.path_display?.roots)}
                     </text>
                   </box>
                 </Show>
@@ -3831,6 +3965,7 @@ export function Prompt(props: PromptProps) {
                           wrapMode="none"
                           {...onClick(() => keymap.dispatchCommand("opencode.status"))}
                         >
+                          {runtime() ? `${runtime()} · ` : ""}
                           <span style={{ fg: item().colors.context }}>{item().context}</span>
                           {item().cost ? " · " : ""}
                           <span style={{ fg: item().colors.cost }}>{item().cost ?? ""}</span>
@@ -3838,14 +3973,19 @@ export function Prompt(props: PromptProps) {
                       )}
                     </Match>
                     <Match when={true}>
+                      <Show when={runtime()}>{(text) => <text fg={theme.textMuted}>{text()}</text>}</Show>
                       <text fg={theme.text} {...onClick(() => keymap.dispatchCommand("agent.cycle"))}>
                         {agentShortcut()} <span style={{ fg: theme.textMuted }}>agents</span>
                       </text>
                     </Match>
                   </Switch>
-                  <text fg={theme.text} {...onClick(() => keymap.dispatchCommand("command.palette.show"))}>
-                    {paletteShortcut()} <span style={{ fg: theme.textMuted }}>commands</span>
-                  </text>
+                  <For each={statusKeys()}>
+                    {(key) => (
+                      <text fg={theme.text} wrapMode="none" {...onClick(() => keymap.dispatchCommand(key.command))}>
+                        {key.shortcut} <span style={{ fg: theme.textMuted }}>{key.label}</span>
+                      </text>
+                    )}
+                  </For>
                 </Match>
                 <Match when={store.mode === "shell"}>
                   <text fg={theme.text}>

@@ -2,7 +2,7 @@ export * as InstantFrame from "./frame"
 
 import { TuiLayout } from "../layout"
 import { logo } from "../logo"
-import { abbreviateHome } from "../runtime"
+import { displayPath } from "../runtime"
 import { InstantEditor } from "./editor"
 import { fitStartupProgress } from "./progress-label"
 import { optionsSummary, showsOptionsSummary } from "../component/prompt/prompt-options"
@@ -112,7 +112,7 @@ function statusRow(input: Input, promptWidth: number) {
   const shortcutsWidth = right.reduce((sum, item) => sum + itemWidth(item), 0) + P.statusGap * (right.length - 1)
   const sessionNotice = !!input.session && input.queued
   const rightWidth = sessionNotice ? noticeWidth : shortcutsWidth
-  const left = input.session ? input.cwd : ""
+  const left = input.session ? displayPath(input.cwd, input.home, input.config.pathRoots) : ""
   const leftLines = left ? InstantEditor.layout(left, Math.max(1, promptWidth - rightWidth - P.statusInset)) : []
   return { right, usage, rightWidth, sessionNotice, noticeWidth, left, leftLines, rows: Math.max(1, leftLines.length) }
 }
@@ -138,7 +138,7 @@ function promptGeometry(input: Input, promptWidth: number, space: number) {
 export function layout(input: Input) {
   const H = TuiLayout.Home
   const P = TuiLayout.Prompt
-  const footerLabel = abbreviateHome(input.cwd, input.home) + (input.entry?.branch ? ":" + input.entry.branch : "")
+  const footerLabel = displayPath(input.cwd, input.home, input.config.pathRoots) + (input.entry?.branch ? ":" + input.entry.branch : "")
   const versionWidth = width(input.version)
   const footerTextWidth = Math.max(1, input.width - 2 * H.footerPaddingX - 2 * H.footerGap - versionWidth)
   const footerLines = InstantEditor.layout(footerLabel, footerTextWidth)
@@ -460,8 +460,9 @@ function paintSession(c: Canvas, input: Input & { session: SessionView }) {
   c.spin(x, y, TuiLayout.StartupNotice.loading, muted, panel)
 
   // The sidebar footer: the directory, a gap, then "• OpenCode <version>".
-  const path = abbreviateHome(input.cwd, input.home) + (input.entry?.branch ? ":" + input.entry.branch : "")
-  const nameAt = path.lastIndexOf("/") + 1
+  const directory = displayPath(input.cwd, input.home, input.config.pathRoots)
+  const path = directory + (input.entry?.branch ? ":" + input.entry.branch : "")
+  const nameAt = directory.lastIndexOf("/") + 1
   const pathLines = InstantEditor.layout(path, inner)
   const version = "• OpenCode " + input.version
   const versionLines = InstantEditor.layout(version, inner)

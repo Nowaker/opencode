@@ -33,6 +33,8 @@ export const Prompt = {
   // The advanced options summary under the agent/model row, when prompt.options_summary shows it.
   optionsRows: 1,
   statusGap: 2,
+  // What the state at the start of the row under the prompt needs: the spinner with "esc interrupt", or a badge.
+  stateMinWidth: 17,
   defaultMaxWidth: 75,
   autoWidthRatio: 0.7,
   minMaxHeight: 6,
@@ -190,6 +192,12 @@ export function homeLogoFits(input: { height: number; logo: number; notice: numb
 // padding and the gap above the prompt. The transcript gives its rows up.
 export function sessionPromptSpace(columnHeight: number, railRows: number = Session.gap) {
   return columnHeight - Session.paddingBottom - railRows
+}
+
+// Rows from the top of an empty session prompt to the bottom of the screen, with the row above the prompt.
+export function sessionPromptMinRows(input: { min?: Size; max?: Size; height: number; optionsRows: number }) {
+  const text = promptRows({ ...input, terminalHeight: input.height, space: sessionPromptSpace(input.height) }).min
+  return text + promptChromeRows(1, input.optionsRows) + Session.paddingBottom + Session.gap
 }
 
 // The rows of the home column from the top: the spacer, the gap above the logo, the gap below it

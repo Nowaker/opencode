@@ -79,6 +79,10 @@ export const Syntax = Schema.Struct({
     description:
       "Color the markdown in your submitted messages: headings, numbered and bulleted lists, `inline code`, fenced code blocks in their language, emphasis, links, quotes and tables. The text is shown exactly as typed and wraps as it does plain (default: false)",
   }),
+  yaml_text: Schema.optional(Schema.Boolean).annotate({
+    description:
+      "Color YAML in the text of prompts and answers like a tool input block: two or more lines of 'key: value' in a row, with the nested lines among them. Code blocks, lists, inline code and bold text keep their own colors, and copying gives the same as before. A text block with more than 200 such lines stays plain (default: false)",
+  }),
   blocks: Schema.optional(
     Schema.Array(
       Schema.Struct({
@@ -163,11 +167,27 @@ export const Sidebar = Schema.Struct({
   hidden: Schema.optional(Schema.Array(Schema.String)).annotate({
     description: "Sidebar sections to hide, by name (context, mcp, lsp, todo, files) or plugin id",
   }),
+  float: Schema.optional(Schema.Boolean).annotate({
+    description:
+      "Beside a wide enough transcript, let a session sidebar whose content ends above the prompt lie over the transcript's top right corner instead of taking a column, so the transcript and the prompt have the whole width (default: false). A longer sidebar takes its column again",
+  }),
   mcp_summary: Schema.optional(SidebarMcpSummary),
   mcp_list: Schema.optional(SidebarMcpList),
+  mcp_access: Schema.optional(Schema.Boolean).annotate({
+    description:
+      "Grey the dot of an MCP server whose tools the session's agent and permissions deny, such as in a subagent started without MCP access, and read 'No access' in place of 'Connected' (default: false)",
+  }),
   todo_summary: Schema.optional(SidebarTodoSummary),
   todo_summary_style: Schema.optional(SidebarTodoSummaryStyle),
   todo_completed: Schema.optional(SidebarTodoCompleted),
+  todo_filter: Schema.optional(Schema.Boolean).annotate({
+    description:
+      "Show the buttons [ ] [•] [✓] at the right of the sidebar Todo heading, which show (green) or hide (red) the open, current and completed todos (default: false). What they hide is remembered",
+  }),
+  plugin_versions: Schema.optional(Schema.Array(Schema.String)).annotate({
+    description:
+      "Plugins whose checkout's version shows below OpenCode's at the bottom of the sidebar, written as they should read, such as 'OhMyOpenAgent' for a plugin configured from the directory oh-my-openagent (default: none). A plugin from npm, or one that is not configured, shows nothing",
+  }),
 }).annotate({ description: "Session sidebar settings" })
 export type Sidebar = Schema.Schema.Type<typeof Sidebar>
 
@@ -778,7 +798,40 @@ export const Prompt = Schema.Struct({
       "'always' also when none does, 'never' not at all; prompt_options opens the options either way.",
     ].join(" "),
   }),
+  runtime: Schema.optional(Schema.Boolean).annotate({
+    description: [
+      "Show how long the session has worked, such as '1m 28s total', before its context and cost below the prompt",
+      "(default: false). It counts every turn from its prompt to its last step, ticks while a turn runs,",
+      "and leaves out the time the session sat idle between turns",
+    ].join(" "),
+  }),
+  state_badge: Schema.optional(Schema.Boolean).annotate({
+    description: [
+      "Below the prompt of an idle session, show a FINISHED badge when its last turn completed or IDLE when it",
+      "was interrupted, failed or never ran, in place of the project path, which the sidebar also shows (default: false)",
+    ].join(" "),
+  }),
 }).annotate({ description: "Prompt settings" })
+
+export const Subagent = Schema.Struct({
+  prompt: Schema.optional(Schema.Boolean).annotate({
+    description: [
+      "Give a subagent's screen the session prompt, to send it prompts, switch its agent or model and interrupt it,",
+      "in place of its header row: its context, cost and parent/previous/next shortcuts then show below the prompt,",
+      "and 'Subagent 1 of 3' before its agent (default: false)",
+    ].join(" "),
+  }),
+  sidebar: Schema.optional(Schema.Boolean).annotate({
+    description: "Show the session sidebar on a subagent's screen as on its parent's (default: false)",
+  }),
+  order: Schema.optional(Schema.Literals(["created", "activity"])).annotate({
+    description: [
+      "The order the subagent previous/next keys walk a parent's subagents in: 'created' (default), oldest to newest;",
+      "'activity' the running ones first, oldest to newest, then the finished ones by last activity, most recent",
+      "first. Under 'activity' the first-subagent key opens the newest running one",
+    ].join(" "),
+  }),
+}).annotate({ description: "Subagent screen settings" })
 
 export const Input = Schema.Struct({
   line_discard: Schema.optional(Schema.Literals(["bash", "zsh"])).annotate({
@@ -828,6 +881,17 @@ export const Startup = Schema.Struct({
       "Capture keys typed while opencode starts and put them in the prompt once it appears; Enter is dropped (default: true)",
   }),
 }).annotate({ description: "Startup settings" })
+
+export const PathDisplay = Schema.Struct({
+  roots: Schema.optional(Schema.Array(Schema.String)).annotate({
+    description:
+      "Directories that hold your projects, such as '~/projects'. The prompt, the sidebar and the home screen show a directory inside one by its path below it, such as 'group/app' for ~/projects/group/app; the deepest one wins. Any other directory shows in full, with your home directory as ~ (default: none)",
+  }),
+  open_branch: Schema.optional(Schema.Boolean).annotate({
+    description:
+      "A click on the branch after the directory in the sidebar and on the home screen opens it on GitLab, GitHub or wherever its remote is, instead of copying the directory (default: false)",
+  }),
+}).annotate({ description: "How directories show in the prompt, the sidebar and the home screen" })
 
 const AgentDisplayName = (where: string, fallback: string) =>
   Schema.optional(Schema.Literals(["full", "shortened", "none"])).annotate({
@@ -886,6 +950,7 @@ export const Info = Schema.Struct({
   leader_timeout: Schema.optional(LeaderTimeout),
   attention: Schema.optional(Attention),
   prompt: Schema.optional(Prompt),
+  subagent: Schema.optional(Subagent),
   input: Schema.optional(Input),
   home: Schema.optional(Home),
   startup: Schema.optional(Startup),
@@ -907,6 +972,7 @@ export const Info = Schema.Struct({
   }),
   footer: Schema.optional(Footer),
   agent_display: Schema.optional(AgentDisplay),
+  path_display: Schema.optional(PathDisplay),
   datetime_format: Schema.optional(DateTimeFormat),
   tool_output: Schema.optional(ToolOutput),
   tool_input: Schema.optional(ToolInput),
