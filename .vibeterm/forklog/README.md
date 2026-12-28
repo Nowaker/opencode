@@ -178,6 +178,7 @@ carries every feature forward unchanged. That commit includes the full
 - [Todo counts after the sidebar Todo heading](./features/2026-10-04-sidebar-todo-summary.md)
 - [Color context usage and cost by thresholds](./features/2026-10-04-sidebar-context-colors.md)
 - [Keep a completed todo list in the sidebar](./features/2026-10-05-sidebar-todo-completed.md)
+- [Buttons that filter the side bar's to-dos](./features/2026-12-28-sidebar-todo-buttons.md)
 - [Compact sidebar MCP rows without status text](./features/2026-10-04-sidebar-mcp-list.md)
 - [Navigate the transcript by prompt, landmark and block](./features/2026-10-05-tui-block-nav.md)
 - [Return to the scrolled-up position on messages_first](./features/2026-10-06-tui-home-return.md)
