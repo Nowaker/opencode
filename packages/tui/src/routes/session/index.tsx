@@ -213,8 +213,9 @@ import { useSessionFind } from "./find-session"
 import { findBarStatus } from "./find-status"
 import { findAffixedDisplay, type FindDisplay } from "./find-preview-render"
 import { findBodyKey, findBodyOrdinal, indexLoadedFindBodies, projectOlderFindBody } from "./find-body-index"
-import { userBodyKey, userBodySources } from "./find-projection"
+import { savedContextRowID, userBodyKey, userBodySources } from "./find-projection"
 import { shownOpenQuestions, splitOpenQuestions } from "../../util/open-questions"
+import { openSavedContext, SAVED_CONTEXT, splitSavedContext } from "../../util/saved-context"
 import { toolBodySources, type ToolBodySource } from "./find-tool-body"
 import { toolCallText } from "./tool-call-text"
 import type { createSessionChatVisibility } from "./session-chat-visibility"
@@ -2660,7 +2661,7 @@ function UserMessage(props: {
           compact={compact()}
           label={filterKind() === "machine_prompts" && kind() === "notices" ? "Machine notice" : filterLabel[filterKind()]}
           id={props.message.id}
-          findReveal={ctx.find.revealed() === props.message.id}
+          findReveal={ctx.find.revealing(props.message.id)}
           copyText={() =>
             [
               head()?.fields,
@@ -2951,8 +2952,8 @@ function AssistantMessage(props: { message: AssistantMessage; parts: Part[]; las
                 compact={compact()}
                 label={kind() === "answers" ? "Final answer" : "Progress note"}
                 id={part.id}
-                findReveal={ctx.find.revealed() === part.id}
-                copyText={() => shownOpenQuestions(part.text).trim()}
+                findReveal={ctx.find.revealing(part.id, savedContextRowID(part.id))}
+                copyText={() => shownOpenQuestions(props.message.summary ? openSavedContext(part.text) : part.text).trim()}
               >
                 <TextPart part={part} message={props.message} id={compact() ? undefined : part.id} findOrdinal={index()} />
               </TranscriptDisclosure>
@@ -2992,7 +2993,7 @@ function AssistantMessage(props: { message: AssistantMessage; parts: Part[]; las
         </box>
       </Show>
       <Show when={props.message.error && props.message.error.name !== "MessageAbortedError"}>
-        <TranscriptDisclosure compact={!ctx.filter().errors.shown} label="Turn error" id={`${props.message.id}:error`} findReveal={ctx.find.revealed() === `${props.message.id}:error`} copyText={() => errorMessage(props.message.error)}>
+        <TranscriptDisclosure compact={!ctx.filter().errors.shown} label="Turn error" id={`${props.message.id}:error`} findReveal={ctx.find.revealing(`${props.message.id}:error`)} copyText={() => errorMessage(props.message.error)}>
           <box
             id={ctx.filter().errors.shown ? `${props.message.id}:error` : undefined}
             ref={(el: BoxRenderable) => alwaysSeparate.add(el)}
@@ -3130,7 +3131,7 @@ function ReasoningPart(props: { active: boolean; part: ReasoningPart; message: A
         label={opaque() ? "Thinking unavailable" : "Thinking"}
         id={props.part.id}
         expandable={!opaque() && Boolean(content())}
-        findReveal={findActive()}
+        findReveal={ctx.find.revealing(props.part.id)}
         copyText={() => [summary().title === null ? "Thought" : `Thought: ${summary().title}`, summary().body].filter(Boolean).join("\n\n")}
       >
         <box
@@ -3236,19 +3237,14 @@ function ReasoningHeader(props: {
 
 function TextPart(props: { part: TextPart; message: AssistantMessage; id?: string; findOrdinal: number }) {
   const ctx = use()
-  const { theme, syntax } = useTheme()
-  const written = createMemo(() => splitOpenQuestions(props.part.text))
+  const { theme } = useTheme()
+  const saved = createMemo(() => (props.message.summary ? splitSavedContext(props.part.text) : { body: props.part.text }))
+  const written = createMemo(() => splitOpenQuestions(saved().body))
   const text = createMemo(() => written().body.trim())
-  // Times are read in the text as written: the trim drops indentation that makes a first line code,
-  // and blocks alone cannot tell the whole text is one JSON document.
-  const times = localizeMarkdown({
-    createdAt: () => props.message.time.created,
-    format: () => ctx.tui.datetime_format,
-    written: () => written().body,
-  })
-  const ordinal = findBodyOrdinal(props.findOrdinal)
+  const context = () => saved().context
+  const contextRow = savedContextRowID(props.part.id)
   return (
-    <Show when={text() || written().questions}>
+    <Show when={text() || written().questions || context()}>
       <box
         id={props.id}
         ref={(el: BoxRenderable) => alwaysSeparate.add(el)}
@@ -3256,31 +3252,14 @@ function TextPart(props: { part: TextPart; message: AssistantMessage; id?: strin
         marginTop={1}
         flexShrink={0}
       >
-        <Show
-          when={text().length <= TRANSCRIPT_MARKDOWN_LIMIT}
-          fallback={
-            <LocalizedText
-              fg={theme.markdownText}
-              text={text()}
-              source={written().body}
-              createdAt={props.message.time.created}
-              format={ctx.tui.datetime_format}
-              ref={findTextRef(props.message.id, props.part.id, `${props.part.id}:body`, ordinal)}
-            />
-          }
-        >
-          <markdown
-            ref={findRichRef(props.message.id, props.part.id, `${props.part.id}:body`, ordinal, times)}
-            syntaxStyle={syntax()}
-            streaming={true}
-            internalBlockMode="top-level"
-            content={text()}
-            tableOptions={{ style: "grid" }}
-            conceal={ctx.conceal()}
-            fg={theme.markdownText}
-            bg={theme.background}
-          />
-        </Show>
+        <SpeechText
+          text={text()}
+          written={written().body}
+          message={props.message}
+          anchorID={props.part.id}
+          findKey={`${props.part.id}:body`}
+          ordinal={findBodyOrdinal(props.findOrdinal)}
+        />
         <Show when={written().questions}>
           {(questions) => (
             <box marginTop={text() ? 1 : 0} flexShrink={0}>
@@ -3295,10 +3274,84 @@ function TextPart(props: { part: TextPart; message: AssistantMessage; id?: strin
             </box>
           )}
         </Show>
+        <Show when={context()}>
+          {(context) => (
+            <box marginTop={text() || written().questions ? 1 : 0} flexShrink={0}>
+              <TranscriptDisclosure
+                compact
+                open={ctx.tui.transcript?.collapse_saved_context === false}
+                label={SAVED_CONTEXT}
+                id={contextRow}
+                findReveal={ctx.find.revealing(contextRow)}
+                copyText={context}
+              >
+                <box marginTop={1} flexShrink={0}>
+                  <SpeechText
+                    text={context()}
+                    written={context()}
+                    message={props.message}
+                    anchorID={contextRow}
+                    findKey={contextRow}
+                    ordinal={findBodyOrdinal(props.findOrdinal, 2)}
+                  />
+                </box>
+              </TranscriptDisclosure>
+            </box>
+          )}
+        </Show>
         <Show when={ctx.footer("time", "text", props.message.id, props.part.id) && props.part.time?.end}>
           {(end) => <text fg={theme.textMuted}>{Locale.todayTimeOrDateFirst(end(), ctx.tui.datetime_format)}</text>}
         </Show>
       </box>
+    </Show>
+  )
+}
+
+// What the agent wrote, as Markdown up to a size. `written` is `text` before it was trimmed.
+function SpeechText(props: {
+  text: string
+  written: string
+  message: AssistantMessage
+  anchorID: string
+  findKey: string
+  ordinal: number
+}) {
+  const ctx = use()
+  const { theme, syntax } = useTheme()
+  // Times are read in the text as written: the trim drops indentation that makes a first line code,
+  // and blocks alone cannot tell the whole text is one JSON document.
+  const times = localizeMarkdown({
+    createdAt: () => props.message.time.created,
+    format: () => ctx.tui.datetime_format,
+    written: () => props.written,
+  })
+  return (
+    <Show when={props.text}>
+      <Show
+        when={props.text.length <= TRANSCRIPT_MARKDOWN_LIMIT}
+        fallback={
+          <LocalizedText
+            fg={theme.markdownText}
+            text={props.text}
+            source={props.written}
+            createdAt={props.message.time.created}
+            format={ctx.tui.datetime_format}
+            ref={findTextRef(props.message.id, props.anchorID, props.findKey, props.ordinal)}
+          />
+        }
+      >
+        <markdown
+          ref={findRichRef(props.message.id, props.anchorID, props.findKey, props.ordinal, times)}
+          syntaxStyle={syntax()}
+          streaming={true}
+          internalBlockMode="top-level"
+          content={props.text}
+          tableOptions={{ style: "grid" }}
+          conceal={ctx.conceal()}
+          fg={theme.markdownText}
+          bg={theme.background}
+        />
+      </Show>
     </Show>
   )
 }
@@ -3535,7 +3588,7 @@ function ToolCallDisclosure(props: { part: ToolPart; copyText?: () => string | u
   const path = usePathFormatter()
   const copyText = () => props.copyText?.() ?? toolCallText(props.part, path.format)
   return (
-    <TranscriptDisclosure compact={scope?.compact() ?? false} label={scope?.label() ?? "Tool call"} id={props.part.id} findReveal={ctx.find.revealed() === props.part.id} copyText={copyText} frame={box?.joined() ? (label) => <ToolBoxPiece first>{label}</ToolBoxPiece> : undefined}>
+    <TranscriptDisclosure compact={scope?.compact() ?? false} label={scope?.label() ?? "Tool call"} id={props.part.id} findReveal={ctx.find.revealing(props.part.id)} copyText={copyText} frame={box?.joined() ? (label) => <ToolBoxPiece first>{label}</ToolBoxPiece> : undefined}>
       {props.children}
     </TranscriptDisclosure>
   )
@@ -3667,7 +3720,7 @@ function ToolPart(props: { part: ToolPart; findOrdinal: number }) {
       </toolCallScope.Provider>
       <Show when={answers()}>
         {(answers) => (
-          <TranscriptDisclosure compact={!ctx.filter().question_answers.shown} label="Question answer" id={toolOutputRowID(props.part.id)} findReveal={ctx.find.revealed() === toolOutputRowID(props.part.id)} copyText={() => [questionAnswersTitle(answers()), ...answers().map((answer, index) => questionAnswerText(answers(), answer, index))].join("\n")}>
+          <TranscriptDisclosure compact={!ctx.filter().question_answers.shown} label="Question answer" id={toolOutputRowID(props.part.id)} findReveal={ctx.find.revealing(toolOutputRowID(props.part.id))} copyText={() => [questionAnswersTitle(answers()), ...answers().map((answer, index) => questionAnswerText(answers(), answer, index))].join("\n")}>
             <QuestionAnswers answers={answers()} part={props.part} findOrdinal={props.findOrdinal} />
           </TranscriptDisclosure>
         )}
@@ -3713,7 +3766,7 @@ function ToolOutputDisclosure(props: { part: ToolPart; copyText: () => string | 
       <TranscriptDisclosure
         compact={compact()}
         label="Tool output"
-        findReveal={ctx.find.revealed() === toolOutputRowID(props.part.id)}
+        findReveal={ctx.find.revealing(toolOutputRowID(props.part.id))}
         copyText={props.copyText}
         frame={box?.joined() ? (label) => <ToolBoxPiece>{label}</ToolBoxPiece> : undefined}
       >
@@ -5072,7 +5125,7 @@ function FoundToolPreview(props: {
   readonly children: JSX.Element
 }) {
   return (
-    <TranscriptDisclosure compact={props.held} label="File preview" findReveal={props.found.findReveal()} copyText={props.copyText}>
+    <TranscriptDisclosure compact={props.held} label="File preview" findReveal={props.found.revealing()} copyText={props.copyText}>
       <BlockTool
         hint={props.found.expanded() ? COLLAPSE_HINT : undefined}
         onClick={props.found.expanded() ? props.found.toggle() : undefined}
@@ -5103,12 +5156,13 @@ function useFoundOutput(props: ToolProps) {
   // Read and grep are on demand even when outputs are shown. Keep their output reachable when
   // the call row (normally the expand target) is itself compact.
   const held = () => reachable() && !expanded() && call?.compact() === true
-  const findReveal = () => ctx.find.revealed() === toolOutputRowID(props.part.id)
+  const revealing = () => ctx.find.revealing(toolOutputRowID(props.part.id))
+  const findReveal = () => revealing() !== undefined
   return {
     available: () => compact() || reachable(),
     held,
     outputShown: () => compact() || held() || (reachable() && (expanded() || findReveal())),
-    findReveal,
+    revealing,
     expanded: () => reachable() && expanded(),
     /** Whether what the call found shows as a block, rather than as a label or not at all. */
     previewOpen: () => reachable() && (expanded() || findReveal()),

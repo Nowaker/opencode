@@ -3,6 +3,7 @@ import type { AssistantMessage, Part, TextPart, UserMessage } from "@opencode-ai
 import { reasoningSummary } from "../../context/thinking"
 import { errorMessage } from "../../util/error"
 import { splitOpenQuestions } from "../../util/open-questions"
+import { splitSavedContext } from "../../util/saved-context"
 import { TRANSCRIPT_MARKDOWN_LIMIT } from "../../util/user-markdown"
 import { AutomaticInput } from "./automatic-input"
 import { queuedPromptBody } from "./prompt-delivery"
@@ -24,6 +25,18 @@ export type FindBodySource = BodySource & {
 
 export function userBodyKey(messageID: string, index: number) {
   return index === 0 ? `${messageID}:body` : `${messageID}:body.${index}`
+}
+
+const SAVED_CONTEXT_ROW = ":context"
+
+/** The row of a summary's saved context, which a find opens on its own. */
+export function savedContextRowID(partID: string) {
+  return `${partID}${SAVED_CONTEXT_ROW}`
+}
+
+/** The part whose saved context has this row. */
+export function savedContextPartID(rowID: string) {
+  return rowID.endsWith(SAVED_CONTEXT_ROW) ? rowID.slice(0, -SAVED_CONTEXT_ROW.length) : undefined
 }
 
 /** What the user typed, one source per section the transcript draws; automatic input splits the typed text around it. */
@@ -51,13 +64,14 @@ export function userBodySources(
 }
 
 export function assistantBodySources(
-  message: Pick<AssistantMessage, "id" | "time" | "error">,
+  message: Pick<AssistantMessage, "id" | "time" | "error" | "summary">,
   parts: readonly Part[],
 ): FindBodySource[] {
   const createdAt = message.time.created
   const leaves = parts.flatMap((part, index): FindBodySource[] => {
     if (part.type === "text") {
-      const { body, questions } = splitOpenQuestions(part.text)
+      const saved = message.summary ? splitSavedContext(part.text) : { body: part.text }
+      const { body, questions } = splitOpenQuestions(saved.body)
       const text = body.trim()
       const speech = { kind: "speech", createdAt } as const
       return [
@@ -73,6 +87,16 @@ export function assistantBodySources(
           : []),
         ...(questions
           ? [{ ...speech, key: `${part.id}:questions`, ordinal: [index, 1], mode: "literal", text: questions, written: questions } as const]
+          : []),
+        ...(saved.context
+          ? [{
+              ...speech,
+              key: savedContextRowID(part.id),
+              ordinal: [index, 2],
+              mode: saved.context.length <= TRANSCRIPT_MARKDOWN_LIMIT ? "markdown" : "literal",
+              text: saved.context,
+              written: saved.context,
+            } as const]
           : []),
       ]
     }

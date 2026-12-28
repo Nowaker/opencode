@@ -655,6 +655,12 @@ export const Transcript = Schema.Struct({
   keep_first_prompt: Schema.optional(Schema.Boolean).annotate({
     description: "Keep the session's first prompt at the top when older messages are hidden (default: true)",
   }),
+  collapse_saved_context: Schema.optional(Schema.Boolean).annotate({
+    description: [
+      "Show the saved context Vibeterm adds to a compaction summary as one line that a click opens; false shows it open.",
+      "Display only: the model reads it either way (default: true)",
+    ].join(" "),
+  }),
 }).annotate({ description: "Session transcript loading" })
 
 export const RevertFilesDefault = false
