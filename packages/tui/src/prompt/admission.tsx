@@ -28,12 +28,15 @@ import { isRecord } from "../util/record"
  * When the request fails, the message is looked up by ID before anything else:
  *  - found with its text part: it was stored, so the error is not a send
  *    failure and the entry is dropped.
- *  - missing, after the server itself answered: definitely not stored. The
- *    entry becomes "rejected" and the composer takes the draft back.
- *  - missing after a transport or gateway error, or the lookup failed: the
- *    server may still store it. The entry becomes "unknown", is looked up
- *    again periodically, and can be resent; a resend looks it up first and
- *    reuses the same IDs, so it cannot create a second message.
+ *  - missing, after OpenCode itself answered: definitely not stored, since it
+ *    answers once its handler is over. The entry becomes "rejected" and the
+ *    composer takes the draft back.
+ *  - anything else: the server may have stored it, or still will. That is a
+ *    lookup that failed, one that misses after a transport or proxy error (a
+ *    408 included), and one that finds the message without the text part, which
+ *    a hook can have replaced. The entry becomes "unknown", is looked up again
+ *    periodically, and can be resent; a resend looks it up first and reuses the
+ *    same IDs, so it cannot create a second message.
  */
 
 export type Admission<Body> = {
@@ -60,15 +63,15 @@ export type Admission<Body> = {
   delivery?: boolean
   /** What the admission guard claimed for this submission; released only when the entry is definitely not stored. */
   claim?: TuiComposerAdmissionRequest
-  /** The message was found without its text part: rejected, but stored in part, so its claim is kept. */
-  partial?: boolean
 }
 
-/** What the server said when it turned something down, held the way a failed turn stores its error. */
+/** What OpenCode's server said when it turned something down, held the way a failed turn stores its error. */
 export type ServerAnswer = {
   error: TuiTurnErrorInput["error"]
   /** Turned down on purpose, in words meant for the sender. Otherwise the server hit a fault it did not expect. */
   deliberate: boolean
+  /** One of the refusals the server gives only before it stores anything, so no lookup is needed to know. */
+  refused: boolean
 }
 
 /** Something a person sent that the server did not store, kept so the chat still says why after the draft went back. */
@@ -83,14 +86,30 @@ export type Refusal = ServerAnswer & {
 // Enough for every recent refusal of a long session, without a list that grows for as long as the TUI runs.
 const REFUSALS_KEPT = 20
 
-export function serverAnswer(error: unknown, status: number | undefined): ServerAnswer {
-  const name = isRecord(error) && [error.name, error._tag].find((item) => typeof item === "string")
+const MESSAGE_LIMIT = 4_000
+const FIELD_LIMIT = 200
+// All a kept answer holds beside its message: what finds the error in the log, and what it is about.
+const FIELDS = ["ref", "code", "kind", "field", "resource"] as const
+
+/** The answer in `error`, if OpenCode's server gave it. A proxy's page or body says nothing about the prompt. */
+export function serverAnswer(error: unknown, status: number | undefined): ServerAnswer | undefined {
+  if (!isRecord(error)) return
+  const data = isRecord(error.data) ? error.data : error
+  const divergence = executionHomeDivergence(error)
+  const name = [isRecord(error.data) ? error.name : undefined, error._tag, divergence?.code].find((item) => typeof item === "string")
+  if (typeof name !== "string") return
+  const fields = FIELDS.flatMap((key) => {
+    const value = data[key]
+    return typeof value === "string" ? [[key, value.slice(0, FIELD_LIMIT)]] : []
+  })
   return {
-    error: {
-      name: typeof name === "string" ? name : "UnknownError",
-      data: { ...(isRecord(error) ? (isRecord(error.data) ? error.data : error) : {}), message: errorMessage(error) },
-    },
+    error: { name: name.slice(0, FIELD_LIMIT), data: { ...Object.fromEntries(fields), message: errorMessage(error).slice(0, MESSAGE_LIMIT) } },
     deliberate: status !== undefined && status < 500,
+    refused:
+      divergence !== undefined ||
+      (name === "PromptAdmissionError" && data.possiblyAccepted === false) ||
+      name === "SessionBusyError" ||
+      name === "InvalidRequestError",
   }
 }
 
@@ -202,9 +221,8 @@ export function createPromptAdmission<Body>(io: AdmissionIO<Body>) {
     if (settled(entry, found)) return remove(messageID)
     if (found.type === "stored") return confirm(messageID, false)
     if (entry.delivery) return remove(messageID)
-    if (found.type === "found")
-      return update(messageID, { state: "rejected", error: `${cause.message} (only partly saved)`, partial: true })
-    if (found.type === "missing" && cause.type === "rejected") return update(messageID, { state: "rejected" })
+    if (cause.type === "rejected" && (cause.answer.refused ? found.type !== "found" : found.type === "missing"))
+      return update(messageID, { state: "rejected" })
     update(messageID, { state: "unknown" })
     watch(messageID, 0)
   }
@@ -330,14 +348,15 @@ export const { use: usePromptAdmission, provider: PromptAdmissionProvider } = cr
         if ("thrown" in result) return { type: "ambiguous", message: errorMessage(result.thrown) }
         if (!result.error) return { type: "ok" }
         const message = errorMessage(result.error)
-        const answer = serverAnswer(result.error, result.response?.status)
+        const status = result.response?.status
+        const answer = serverAnswer(result.error, status)
+        if (!answer) return { type: "ambiguous", message }
         const archive = archiveError(result.error)
         if (archive) return { type: "rejected", message, answer, archive }
         const divergence = executionHomeDivergence(result.error)
         if (divergence) return { type: "rejected", message, answer, divergence }
         // A gateway error or a missing response says nothing about whether the
-        // server stored the prompt; any other status is the server's own answer.
-        const status = result.response?.status
+        // server stored the prompt, whatever its body looks like.
         if (!status || status === 502 || status === 503 || status === 504) return { type: "ambiguous", message }
         return { type: "rejected", message, answer }
       },

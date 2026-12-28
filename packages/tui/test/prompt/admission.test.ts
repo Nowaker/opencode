@@ -5,6 +5,10 @@ import type { SessionArchive } from "@opencode-ai/schema/session-archive"
 
 type Body = { messageID: string; textPartID: string; text: string }
 
+const fault = (message: string) => serverAnswer({ name: "UnknownError", data: { message } }, 500)!
+const refusal = (message: string) =>
+  serverAnswer({ name: "PromptAdmissionError", data: { message, possiblyAccepted: false } }, 400)!
+
 // A server that stores messages by ID the way the session projector does: a second write with the same IDs
 // replaces the first one instead of adding another.
 function createServer() {
@@ -19,14 +23,16 @@ function createServer() {
     /** Next send stores the message and answers ok. */
     accept: () => behaviors.push(async (body) => (store(body), { type: "ok" })),
     /** Next send stores nothing; the server answers with an error. */
-    reject: (message = "database is locked", archive?: SessionArchive.Details) => behaviors.push(async () => ({ type: "rejected", message, answer: serverAnswer(message, 500), archive })),
+    reject: (message = "database is locked", archive?: SessionArchive.Details) => behaviors.push(async () => ({ type: "rejected", message, answer: fault(message), archive })),
     /** Next send is stored, but the response is lost on the way back. */
     lose: () => behaviors.push(async (body) => (store(body), { type: "ambiguous", message: "bad gateway" })),
     /** Next send never reaches the server, and nothing comes back. */
     drop: () => behaviors.push(async () => ({ type: "ambiguous", message: "connection reset" })),
     /** Next send stores the message but not its text part, then fails. */
     partial: () =>
-      behaviors.push(async (body) => (messages.set(body.messageID, []), { type: "rejected", message: "locked", answer: serverAnswer("locked", 500) })),
+      behaviors.push(async (body) => (messages.set(body.messageID, []), { type: "rejected", message: "locked", answer: fault("locked") })),
+    /** Next send is turned down before the server stores anything, in so many words. */
+    refuse: (message: string) => behaviors.push(async () => ({ type: "rejected", message, answer: refusal(message) })),
     /** Next send stays in flight until released. */
     hold: () => {
       const gate = Promise.withResolvers<AdmissionSend>()
@@ -139,12 +145,24 @@ describe("prompt admission", () => {
     t.dispose()
   })
 
-  test("a message stored without its text counts as not sent", async () => {
+  // A chat.message hook can replace the text part, and then the prompt ran although its own part is nowhere.
+  test("a message found without the text part it was sent with may have run, so its draft stays held", async () => {
     const t = setup()
     t.server.partial()
     const id = t.submit("half")
+    await until(() => t.state(id) === "unknown")
+    expect(t.admission.entries()[0].error).toBe("locked")
+    expect(t.admission.release(id)?.input).toBe("half")
+    t.dispose()
+  })
+
+  test("a refusal the server gives before it stores anything needs no lookup to be sure", async () => {
+    const t = setup()
+    t.server.refuse("not on a Friday")
+    t.server.unreachable()
+    const id = t.submit("deploy")
     await until(() => t.state(id) === "rejected")
-    expect(t.admission.entries()[0].error).toBe("locked (only partly saved)")
+    expect(t.admission.entries()[0].answer).toMatchObject({ refused: true, deliberate: true })
     t.dispose()
   })
 
@@ -358,5 +376,31 @@ describe("prompt admission", () => {
     await until(() => t.state(id) === undefined)
     expect(t.server.sends).toHaveLength(1)
     t.dispose()
+  })
+})
+
+describe("serverAnswer", () => {
+  test("a proxy's answer is no answer of the server, whatever its status", () => {
+    for (const body of ["<html>Request Timeout</html>", {}, "", undefined, { error: "timeout" }, { message: "Request Timeout" }])
+      expect(serverAnswer(body, 408)).toBeUndefined()
+  })
+
+  test("only a refusal given before anything is stored counts as one", () => {
+    const refused = (body: unknown, status: number) => serverAnswer(body, status)?.refused
+    expect(refused({ name: "PromptAdmissionError", data: { message: "no", possiblyAccepted: false } }, 400)).toBe(true)
+    expect(refused({ _tag: "SessionBusyError", sessionID: "ses_1", message: "busy" }, 409)).toBe(true)
+    expect(refused({ _tag: "InvalidRequestError", message: "bad" }, 400)).toBe(true)
+    expect(refused({ code: "ambiguous-session-authority", sessionId: "ses_1", message: "elsewhere" }, 409)).toBe(true)
+    expect(refused({ name: "NotFoundError", data: { message: "gone" } }, 404)).toBe(false)
+    expect(refused({ _tag: "BadRequest" }, 400)).toBe(false)
+    expect(refused({ name: "UnknownError", data: { message: "broken" } }, 500)).toBe(false)
+  })
+
+  test("it keeps the message, what finds the error in the log, and nothing else", () => {
+    const answer = serverAnswer(
+      { name: "UnknownError", data: { message: "x".repeat(100_000), ref: "err_1", stack: "at secret.ts", headers: { cookie: "c" } } },
+      500,
+    )
+    expect(answer?.error).toEqual({ name: "UnknownError", data: { message: "x".repeat(4_000), ref: "err_1" } })
   })
 })

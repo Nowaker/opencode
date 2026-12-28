@@ -1,7 +1,7 @@
 import { expect, setDefaultTimeout, test } from "bun:test"
 import type { TuiTurnErrorInput } from "@opencode-ai/plugin/tui"
 import { wait, withPrompt, type PromptRig } from "../../fixture/prompt-app"
-import { json } from "../../fixture/tui-sdk"
+import { directory, json } from "../../fixture/tui-sdk"
 
 setDefaultTimeout(60_000)
 
@@ -155,3 +155,76 @@ test("a refused prompt follows the Errors choice of Chat visibility", async () =
     { width: 240, height: 40, config: { transcript: { show: { errors: false } } }, fetch: answering("/message", refused) },
   )
 })
+
+const timeout = () => new Response("<html>Request Timeout</html>", { status: 408, headers: { "content-type": "text/html" } })
+
+test("a proxy that gives up on a prompt still being accepted leaves it unconfirmed, not refused", async () => {
+  await withPrompt(
+    async (rig) => {
+      await send(rig, "first words")
+      await wait(() => chat(rig).includes("UNCONFIRMED"))
+      expect(chat(rig)).toContain("first words")
+      expect(rig.frame()).not.toContain("Not sent")
+      // Nothing to send twice by accident; the text is a command away.
+      expect(rig.text()).toBe("")
+      rig.api.keymap.dispatchCommand("prompt.unconfirmed.restore")
+      await wait(() => rig.text() === "first words")
+      await clear(rig)
+    },
+    { width: 240, height: 40, fetch: answering("/message", timeout) },
+  )
+})
+
+test("a prompt found under another text part may have run, so it is neither refused nor put back", async () => {
+  await withPrompt(
+    async (rig) => {
+      await send(rig, "first words")
+      await wait(() => chat(rig).includes("UNCONFIRMED"))
+      expect(rig.frame()).not.toContain("Not sent")
+      expect(rig.text()).toBe("")
+      rig.api.keymap.dispatchCommand("prompt.unconfirmed.restore")
+      await wait(() => rig.text() === "first words")
+      await clear(rig)
+    },
+    {
+      width: 240,
+      height: 40,
+      fetch: (url, request) => {
+        const messageID = /\/message\/(msg_\w+)$/.exec(url.pathname)?.[1]
+        if (!messageID) return answering("/message", fault)(url, request)
+        const own = { sessionID: "ses_prompt_app", messageID }
+        return json({
+          info: { id: messageID, sessionID: own.sessionID, role: "user", agent: "build", model: { providerID: "test", modelID: "model" }, time: { created: Date.now() } },
+          parts: [{ id: "prt_from_a_hook", ...own, type: "text", text: `first words, in ${directory}` }],
+        })
+      },
+    },
+  )
+})
+
+for (const [name, reply] of [
+  ["a proxy gave up on", timeout],
+  ["the server failed in", fault],
+] as const)
+  test(`a slash command ${name} is not called unsent, and its text comes back`, async () => {
+    await withPrompt(
+      async (rig) => {
+        await wait(() => rig.paths.includes("/command"))
+        await rig.settle()
+        await send(rig, "/deploy now")
+        await wait(() => rig.text() === "/deploy now")
+        const frame = await rig.settle()
+        expect(frame).toContain("It isn't known whether this was sent")
+        expect(frame).not.toContain("Not sent")
+        await clear(rig)
+      },
+      {
+        width: 240,
+        height: 40,
+        fetch: (url, request) =>
+          url.pathname === "/command"
+            ? json([{ name: "deploy", description: "Deploy", template: "deploy", hints: [] }])
+            : answering("/command", reply)(url, request),
+      },
+    )
+  })

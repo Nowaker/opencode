@@ -231,6 +231,24 @@ test("the synchronous prompt route returns a promptRefusal as PromptAdmissionErr
   expect(await (await server.request("/message")).json()).toEqual([])
 }, 60_000)
 
+test("an image that cannot be read is refused with its reason, and nothing is stored", async () => {
+  await using server = await fixture()
+  const response = await server.request("/message", {
+    messageID: MessageID.ascending(),
+    parts: [
+      { type: "text", text: "look" },
+      { type: "file", mime: "image/png", filename: "broken.png", url: "data:image/png;base64,bm90IGFuIGltYWdl" },
+    ],
+    noReply: true,
+  })
+  expect(response.status).toBe(400)
+  expect(await response.json()).toEqual({
+    name: "PromptAdmissionError",
+    data: { message: "Image could not be decoded", possiblyAccepted: false },
+  })
+  expect(await (await server.request("/message")).json()).toEqual([])
+}, 60_000)
+
 test("a chat.message hook throwing a plain Error is not a typed refusal on the synchronous route", async () => {
   await using server = await fixture()
   const response = await server.request("/message", {

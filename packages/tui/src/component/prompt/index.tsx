@@ -1654,14 +1654,14 @@ export function Prompt(props: PromptProps) {
   }
 
   // The toast and the note below the prompt go away; the chat keeps the reason.
-  function keepRefusal(sent: Pick<SentKind, "messageID" | "sessionID" | "created">, answer: ServerAnswer, returned: Refusal["returned"]) {
-    admission.refuse({ ...answer, messageID: sent.messageID, sessionID: sent.sessionID, created: sent.created, returned })
+  function keepRefusal(sent: Pick<SentKind, "messageID" | "sessionID" | "created">, answer: ServerAnswer | undefined, returned: Refusal["returned"]) {
+    if (answer) admission.refuse({ ...answer, messageID: sent.messageID, sessionID: sent.sessionID, created: sent.created, returned })
   }
 
   // The engine refused the prompt because this copy is not the session's execution home. Only a person who typed it
   // is told where the session runs and how to move it here; anything else gets the engine's own message.
   // Plugins hear of a typed refusal only once its draft is back, so the composer they see already holds it.
-  function refuseDivergence(refusal: ExecutionHomeDivergence, draft: PromptInfo, sent: SentKind, answer: ServerAnswer) {
+  function refuseDivergence(refusal: ExecutionHomeDivergence, draft: PromptInfo, sent: SentKind, answer: ServerAnswer | undefined) {
     const restored = giveBack(draft)
     keepRefusal(sent, answer, restored)
     const where = givenBack[restored]
@@ -1716,15 +1716,21 @@ export function Prompt(props: PromptProps) {
       const divergence = executionHomeDivergence(result.error)
       const answer = serverAnswer(result.error, result.response?.status)
       if (divergence) return refuseDivergence(divergence, draft, sent, answer)
+      if (!answer?.refused) return actionUnknown(result.error, draft)
       const returned = giveBack(draft)
-      // A command or shell run answers when it is over, so after a server fault it may well have been stored.
-      if (answer.deliberate) keepRefusal(sent, answer, returned)
+      keepRefusal(sent, answer, returned)
       const notice = `Not sent (${errorMessage(result.error)}) - ${givenBack[returned]}`
+      setUnsent(notice)
       toast.show({ title: "Failed to send prompt", message: notice, variant: "error" })
-    }).catch((error: unknown) => {
-      const notice = `Not sent (${errorMessage(error)}) - ${givenBack[giveBack(draft)]}`
-      toast.show({ title: "Failed to send prompt", message: notice, variant: "error" })
-    })
+    }).catch((error: unknown) => actionUnknown(error, draft))
+  }
+
+  // The answer to a command or shell run comes when it is over, and no lookup follows it. So unless the server refused
+  // it beforehand it may have run, and the text comes back without a word that it did not.
+  function actionUnknown(error: unknown, draft: PromptInfo) {
+    const notice = `It isn't known whether this was sent (${errorMessage(error)}) - ${givenBack[giveBack(draft)]}`
+    setUnsent(notice)
+    toast.show({ title: "Outcome unknown", message: notice, variant: "warning" })
   }
 
   // The guard gets a frozen copy; a throw, or an answer that is not a verdict (such as a Promise), is "unavailable".
@@ -1792,12 +1798,12 @@ export function Prompt(props: PromptProps) {
         const error = entry.error ?? "unknown error"
         const archive = entry.archive
         const body = structuredClone(unwrap(entry.body))
-        const claim = entry.claim && !entry.partial ? structuredClone(unwrap(entry.claim)) : undefined
+        const claim = entry.claim ? structuredClone(unwrap(entry.claim)) : undefined
         // A store proxy cannot be structured-cloned, and the refusal reaches plugins as a clone.
         const divergence = entry.divergence && structuredClone(unwrap(entry.divergence))
         const { messageID, sessionID } = entry
         const created = entry.time.created
-        const answer = entry.answer ? structuredClone(unwrap(entry.answer)) : serverAnswer(error, undefined)
+        const answer = entry.answer && structuredClone(unwrap(entry.answer))
         const draft = admission.release(entry.messageID)
         if (!draft) return
         if (claim) releaseAdmission({ sessionID: claim.sessionID, messageID: claim.messageID, reason: "rejected" })
