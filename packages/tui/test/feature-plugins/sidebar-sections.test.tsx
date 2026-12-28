@@ -379,3 +379,71 @@ test("sidebar.order in tui.json beats a remembered drag, and a drag then lasts u
     view.destroy()
   }
 })
+
+test("the Todo buttons show and hide todos by state, and the choice is remembered", async () => {
+  await using tmp = await tmpdir()
+  const options = {
+    root: tmp.path,
+    plugins: [SidebarTodo],
+    config: { sidebar: { todo_filter: true } },
+    state: {
+      session: {
+        todo: () =>
+          ["completed", "in_progress", "pending", "cancelled"].map((status, index) => ({
+            content: `Task ${index + 1}`,
+            status,
+            priority: "medium",
+          })),
+      },
+    },
+  }
+  const view = await mountSidebar(options)
+  try {
+    const heading = view.text()[0]
+    expect(heading).toMatch(/^▼ Todo {20,}\[ \] \[•\] \[✓\]$/)
+    const press = (button: string) => view.click(heading.indexOf(button) + 1, 0)
+    expect(view.text().slice(1)).toEqual(["[✓] Task 1", "[•] Task 2", "[ ] Task 3", "[ ] Task 4"])
+    expect(view.fg("[✓]")).toEqual(view.theme().success)
+
+    await press("[✓]")
+    expect(view.text()).toEqual([heading, "[•] Task 2", "[ ] Task 3", "[ ] Task 4"])
+    expect(view.fg("[✓]")).toEqual(view.theme().error)
+    await press("[ ]")
+    expect(view.text()).toEqual([heading, "[•] Task 2"])
+    await press("[✓]")
+    expect(view.text()).toEqual([heading, "[✓] Task 1", "[•] Task 2"])
+    expect(await view.select(heading.indexOf("[ ]"), 0, heading.length, 0)).toBe("[ ] [•] [✓]")
+    view.app.renderer.clearSelection()
+
+    await view.click(0, 0)
+    expect(view.text()).toEqual(["▶ Todo"])
+  } finally {
+    view.destroy()
+  }
+
+  const kv = { ...view.kv().store }
+  const reopened = await mountSidebar({ ...options, kv })
+  try {
+    expect(reopened.text().slice(1)).toEqual(["[✓] Task 1", "[•] Task 2"])
+  } finally {
+    reopened.destroy()
+  }
+
+  // Without the buttons nothing could bring a hidden todo back, so everything shows.
+  const plain = await mountSidebar({ ...options, kv, config: {} })
+  try {
+    expect(plain.text()).toEqual(["▼ Todo", "[✓] Task 1", "[•] Task 2", "[ ] Task 3", "[ ] Task 4"])
+  } finally {
+    plain.destroy()
+  }
+
+  // Nor does a list too short for the buttons hide anything; the choice stays for longer ones.
+  const todo = () => [{ content: "Only one", status: "pending", priority: "medium" }]
+  const short = await mountSidebar({ ...options, kv, state: { session: { todo } } })
+  try {
+    expect(short.text()).toEqual(["Todo", "[ ] Only one"])
+    expect(short.kv().store).toEqual(kv)
+  } finally {
+    short.destroy()
+  }
+})
