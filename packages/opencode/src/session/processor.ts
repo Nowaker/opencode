@@ -4,7 +4,7 @@ import { KeyedMutex } from "@opencode-ai/core/effect/keyed-mutex"
 import { PermissionV1 } from "@opencode-ai/core/v1/permission"
 import { Image } from "@/image/image"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
-import { Cause, Deferred, Effect, Exit, Fiber, Latch, Layer, Context, Schedule, Scope, Schema, Semaphore } from "effect"
+import { Cause, Clock, Deferred, Effect, Exit, Fiber, Latch, Layer, Context, Schedule, Scope, Schema, Semaphore } from "effect"
 import * as Stream from "effect/Stream"
 import { Agent } from "@/agent/agent"
 import { Config } from "@/config/config"
@@ -26,15 +26,16 @@ import type { Provider } from "@/provider/provider"
 import { MeridianRouting } from "@/provider/meridian-routing"
 import { MeridianTiming } from "@/provider/meridian-timing"
 import { Question } from "@/question"
-import { FOREGROUND_ATTEMPT, FOREGROUND_RESULT_LIMIT_MS, type ResultOwner } from "@/tool/shell/foreground"
+import { FOREGROUND_ATTEMPT, FOREGROUND_RESULT_LIMIT_MS, ForegroundShellError, type ResultOwner } from "@/tool/shell/foreground"
 import { ShellID } from "@/tool/shell/id"
+import { ToolTimeout } from "@/tool/timeout"
 import { errorMessage } from "@/util/error"
 import { isRecord } from "@/util/record"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { Database } from "@opencode-ai/core/database/database"
 import { DatabaseTransaction } from "@opencode-ai/core/database/transaction"
 import { TransactionDiagnostic } from "@opencode-ai/core/database/transaction-diagnostic"
-import { Usage, type LLMEvent } from "@opencode-ai/llm"
+import { LLMEvent, ToolResultValue, Usage } from "@opencode-ai/llm"
 import { textStop } from "./text-stop"
 import { LiveEvents } from "./live-events"
 
@@ -178,6 +179,20 @@ type EarlyToolResult =
   | { readonly type: "completed"; readonly output: ToolOutput }
   | { readonly type: "error"; readonly error: unknown }
 
+/** A call followed from its start on. */
+type FollowedCall = {
+  readonly tool: string
+  readonly input: Record<string, unknown>
+  /** How it ended: the event with which the stream reports that, and whether it had passed its limit. */
+  end?: { readonly event: Extract<LLMEvent, { type: "tool-result" | "tool-error" }>; readonly at: number; readonly late: boolean }
+}
+
+// A result is stored in several steps that each take their processor's tool permit. Whoever holds it goes on without
+// asking again.
+const HeldToolPermit = Context.Reference<object | undefined>("@opencode/SessionProcessor/HeldToolPermit", {
+  defaultValue: () => undefined,
+})
+
 type SnapshotPublication = { allowed: boolean; readonly revoked: Latch.Latch }
 type SnapshotWork<A> = { readonly publication: SnapshotPublication; readonly fiber: Fiber.Fiber<A> }
 
@@ -195,6 +210,19 @@ interface ProcessorContext extends Input {
 
 type StreamEvent = LLMEvent
 type ToolDeferral = NonNullable<ReturnType<typeof SessionPause.deferredOf>>
+
+/** As long as the default `chunkTimeout`. */
+export const STALLED_STREAM_MS = 300_000
+
+const UNREADABLE_END = "The tool ended, but what it returned could not be read. It may have taken effect: check before repeating it."
+
+/** A command that was stopped at its timeout, or whose output was lost then, still has a result. */
+const stoppedAtLimit = (tool: string, value: unknown) =>
+  tool === ShellID.ToolID && isRecord(value) && isRecord(value.metadata) && value.metadata.timedOut === true
+
+const endedByLimit = (error: unknown) =>
+  error instanceof ToolTimeout.ExceededError ||
+  (error instanceof ForegroundShellError && error.reason !== "startup-failed")
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/SessionProcessor") {}
 
@@ -412,12 +440,27 @@ const layer = Layer.effect(
       const abandoned = new Map<PartID, SessionV1.TextPart | SessionV1.ReasoningPart>()
       const mutate = <A, E, R>(work: Effect.Effect<A, E, R>) => live.guard(ctx.sessionID, work)
       const toolPermit = (yield* Semaphore.make(1)).withPermit
-      const mutateTool = <A, E, R>(work: Effect.Effect<A, E, R>) => toolPermit(mutate(work))
+      const mutateTool = <A, E, R>(work: Effect.Effect<A, E, R>) =>
+        Effect.flatMap(HeldToolPermit, (held) =>
+          held === toolPermit ? work : toolPermit(mutate(work.pipe(Effect.provideService(HeldToolPermit, toolPermit)))))
       const promotedTools = new Set<string>()
       const settledTools = new Set<string>()
       const earlyResults = new Map<string, EarlyToolResult>()
       const foreground = new Map<ToolCall["done"], ForegroundPublication>()
       let acceptingToolCalls = true
+      const clock = yield* Clock.Clock
+      // The calls whose input the model is still sending, and when it last sent anything.
+      const receiving = new Set<string>()
+      let heardAt = 0
+      // What runs and what has ended, by the tools themselves: the stream may be behind, or stuck. Only of the calls the
+      // provider runs does nobody but the stream know.
+      const executing = new Set<string>()
+      const followed = new Map<string, FollowedCall>()
+      const limitPassed = Latch.makeUnsafe(false)
+      // The calls whose `tool-call` was handled, and whether one is being handled: that may ask for a permission.
+      const announced = new Set<string>()
+      let announcing = false
+      let givenUp = false
       const snapshotWork = (watched: readonly SnapshotWork<unknown>[] = []) => {
         const entries = [...watched, ...(pending.get(ctx.sessionID) ?? [])]
         if (ctx.snapshot) entries.push(ctx.snapshot)
@@ -953,6 +996,7 @@ const layer = Layer.effect(
 
       const handleEvent = Effect.fnUntraced(function* (value: StreamEvent) {
         if (value.type !== "step-start" && value.type !== "provider-error") hasEffects = true
+        if (value.type !== "tool-result" && value.type !== "tool-error") heardAt = yield* Clock.currentTimeMillis
         switch (value.type) {
           case "reasoning-start":
             setPhase("llm.reasoning")
@@ -1008,6 +1052,7 @@ const layer = Layer.effect(
               throw new Error(`Tool call not allowed while generating summary: ${value.name}`)
             }
             yield* mutateTool(ensureToolCall(value))
+            receiving.add(value.id)
             return
 
           case "tool-input-delta":
@@ -1023,11 +1068,14 @@ const layer = Layer.effect(
 
           case "tool-input-end": {
             setPhase(undefined)
+            receiving.delete(value.id)
             yield* mutateTool(ensureToolCall(value))
             return
           }
 
           case "tool-call": {
+            receiving.delete(value.id)
+            if (value.providerExecuted) executing.add(value.id)
             if (ctx.assistantMessage.summary) {
               throw new Error(`Tool call not allowed while generating summary: ${value.name}`)
             }
@@ -1126,6 +1174,7 @@ const layer = Layer.effect(
           }
 
           case "tool-result": {
+            executing.delete(value.id)
             if (value.result.type === "error") {
               yield* failToolCall(value.id, value.result.value)
               return
@@ -1162,6 +1211,7 @@ const layer = Layer.effect(
           }
 
           case "tool-error": {
+            executing.delete(value.id)
             yield* failToolCall(value.id, value.error ?? new Error(value.message))
             return
           }
@@ -1482,6 +1532,103 @@ const layer = Layer.effect(
         yield* status.set(ctx.sessionID, { type: "idle" })
       })
 
+      /** Follows a call from the start of its tool to its end. */
+      const follow = (tool: string, input: unknown, id: string, work: unknown) => {
+        const call: FollowedCall = { tool, input: isRecord(input) ? input : { value: input } }
+        executing.add(id)
+        followed.set(id, call)
+        // The event is checked while it is built, and what a tool returns or throws can fail that. The call is over all the same.
+        const end = (read: () => Pick<NonNullable<FollowedCall["end"]>, "event" | "late">) => {
+          executing.delete(id)
+          const at = clock.currentTimeMillisUnsafe()
+          try {
+            call.end = { ...read(), at }
+          } catch (cause) {
+            const error = new Error(UNREADABLE_END, { cause })
+            call.end = { event: LLMEvent.toolError({ id, name: tool, message: error.message, error }), at, late: false }
+          }
+          if (call.end.late) limitPassed.openUnsafe()
+        }
+        void Promise.resolve(work).then(
+          (value) => end(() => ({
+            event: LLMEvent.toolResult({ id, name: tool, result: ToolResultValue.make(value) }),
+            late: stoppedAtLimit(tool, value),
+          })),
+          (error) => end(() => ({
+            event: LLMEvent.toolError({ id, name: tool, message: errorMessage(error), error }),
+            late: endedByLimit(error),
+          })),
+        )
+      }
+
+      /**
+       * Stores how a call ended, unless the stream has brought that already. What it still brings of it is ignored. Until
+       * the stream is given up, that waits for the call's announcement, which gives it its place and checks it.
+       */
+      const storeEnd = Effect.fnUntraced(function* (id: string) {
+        const call = followed.get(id)
+        if (!call?.end || settledTools.has(id) || !(announced.has(id) || givenUp)) return
+        const match = yield* ensureToolCall({ id, name: call.tool })
+        if (!match) return
+        const { part } = match
+        promotedTools.add(id)
+        if (part.state.status === "pending")
+          yield* session.updatePart({
+            ...part,
+            tool: call.tool,
+            state: { status: "running", input: call.input, metadata: part.state.metadata, time: { start: Date.now() } },
+          })
+        yield* handleEvent(call.end.event)
+      }, mutateTool)
+
+      const storeOverdue = Effect.suspend(() =>
+        Effect.forEach([...followed].filter(([, { end }]) => end?.late), ([id]) => storeEnd(id), { discard: true }))
+
+      const handleStreamed = Effect.fnUntraced(function* (event: StreamEvent) {
+        if (event.type !== "tool-call") return yield* handleEvent(event)
+        announcing = true
+        yield* handleEvent(event)
+        announcing = false
+        announced.add(event.id)
+        yield* storeOverdue
+      })
+
+      /*
+       * From the first call that passed its limit on, the step no longer depends on its stream: the end of an announced
+       * call is stored at once. And this ends, for the stream to be given up, once the model was silent for `STALLED_STREAM_MS` in the
+       * middle of a call, or has not taken up a result for as long. The provider's own `chunkTimeout` misses that when
+       * keepalives still arrive. A call that runs, or waits for a permission, is waited for. From the moment that none
+       * does, none is started any more.
+       */
+      const stalledStream = limitPassed.await.pipe(
+        Effect.andThen(
+          Effect.gen(function* () {
+            while (true) {
+              yield* storeOverdue
+              const now = yield* Clock.currentTimeMillis
+              const waiting = [...followed].flatMap(([id, { end }]) => (end && !settledTools.has(id) ? [end.at] : []))
+              const silent =
+                (receiving.size > 0 && now - heardAt >= STALLED_STREAM_MS) ||
+                (waiting.length > 0 && now - Math.max(heardAt, ...waiting) >= STALLED_STREAM_MS)
+              if (silent && executing.size === 0 && !announcing) {
+                givenUp = true
+                return
+              }
+              yield* Effect.sleep("1 second")
+            }
+          }),
+        ),
+      )
+
+      /** Fails a stream that was given up as if it had broken, once the results it never brought are stored. */
+      const giveUp = Effect.gen(function* () {
+        // Those it never announced get their place now, behind all others and in the order they started.
+        for (const id of followed.keys()) yield* storeEnd(id)
+        return yield* Effect.fail(
+          new Error(`The model's stream timed out: it was silent for ${ToolTimeout.format(STALLED_STREAM_MS)} in the middle of its step`),
+        )
+      })
+
       const process = Effect.fn("SessionProcessor.process")(function* (
         streamInput: LLM.StreamInput,
         options?: ProcessOptions,
@@ -1509,10 +1656,13 @@ const layer = Layer.effect(
           const execute = tool.execute
           if (execute)
             observed.execute = observeTool(function (this: unknown, ...args: Parameters<typeof execute>) {
+              if (givenUp) throw new DOMException("The step was given up before this call started", "AbortError")
               toolCalled = true
-              return Busy.within("tool.run", { parent: request, session: ctx.sessionID, detail: name }, () =>
+              const work = Busy.within("tool.run", { parent: request, session: ctx.sessionID, detail: name }, () =>
                 execute.apply(this, args),
               )
+              follow(name, args[0], args[1].toolCallId, work)
+              return work
             })
           if (tool.onInputStart) observed.onInputStart = observeTool(tool.onInputStart)
           if (tool.onInputDelta) observed.onInputDelta = observeTool(tool.onInputDelta)
@@ -1556,6 +1706,8 @@ const layer = Layer.effect(
               }),
             )
             stopped = undefined
+            // No attempt follows one that ran a tool of ours. A call the provider ran for a broken one never ends any more.
+            executing.clear()
             acceptedNarrative = false
             yield* status.set(ctx.sessionID, { type: "busy" })
             const bash = tools[ShellID.ToolID]
@@ -1578,11 +1730,14 @@ const layer = Layer.effect(
             })
 
             if (!stopSequences) {
-              yield* stream.pipe(
-                Stream.tap((event) => handleEvent(event)),
+              const stalled = yield* stream.pipe(
+                Stream.tap((event) => handleStreamed(event)),
                 Stream.takeUntil(() => ctx.needsCompaction),
                 Stream.runDrain,
+                Effect.as(false),
+                Effect.raceFirst(Effect.as(stalledStream, true)),
               )
+              if (stalled) yield* giveUp
               return
             }
             yield* stream.pipe(
