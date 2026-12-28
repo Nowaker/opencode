@@ -81,6 +81,16 @@ test("a submitted prompt shows once as SUBMITTING until its stored text part rep
   })
 })
 
+test("a prompt on its way says when it was sent, as footer.time selects", async () => {
+  const datetime_format = { time: "HH:mm:ss" }
+  for (const [time, line] of [["user", /SUBMITTING +\d\d:\d\d:\d\d\b/], ["assistant", /SUBMITTING *$/m]] as const)
+    await whileRunning({ config: { datetime_format, footer: { time } } }, async (rig) => {
+      rig.submit("alpha timed prompt")
+      await rig.post()
+      expect(await rig.show()).toMatch(line)
+    })
+})
+
 test("a rejected prompt leaves the transcript and comes back to the composer above newer typing", async () => {
   const text = "gamma rejected prompt"
   await whileRunning({}, async (rig) => {
