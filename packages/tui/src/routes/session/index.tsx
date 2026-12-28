@@ -64,7 +64,7 @@ import {
   type SyntaxStyle,
   type TextChunk,
 } from "@opentui/core"
-import { Prompt, PromptSpace, type PromptRef } from "../../component/prompt"
+import { Prompt, PromptSpace, SubagentPlace, type PromptRef } from "../../component/prompt"
 import type {
   AssistantMessage,
   Part,
@@ -104,10 +104,12 @@ import {
   toggleSidebarTitlePin,
 } from "./sidebar"
 import { SubagentFooter } from "./subagent-footer.tsx"
+import { subagentEntry, subagentOrder } from "./subagent"
 import { detectFiletype, filetype } from "../../util/filetype"
 import { highlightCached } from "../../util/highlight-cache"
 import { forgivingMarkdown, TRANSCRIPT_MARKDOWN_LIMIT } from "../../util/user-markdown"
 import { messageSegments, yamlSegments, type MessageSegment } from "../../util/message-blocks"
+import { answerYaml, colorYaml } from "../../ui/yaml-text"
 import {
   provenanceAll,
   toggleAllProvenance,
@@ -414,6 +416,15 @@ export function Session(props: {
       .filter((x) => x.parentID === parentID || x.id === parentID)
       .toSorted((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
   })
+  const subagentOrdering = () => tuiConfig.subagent?.order ?? "created"
+  const subagents = createMemo(() =>
+    subagentOrder(sync.data.session, session()?.parentID ?? route.sessionID, sync.data.session_status, subagentOrdering()),
+  )
+  const subagentPosition = createMemo(() => ({
+    index: subagents().findIndex((x) => x.id === route.sessionID) + 1,
+    total: subagents().length,
+  }))
+  const subagentPrompt = () => tuiConfig.subagent?.prompt ?? false
   const messages = createMemo(() => sync.data.message[route.sessionID] ?? [])
   const messagesBeforeRevert = () => {
     const messageID = session()?.revert?.messageID
@@ -442,7 +453,9 @@ export function Session(props: {
     if (session()?.parentID) return []
     return children().flatMap((x) => sync.data.question[x.id] ?? [])
   })
-  const visible = createMemo(() => !session()?.parentID && permissions().length === 0 && questions().length === 0)
+  const visible = createMemo(
+    () => (!session()?.parentID || subagentPrompt()) && permissions().length === 0 && questions().length === 0,
+  )
   const [columnHeight, setColumnHeight] = createSignal<number>()
   const promptSpace = createMemo(() => {
     const height = columnHeight()
@@ -605,7 +618,7 @@ export function Session(props: {
       width: dimensions().width,
       sidebar: sidebar(),
       open: sidebarOpen(),
-      child: !!session()?.parentID,
+      child: !!session()?.parentID && !tuiConfig.subagent?.sidebar,
     }),
   )
   // Read without kv.signal: its in-memory default would be persisted by the next
@@ -656,7 +669,24 @@ export function Session(props: {
     TuiConfig.footerShows(footerSelections()[element], type, () =>
       isLandmark(landmarks() ?? new Set(), sync.data.part[id] ?? [], id, partID),
     )
-  const contentWidth = createMemo(() => TuiLayout.sessionContentWidth(dimensions().width, sidebarVisible()))
+  const [sidebarRows, setSidebarRows] = createSignal<number>()
+  const [bottomRows, setBottomRows] = createSignal(0)
+  // With sidebar.float, a sidebar short enough to end above an empty prompt lies over the transcript, which then has
+  // the whole width. A longer prompt or a question takes rows from the sidebar, which scrolls, and never docks it:
+  // docking changes the width of everything.
+  const sidebarFloats = createMemo(() => {
+    const rows = sidebarRows()
+    if (!tuiConfig.sidebar?.float || !wide() || rows === undefined) return false
+    return rows <= dimensions().height - TuiLayout.sessionPromptMinRows({
+      min: tuiConfig.prompt?.min_height,
+      max: tuiConfig.prompt?.max_height,
+      height: dimensions().height,
+      optionsRows: TuiLayout.optionsSummaryRows(tuiConfig.prompt?.options_summary === "always"),
+    })
+  })
+  const contentWidth = createMemo(() =>
+    TuiLayout.sessionContentWidth(dimensions().width, sidebarVisible() && !sidebarFloats()),
+  )
   const providers = createMemo(() => Model.index(sync.data.provider))
 
   const scrollAcceleration = createMemo(() => getScrollAcceleration(tuiConfig))
@@ -953,20 +983,16 @@ export function Session(props: {
   }
 
   function moveFirstChild() {
-    if (children().length === 1) return
-    const next = children().find((x) => !!x.parentID)
+    const next = subagentEntry(subagents(), sync.data.session_status, subagentOrdering())
     if (next) enterChild(next.id)
   }
 
   function moveChild(direction: number) {
-    if (children().length === 1) return
-
-    const sessions = children().filter((x) => !!x.parentID)
-    let next = sessions.findIndex((x) => x.id === session()?.id) - direction
-
-    if (next >= sessions.length) next = 0
-    if (next < 0) next = sessions.length - 1
-    if (sessions[next]) enterChild(sessions[next].id)
+    const sessions = subagents()
+    if (sessions.length === 0) return
+    const next = sessions.findIndex((x) => x.id === session()?.id) + direction
+    const target = sessions.at(next >= sessions.length ? 0 : next < 0 ? -1 : next)
+    if (target) enterChild(target.id)
   }
 
   function childSessionHandler(func: () => void) {
@@ -2382,7 +2408,12 @@ export function Session(props: {
                   inputRef={find.focus.setInput}
                 />
               </Show>
-              <box flexShrink={0}>
+              <box
+                flexShrink={0}
+                onSizeChange={function () {
+                  setBottomRows(this.height)
+                }}
+              >
                 <Show when={permissions().length > 0}>
                   <PermissionPrompt
                     request={permissions()[0]}
@@ -2395,30 +2426,32 @@ export function Session(props: {
                     directory={sync.session.get(questions()[0].sessionID)?.directory}
                   />
                 </Show>
-                <Show when={session()?.parentID}>
-                  <SubagentFooter />
+                <Show when={session()?.parentID && !subagentPrompt()}>
+                  <SubagentFooter {...subagentPosition()} />
                 </Show>
                 <Show when={visible()}>
                   <PromptSpace.Provider value={promptSpace}>
-                    <pluginRuntime.Slot
-                      name="session_prompt"
-                      mode="replace"
-                      session_id={route.sessionID}
-                      visible={visible()}
-                      disabled={disabled() || applyingRevert()}
-                      on_submit={onPromptSubmit}
-                      ref={bind}
-                    >
-                      <Prompt
+                    <SubagentPlace.Provider value={() => (session()?.parentID ? subagentPosition() : undefined)}>
+                      <pluginRuntime.Slot
+                        name="session_prompt"
+                        mode="replace"
+                        session_id={route.sessionID}
                         visible={visible()}
-                        focusSuspended={find.find.isOpen()}
-                        ref={bind}
                         disabled={disabled() || applyingRevert()}
-                        onSubmit={onPromptSubmit}
-                        sessionID={route.sessionID}
-                        right={<pluginRuntime.Slot name="session_prompt_right" session_id={route.sessionID} />}
-                      />
-                    </pluginRuntime.Slot>
+                        on_submit={onPromptSubmit}
+                        ref={bind}
+                      >
+                        <Prompt
+                          visible={visible()}
+                          focusSuspended={find.find.isOpen()}
+                          ref={bind}
+                          disabled={disabled() || applyingRevert()}
+                          onSubmit={onPromptSubmit}
+                          sessionID={route.sessionID}
+                          right={<pluginRuntime.Slot name="session_prompt_right" session_id={route.sessionID} />}
+                        />
+                      </pluginRuntime.Slot>
+                    </SubagentPlace.Provider>
                   </PromptSpace.Provider>
                 </Show>
               </box>
@@ -2428,7 +2461,15 @@ export function Session(props: {
           <Show when={sidebarVisible()}>
             <Switch>
               <Match when={wide()}>
-                <Sidebar sessionID={route.sessionID} />
+                <Sidebar
+                  sessionID={route.sessionID}
+                  onRows={setSidebarRows}
+                  floating={
+                    sidebarFloats()
+                      ? dimensions().height - bottomRows() - TuiLayout.Session.paddingBottom - TuiLayout.Session.gap
+                      : undefined
+                  }
+                />
               </Match>
               <Match when={!wide()}>
                 <box
@@ -3530,12 +3571,14 @@ function SpeechText(props: {
 }) {
   const ctx = use()
   const { theme, syntax } = useTheme()
+  const yaml = answerYaml(() => times.refresh())
   // Times are read in the text as written: the trim drops indentation that makes a first line code,
   // and blocks alone cannot tell the whole text is one JSON document.
   const times = localizeMarkdown({
     createdAt: () => props.message.time.created,
     format: () => ctx.tui.datetime_format,
     written: () => props.written,
+    recolor: (chunks, source, block) => (ctx.tui.syntax?.yaml_text ? yaml(chunks, source, theme, block) : chunks),
   })
   return (
     <Show when={props.text}>
@@ -4442,6 +4485,7 @@ function UserText(props: { text: string; createdAt?: number; findRef?: (target: 
   const { theme, toolSyntax } = useTheme()
   const pluginRuntime = usePluginRuntime()
   const markdown = createMemo(() => ctx.tui.syntax?.user_messages === true)
+  const yaml = createMemo(() => ctx.tui.syntax?.yaml_text === true)
   const segments = createMemo(() => {
     if (props.text.length > TRANSCRIPT_MARKDOWN_LIMIT) return []
     return messageSegments(props.text, [...(ctx.tui.syntax?.blocks ?? []), ...pluginRuntime.blocks()])
@@ -4454,7 +4498,7 @@ function UserText(props: { text: string; createdAt?: number; findRef?: (target: 
     const text = props.text
     const list = segments()
     const colorMarkdown = markdown()
-    if (!colorMarkdown && !list.some((segment) => segment.kind === "block")) return setHighlighted(undefined)
+    if (!colorMarkdown && !yaml() && !list.some((segment) => segment.kind === "block")) return setHighlighted(undefined)
     Promise.all(
       list.map((segment) => {
         if (segment.kind === "text") {
@@ -4474,7 +4518,7 @@ function UserText(props: { text: string; createdAt?: number; findRef?: (target: 
   const chunks = createMemo(() => {
     const result = highlighted()
     if (!result || result.segments !== segments()) return
-    return messageChunks(props.text, result.segments, result.highlights, theme, toolSyntax())
+    return messageChunks(props.text, result.segments, result.highlights, theme, toolSyntax(), yaml())
   })
   const local = createMemo(() => {
     if (props.createdAt === undefined) return
@@ -4487,13 +4531,14 @@ function UserText(props: { text: string; createdAt?: number; findRef?: (target: 
 
 // A user message as colored chunks: each text segment by its markdown highlights, each block's
 // opening and closing lines muted and its body by its format. `highlights` holds one entry per
-// segment; a segment without any is plain.
+// segment; a segment without any is plain. With `yaml`, the YAML in a text segment is colored on top.
 export function messageChunks(
   text: string,
   segments: MessageSegment[],
   highlights: (SimpleHighlight[] | undefined)[],
   theme: Theme,
   syntax: SyntaxStyle,
+  yaml = false,
 ) {
   const colors = toolInputColors(theme)
   const plain = (part: string, fg = theme.text): TextChunk[] => (part ? [{ __isChunk: true, text: part, fg }] : [])
@@ -4501,7 +4546,10 @@ export function messageChunks(
     found?.length ? treeSitterToTextChunks(part, found, syntax, { enabled: false }) : plain(part)
   const slice = (range: { start: number; end: number }) => text.slice(range.start, range.end)
   return segments.flatMap((segment, index) => {
-    if (segment.kind === "text") return highlight(slice(segment), highlights[index])
+    if (segment.kind === "text") {
+      const drawn = highlight(slice(segment), highlights[index])
+      return yaml ? colorYaml(drawn, slice(segment), theme) : drawn
+    }
     const body =
       segment.format === "yaml"
         ? yamlSegments(slice(segment.body)).flatMap((part) => plain(part.text, colors[part.kind]))

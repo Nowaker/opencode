@@ -2621,6 +2621,13 @@ export type VcsInfo = {
   default_branch?: string
 }
 
+export type VcsBranchPage = {
+  branch?: string
+  remote?: string
+  url?: string
+  alias?: string
+}
+
 export type VcsFileStatus = {
   file: string
   additions: number
@@ -3067,6 +3074,13 @@ export type ServiceUnavailableError = {
   _tag: "ServiceUnavailableError"
   message: string
   service?: string
+}
+
+export type SessionRuntime = {
+  /**
+   * Milliseconds the session has spent working, over every turn
+   */
+  ms: number
 }
 
 export type ExecutionHomeElsewhereError = {
@@ -9239,6 +9253,34 @@ export type VcsGetResponses = {
 
 export type VcsGetResponse = VcsGetResponses[keyof VcsGetResponses]
 
+export type VcsBranchPageData = {
+  body?: never
+  path?: never
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/vcs/branch-page"
+}
+
+export type VcsBranchPageErrors = {
+  /**
+   * Bad request
+   */
+  400: BadRequestError
+}
+
+export type VcsBranchPageError = VcsBranchPageErrors[keyof VcsBranchPageErrors]
+
+export type VcsBranchPageResponses = {
+  /**
+   * VCS branch page
+   */
+  200: VcsBranchPage
+}
+
+export type VcsBranchPageResponse = VcsBranchPageResponses[keyof VcsBranchPageResponses]
+
 export type VcsStatusData = {
   body?: never
   path?: never
@@ -11213,6 +11255,40 @@ export type SessionTodoResponses = {
 }
 
 export type SessionTodoResponse = SessionTodoResponses[keyof SessionTodoResponses]
+
+export type SessionRuntimeData = {
+  body?: never
+  path: {
+    sessionID: string
+  }
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/session/{sessionID}/runtime"
+}
+
+export type SessionRuntimeErrors = {
+  /**
+   * BadRequest | InvalidRequestError
+   */
+  400: EffectHttpApiErrorBadRequest | InvalidRequestError
+  /**
+   * NotFoundError
+   */
+  404: NotFoundError
+}
+
+export type SessionRuntimeError = SessionRuntimeErrors[keyof SessionRuntimeErrors]
+
+export type SessionRuntimeResponses = {
+  /**
+   * Session runtime
+   */
+  200: SessionRuntime
+}
+
+export type SessionRuntimeResponse = SessionRuntimeResponses[keyof SessionRuntimeResponses]
 
 export type SessionDiffData = {
   body?: never

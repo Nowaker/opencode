@@ -514,7 +514,7 @@ Undo last message and keep every file as it is. Nothing is snapshotted, so a lat
 
 ### unpause
 
-Unpause the session: the tool calls the pause kept run in order, asking for permission as usual, and the session carries on as if it had never stopped. Messages that arrived while it was paused are answered after them. Sending a message from the prompt also unpauses: the kept calls run first, then your message.
+Unpause the session: the tool calls the pause kept run in order, asking for permission as usual, and the session carries on as if it had never stopped. Messages that arrived while it was paused are answered after them. Sending a message from the prompt also unpauses: the kept calls run first, then your message. A subagent paused with its parent is the exception: there <kbd>enter</kbd> sends nothing and keeps the text until the subagent or its parent is unpaused.
 
 With the mouse, click the **/unpause** button below the prompt. Clicking anything else on that line does not unpause.
 
@@ -694,6 +694,8 @@ No key is shared between the prompt and conversation scrolling, so each one does
 - `copy_mode` - What copying selected text takes from collapsed parts of the transcript: `"shown"` (default) or `"expanded"`. See [Copying collapsed parts](#copying-collapsed-parts).
 - `footer` - Chooses which details message footers and other transcript entries show: agent, model, variant, time, duration, total and message ID. See [Footer](#footer).
 - `agent_display` - How agent names show in the prompt's row, assistant footers and notices: full, shortened (`Sisyphus - ultraworker` as `Sisyphus`) or hidden, with or without a square in the agent's colour. See [Agent names](#agent-names).
+- `path_display.roots` - Directories that hold your projects, such as `["~/projects"]`. The row under the prompt, the sidebar and the home screen then show a directory inside one by its path below it: `~/projects/group/app` as `group/app`. The deepest root wins. Any other directory shows in full, with your home directory as `~`. A click still copies the whole path. None by default.
+- `path_display.open_branch` - A click on the branch after the directory, in the sidebar and on the home screen, opens the branch on GitLab, GitHub or wherever its remote is, instead of copying the directory (default: `false`). A message says so when there is no page to open: the remote does not have the branch yet, its host looks like a name from your SSH config, or the checkout is on another branch by now. A host without an ending such as `.com` counts as such a name; an SSH alias that has one is taken for the web host.
 - `datetime_format` - How times and dates are written. See [Date and time format](#date-and-time-format).
 - `tool_output.collapse` - How much of a tool's output shows before **Click to expand**. See [Tool output](#tool-output).
 - `prompt.min_height`, `prompt.max_height`, `prompt.max_width` - How tall the prompt starts, how tall it grows before it scrolls, and how wide the home screen prompt is. See [Prompt size](#prompt-size).
@@ -701,6 +703,8 @@ No key is shared between the prompt and conversation scrolling, so each one does
 - `prompt.paste_summary` - When a paste is replaced by a placeholder such as `[Pasted ~12 lines]`, and what the placeholder says. See [Paste summary](#paste-summary).
 - `prompt.paste_mode` - What pasting text does: `"direct"` (default) puts it in the prompt; `"dialog"` opens the paste dialog first. See [Paste dialog](#paste-dialog).
 - `prompt.undo_depth` - How many steps of prompt edits undo can take back. Defaults to `500`. See [Undo in the prompt](#undo-in-the-prompt).
+- `prompt.runtime`, `prompt.state_badge` - How long the session has worked, such as `1m 28s total`, before its context and cost below the prompt, and a **FINISHED** or **IDLE** badge in place of the project path once it is idle. Both default to `false`. See [Subagent screen](#subagent-screen).
+- `subagent.prompt`, `subagent.sidebar`, `subagent.order` - Give a subagent's screen the session prompt and sidebar, and the order its previous and next keys walk in. See [Subagent screen](#subagent-screen).
 - `prompt.history_scope` - Which prompts <kbd>up</kbd> and <kbd>down</kbd> recall in a session: `"global"` (default) or `"session"`. See [Prompt history](#prompt-history).
 - `prompt.lists` - Markdown list editing in the prompt: newline continues a list, backspace takes back a marker the prompt added, and <kbd>tab</kbd> and <kbd>shift+tab</kbd> nest, unindent and indent selected lines. Defaults to `true`; `false` leaves a newline plain (a code fence still closes) and <kbd>tab</kbd> to agent cycling everywhere. See [Lists and code blocks in the prompt](#lists-and-code-blocks-in-the-prompt).
 - `prompt.indent_width` - Spaces one <kbd>tab</kbd> or <kbd>shift+tab</kbd> indents or unindents by in the prompt. Defaults to `2`.
@@ -716,8 +720,11 @@ No key is shared between the prompt and conversation scrolling, so each one does
 - `usage.cost_thresholds` - Dollar thresholds for the session cost in the sidebar and the prompt footer, colored the same way: above the first uses the warning color, above the last the error color. Unset by default, so cost stays muted. For example, `[5, 20]` shows the cost in the warning color above $5 and in the error color above $20.
 - `sidebar.mcp_summary` - Controls the summary next to the sidebar MCP heading. `"default"` shows `(N active, M errors)` while the list is collapsed; `"collapsed"` shows a colored status dot and count per status (connected, failed, needs client ID, needs auth, disabled) while collapsed; `"always"` shows those counts whether the list is collapsed or expanded; `"never"` shows no summary.
 - `sidebar.mcp_list` - Controls the MCP server rows in the session sidebar. `"descriptive"` (default) shows the status dot, the server name and its status text (`Connected`, `Disabled`, the failure reason, and so on); `"compact"` shows only the status dot and the server name, leaving the dot color to carry the status. `/status` still lists every server with its full status.
+- `sidebar.mcp_access` - Grey the dot of an MCP server whose tools the session's agent and permissions deny, and read `No access` in place of `Connected` (default: `false`). A subagent such as the built-in `explore`, which denies every tool but its own, shows each server this way. That takes a rule that denies all tools (`*`) or all of the server's (`github_*`), and no later rule that may allow one of them; a server whose tools are denied one by one stays `Connected`.
 - `sidebar.todo_summary` - Shows todo counts after the sidebar Todo heading: `"never"` (default), `"collapsed"` (only while the list is collapsed; lists of two or fewer items never collapse), or `"always"`. `sidebar.todo_summary_style` picks the format: `"progress"` (default) is completed+in progress/total, e.g. `10+1/12`; `"icons"` is a count per status, e.g. `✓10 •1 ○1`.
 - `sidebar.todo_completed` - What the sidebar Todo section does once every item is completed: `"hide"` (default) removes it, `"collapsed"` keeps the heading and collapses the list (lists of two or fewer items never collapse), `"show"` keeps the list open.
+- `sidebar.todo_filter` - Show the buttons `[ ] [•] [✓]` at the right of the sidebar Todo heading (default: `false`). A click on one hides or shows the open, current or completed todos: a green button's todos are shown, a red one's hidden. The counts still cover every todo. What you hide is remembered for every session; without the buttons, every todo shows. A collapsed list, or one of two or fewer items, has no buttons.
+- `sidebar.plugin_versions` - Plugins whose checkout's version shows below OpenCode's at the bottom of the sidebar, for example `["OhMyOpenAgent"]`. Write each name the way it should read; case and punctuation do not matter for finding the plugin among the ones in `opencode.json`. It reads the checkout on disk: a plugin configured by its directory shows the version in its `package.json`, one from npm shows nothing. For a git checkout it also says how far that is ahead of the release: `5.1.90-vt-348-51654f5` is 348 commits on top of 5.1.90, which is commit `51654f5`. None by default.
 - `revert.files` - Whether `/undo`, its keybind and the first Revert action in [message actions](#message-actions) also revert the file changes the reverted messages made (default: `false`). The other choice is always one row down in message actions, or `/undo-messages` and `/undo-files`, which you can bind with `messages_undo_keep_files` and `messages_undo_with_files`.
 - `message_actions.prompt_button` - Open a prompt's [message actions](#message-actions) from an **[ actions ]** button in its footer instead of by clicking anywhere on the prompt (default: `true`).
 - `mouse` - Enable or disable mouse capture in the TUI (default: `true`). When disabled, the terminal's native mouse selection/scrolling behavior is preserved.
@@ -733,8 +740,9 @@ No key is shared between the prompt and conversation scrolling, so each one does
 - `syntax` - Controls syntax highlighting in tool calls. [Learn more](#syntax-highlighting).
 - `sidebar.order` - Session sidebar sections in display order, for example `["todo", "context"]`. Built-in sections are `context`, `mcp`, `lsp`, `todo`, and `files`; plugin sections use their plugin id. Sections you do not list follow in their default order. The session title always stays first.
 - `sidebar.hidden` - Session sidebar sections to hide, using the same names as `sidebar.order`.
+- `sidebar.float` - On a terminal wide enough for the sidebar, let one whose content ends above the prompt lie over the top right corner of the transcript, so the transcript and the prompt have the whole width (default: `false`). It covers the ends of long lines beside it until they scroll below it. A longer prompt makes it scroll its content; a sidebar with too much content for that place takes its column again, which redraws the transcript at the narrower width.
 
-You can also drag a sidebar section by its header to a new place with the mouse. **Reset sidebar order** in the command palette drops a dragged order. See [Settings with a toggle](#settings-with-a-toggle).
+To reorder a sidebar section, drag the `⠿` grip at the right of its heading, or hold Ctrl while dragging anywhere on the heading. Dragging the heading without Ctrl selects text. Clicking it still toggles sections that can collapse. **Reset sidebar order** in the command palette drops a dragged order. See [Settings with a toggle](#settings-with-a-toggle).
 
 - `startup` - Controls what happens while OpenCode starts. See [Startup](#startup).
 
@@ -751,7 +759,7 @@ Several settings can also be flipped while OpenCode runs, from the command palet
 | `sidebar.context` | Click the Context arrow, or **Compact sidebar context** / **Expand sidebar context** |
 | `sidebar.pin_title` | `/pin-title` |
 | `sidebar.session_id` | `/session-id` |
-| `sidebar.order` | Drag a section header; **Reset sidebar order** |
+| `sidebar.order` | Drag a section grip or Ctrl-drag its heading; **Reset sidebar order** |
 | `keep_scroll_on_submit` | `/keep-scroll` |
 | `footer.time`, `footer.duration`, `timestamps`, `turn_timing` | `/timestamps`, `/turn-times`, `/turn-durations` |
 | `tool_output.collapse.generic` | **Show generic tool output** / **Hide generic tool output** |
@@ -1121,7 +1129,8 @@ Tool calls are colored by language, and your own messages can be colored as mark
     "files": true,
     "tool_input": false,
     "file_output": false,
-    "user_messages": false
+    "user_messages": false,
+    "yaml_text": false
   }
 }
 ```
@@ -1133,6 +1142,7 @@ Tool calls are colored by language, and your own messages can be colored as mark
 - `tool_output` - Color plugin and MCP tool output, by tool name. Keys are tool names or globs (`*` matches any run of characters, `?` one); values are a language id such as `json`, `yaml` or `markdown`, `auto`, `json-as-yaml`, or `none`. An exact name wins over any glob, and the glob with the most literal characters wins over the others. `auto` colors output that is a JSON object or array and leaves anything else plain. `json-as-yaml` recognizes JSON the same way and draws it as YAML rows, in the same layout and colors as a tool's input block; other output stays plain text. See [JSON output as YAML](#json-output-as-yaml). Output over 100,000 characters stays plain. Unset by default, which leaves all output plain. Colored output wraps exactly as the plain text does.
 - `file_output` - Color tool output that shows the contents of files in each file's language. Defaults to `false`. See [File contents in tool output](#file-contents-in-tool-output).
 - `user_messages` - Color the markdown in the messages you submitted: headings of every level, numbered and bulleted lists, `` `inline code` ``, fenced code blocks in their language, bold, italics, links, `>` quotes and tables. Defaults to `false`. Only colors change: every character shows as you typed it, markers such as `#` and backticks are dimmed rather than hidden, and the message wraps exactly as it does plain. Markdown that people usually write by accident stays plain: a line followed by `---` or `===` is not a heading, four leading spaces are not a code block, a quote covers only the lines that start with `>`, and `*` inside a word, as in `2*3*4`, is not emphasis. Messages over 100,000 characters stay plain.
+- `yaml_text` - Color YAML in the text of your messages and of the answers the way a tool input block is colored: two or more lines of `key: value` in a row, together with the nested lines among and after them. Defaults to `false`. A name before the colon has at most four words. Fenced code blocks and lists such as `- name: text` keep their own colors, as do links, inline code and bold text inside a value. Only colors change, and copying gives the same as without it. A text block with more than 200 such lines stays plain.
 - `blocks` - Draw blocks in your submitted messages with a formatter instead of as markdown. Each entry has an `open` and a `close` line and a `format`. A block runs from a line that is exactly `open` to the next line that is exactly `close`, surrounding spaces aside; an `open` line with no `close` after it is ordinary text. In `open`, `*` matches a run of non-space characters, and each `*` in `close` stands for what it matched, so one rule covers a family of blocks that each close by name. `format` is `yaml`, which colors `key: value` lines the way a tool input block is colored (keys, values by type, `#` comments and the `open` and `close` lines muted), or any other language id, such as `json` or `sql`, colored by that grammar. Blocks are drawn whether or not `user_messages` is on, and like it they change only colors. Unset by default. A TUI plugin adds blocks with `api.blocks.register({ open, close, format })`; the ones in `tui.json` are tried first.
 
 With `tool_output`, for example:
@@ -1265,6 +1275,26 @@ The arrow keys and the mouse wheel scroll a prompt taller than its rows. The whe
 - `tips` - Show a tip on the home screen. Defaults to `true`. Set here, it decides on every start, and the **Hide tips** / **Show tips** command lasts until OpenCode exits. Left unset, that command is remembered.
 - `prompt_min_height`, `prompt_max_height` - How tall the home screen prompt starts and how tall it grows, the same way `prompt.min_height` and `prompt.max_height` size the session prompt. Each defaults to its `prompt.*` counterpart, so set these to give the home screen a taller prompt than a session, such as `"prompt_min_height": "35%"`.
 - `prompt_position` - Where the prompt sits. `"middle"` (default) centers it. `"top"` puts it at the top, so it grows down as you type; `"bottom"` puts it on the footer, so it grows up. The logo stays directly above the prompt. The tip sits below the prompt, except with `"bottom"`, where it moves above the logo so nothing sits between the prompt and the footer.
+
+### Subagent screen
+
+By default a subagent's screen (<kbd>ctrl+x</kbd> <kbd>down</kbd>) shows its transcript under a header row with its context, cost and the parent, previous and next keys, and has no prompt or sidebar. These settings make it work like its parent's screen:
+
+```json title="tui.json"
+{
+  "subagent": { "prompt": true, "sidebar": true, "order": "activity" },
+  "prompt": { "runtime": true, "state_badge": true },
+  "sidebar": { "mcp_access": true }
+}
+```
+
+- `subagent.prompt` - The subagent gets the session prompt in place of its header row: you can send it prompts, switch its agent or model, and interrupt it with <kbd>esc</kbd>. While it is paused with its parent, <kbd>enter</kbd> sends nothing and keeps the text, and the line below the prompt says "Paused with its parent. /unpause to send." The row under the prompt starts with `Subagent 1 of 3`, and its context, cost and parent, previous and next keys show below the prompt where the session's own do. While the prompt is empty, the arrow keys go to the parent and the other subagents; once it has text, they move the cursor in it. A row too narrow for every key leaves out the previous and next keys first. Defaults to `false`.
+- `subagent.sidebar` - Show the session sidebar on a subagent's screen, the same sidebar as its parent's. Defaults to `false`.
+- `subagent.order` - The order the previous and next keys walk a parent's subagents in, and that `Subagent 1 of 3` counts. `"created"` (default) goes from oldest to newest, and <kbd>ctrl+x</kbd> <kbd>down</kbd> opens the newest. `"activity"` puts the running subagents first, oldest to newest, then the finished ones, most recently active first, and <kbd>ctrl+x</kbd> <kbd>down</kbd> opens the newest running one, or the most recently active one when none runs.
+- `prompt.runtime` - Below the prompt, before the context and cost, how long the session has worked: `1m 28s total`. It counts each turn from its prompt to its last step and leaves out the time the session sat idle between turns, so a session prompted again goes on from its previous total. It ticks while a turn runs. Defaults to `false`.
+- `prompt.state_badge` - Once the session is idle, a badge below the prompt where the project path was, which the sidebar also shows: green **FINISHED** when its last turn completed, grey **IDLE** when it was interrupted, failed or never ran. While a turn runs, that place shows `esc interrupt` as before. Defaults to `false`.
+
+`prompt.runtime` and `prompt.state_badge` apply to every session screen, a subagent's and its parent's.
 
 ### Paste summary
 
