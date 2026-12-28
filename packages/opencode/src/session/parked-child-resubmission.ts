@@ -52,7 +52,7 @@ const Receipt = Schema.Struct({
   refusedAssistantID: Schema.optional(MessageID),
   /**
    * Prompts from before the linked input that a final recovery pause must tell apart from the ones stored since, which stored
-   * order cannot do once this machine's clock is set back: those whose replies were all errors at admission (a cancel
+   * order cannot do for rows written straight into the database once this machine's clock is set back: those whose replies were all errors at admission (a cancel
    * included), and those with no reply of their own. Neither is ever the run's result. One with no reply that a finished turn
    * read gets no relaunch answer either; one no finished turn read (also in `unreadInputs`) does, since its sender may still wait. Names
    * only what no earlier receipt of the journal names the same way; the newest naming counts.
@@ -172,8 +172,9 @@ export const admit = Effect.fnUntraced(function* (input: ParkedChildResubmission
       if (!pause.error?.model || (evidence.kind !== "source-changed" && pause.error.model.providerID === input.selection.model.providerID &&
           pause.error.model.modelID === input.selection.model.modelID)) return refused("unsupported-route")
 
-      // With rows dated ahead of this machine's clock, a prompt that comes in during the linked turn would sort before it and
-      // never be answered.
+      // Behind rows dated ahead of this machine's clock the linked turn and the prompts it is sent would keep their order
+      // (MessageV2.arrivalTime), but what Vibeterm writes straight into the database is dated by the clock: it would sort
+      // before the linked input and never be answered.
       const admittedAt = Date.now()
       const history = !read ? yield* messages
         : read.sequence === (yield* EventV2.latestSequence(db, input.sessionID)) ? read.history : undefined
