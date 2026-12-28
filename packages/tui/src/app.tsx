@@ -83,6 +83,7 @@ import { ComposerSealProvider, createComposerSeal, useComposerSeal } from "./con
 import { TuiConfigProvider, useTuiConfig, type TuiConfig } from "./config"
 import { createTuiApiAdapters } from "./plugin/adapters"
 import { copyText, onClick } from "./ui/click"
+import { copyMode, toggleCopyMode } from "./ui/collapsed-copy"
 import { createClickHandlers, createIdClick, idUnder } from "./ui/id-click"
 import { describe as describeTime, timeUnder } from "./ui/in-text-time"
 import type { TuiTextClickEvent } from "@opencode-ai/plugin/tui"
@@ -583,7 +584,7 @@ function App(props: { instant: Accessor<boolean>; onSnapshot?: () => Promise<str
     "key",
     ({ event }) => {
       if (!Flag.OPENCODE_EXPERIMENTAL_DISABLE_COPY_ON_SELECT) return
-      Selection.handleSelectionKey(renderer, toast, event, clipboard)
+      Selection.handleSelectionKey(renderer, toast, event, clipboard, copyMode(tuiConfig))
     },
     { priority: 1 },
   )
@@ -1151,6 +1152,21 @@ function App(props: { instant: Accessor<boolean>; onSnapshot?: () => Promise<str
         },
       },
       {
+        name: "app.toggle.copy_mode",
+        title: `Switch copy mode (${copyMode(tuiConfig) === "shown" ? "as shown" : "expanded"})`,
+        category: "System",
+        run: () => {
+          toast.show({
+            message:
+              toggleCopyMode(tuiConfig) === "expanded"
+                ? "Copying collapsed parts in full until opencode exits"
+                : "Copying what the screen shows until opencode exits",
+            variant: "info",
+          })
+          dialog.clear()
+        },
+      },
+      {
         name: "app.toggle.paste_summary",
         title: pasteSummaryEnabled() ? "Disable paste summary" : "Enable paste summary",
         category: "System",
@@ -1279,17 +1295,17 @@ function App(props: { instant: Accessor<boolean>; onSnapshot?: () => Promise<str
         if (!Flag.OPENCODE_EXPERIMENTAL_DISABLE_COPY_ON_SELECT) return
         if (evt.button !== MouseButton.RIGHT) return
 
-        if (!Selection.copy(renderer, toast, clipboard)) return
+        if (!Selection.copy(renderer, toast, clipboard, copyMode(tuiConfig))) return
         evt.preventDefault()
         evt.stopPropagation()
       }}
       onMouseUp={(evt) => {
         if (idClick.onMouseUp(evt)) return
-        if (!Flag.OPENCODE_EXPERIMENTAL_DISABLE_COPY_ON_SELECT) Selection.copy(renderer, toast, clipboard)
+        if (!Flag.OPENCODE_EXPERIMENTAL_DISABLE_COPY_ON_SELECT) Selection.copy(renderer, toast, clipboard, copyMode(tuiConfig))
       }}
       // The release of a drag selection comes as a drag end, which runs no click handler on the way up.
       onMouseDragEnd={() => {
-        if (!Flag.OPENCODE_EXPERIMENTAL_DISABLE_COPY_ON_SELECT) Selection.copy(renderer, toast, clipboard)
+        if (!Flag.OPENCODE_EXPERIMENTAL_DISABLE_COPY_ON_SELECT) Selection.copy(renderer, toast, clipboard, copyMode(tuiConfig))
       }}
     >
       <Show when={Flag.OPENCODE_SHOW_TTFD}>

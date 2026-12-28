@@ -688,6 +688,7 @@ No key is shared between the prompt and conversation scrolling, so each one does
 - `diff_style` - Controls diff rendering. `"auto"` adapts to terminal width, `"stacked"` always shows a single-column layout.
 - `vibeterm_color` - The left bar of the [Vibeterm section](#delivery-provenance) a delivered prompt starts with: `"#rrggbb"`, or an ANSI color number from 0 to 255, which your terminal's own palette draws. Defaults to `13`, bright magenta, the color of `VIBETERM` in Vibeterm's top bar. Vibeterm sets it from its brand color.
 - `busy_indicator` - The animation left of `esc interrupt` while a turn runs, in the TUI and in `opencode run`. `"scanner"` (default) slides a bar left and right; `"spinner"` turns a single cell, like the other busy notices such as **Submitting prompt**. The scanner holds still for most of its cycle, so on a lagging host many of its frames look the same. Every spinner frame draws a different glyph, so you can still tell the turn is alive.
+- `copy_mode` - What copying selected text takes from collapsed parts of the transcript: `"shown"` (default) or `"expanded"`. See [Copying collapsed parts](#copying-collapsed-parts).
 - `footer` - Chooses which details message footers and other transcript entries show: agent, model, variant, time, duration, total and message ID. See [Footer](#footer).
 - `agent_display` - How agent names show in the prompt's row, assistant footers and notices: full, shortened (`Sisyphus - ultraworker` as `Sisyphus`) or hidden, with or without a square in the agent's colour. See [Agent names](#agent-names).
 - `datetime_format` - How times and dates are written. See [Date and time format](#date-and-time-format).
@@ -738,7 +739,7 @@ You can also drag a sidebar section by its header to a new place with the mouse.
 Several settings can also be flipped while OpenCode runs, from the command palette, a slash command, a click or a drag. tui.json and the toggle never fight over the same setting:
 
 - **Set in tui.json**, the setting decides on every start. The toggle lasts until OpenCode exits, and a toast says so. Toggling back to the tui.json value clears it.
-- **Left unset**, the toggle is remembered across restarts, in `kv.json` in OpenCode's state directory. **Show generic tool output** is the exception: it always lasts until OpenCode exits. To show that output on every start, set `tool_output.collapse.generic`.
+- **Left unset**, the toggle is remembered across restarts, in `kv.json` in OpenCode's state directory. **Show generic tool output** is the exception: it always lasts until OpenCode exits. To show that output on every start, set `tool_output.collapse.generic`. **Switch copy mode** lasts until OpenCode exits too.
 
 | Setting | Toggle |
 | --- | --- |
@@ -750,6 +751,7 @@ Several settings can also be flipped while OpenCode runs, from the command palet
 | `keep_scroll_on_submit` | `/keep-scroll` |
 | `footer.time`, `footer.duration`, `timestamps`, `turn_timing` | `/timestamps`, `/turn-times`, `/turn-durations` |
 | `tool_output.collapse.generic` | **Show generic tool output** / **Hide generic tool output** |
+| `copy_mode` | **Switch copy mode** |
 
 A toggle remembered on one run never overrides a value you set in tui.json later.
 
@@ -948,7 +950,9 @@ A time written with its timezone in what the agent, a tool, a question or a noti
 
 ### Tool output
 
-`tool_output.collapse` sets how many lines of a tool block's output show before **Click to expand**. Clicking the block expands it to the full output, and clicking again collapses it.
+`tool_output.collapse` sets how many lines of a tool block's output show before **Click to expand**. Clicking the output expands it in full, and clicking again collapses it.
+
+A tool call and its output are one box. Each part has its own **Click to expand**: a click on the output opens the output, a click on the call opens both. The time, the duration and **[ actions ]** stand once, at the end of the box. When [Chat visibility](#transcript-filter) hides one of the two, a label such as **▸ Tool call: bash** or **▸ Tool output** takes its place in the box, and a click on it shows it.
 
 ```json title="tui.json"
 {
@@ -1051,6 +1055,32 @@ code: const rows = [...document.querySelectorAll('table.identifiers tr')]…
 ```
 
 Unset, plugin and MCP input follows `syntax.tool_input`: one row per value with no row limit, and whole when `tool_output.collapse` is `"never"` for the tool.
+
+### Copying collapsed parts
+
+`copy_mode` sets what a copy made in the TUI (by dragging, copy on select or `ctrl+c`) takes from collapsed parts:
+
+```json title="tui.json"
+{
+  "$schema": "https://opencode.ai/tui.json",
+  "copy_mode": "expanded"
+}
+```
+
+- `"shown"` (default) copies what the screen shows, hints such as **Click to expand** included. Lines a collapsed part hides, and the ends of lines cut off at its edge, stay out. When a copy passes hidden lines, the toast says how many it left out: `Copied to clipboard without 12 hidden lines`.
+- `"expanded"` copies as if every collapsed part were open, without the hints; the time beside a hint stays. That goes for commands, tool input and output, written files, diffs, thoughts, Vibeterm sections, automatic input and the entries [Chat visibility](#transcript-filter) keeps to one line. What is copied is what you would see after opening the part, with three exceptions listed below. A part is copied in full when everything the screen shows of it is selected, also when the selection starts at its first character. A part of which only some is selected is copied as shown, and keeps its hint. The two sides of a diff are one part.
+
+An expanded copy differs from the opened view in three places:
+
+- Answers and thoughts kept to one line copy their Markdown with its markers, which the opened view hides.
+- A tool call drawn as one line, while Chat visibility keeps it to a label, copies without its icon and time.
+- A subagent task kept to one line copies without its number of tool calls and duration until its messages have been loaded, which happens when you open it.
+
+Both modes are about the transcript. Text you select in a dialog, the sidebar or the prompt is copied whole.
+
+In either mode a diff's line numbers and signs are not part of a copy. Neither is the file preview that a click on a read or search call opens, as long as nothing on screen stands for it. When the transcript shows a closed **▸ File preview** or **▸ Tool output** label for it, that label is a collapsed part like any other: an expanded copy that takes in the label has the file's text.
+
+**Switch copy mode** in the command palette changes the mode of this TUI until it exits, and its title says which one is on.
 
 ### Syntax highlighting
 
