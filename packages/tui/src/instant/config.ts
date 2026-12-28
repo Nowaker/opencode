@@ -25,6 +25,8 @@ export type Settings = {
   homeTips?: boolean
   homePromptPosition?: TuiLayout.PromptPosition
   sidebarSessionId?: boolean
+  // sidebar.plugin_versions: the names of the plugins below OpenCode's version.
+  sidebarPluginVersions?: string[]
   keybinds: Record<string, unknown>
   // prompt.options_summary: whether the prompt shows its advanced options summary; unset is "changed".
   optionsSummary?: "always" | "changed" | "never"
@@ -104,6 +106,10 @@ export function read(env: NodeJS.ProcessEnv = process.env): Settings {
       home.prompt_position === "top" || home.prompt_position === "bottom" ? home.prompt_position : "middle",
     sidebarSessionId:
       isRecord(raw.sidebar) && typeof raw.sidebar.session_id === "boolean" ? raw.sidebar.session_id : undefined,
+    sidebarPluginVersions:
+      isRecord(raw.sidebar) && Array.isArray(raw.sidebar.plugin_versions)
+        ? raw.sidebar.plugin_versions.filter((name): name is string => typeof name === "string")
+        : undefined,
     keybinds: isRecord(raw.keybinds) ? raw.keybinds : {},
     optionsSummary:
       prompt.options_summary === "always" || prompt.options_summary === "never" ? prompt.options_summary : undefined,
