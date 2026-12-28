@@ -46,7 +46,7 @@ import { expandPastedTextPlaceholders, expandTrackedPastedText, freePlaceholder 
 import { pasteLabel, pasteSummary } from "../../prompt/paste"
 import { copyPromptParts, createPromptUndo, PromptUndoDepthDefault, type PromptUndoState } from "../../prompt/undo"
 import { usePromptStash } from "../../prompt/stash"
-import { serverAnswer, usePromptAdmission, type Refusal, type ServerAnswer } from "../../prompt/admission"
+import { serverAnswer, usePromptAdmission, type FailedRun, type Refusal, type ServerAnswer } from "../../prompt/admission"
 import { mergeFailedPrompt } from "../../prompt/merge"
 import { Identifier } from "@opencode-ai/core/id/id"
 import { DialogStash } from "../dialog-stash"
@@ -1714,29 +1714,34 @@ export function Prompt(props: PromptProps) {
     }, true)
   }
 
-  function sendAction(send: (unarchive: boolean) => Promise<{ error?: unknown; response?: Response }>, draft: PromptInfo, unarchive: boolean, sent: SentKind) {
+  // The failure goes to the prompt that shows the session by then, which need not be this one.
+  function sendRun(send: (unarchive: boolean) => Promise<{ error?: unknown; response?: Response }>, unarchive: boolean, run: Omit<FailedRun, "error" | "status" | "unarchive">) {
+    const fail = (error: unknown, status?: number) =>
+      admission.failRun({ ...run, error, status, unarchive: () => sendRun(send, true, run) })
     void send(unarchive).then((result) => {
-      if (!result.error) return
-      const answer = serverAnswer(result.error, result.response?.status)
-      const archive = answer && archiveError(result.error)
-      if (archive) return recoverArchived(archive, draft, () => sendAction(send, draft, true, sent))
-      const divergence = answer && executionHomeDivergence(result.error)
-      if (divergence) return refuseDivergence(divergence, draft, sent, answer)
-      if (!answer?.refused) return actionUnknown(result.error, draft)
-      const returned = giveBack(draft)
-      keepRefusal(sent, answer, returned)
-      const notice = `Not sent (${errorMessage(result.error)}) - ${givenBack[returned]}`
-      setUnsent(notice)
-      toast.show({ title: "Failed to send prompt", message: notice, variant: "error" })
-    }).catch((error: unknown) => actionUnknown(error, draft))
+      if (result.error) fail(result.error, result.response?.status)
+    }, fail)
   }
 
-  // The answer to a command or shell run comes when it is over, and no lookup follows it. So unless the server refused
-  // it beforehand it may have run, and the text comes back without a word that it did not.
-  function actionUnknown(error: unknown, draft: PromptInfo) {
-    const notice = `It isn't known whether this was sent (${errorMessage(error)}) - ${givenBack[giveBack(draft)]}`
+  function runFailed(run: FailedRun) {
+    const answer = serverAnswer(run.error, run.status)
+    const archive = answer && archiveError(run.error)
+    if (archive) return recoverArchived(archive, run.draft, run.unarchive)
+    const divergence = answer && executionHomeDivergence(run.error)
+    if (divergence) return refuseDivergence(divergence, run.draft, run, answer)
+    // The answer comes when the run is over, and no lookup follows it. So unless the server refused it beforehand it may
+    // have run, and the text comes back without a word that it did not.
+    if (!answer?.refused) {
+      const notice = `It isn't known whether this was sent (${errorMessage(run.error)}) - ${givenBack[giveBack(run.draft)]}`
+      setUnsent(notice)
+      toast.show({ title: "Outcome unknown", message: notice, variant: "warning" })
+      return
+    }
+    const returned = giveBack(run.draft)
+    keepRefusal(run, answer, returned)
+    const notice = `Not sent (${errorMessage(run.error)}) - ${givenBack[returned]}`
     setUnsent(notice)
-    toast.show({ title: "Outcome unknown", message: notice, variant: "warning" })
+    toast.show({ title: "Failed to send prompt", message: notice, variant: "error" })
   }
 
   // The guard gets a frozen copy; a throw, or an answer that is not a verdict (such as a Promise), is "unavailable".
@@ -1795,49 +1800,6 @@ export function Prompt(props: PromptProps) {
     ))
     return false
   }
-
-  createEffect(() => {
-    const rejected = admissions().filter((entry) => entry.state === "rejected")
-    untrack(() =>
-      rejected.forEach((entry) => {
-        if (!input || input.isDestroyed) return
-        const error = entry.error ?? "unknown error"
-        const archive = entry.archive
-        const body = structuredClone(unwrap(entry.body))
-        const claim = entry.claim ? structuredClone(unwrap(entry.claim)) : undefined
-        // A store proxy cannot be structured-cloned, and the refusal reaches plugins as a clone.
-        const divergence = entry.divergence && structuredClone(unwrap(entry.divergence))
-        const { messageID, sessionID } = entry
-        const created = entry.time.created
-        const answer = entry.answer && structuredClone(unwrap(entry.answer))
-        const draft = admission.release(entry.messageID)
-        if (!draft) return
-        if (claim) releaseAdmission({ sessionID: claim.sessionID, messageID: claim.messageID, reason: "rejected" })
-        if (archive) return recoverArchived(archive, draft, () => {
-          const verdict = claim ? askAdmissionGuard("claim", claim) : { status: "allow" as const }
-          if (claim && verdict.status !== "allow") {
-            if ("threw" in verdict) releaseAdmission({ sessionID: claim.sessionID, messageID: claim.messageID, reason: "not_dispatched" })
-            const reason = verdict.status === "duplicate" ? "already sent" : (verdict.detail ?? "duplicate check unavailable")
-            toast.show({ title: "Failed to send prompt", message: `Not sent (${reason}) - ${givenBack[giveBack(draft)]}`, variant: "error" })
-            return
-          }
-          admission.submit({
-            messageID: entry.messageID, sessionID: entry.sessionID, textPartID: entry.textPartID,
-            prompt: draft, body: { ...body, unarchive: true }, claim, typed: entry.typed,
-          })
-        })
-        if (divergence)
-          return refuseDivergence(divergence, draft, {
-            typed: entry.typed === true, messageID, sessionID, created, kind: "prompt", parts: body.parts ?? [],
-          }, answer)
-        const returned = giveBack(draft)
-        keepRefusal({ messageID, sessionID, created }, answer, returned)
-        const notice = `Not sent (${error}) - ${givenBack[returned]}`
-        setUnsent(notice)
-        toast.show({ title: "Failed to send prompt", message: notice, variant: "error" })
-      }),
-    )
-  })
 
   function resendUnconfirmed() {
     unconfirmed().forEach((entry) => void admission.resend(entry.messageID))
@@ -2298,7 +2260,7 @@ export function Prompt(props: PromptProps) {
 
     if (store.mode === "shell") {
       move.startSubmit()
-      sendAction((unarchive) => sdk.client.session.shell({
+      sendRun((unarchive) => sdk.client.session.shell({
         sessionID,
         messageID,
         agent: agent.name,
@@ -2308,7 +2270,7 @@ export function Prompt(props: PromptProps) {
         },
         command: inputText,
         unarchive,
-      }), draft, unarchive, { typed: options.typed === true, messageID, sessionID, created: timeMs, kind: "shell", parts: [] })
+      }), unarchive, { draft, typed: options.typed === true, messageID, sessionID, created: timeMs, kind: "shell", parts: [] })
       setStore("mode", "normal")
     } else if (serverCommand) {
       move.startSubmit()
@@ -2320,7 +2282,7 @@ export function Prompt(props: PromptProps) {
       const args = firstLineArgs.join(" ") + (restOfInput ? "\n" + restOfInput : "")
       const fileParts = nonTextParts.filter((x) => x.type === "file")
 
-      sendAction((unarchive) => sdk.client.session.command({
+      sendRun((unarchive) => sdk.client.session.command({
         sessionID,
         messageID,
         command: command.slice(1),
@@ -2331,7 +2293,7 @@ export function Prompt(props: PromptProps) {
         parts: fileParts,
         unpause: true,
         unarchive,
-      }), draft, unarchive, { typed: options.typed === true, messageID, sessionID, created: timeMs, kind: "command", parts: fileParts })
+      }), unarchive, { draft, typed: options.typed === true, messageID, sessionID, created: timeMs, kind: "command", parts: fileParts })
     } else {
       // The claim is the last step before admission, with no await between, so nothing it allowed is left unsent.
       if (admissionRequest) {
@@ -2861,6 +2823,57 @@ export function Prompt(props: PromptProps) {
         interruptStartup()
       })
     })
+  })
+
+  // These two give text back, so they come after the mount above: it brings the text that was typed on another screen,
+  // and only into an empty prompt.
+  createEffect(() => {
+    const rejected = admissions().filter((entry) => entry.state === "rejected")
+    untrack(() =>
+      rejected.forEach((entry) => {
+        if (!input || input.isDestroyed) return
+        const error = entry.error ?? "unknown error"
+        const archive = entry.archive
+        const body = structuredClone(unwrap(entry.body))
+        const claim = entry.claim ? structuredClone(unwrap(entry.claim)) : undefined
+        // A store proxy cannot be structured-cloned, and the refusal reaches plugins as a clone.
+        const divergence = entry.divergence && structuredClone(unwrap(entry.divergence))
+        const { messageID, sessionID } = entry
+        const created = entry.time.created
+        const answer = entry.answer && structuredClone(unwrap(entry.answer))
+        const draft = admission.release(entry.messageID)
+        if (!draft) return
+        if (claim) releaseAdmission({ sessionID: claim.sessionID, messageID: claim.messageID, reason: "rejected" })
+        if (archive) return recoverArchived(archive, draft, () => {
+          const verdict = claim ? askAdmissionGuard("claim", claim) : { status: "allow" as const }
+          if (claim && verdict.status !== "allow") {
+            if ("threw" in verdict) releaseAdmission({ sessionID: claim.sessionID, messageID: claim.messageID, reason: "not_dispatched" })
+            const reason = verdict.status === "duplicate" ? "already sent" : (verdict.detail ?? "duplicate check unavailable")
+            toast.show({ title: "Failed to send prompt", message: `Not sent (${reason}) - ${givenBack[giveBack(draft)]}`, variant: "error" })
+            return
+          }
+          admission.submit({
+            messageID: entry.messageID, sessionID: entry.sessionID, textPartID: entry.textPartID,
+            prompt: draft, body: { ...body, unarchive: true }, claim, typed: entry.typed,
+          })
+        })
+        if (divergence)
+          return refuseDivergence(divergence, draft, {
+            typed: entry.typed === true, messageID, sessionID, created, kind: "prompt", parts: body.parts ?? [],
+          }, answer)
+        const returned = giveBack(draft)
+        keepRefusal({ messageID, sessionID, created }, answer, returned)
+        const notice = `Not sent (${error}) - ${givenBack[returned]}`
+        setUnsent(notice)
+        toast.show({ title: "Failed to send prompt", message: notice, variant: "error" })
+      }),
+    )
+  })
+
+  createEffect(() => {
+    if (!props.sessionID || !input || input.isDestroyed) return
+    const failed = admission.takeFailedRuns(props.sessionID)
+    untrack(() => failed.forEach(runFailed))
   })
 
   // An Enter still waiting when this prompt closes or stops owning the draft is not carried out later: what took the

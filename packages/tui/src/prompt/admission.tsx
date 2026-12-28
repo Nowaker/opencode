@@ -1,5 +1,5 @@
 import { createStore, produce, unwrap } from "solid-js/store"
-import { createComputed, onCleanup, untrack } from "solid-js"
+import { createComputed, createSignal, onCleanup, untrack } from "solid-js"
 import { createSimpleContext } from "../context/helper"
 import { useSDK } from "../context/sdk"
 import { useEvent } from "../context/event"
@@ -9,6 +9,7 @@ import type { PromptInfo } from "./history"
 import type { SessionArchive } from "@opencode-ai/schema/session-archive"
 import { archiveError } from "./archive"
 import { executionHomeDivergence, type ExecutionHomeDivergence } from "./execution-home"
+import type { FilePartInput } from "@opencode-ai/sdk/v2"
 import type { TuiComposerAdmissionRequest, TuiTurnErrorInput } from "@opencode-ai/plugin/tui"
 import { isRecord } from "../util/record"
 
@@ -84,6 +85,25 @@ export type Refusal = ServerAnswer & {
   time: { created: number; refused: number }
   /** Where the draft went. */
   returned: "restored" | "merged" | "present"
+}
+
+/**
+ * A command or shell run that ended in an error. Its answer can come minutes later, when the prompt it was sent from is
+ * gone, so it waits here for the prompt of its session.
+ */
+export type FailedRun = {
+  messageID: string
+  sessionID: string
+  created: number
+  kind: "command" | "shell"
+  typed: boolean
+  parts: readonly FilePartInput[]
+  draft: PromptInfo
+  error: unknown
+  /** What the server answered with; undefined when no answer came. */
+  status: number | undefined
+  /** Sends it again and takes the session out of the archive with it. */
+  unarchive(): void
 }
 
 // Enough for every recent refusal of a long session, without a list that grows for as long as the TUI runs.
@@ -173,6 +193,7 @@ export type AdmissionIO<Body> = {
 
 export function createPromptAdmission<Body>(io: AdmissionIO<Body>) {
   const [store, setStore] = createStore({ entries: [] as Admission<Body>[], refusals: [] as Refusal[] })
+  const [failedRuns, setFailedRuns] = createSignal<readonly FailedRun[]>([])
   const timers = new Set<ReturnType<typeof setTimeout>>()
   // Each send or ambiguous outcome starts a fresh lookup chain and retires the previous one.
   const chains = new Map<string, number>()
@@ -331,7 +352,17 @@ export function createPromptAdmission<Body>(io: AdmissionIO<Body>) {
       const kept = { ...rest, time: { created, refused: Date.now() } }
       setStore("refusals", (refusals) => [...refusals, kept].slice(-REFUSALS_KEPT))
     },
+    failRun(run: FailedRun) {
+      if (!disposed) setFailedRuns((runs) => [...runs, run])
+    },
+    /** The failed runs of a session, for its prompt to give back; each is handed out once. */
+    takeFailedRuns(sessionID: string) {
+      const taken = failedRuns().filter((run) => run.sessionID === sessionID)
+      if (taken.length) setFailedRuns((runs) => runs.filter((run) => run.sessionID !== sessionID))
+      return taken
+    },
     retireSession(sessionID: string) {
+      setFailedRuns((runs) => runs.filter((run) => run.sessionID !== sessionID))
       const retired = store.entries.filter((entry) => entry.sessionID === sessionID)
       for (const entry of retired) chains.delete(entry.messageID)
       setStore("entries", (entries) => entries.filter((entry) => entry.sessionID !== sessionID))
