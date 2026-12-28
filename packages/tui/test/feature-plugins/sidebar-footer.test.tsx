@@ -25,11 +25,15 @@ async function footer(plugin: string, names?: string[]) {
   return rows.slice(rows.findIndex((row) => row.includes("OpenCode"))).filter(Boolean)
 }
 
-test("sidebar.plugin_versions adds a loaded plugin's version below OpenCode's", async () => {
+test("sidebar.plugin_versions adds the version of a plugin's checkout below OpenCode's", async () => {
   await using tmp = await tmpdir()
   const directory = path.join(tmp.path, "oh-my-openagent")
   await Bun.write(path.join(directory, "package.json"), JSON.stringify({ version: "5.1.90" }))
   const spec = pathToFileURL(directory).href
   expect((await footer(spec, ["OhMyOpenAgent", "missing"])).slice(1)).toEqual(["• OhMyOpenAgent 5.1.90"])
   expect((await footer(spec)).slice(1)).toEqual([])
+  // Neither a package from npm, whose installed version is not known here, nor a checkout that is gone.
+  expect((await footer("oh-my-openagent@latest", ["OhMyOpenAgent"])).slice(1)).toEqual([])
+  const gone = pathToFileURL(path.join(tmp.path, "gone/oh-my-openagent")).href
+  expect((await footer(gone, ["OhMyOpenAgent"])).slice(1)).toEqual([])
 })

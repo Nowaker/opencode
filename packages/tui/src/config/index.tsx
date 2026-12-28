@@ -186,7 +186,7 @@ export const Sidebar = Schema.Struct({
   }),
   plugin_versions: Schema.optional(Schema.Array(Schema.String)).annotate({
     description:
-      "Plugins whose version shows below OpenCode's at the bottom of the sidebar, written as they should read, such as 'OhMyOpenAgent' for the plugin oh-my-openagent (default: none). A plugin that is not loaded shows nothing",
+      "Plugins whose checkout's version shows below OpenCode's at the bottom of the sidebar, written as they should read, such as 'OhMyOpenAgent' for a plugin configured from the directory oh-my-openagent (default: none). A plugin from npm, or one that is not configured, shows nothing",
   }),
 }).annotate({ description: "Session sidebar settings" })
 export type Sidebar = Schema.Schema.Type<typeof Sidebar>
