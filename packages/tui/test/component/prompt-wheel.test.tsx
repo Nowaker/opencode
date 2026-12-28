@@ -1,6 +1,6 @@
 import { expect, setDefaultTimeout, test } from "bun:test"
 import { MouseButtons } from "@opentui/core/testing"
-import { withPrompt, type PromptRig } from "../fixture/prompt-app"
+import { wait, withPrompt, type PromptRig } from "../fixture/prompt-app"
 import { json } from "../fixture/tui-sdk"
 
 setDefaultTimeout(30_000)
@@ -194,4 +194,36 @@ test("a command picked with the mouse after the wheel scrolled the prompt comple
     },
     { ...sizes, fetch: (url) => (url.pathname === "/command" ? json(commands) : undefined) },
   )
+})
+
+test("a drag from the chat into the prompt leaves the caret where it was, also after the wheel", async () => {
+  const chat = {
+    info: { id: "msg_1", role: "user", agent: "build", model: { providerID: "test", modelID: "model" }, time: { created: 1 } },
+    parts: [{ id: "prt_1", messageID: "msg_1", type: "text", text: "chat text" }],
+  }
+  for (const turns of [0, 6])
+    await withPrompt(
+      async (rig) => {
+        place(rig, words, words.length, `drag-${turns}`)
+        const { y } = await rowOf(rig, "w0500")
+        for (let step = 0; step < turns; step++) await rig.scroll(10, y - 2, "up")
+        const from = await rowOf(rig, "chat text")
+        const before = rig.frame()
+        const mouse = (button: number, x: number, y: number, end: "M" | "m" = "M") => rig.press(`\x1b[<${button};${x + 1};${y + 1}${end}`)
+        await mouse(0, from.x, from.y)
+        for (let row = from.y + 1; row < y; row++) await mouse(32, 20, row)
+        expect(rig.renderer.getSelection()?.getSelectedText()).toContain(marks(before)[1])
+        await mouse(0, 20, y - 1, "m")
+        await rig.settle()
+        expect(rig.api.prompt.read().caret).toEqual({ offset: words.length })
+        // The chat has the focus after the drag; opening and closing find gives it back to the prompt.
+        await rig.press("\x06")
+        await wait(() => rig.frame().includes("Find in chat"))
+        await rig.press("\x1b")
+        await wait(() => rig.api.prompt.snapshot().focused)
+        await rig.press("Z")
+        expect(rig.text()).toBe(`${words}Z`)
+      },
+      { ...sizes, fetch: (url) => (url.pathname.endsWith("/message") && url.searchParams.has("limit") ? json([chat]) : undefined) },
+    )
 })

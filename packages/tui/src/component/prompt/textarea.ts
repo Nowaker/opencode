@@ -211,6 +211,7 @@ export class PromptTextareaRenderable extends TextareaRenderable {
 
   private updatePromptSelection(selection: Selection | null) {
     if (!selection) this.editorView.resetSelection()
+    if (selection?.isActive && !this.selecting && !this.holds(selection.anchor)) return this.selectFromOutside(selection)
     // Every pointer press that places the caret arrives here as a selection, and places it even where the stand-in was.
     if (selection?.isActive) this.release()
     if (!this.selecting || !selection) return super.onSelectionChanged(selection)
@@ -233,6 +234,22 @@ export class PromptTextareaRenderable extends TextareaRenderable {
     )
     this.requestRender()
     return this.hasSelection()
+  }
+
+  private holds(point: { x: number; y: number }) {
+    return point.x >= this.x && point.x < this.x + this.width && point.y >= this.y && point.y < this.y + this.height
+  }
+
+  // A drag that began elsewhere, such as in the chat, selects text here too. OpenTUI takes the caret along with it, as
+  // it does for a drag that a press in here began.
+  private selectFromOutside(selection: Selection) {
+    const caret = super.cursorOffset
+    const parked = this.parked
+    this.parked = undefined
+    const selected = super.onSelectionChanged(selection)
+    super.cursorOffset = caret
+    this.parked = parked
+    return selected
   }
 
   // A newline continues a Markdown list or closes a code fence (`util/markdown-continuation`). The edit goes
