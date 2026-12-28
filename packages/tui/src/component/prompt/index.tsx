@@ -2080,6 +2080,15 @@ export function Prompt(props: PromptProps) {
         (trimmed.startsWith("/") && sync.data.command.some((command) => command.name === trimmed.slice(1).split(/\s/, 1)[0]))) &&
       refuseStartupCommand()) return false
     if (cybersecCommand) return runCybersecCommand(cybersecCommand)
+    // A command of the TUI left in the prompt with the popup closed, by a space after it or a paste, runs as if picked
+    // there. Sent to the model it would start a turn and do nothing else.
+    const command = store.prompt.parts.length ? undefined : ownCommand()
+    if (command) {
+      if (startupGuard && refuseStartupCommand()) return false
+      clearPrompt()
+      command.onSelect()
+      return true
+    }
     const agent = local.agent.current()
     if (!agent) return false
     if (trimmed === "exit" || trimmed === "quit" || trimmed === ":q") {
@@ -2916,14 +2925,15 @@ export function Prompt(props: PromptProps) {
     return true
   }
 
-  // The server's commands arrive after the prompt mounts; until then `/init` would go to the model as text. A command
-  // of the TUI is known at once, but only by its own name: the server's names come before the TUI's aliases.
-  const startupCommand = () => {
+  // The TUI's command that is the whole prompt. The server's names come before the TUI's aliases.
+  function ownCommand() {
     const name = store.mode === "normal" ? store.prompt.input.trim() : ""
     const own = slashes().find((item) => item.display === name)
     if (own || sync.data.command.some((item) => `/${item.name}` === name)) return own
     return slashes().find((item) => item.aliases?.includes(name))
   }
+  // The server's commands arrive after the prompt mounts; until then `/init` would go to the model as text. A command
+  // of the TUI is known at once, but only by its own name.
   const startupNeedsCommands = createMemo(() => startupNotice()?.type === "queued" && startupReady() &&
     store.prompt.input.startsWith("/") && !slashes().some((item) => item.display === store.prompt.input.trim()))
   const startupCommandsPending = createMemo(() => startupNeedsCommands() && !sync.data.command.length &&
@@ -3052,18 +3062,11 @@ export function Prompt(props: PromptProps) {
         await Bun.sleep(0)
         await Bun.sleep(0)
         if (!startupGuard()) return
-        // Enter on a lone `/name` belongs to the popup, which never opened for this one. A command of the TUI runs as if
-        // picked there. Submitting runs a command of the server at once, where the popup would only fill in its name.
-        const command = startupCommand()
-        if (command) {
-          if (refuseStartupCommand()) return
-          input.clear()
-          setStore("prompt", "input", "")
-          return command.onSelect()
-        }
+        // Enter on a lone `/name` belongs to the popup, which never opened for this one. Submitting runs a command of the
+        // TUI as if picked there, and one of the server at once, where the popup would only fill in its name.
         // A name nothing has does not go to the model. It gets a message, not the popup: that also lists loose matches,
         // and the next impatient Enter would pick one. With a space after the name it is sent, as when typed here.
-        if (mode === "normal" && /^\/\S+$/.test(expected.input) &&
+        if (mode === "normal" && /^\/\S+$/.test(expected.input) && !ownCommand() &&
           !sync.data.command.some((item) => `/${item.name}` === expected.input)) return setStartupNotice({ type: "unknown" })
         await submit({ typed: true, expected, startupGuard })
       } finally {
