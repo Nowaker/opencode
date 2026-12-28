@@ -32,7 +32,8 @@ export function backgroundEnds(messages: Messages, partsOf: PartsOf): ReadonlyMa
   return ends
 }
 
-// Only a delivery still bound to its record counts, so a notice somebody pasted or quoted says nothing.
+// Only a delivery still bound to its record counts. The record proves that the text is unchanged since it arrived, not
+// who sent it: a notice pasted with its `[vibeterm_metadata]` head counts too, one quoted inside other text doesn't.
 function exitOf(part: TextPart) {
   const call = readPartProvenance(part)?.entries.find((entry) => entry.key === "call")?.value
   if (call?.kind !== "scalar" || call.value !== "vibeterm_bash_exit") return

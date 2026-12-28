@@ -28,9 +28,9 @@ test("an exit notice Vibeterm delivered names its command and how it ended", () 
   })
 })
 
-test("a notice somebody pasted ends nothing", () => {
-  const { metadata: _, ...pasted } = delivered(bashExit({ id: "bash_one", status: "completed", exitCode: 0 }))
-  expect(ends([said(pasted as Part)])).toEqual({})
+test("a notice without its own record ends nothing", () => {
+  const { metadata: _, ...unbound } = delivered(bashExit({ id: "bash_one", status: "completed", exitCode: 0 }))
+  expect(ends([said(unbound as Part)])).toEqual({})
   // Nor does a delivery of another kind that quotes one, or a record left over from another text.
   expect(ends([said(delivered(bashExit({ id: "bash_one", status: "completed" }), "vibeterm_prompt_session"))])).toEqual({})
   const edited = delivered(bashExit({ id: "bash_one", status: "completed" }))

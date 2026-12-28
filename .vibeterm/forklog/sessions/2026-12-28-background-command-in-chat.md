@@ -36,7 +36,7 @@ Damian, 2026-12-15 (`msg_277692b31001rXGvXNCWuJE1as`), relayed verbatim by the f
 
 The outside review of `34f4e43936` found, fixed in `bde3f82010`:
 
-- A pasted notice, or a real one whose command or output quoted another, ended a command that was still running.
+- A notice quoted in other text, or a real one whose command or output quoted another, ended a command that was still running. A notice now counts only with its record, which proves that the text is unchanged since it arrived, not who sent it: one pasted with its `[vibeterm_metadata]` head still counts. The coordinator accepted that, because a real notice exists only once its command has ended.
 - Every `bash_` ID in an answer of `background_cancel` counted, although it quotes the command's text.
 - **Stop** in a fork stopped the original session's command, because a fork copies the call with its ID and the server checked no owner.
 - The whole history was read on every new part, also in a session without a background command.
