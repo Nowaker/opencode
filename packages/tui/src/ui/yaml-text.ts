@@ -30,7 +30,7 @@ export function colorYaml(chunks: TextChunk[], source: string, theme: Theme) {
     const from = position.at
     const to = from + chunk.text.length
     position.at = to
-    if (chunk.link || chunk.attributes || same(chunk.fg, theme.markdownCode)) return [chunk]
+    if (chunk.link || chunk.attributes || !plain(chunk.fg, theme)) return [chunk]
     const inside = spans.filter((span) => span.from < to && span.to > from)
     if (inside.length === 0) return [chunk]
     const cuts = [...new Set([from, to, ...inside.flatMap((span) => [span.from, span.to])])]
@@ -44,4 +44,4 @@ export function colorYaml(chunks: TextChunk[], source: string, theme: Theme) {
   })
 }
 
-const same = (a: RGBA | undefined, b: RGBA) => !!a && a.equals(b)
+const plain = (fg: RGBA | undefined, theme: Theme) => !fg || fg.equals(theme.text) || fg.equals(theme.markdownText)
