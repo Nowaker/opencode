@@ -27,6 +27,8 @@ export type Settings = {
   sidebarSessionId?: boolean
   // path_display.roots: directories shown by their path below one of these.
   pathRoots?: string[]
+  // sidebar.plugin_versions: the names of the plugins below OpenCode's version.
+  sidebarPluginVersions?: string[]
   keybinds: Record<string, unknown>
   // prompt.options_summary: whether the prompt shows its advanced options summary; unset is "changed".
   optionsSummary?: "always" | "changed" | "never"
@@ -109,6 +111,10 @@ export function read(env: NodeJS.ProcessEnv = process.env): Settings {
     pathRoots:
       isRecord(raw.path_display) && Array.isArray(raw.path_display.roots)
         ? raw.path_display.roots.filter((root): root is string => typeof root === "string")
+        : undefined,
+    sidebarPluginVersions:
+      isRecord(raw.sidebar) && Array.isArray(raw.sidebar.plugin_versions)
+        ? raw.sidebar.plugin_versions.filter((name): name is string => typeof name === "string")
         : undefined,
     keybinds: isRecord(raw.keybinds) ? raw.keybinds : {},
     optionsSummary:
