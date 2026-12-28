@@ -622,7 +622,24 @@ export function Session(props: {
     TuiConfig.footerShows(footerSelections()[element], type, () =>
       isLandmark(landmarks() ?? new Set(), sync.data.part[id] ?? [], id, partID),
     )
-  const contentWidth = createMemo(() => TuiLayout.sessionContentWidth(dimensions().width, sidebarVisible()))
+  const [sidebarRows, setSidebarRows] = createSignal<number>()
+  const [bottomRows, setBottomRows] = createSignal(0)
+  // With sidebar.float, a sidebar short enough to end above an empty prompt lies over the transcript, which then has
+  // the whole width. A longer prompt or a question takes rows from the sidebar, which scrolls, and never docks it:
+  // docking changes the width of everything.
+  const sidebarFloats = createMemo(() => {
+    const rows = sidebarRows()
+    if (!tuiConfig.sidebar?.float || !wide() || rows === undefined) return false
+    return rows <= dimensions().height - TuiLayout.sessionPromptMinRows({
+      min: tuiConfig.prompt?.min_height,
+      max: tuiConfig.prompt?.max_height,
+      height: dimensions().height,
+      optionsRows: TuiLayout.optionsSummaryRows(tuiConfig.prompt?.options_summary === "always"),
+    })
+  })
+  const contentWidth = createMemo(() =>
+    TuiLayout.sessionContentWidth(dimensions().width, sidebarVisible() && !sidebarFloats()),
+  )
   const providers = createMemo(() => Model.index(sync.data.provider))
 
   const scrollAcceleration = createMemo(() => getScrollAcceleration(tuiConfig))
@@ -2337,7 +2354,12 @@ export function Session(props: {
                   inputRef={find.focus.setInput}
                 />
               </Show>
-              <box flexShrink={0}>
+              <box
+                flexShrink={0}
+                onSizeChange={function () {
+                  setBottomRows(this.height)
+                }}
+              >
                 <Show when={permissions().length > 0}>
                   <PermissionPrompt
                     request={permissions()[0]}
@@ -2382,7 +2404,15 @@ export function Session(props: {
           <Show when={sidebarVisible()}>
             <Switch>
               <Match when={wide()}>
-                <Sidebar sessionID={route.sessionID} />
+                <Sidebar
+                  sessionID={route.sessionID}
+                  onRows={setSidebarRows}
+                  floating={
+                    sidebarFloats()
+                      ? dimensions().height - bottomRows() - TuiLayout.Session.paddingBottom - TuiLayout.Session.gap
+                      : undefined
+                  }
+                />
               </Match>
               <Match when={!wide()}>
                 <box

@@ -728,6 +728,7 @@ No key is shared between the prompt and conversation scrolling, so each one does
 - `syntax` - Controls syntax highlighting in tool calls. [Learn more](#syntax-highlighting).
 - `sidebar.order` - Session sidebar sections in display order, for example `["todo", "context"]`. Built-in sections are `context`, `mcp`, `lsp`, `todo`, and `files`; plugin sections use their plugin id. Sections you do not list follow in their default order. The session title always stays first.
 - `sidebar.hidden` - Session sidebar sections to hide, using the same names as `sidebar.order`.
+- `sidebar.float` - On a terminal wide enough for the sidebar, let one whose content ends above the prompt lie over the top right corner of the transcript, so the transcript and the prompt have the whole width (default: `false`). It covers the ends of long lines beside it until they scroll below it. A longer prompt makes it scroll its content; a sidebar with too much content for that place takes its column again, which redraws the transcript at the narrower width.
 
 You can also drag a sidebar section by its header to a new place with the mouse. **Reset sidebar order** in the command palette drops a dragged order. See [Settings with a toggle](#settings-with-a-toggle).
 
