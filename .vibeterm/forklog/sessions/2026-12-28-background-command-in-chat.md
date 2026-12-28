@@ -9,7 +9,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `feat/background-command-in-chat`, on `copy-modes` (`1e3dccd288`), whose call box it needs
 - Upstream base: `f5019b302d`
-- Source result commit(s): `6aafa9890d`
+- Source result commit(s): `6aafa9890d`, `bde3f82010`
 - Forklog commit: this file's introducing commit
 
 ## User requests
@@ -30,10 +30,21 @@ Damian, 2026-12-15 (`msg_277692b31001rXGvXNCWuJE1as`), relayed verbatim by the f
 
 | Feature | Outcome | Evidence |
 |---|---|---|
-| [Run bash commands in the background](../features/2026-11-10-bash-background.md) | extended: `6aafa9890d` | `background-ends.test.ts`, `tool-box.test.tsx`, `copy-modes.test.tsx`, `shell-background.test.ts`, real tab |
+| [Run bash commands in the background](../features/2026-11-10-bash-background.md) | extended: `6aafa9890d`, `bde3f82010` | `background-ends.test.ts`, `tool-box.test.tsx`, `copy-modes.test.tsx`, `shell-background.test.ts`, real tab |
+
+## Review
+
+The outside review of `34f4e43936` found, fixed in `bde3f82010`:
+
+- A pasted notice, or a real one whose command or output quoted another, ended a command that was still running.
+- Every `bash_` ID in an answer of `background_cancel` counted, although it quotes the command's text.
+- **Stop** in a fork stopped the original session's command, because a fork copies the call with its ID and the server checked no owner.
+- The whole history was read on every new part, also in a session without a background command.
 
 ## Verification
 
+- `bde3f82010`: `packages/tui` 1814 pass, 1 skip, 0 fail; `shell-background.test.ts` and `job.test.ts` 44 pass; typechecks clean in `core`, `opencode`, `tui` and `sdk/js`. Each finding's tests failed before it.
+- Real tab from source at 120 and 60 columns with Oh My OpenAgent's TUI plugin, in opencode-tools' delivery harness (`startDeliveryInboxRuntime`) with its real inbox and watcher: the notice of a command that ended, and the one of a command stopped with **Stop**, arrive with their record, and the line shows `completed with exit code 0` and `stopped`.
 - `packages/tui`: the whole suite 1809 pass, 1 skip, 0 fail. After it the line moved above the time and the actions for a call without output, and the copy test got one more case; the three files around it pass (45). Typecheck clean there and in `packages/opencode`.
 - `packages/opencode`: `shell-background.test.ts` and `shell-timeout-promotion.test.ts` 33 pass. The new tests failed before the change.
 - Real tab from source on a throwaway tmux socket with scratch directories, Oh My OpenAgent's TUI plugin and Vibeterm's spawn plugin, at 120 and 60 columns: a click on **Send to background** gives the line with the ID, **Stop** ends the command, and the spawn plugin logs that it sent the exit notice. Vibeterm's delivery watcher does not run in that setup, so the text of a notice was pasted into the session; the line then shows how the command ended.

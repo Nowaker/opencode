@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `feat/bash-background` (cut from `dev-nowaker` `4af162d15b`)
 - First local commit: `5cc30c46fb`
-- Current local commit(s): `5cc30c46fb`, merge `590273f5aa`, `6aafa9890d`
+- Current local commit(s): `5cc30c46fb`, merge `590273f5aa`, `6aafa9890d`, `bde3f82010`
 - Upstream base when introduced: `006d837c50` (`v1.19.5`, `github/v1`)
 - Last checked against upstream: `006d837c50`
 
@@ -46,6 +46,7 @@ Coordinator [`ses_ef8235798ffejGr4sa22eXmVNv`](https://portal.vibeterm.desktop.t
 | `5cc30c46fb` | 2026-11-10 | Tests and docs | `test/tool/shell-background.test.ts`, `test/session/run-state.test.ts`, httpapi exercise row, `parameters.test.ts` snapshot; `config.mdx` "Background commands" |
 | `590273f5aa` | 2026-11-10 | Fork merge, no conflicts | - |
 | `6aafa9890d` | 2026-12-28 | The line in the call's box, its Stop button and the end; no text for the model shown as output | `BackgroundCommandLine`, `backgroundCommand` in `packages/tui/src/routes/session/bash-background-action.tsx`; `backgroundEnds` in `background-ends.ts`; `ToolBoxEnd`, `ToolBoxSent`, `Shell` in `routes/session/index.tsx`; `metadata.output` in `tool/shell.ts` |
+| `bde3f82010` | 2026-12-28 | An end counts only from a delivered notice or the agent's own stop; a person's stop is limited to the asking session (`requestedBySessionID`, 409 for another session's job); no reading without a background command | `exitOf`, `stoppedBy`, `createBackgroundEnds` in `background-ends.ts`; `backgroundCancel` in `handlers/experimental.ts`; `CancelReport.source` optional in `packages/core/src/background-job.ts` |
 
 opencode-tools: the spawn plugin's `config` hook sets `bash_background.timeout` to `7200000` unless the user set it.
 
@@ -64,7 +65,7 @@ opencode-tools: the spawn plugin's `config` hook sets `bash_background.timeout` 
 - 2026-11-11 [`ses_e3b66e073ffeBjngD0B2e6LCl8`](../sessions/2026-11-11-bash-exit-duration.md) - the exit event's `durationMs` runs from the spawn to the process exit, not from the call to the publish; a loaded host's slow spawn had made `sleep 5; exit 3` report 41s. Evidence: `2e8e50f138`, merge `60daedd693`.
 - 2026-11-11 [`ses_e3b66e073ffeBjngD0B2e6LCl8`](../sessions/2026-11-11-bash-event-order.md) - Exited waits until Started is published: a command that ended while its start was being announced published Exited first, and OMO's ledger then kept it as running forever. Evidence: `081451095b`, merge `34bccf2103`.
 - 2026-11-26 [W1 Bash job controls and cancellation receipts](../sessions/2026-11-26-bash-job-controls.md) - bounded background readiness and line notices; same-process native TUI handoff; winning exact-session cancellation attribution that preserves matching lines and ordinary exit notices. Compiled paired cancellation inbox-admission receipt and source SHAs are recorded in the linked session.
-- 2026-12-28 [`ses_d447e4b30ffeFTfT1bGTN6ZwN7`](../sessions/2026-12-28-background-command-in-chat.md) - `6aafa9890d`.
+- 2026-12-28 [`ses_d447e4b30ffeFTfT1bGTN6ZwN7`](../sessions/2026-12-28-background-command-in-chat.md) - `6aafa9890d`, and `bde3f82010` after the review.
 
 ## Current maintenance notes
 
