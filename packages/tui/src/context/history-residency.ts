@@ -162,10 +162,11 @@ export function settledHistory(rows: readonly { readonly info: Message; readonly
   )
 }
 
+// An engine older than this TUI can send an absent field as null.
 export function settledPart(part: Part) {
   switch (part.type) {
-    case "text": return part.time === undefined || part.time.end !== undefined
-    case "reasoning": return part.time?.end !== undefined
+    case "text": return !part.time || part.time.end != null
+    case "reasoning": return part.time?.end != null
     case "tool": return part.state.status === "completed" || part.state.status === "error"
     case "agent":
     case "compaction":
