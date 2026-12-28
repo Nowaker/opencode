@@ -78,7 +78,7 @@ import { useEditorContext } from "../../context/editor"
 import { openEditor } from "../../editor"
 import { useDialog } from "../../ui/dialog"
 import { DialogAlert } from "../../ui/dialog-alert"
-import { TodoItem } from "../../component/todo-item"
+import { TodoItem, todoMark } from "../../component/todo-item"
 import { DialogMessage } from "./dialog-message"
 import { applyRevertSession, messagePrompt, revertSession, unrevertSession } from "./revert"
 import { AutomaticInput } from "./automatic-input"
@@ -197,7 +197,7 @@ import { isClick, onClick } from "../../ui/click"
 import { DialogModel } from "../../component/dialog-model"
 import { TranscriptFilter } from "./transcript-filter"
 import { toolOutputRowID, TranscriptDisclosure } from "./transcript-disclosure"
-import { markCollapsed } from "../../ui/collapsed-copy"
+import { COLLAPSE_HINT, markCollapsed, markTranscript } from "../../ui/collapsed-copy"
 import { deliveryBadge, inboxWake, promptDeliveries, overruledProfile, transcriptOrder, type PromptDelivery } from "./prompt-delivery"
 import { DialogTranscriptFilter } from "./dialog-transcript-filter"
 import { ChatVisibilitySaveControls } from "./chat-visibility-save"
@@ -2078,6 +2078,7 @@ export function Session(props: {
                 onMouseUp={textClick.onMouseUp}
                 ref={(r) => {
                   scroll = r
+                  markTranscript(r)
                   keepScrollAnchor(renderer, r)
                   // The JSX scroll listener runs before OpenTUI applies the wheel delta.
                   const processMouseEvent = r.processMouseEvent.bind(r)
@@ -2308,7 +2309,7 @@ export function Session(props: {
               </scrollbox>
               <Show when={find.olderView()}>
                 {(view) => (
-                  <scrollbox ref={(node) => (olderScroll = node)} flexGrow={1} minHeight={0} stickyScroll={false}>
+                  <scrollbox ref={(node) => { olderScroll = node; markTranscript(node) }} flexGrow={1} minHeight={0} stickyScroll={false}>
                     <text fg={theme.textMuted}>Older chat · Esc returns to recent chat</text>
                     <For each={view().records}>{(record) =>
                       findReceipt(record.info, record.parts) ? undefined : record.info.role === "assistant"
@@ -2650,7 +2651,13 @@ function UserMessage(props: {
           id={props.message.id}
           findReveal={ctx.find.revealed() === props.message.id}
           copyText={() =>
-            [head()?.full?.fields ?? head()?.fields, ...segments().map((segment) => segment.text)].filter(Boolean).join("\n\n")
+            [
+              head()?.fields,
+              ...segments().map((segment) =>
+                segment.automatic ? `${label(segment)}\n${segment.text}` : segment.text,
+              ),
+              files().map((file) => `${file.mime === "application/x-directory" ? "Directory" : "File"}  ${file.filename}`).join(" "),
+            ].filter(Boolean).join("\n\n")
           }
         >
           <box
@@ -2802,7 +2809,7 @@ function AutomaticText(props: { segment: AutomaticInput.Segment; label: string; 
   const collapsed = createMemo(() => AutomaticInput.preview(props.segment.text))
   const open = () => AutomaticInput.expanded(props.segment.id)
   const toggle = onClick(() => AutomaticInput.setExpanded([props.segment.id], !open()))
-  const hint = () => (open() ? "▾ Click to collapse" : `▸ ${collapsed()?.rest} · Click to expand`)
+  const hint = () => (open() ? `▾ ${COLLAPSE_HINT}` : `▸ ${collapsed()?.rest} · Click to expand`)
   const markText = (target: TextRenderable) =>
     markCollapsed(target, () => {
       const found = open() ? undefined : collapsed()
@@ -2934,7 +2941,7 @@ function AssistantMessage(props: { message: AssistantMessage; parts: Part[]; las
                 label={kind() === "answers" ? "Final answer" : "Progress note"}
                 id={part.id}
                 findReveal={ctx.find.revealed() === part.id}
-                copyText={() => part.text.trim()}
+                copyText={() => shownOpenQuestions(part.text).trim()}
               >
                 <TextPart part={part} message={props.message} id={compact() ? undefined : part.id} findOrdinal={index()} />
               </TranscriptDisclosure>
@@ -3113,7 +3120,7 @@ function ReasoningPart(props: { active: boolean; part: ReasoningPart; message: A
         id={props.part.id}
         expandable={!opaque() && Boolean(content())}
         findReveal={findActive()}
-        copyText={content}
+        copyText={() => [summary().title === null ? "Thought" : `Thought: ${summary().title}`, summary().body].filter(Boolean).join("\n\n")}
       >
         <box
           id={compact() ? undefined : props.part.id}
@@ -3469,13 +3476,17 @@ function ToolBoxControls(props: { box: ToolBox }) {
 function ToolError(props: { part: ToolPart }) {
   const { theme } = useTheme()
   const call = useContext(toolCallScope)
-  const error = () => (props.part.state.status === "error" ? props.part.state.error : undefined)
+  const error = () => toolErrorText(props.part)
   const ref = findTextRef(props.part.messageID, props.part.id, `${props.part.id}:error`, findBodyOrdinal(call?.findOrdinal() ?? 0, 2), () => toolDisplay(props.part.tool) === "generic")
   return (
     <Show when={error()}>
       <text fg={theme.error} ref={ref}>{error()}</text>
     </Show>
   )
+}
+
+function toolErrorText(part: ToolPart) {
+  return part.state.status === "error" ? part.state.error : ""
 }
 
 // A step still running has no boundary after its tool calls to cut or revert at.
@@ -3508,6 +3519,7 @@ function ToolCallDisclosure(props: { part: ToolPart; copyText?: () => string | u
 function ToolPart(props: { part: ToolPart; findOrdinal: number }) {
   const ctx = use()
   const sync = useSync()
+  const local = useLocal()
   const display = createMemo(() => toolDisplay(props.part.tool))
   const entry = createMemo(() => TranscriptFilter.toolEntry(props.part))
   const answers = createMemo(() => TranscriptFilter.questionAnswers(props.part))
@@ -3549,6 +3561,25 @@ function ToolPart(props: { part: ToolPart; findOrdinal: number }) {
     },
   }
 
+  // What opening one of the calls that are more than their summary shows.
+  const opened = () => {
+    const todos = parseTodos(toolprops.metadata.todos).length > 0 ? parseTodos(toolprops.input.todos) : []
+    const questions = parseQuestions(toolprops.input.questions)
+    if (display() === "todowrite" && todos.length > 0)
+      return ["# Todos", todos.map((todo) => `${todoMark(todo.status)} ${todo.content}`).join("\n"), toolErrorText(props.part)]
+        .filter(Boolean)
+        .join("\n\n")
+    if (display() === "question" && props.part.state.status === "completed" && questions.length > 0)
+      return ["# Questions", ...questions.map((item) => item.question)].join("\n\n")
+    if (display() === "question") return askedText(questions.length)
+    const description = display() === "task" && stringValue(toolprops.input.description)
+    if (!description) return
+    const title = formatSubagentTitle(taskAgent(local, props.part), description, toolprops.metadata.background === true)
+    // A hidden task has not loaded its messages, so until it was opened there is nothing to count.
+    const loaded = sync.data.message[stringValue(toolprops.metadata.sessionId) ?? ""]?.length
+    return [title, loaded && completedTask(sync, props.part)].filter(Boolean).join("\n")
+  }
+
   return (
     <>
       <toolCallScope.Provider value={{ compact, label, findOrdinal: () => props.findOrdinal }}>
@@ -3587,7 +3618,7 @@ function ToolPart(props: { part: ToolPart; findOrdinal: number }) {
             <GenericTool {...toolprops} />
           </Match>
           <Match when={true}>
-            <ToolCallDisclosure part={props.part}>
+            <ToolCallDisclosure part={props.part} copyText={opened}>
               <Switch>
                 <Match when={display() === "webfetch"}>
                   <WebFetch {...toolprops} />
@@ -3611,7 +3642,7 @@ function ToolPart(props: { part: ToolPart; findOrdinal: number }) {
       </toolCallScope.Provider>
       <Show when={answers()}>
         {(answers) => (
-          <TranscriptDisclosure compact={!ctx.filter().question_answers.shown} label="Question answer" id={toolOutputRowID(props.part.id)} findReveal={ctx.find.revealed() === toolOutputRowID(props.part.id)} copyText={() => answers().map((answer) => answer.join(", ") || "(no answer)").join("\n")}>
+          <TranscriptDisclosure compact={!ctx.filter().question_answers.shown} label="Question answer" id={toolOutputRowID(props.part.id)} findReveal={ctx.find.revealed() === toolOutputRowID(props.part.id)} copyText={() => [questionAnswersTitle(answers()), ...answers().map((answer, index) => questionAnswerText(answers(), answer, index))].join("\n")}>
             <QuestionAnswers answers={answers()} part={props.part} findOrdinal={props.findOrdinal} />
           </TranscriptDisclosure>
         )}
@@ -3869,7 +3900,7 @@ function GenericTool(props: ToolProps) {
     <ToolBoxProvider part={props.part} output={outputBlock()} held={offerOutput()} hint={outputCollapsed()}>
       <ToolCallDisclosure
         part={props.part}
-        copyText={() => (inputBlock() ? `# ${props.tool}\n\n${inputText()}` : `${props.tool} ${input(props.input)}`.trim())}
+        copyText={() => (inputBlock() ? [`# ${props.tool}`, inputText(), toolErrorText(props.part)].filter(Boolean).join("\n\n") : `${props.tool} ${input(props.input)}`.trim())}
       >
         <Show
           when={inputBlock()}
@@ -4546,7 +4577,7 @@ function BlockTool(props: {
             <text
               ref={(target: TextRenderable) => {
                 markOwnIds(target)
-                markCollapsed(target, () => ({ hint: hint(), ...props.collapsed?.() }))
+                markCollapsed(target, () => ({ hint: hint(), around: target.parent?.parent ?? undefined, ...props.collapsed?.() }))
               }}
               flexGrow={1}
               flexShrink={1}
@@ -4641,7 +4672,7 @@ function Shell(props: ToolProps) {
     <ToolBoxProvider part={props.part} output={Boolean(output())} hint={collapsed().overflow} background={background}>
       <ToolCallDisclosure
         part={props.part}
-        copyText={() => [summary.text(), `$ ${command()}`].filter(Boolean).join("\n\n")}
+        copyText={() => [summary.text(), `$ ${command()}`, stringValue(props.metadata.output) === undefined ? "" : toolErrorText(props.part)].filter(Boolean).join("\n\n")}
       >
         <Show
           when={stringValue(props.metadata.output) !== undefined}
@@ -4782,7 +4813,7 @@ function Write(props: ToolProps) {
 
   return (
     <ToolBoxProvider part={props.part} output={diagnostics().length > 0 && (written() || writing())}>
-      <ToolCallDisclosure part={props.part} copyText={() => [summary.text(), code()].filter(Boolean).join("\n\n")}>
+      <ToolCallDisclosure part={props.part} copyText={() => [summary.text(), ...(written() || writing() ? [code(), toolErrorText(props.part)] : [])].filter(Boolean).join("\n\n")}>
         <Switch>
           <Match when={written() || writing()}>
             <BlockTool
@@ -4981,7 +5012,7 @@ function FoundToolPreview(props: {
   return (
     <TranscriptDisclosure compact={props.held} label="File preview" findReveal={props.found.findReveal()} copyText={props.copyText}>
       <BlockTool
-        hint={props.found.expanded() ? "Click to collapse" : undefined}
+        hint={props.found.expanded() ? COLLAPSE_HINT : undefined}
         onClick={props.found.expanded() ? props.found.toggle() : undefined}
       >
         {props.children}
@@ -5060,12 +5091,26 @@ function taskRunning(sync: ReturnType<typeof useSync>, part: ToolPart) {
   return child !== undefined && (sync.data.session_status[child]?.type ?? "idle") !== "idle"
 }
 
+// tui.json agent_display.notices names the subagent; with 'none' the card says 'Subagent Task'.
+function taskAgent(local: ReturnType<typeof useLocal>, part: ToolPart) {
+  return local.agent.label(stringValue(part.state.input?.subagent_type) ?? "general", "notices") ?? "Subagent"
+}
+
+// The line under a finished subagent: how many tools it called and how long it took.
+function completedTask(sync: ReturnType<typeof useSync>, part: ToolPart) {
+  if (part.state.status !== "completed") return
+  const messages = sync.data.message[stringValue(part.state.metadata.sessionId) ?? ""] ?? []
+  const calls = messages.flatMap((message) => (sync.data.part[message.id] ?? []).filter((item) => item.type === "tool"))
+  const first = messages.find((message) => message.role === "user")?.time.created
+  const last = messages.findLast((message) => message.role === "assistant")?.time.completed
+  return `↳ ${formatCompletedSubagentDetail(calls.length, Locale.duration(first && last ? last - first : 0))}`
+}
+
 function Task(props: ToolProps) {
   const ctx = use()
   const call = useContext(toolCallScope)
   const local = useLocal()
-  // tui.json agent_display.notices names the subagent; with 'none' the card says 'Subagent Task'.
-  const kind = () => local.agent.label(stringValue(props.input.subagent_type) ?? "general", "notices") ?? "Subagent"
+  const kind = () => taskAgent(local, props.part)
   const descriptionRef = findAffixedRef({
     messageID: props.part.messageID, anchorID: props.part.id, key: `${props.part.id}:input`,
     ordinal: findBodyOrdinal(call?.findOrdinal() ?? 0),
@@ -5104,13 +5149,6 @@ function Task(props: ToolProps) {
     return value
   })
 
-  const duration = createMemo(() => {
-    const first = messages().find((x) => x.role === "user")?.time.created
-    const assistant = messages().findLast((x) => x.role === "assistant")?.time.completed
-    if (!first || !assistant) return 0
-    return assistant - first
-  })
-
   const content = createMemo(() => {
     const description = stringValue(props.input.description)
     if (!description) return ""
@@ -5133,9 +5171,8 @@ function Task(props: ToolProps) {
       } else content.push(`↳ ${formatSubagentToolcalls(tools().length)}`)
     }
 
-    if (!isRunning() && props.part.state.status === "completed") {
-      content.push(`↳ ${formatCompletedSubagentDetail(tools().length, Locale.duration(duration()))}`)
-    }
+    const completed = isRunning() ? undefined : completedTask(sync, props.part)
+    if (completed) content.push(completed)
 
     return content.join("\n")
   })
@@ -5239,7 +5276,7 @@ export function ClippedRows(props: {
 
 function expandHint(overflow: boolean, expanded: boolean) {
   if (!overflow) return
-  return expanded ? "Click to collapse" : "Click to expand"
+  return expanded ? COLLAPSE_HINT : "Click to expand"
 }
 
 // A running call shows when it started and a whole-second stopwatch up to `now`; a finished one
@@ -5318,7 +5355,12 @@ function Execute(props: ToolProps) {
   const calls = createMemo(() => executeCalls(props.metadata.toolCalls))
   const output = createMemo(() => stripAnsi(props.output?.trim() ?? ""))
   const hasRuntimeError = createMemo(() => props.metadata.error === true)
-  const outputPreview = createMemo(() => collapseToolOutput(output(), 4, 4 * Math.max(20, ctx.width - 6)).output)
+  // An error is never shown beyond these lines, so a copy has no more of it either.
+  const previewLines = createMemo(() =>
+    collapseToolOutput(output(), 4, 4 * Math.max(20, ctx.width - 6))
+      .output.split("\n")
+      .map((line, index) => `${index === 0 ? "↳ " : "  "}${line}`),
+  )
   const showOutput = createMemo(() => output() && hasRuntimeError())
   const content = createMemo(() => {
     const lines = ["execute"]
@@ -5344,12 +5386,11 @@ function Execute(props: ToolProps) {
         </InlineTool>
       </ToolCallDisclosure>
       <Show when={showOutput()}>
-        <ToolOutputDisclosure part={props.part} copyText={output}>
+        <ToolOutputDisclosure part={props.part} copyText={() => previewLines().join("\n")}>
           <box paddingLeft={3}>
-            <For each={outputPreview().split("\n")}>
-              {(line, index) => (
+            <For each={previewLines()}>
+              {(line) => (
                 <text paddingLeft={3} fg={theme.error}>
-                  {index() === 0 ? "↳ " : "  "}
                   {line}
                 </text>
               )}
@@ -5387,7 +5428,10 @@ function Edit(props: ToolProps) {
 
   return (
     <ToolBoxProvider part={props.part} output={hasOutput()} hint={collapse.hint() !== undefined}>
-      <ToolCallDisclosure part={props.part}>
+      <ToolCallDisclosure
+        part={props.part}
+        copyText={() => [summary.text(), stringValue(props.metadata.diff) === undefined ? "" : toolErrorText(props.part)].filter(Boolean).join("\n\n")}
+      >
         <Show
           when={stringValue(props.metadata.diff) !== undefined}
           fallback={
@@ -5488,6 +5532,14 @@ function ApplyPatch(props: ToolProps) {
     )
   }
 
+  const terminalEnvironment = useTuiTerminalEnvironment()
+  const fileDiagnostics = (file: { filePath: string; movePath?: string }) => () =>
+    parseDiagnostics(
+      props.metadata.diagnostics,
+      normalizePath(file.movePath ?? file.filePath, terminalEnvironment.platform),
+    )
+  const deletedLines = (file: { deletions: number }) => `-${file.deletions} line${file.deletions !== 1 ? "s" : ""}`
+
   function title(file: { type: string; relativePath: string; filePath: string; deletions: number }) {
     if (file.type === "delete") return "# Deleted " + file.relativePath
     if (file.type === "add") return "# Created " + file.relativePath
@@ -5497,7 +5549,7 @@ function ApplyPatch(props: ToolProps) {
 
   return (
     <ToolBoxProvider part={props.part} output={files().length > 0}>
-      <ToolCallDisclosure part={props.part} copyText={() => files().map(title).join("\n") || "Patch"}>
+      <ToolCallDisclosure part={props.part} copyText={() => (files().length > 0 ? [files().map(title).join("\n"), toolErrorText(props.part)].filter(Boolean).join("\n\n") : "Patch")}>
         <Show
           when={files().length > 0}
           fallback={
@@ -5512,14 +5564,20 @@ function ApplyPatch(props: ToolProps) {
       <Show when={files().length > 0}>
         <ToolOutputDisclosure
           part={props.part}
-          copyText={() => files().map((file) => `${file.relativePath}\n\n${diffText(file.patch)}`).join("\n\n")}
+          copyText={() =>
+            files()
+              .flatMap((file) => [
+                files().length > 1 ? file.relativePath : "",
+                file.type === "delete" ? deletedLines(file) : diffText(file.patch),
+                file.type === "delete" ? "" : diagnosticsText(fileDiagnostics(file)()),
+              ])
+              .filter(Boolean)
+              .join("\n\n")
+          }
         >
           <For each={files()}>
             {(file) => {
-              const diagnostics = useToolDiagnostics(
-                () => props.metadata.diagnostics,
-                () => file.movePath ?? file.filePath,
-              )
+              const diagnostics = createMemo(fileDiagnostics(file))
               const collapse = useBlockCollapse(
                 () => props.tool,
                 "apply_patch",
@@ -5536,7 +5594,7 @@ function ApplyPatch(props: ToolProps) {
                     when={file.type !== "delete"}
                     fallback={
                       <text fg={theme.diffRemoved}>
-                        -{file.deletions} line{file.deletions !== 1 ? "s" : ""}
+                        {deletedLines(file)}
                       </text>
                     }
                   >
@@ -5593,11 +5651,23 @@ function Question(props: ToolProps) {
       </Match>
       <Match when={true}>
         <InlineTool icon="→" pending="Asking questions…" complete={count()} part={props.part}>
-          Asked {count()} question{count() !== 1 ? "s" : ""}
+          {askedText(count())}
         </InlineTool>
       </Match>
     </Switch>
   )
+}
+
+function askedText(count: number) {
+  return `Asked ${count} question${count === 1 ? "" : "s"}`
+}
+
+function questionAnswersTitle(answers: readonly (readonly string[])[]) {
+  return `Question answer${answers.length === 1 ? "" : "s"}`
+}
+
+function questionAnswerText(answers: readonly (readonly string[])[], answer: readonly string[], index: number) {
+  return `${answers.length === 1 ? "" : `${index + 1}. `}${answer.length ? answer.join(", ") : "(no answer)"}`
 }
 
 function QuestionAnswers(props: { readonly answers: readonly (readonly string[])[]; readonly part: ToolPart; readonly findOrdinal: number }) {
@@ -5605,12 +5675,11 @@ function QuestionAnswers(props: { readonly answers: readonly (readonly string[])
   const ctx = use()
   return (
     <box id={ctx.filter().question_answers.shown ? toolOutputRowID(props.part.id) : undefined} paddingLeft={3} marginTop={1} flexShrink={0} ref={(el: BoxRenderable) => alwaysSeparate.add(el)}>
-      <text fg={theme.textMuted}>Question answer{props.answers.length === 1 ? "" : "s"}</text>
+      <text fg={theme.textMuted}>{questionAnswersTitle(props.answers)}</text>
       <For each={props.answers}>
         {(answer, index) => (
           <text fg={theme.text} ref={findAffixedRef({ messageID: props.part.messageID, anchorID: toolOutputRowID(props.part.id), key: `${props.part.id}:output.${index()}`, ordinal: findBodyOrdinal(props.findOrdinal, 1, index()) }, () => props.part.state.status === "completed" && !props.part.state.time.compacted ? answer.join(", ") : "", () => props.answers.length === 1 ? "" : `${index() + 1}. `)}>
-            {props.answers.length === 1 ? "" : `${index() + 1}. `}
-            {answer.length ? answer.join(", ") : "(no answer)"}
+            {questionAnswerText(props.answers, answer, index())}
           </text>
         )}
       </For>

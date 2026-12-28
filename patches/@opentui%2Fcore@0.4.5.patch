@@ -1,5 +1,5 @@
 diff --git a/chunk-bun-t2myhmwd.js b/chunk-bun-t2myhmwd.js
-index 701d70dea2174e98ab56f4d614e678e868561479..f08cef1c1557dc806af103d79dbd324fee6555ef 100644
+index 701d70dea2174e98ab56f4d614e678e868561479..a879aeacf892d86fff6e4eb4e51d267463d505d0 100644
 --- a/chunk-bun-t2myhmwd.js
 +++ b/chunk-bun-t2myhmwd.js
 @@ -6006,8 +6006,17 @@ class Selection {
@@ -7,11 +7,11 @@ index 701d70dea2174e98ab56f4d614e678e868561479..f08cef1c1557dc806af103d79dbd324f
      return this._touchedRenderables;
    }
 -  getSelectedText() {
-+  getSelectedText(edit) {
++  getSelectedText(options) {
 +    // Blank rows between blocks and the columns between same-row renderables are kept
 +    // the way the screen shows them, each line on the row it is drawn on (Nowaker/opentui f1f3f3e7, 777747af,
-+    // c7f03e6d). What a renderable or a box around it cuts off is left out; `edit` may put other text in place of
-+    // what a renderable shows, and lines that have no row of their own follow its last one.
++    // c7f03e6d). Of a renderable `clips` names, what it or a box around it cuts off is left out and `edit` may put
++    // other text in place of what it shows; lines that have no row of their own follow its last one.
      const selectedTextsByLine = new Map;
 +    const linesAfterRow = new Map;
 +    const coveredRows = new Set;
@@ -21,15 +21,16 @@ index 701d70dea2174e98ab56f4d614e678e868561479..f08cef1c1557dc806af103d79dbd324f
      const selectedRenderables = this._selectedRenderables.sort((a, b) => {
        const aY = a.y;
        const bY = b.y;
-@@ -6017,22 +6026,190 @@ class Selection {
+@@ -6017,22 +6026,192 @@ class Selection {
        return a.x - b.x;
      }).filter((renderable) => !renderable.isDestroyed);
      for (const renderable of selectedRenderables) {
 -      const text = renderable.getSelectedText();
-+      const clip = shownBounds(renderable);
-+      const shown = shownSelection(renderable, clip, edit !== undefined);
-+      const edited = shown && edit?.(renderable, shown);
-+      const text = edited ?? shown?.text;
++      const clips = options?.clips?.(renderable) === true;
++      const clip = clips ? shownBounds(renderable) : { top: renderable.y, bottom: renderable.y + renderable.height };
++      const shown = clips ? shownSelection(renderable, clip) : undefined;
++      const edited = shown && options.edit?.(renderable, shown);
++      const text = clips ? edited ?? shown?.text : renderable.getSelectedText();
        if (!text)
          continue;
 +      const top = Math.max(clip.top, bounds.y);
@@ -98,8 +99,8 @@ index 701d70dea2174e98ab56f4d614e678e868561479..f08cef1c1557dc806af103d79dbd324f
 +  return shown;
 +}
 +// What the screen shows of a renderable's selection: its text, whether it takes in everything shown, how many lines it
-+// passes that are cut off in whole or in part (counted when `detail` asks), and the whole text.
-+function shownSelection(renderable, clip, detail) {
++// passes that are cut off in whole or in part, and the whole text.
++function shownSelection(renderable, clip) {
 +  if (clip.right <= clip.left || clip.bottom <= clip.top)
 +    return;
 +  const view = renderable.textBufferView;
@@ -135,8 +136,6 @@ index 701d70dea2174e98ab56f4d614e678e868561479..f08cef1c1557dc806af103d79dbd324f
 +`).map((line, index) => cut(line, index === 0 ? offset : 0, info.lineWidthCols[row + index])).join(`
 +`);
 +  }
-+  if (!detail)
-+    return { text };
 +  const blank = (a, b) => a >= b || !selectedRange(renderable, selection, a, b).trim();
 +  const reachesTop = selection.start <= from;
 +  const reachesEnd = selection.end >= to;
@@ -166,11 +165,12 @@ index 701d70dea2174e98ab56f4d614e678e868561479..f08cef1c1557dc806af103d79dbd324f
 +  return text;
 +}
 +// The part of a line drawn between two columns. `offset` is the column the text starts at, `width` the line's own
-+// width. A truncated line shows its start, three dots and its end.
++// width. A truncated line shows its start, three dots and its end; the dots are part of a selection that crosses them.
 +function cutSelectionLine(line, offset, left, right, truncated, tabWidth, width) {
++  let at = offset;
 +  const columns = (from, to) => {
 +    let text = "";
-+    let at = offset;
++    at = offset;
 +    for (const { segment } of selectionGraphemes.segment(line)) {
 +      const next = at + (segment === "\t" ? tabWidth : stringWidth2(segment));
 +      if (at >= from && next <= to)
@@ -185,7 +185,9 @@ index 701d70dea2174e98ab56f4d614e678e868561479..f08cef1c1557dc806af103d79dbd324f
 +  if (room <= 0)
 +    return "...".slice(0, right);
 +  const head = Math.floor(room / 2);
-+  return columns(0, head) + "..." + columns(width - (room - head), width);
++  const tail = width - (room - head);
++  const start = columns(0, head);
++  return start + (offset < tail && at > head ? "..." : "") + columns(tail, width);
 +}
 +var selectionGraphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 +function drawnSelectionLines(renderable, top, bottom, count) {
@@ -216,7 +218,7 @@ index 701d70dea2174e98ab56f4d614e678e868561479..f08cef1c1557dc806af103d79dbd324f
  function convertGlobalToLocalSelection(globalSelection, localX, localY) {
    if (!globalSelection?.isActive) {
      return null;
-@@ -9647,11 +9824,11 @@ class ExtmarksController {
+@@ -9647,11 +9826,11 @@ class ExtmarksController {
          return;
        }
        this.saveSnapshot();
@@ -233,7 +235,7 @@ index 701d70dea2174e98ab56f4d614e678e868561479..f08cef1c1557dc806af103d79dbd324f
      };
      this.editBuffer.deleteLine = () => {
        if (this.destroyed) {
-@@ -9781,6 +9958,14 @@ class ExtmarksController {
+@@ -9781,6 +9960,14 @@ class ExtmarksController {
        this.metadata.delete(id);
      }
    }
@@ -248,7 +250,7 @@ index 701d70dea2174e98ab56f4d614e678e868561479..f08cef1c1557dc806af103d79dbd324f
    findVirtualExtmarkContaining(offset) {
      for (const extmark of this.extmarks.values()) {
        if (extmark.virtual && offset >= extmark.start && offset < extmark.end) {
-@@ -10812,6 +10997,8 @@ class TextBuffer {
+@@ -10812,6 +10999,8 @@ class TextBuffer {
    }
    setText(text) {
      this.guard();
@@ -257,7 +259,7 @@ index 701d70dea2174e98ab56f4d614e678e868561479..f08cef1c1557dc806af103d79dbd324f
      this._textBytes = this.lib.encoder.encode(text);
      if (this._memId === undefined) {
        this._memId = this.lib.textBufferRegisterMemBuffer(this.bufferPtr, this._textBytes, false);
-@@ -10846,11 +11033,23 @@ class TextBuffer {
+@@ -10846,11 +11035,23 @@ class TextBuffer {
    }
    setStyledText(text) {
      this.guard();
@@ -1091,7 +1093,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..96662a171e47e2ec3250e761335e54be
      let current = renderable;
      while (current) {
 diff --git a/chunk-node-q0cwyvm9.js b/chunk-node-q0cwyvm9.js
-index be7df0e11bc6eac9ac8aacacdf2a4686670f09e1..b1d14afe3690a68b03e00a4e464e23a8f521229d 100644
+index be7df0e11bc6eac9ac8aacacdf2a4686670f09e1..0cfc747a9781677807d80037dffddae23120a206 100644
 --- a/chunk-node-q0cwyvm9.js
 +++ b/chunk-node-q0cwyvm9.js
 @@ -6037,8 +6037,17 @@ class Selection {
@@ -1099,11 +1101,11 @@ index be7df0e11bc6eac9ac8aacacdf2a4686670f09e1..b1d14afe3690a68b03e00a4e464e23a8
      return this._touchedRenderables;
    }
 -  getSelectedText() {
-+  getSelectedText(edit) {
++  getSelectedText(options) {
 +    // Blank rows between blocks and the columns between same-row renderables are kept
 +    // the way the screen shows them, each line on the row it is drawn on (Nowaker/opentui f1f3f3e7, 777747af,
-+    // c7f03e6d). What a renderable or a box around it cuts off is left out; `edit` may put other text in place of
-+    // what a renderable shows, and lines that have no row of their own follow its last one.
++    // c7f03e6d). Of a renderable `clips` names, what it or a box around it cuts off is left out and `edit` may put
++    // other text in place of what it shows; lines that have no row of their own follow its last one.
      const selectedTextsByLine = new Map;
 +    const linesAfterRow = new Map;
 +    const coveredRows = new Set;
@@ -1113,15 +1115,16 @@ index be7df0e11bc6eac9ac8aacacdf2a4686670f09e1..b1d14afe3690a68b03e00a4e464e23a8
      const selectedRenderables = this._selectedRenderables.sort((a, b) => {
        const aY = a.y;
        const bY = b.y;
-@@ -6048,21 +6057,189 @@ class Selection {
+@@ -6048,21 +6057,191 @@ class Selection {
        return a.x - b.x;
      }).filter((renderable) => !renderable.isDestroyed);
      for (const renderable of selectedRenderables) {
 -      const text = renderable.getSelectedText();
-+      const clip = shownBounds(renderable);
-+      const shown = shownSelection(renderable, clip, edit !== undefined);
-+      const edited = shown && edit?.(renderable, shown);
-+      const text = edited ?? shown?.text;
++      const clips = options?.clips?.(renderable) === true;
++      const clip = clips ? shownBounds(renderable) : { top: renderable.y, bottom: renderable.y + renderable.height };
++      const shown = clips ? shownSelection(renderable, clip) : undefined;
++      const edited = shown && options.edit?.(renderable, shown);
++      const text = clips ? edited ?? shown?.text : renderable.getSelectedText();
        if (!text)
          continue;
 +      const top = Math.max(clip.top, bounds.y);
@@ -1190,8 +1193,8 @@ index be7df0e11bc6eac9ac8aacacdf2a4686670f09e1..b1d14afe3690a68b03e00a4e464e23a8
 +  return shown;
 +}
 +// What the screen shows of a renderable's selection: its text, whether it takes in everything shown, how many lines it
-+// passes that are cut off in whole or in part (counted when `detail` asks), and the whole text.
-+function shownSelection(renderable, clip, detail) {
++// passes that are cut off in whole or in part, and the whole text.
++function shownSelection(renderable, clip) {
 +  if (clip.right <= clip.left || clip.bottom <= clip.top)
 +    return;
 +  const view = renderable.textBufferView;
@@ -1227,8 +1230,6 @@ index be7df0e11bc6eac9ac8aacacdf2a4686670f09e1..b1d14afe3690a68b03e00a4e464e23a8
 +`).map((line, index) => cut(line, index === 0 ? offset : 0, info.lineWidthCols[row + index])).join(`
  `);
    }
-+  if (!detail)
-+    return { text };
 +  const blank = (a, b) => a >= b || !selectedRange(renderable, selection, a, b).trim();
 +  const reachesTop = selection.start <= from;
 +  const reachesEnd = selection.end >= to;
@@ -1258,11 +1259,12 @@ index be7df0e11bc6eac9ac8aacacdf2a4686670f09e1..b1d14afe3690a68b03e00a4e464e23a8
 +  return text;
 +}
 +// The part of a line drawn between two columns. `offset` is the column the text starts at, `width` the line's own
-+// width. A truncated line shows its start, three dots and its end.
++// width. A truncated line shows its start, three dots and its end; the dots are part of a selection that crosses them.
 +function cutSelectionLine(line, offset, left, right, truncated, tabWidth, width) {
++  let at = offset;
 +  const columns = (from, to) => {
 +    let text = "";
-+    let at = offset;
++    at = offset;
 +    for (const { segment } of selectionGraphemes.segment(line)) {
 +      const next = at + (segment === "\t" ? tabWidth : stringWidth2(segment));
 +      if (at >= from && next <= to)
@@ -1277,7 +1279,9 @@ index be7df0e11bc6eac9ac8aacacdf2a4686670f09e1..b1d14afe3690a68b03e00a4e464e23a8
 +  if (room <= 0)
 +    return "...".slice(0, right);
 +  const head = Math.floor(room / 2);
-+  return columns(0, head) + "..." + columns(width - (room - head), width);
++  const tail = width - (room - head);
++  const start = columns(0, head);
++  return start + (offset < tail && at > head ? "..." : "") + columns(tail, width);
 +}
 +var selectionGraphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 +function drawnSelectionLines(renderable, top, bottom, count) {
@@ -1307,7 +1311,7 @@ index be7df0e11bc6eac9ac8aacacdf2a4686670f09e1..b1d14afe3690a68b03e00a4e464e23a8
  }
  function convertGlobalToLocalSelection(globalSelection, localX, localY) {
    if (!globalSelection?.isActive) {
-@@ -9626,11 +9803,11 @@ class ExtmarksController {
+@@ -9626,11 +9805,11 @@ class ExtmarksController {
          return;
        }
        this.saveSnapshot();
@@ -1324,7 +1328,7 @@ index be7df0e11bc6eac9ac8aacacdf2a4686670f09e1..b1d14afe3690a68b03e00a4e464e23a8
      };
      this.editBuffer.deleteLine = () => {
        if (this.destroyed) {
-@@ -9760,6 +9937,14 @@ class ExtmarksController {
+@@ -9760,6 +9939,14 @@ class ExtmarksController {
        this.metadata.delete(id);
      }
    }
@@ -1396,20 +1400,17 @@ index 815856bd386617571e24bda7b45da694c731cd04..fc2b1edda5740f69a7c7ff77b698e8bc
        return new StyledText(content);
      }
 diff --git a/lib/selection.d.ts b/lib/selection.d.ts
-index 9a826b6ed0802a03b899c21506ed3b0f3769c439..ad1f92c0395aa83e1a80dbacc31d808e8ef7bc91 100644
+index 9a826b6ed0802a03b899c21506ed3b0f3769c439..577319a87640226ba614ae595949ebf926ac71b8 100644
 --- a/lib/selection.d.ts
 +++ b/lib/selection.d.ts
-@@ -39,8 +39,23 @@ export declare class Selection {
+@@ -39,7 +39,27 @@ export declare class Selection {
      get selectedRenderables(): Renderable[];
      updateTouchedRenderables(touchedRenderables: Renderable[]): void;
      get touchedRenderables(): Renderable[];
 -    getSelectedText(): string;
-+    /**
-+     * The selected text the way the screen shows it. `edit` sees each renderable's part of it and may return other text
-+     * to put in its place, or an empty string to leave it out.
-+     */
-+    getSelectedText(edit?: SelectionTextEdit): string;
- }
++    /** The selected text, each line on the row it is drawn on. */
++    getSelectedText(options?: SelectionTextOptions): string;
++}
 +/** What the screen shows of one renderable's selection. */
 +export interface ShownSelection {
 +    text: string;
@@ -1420,10 +1421,17 @@ index 9a826b6ed0802a03b899c21506ed3b0f3769c439..ad1f92c0395aa83e1a80dbacc31d808e
 +    /** All of the renderable's text, cut off or not. */
 +    full: () => string;
 +}
-+export type SelectionTextEdit = (renderable: Renderable, shown: ShownSelection) => string | undefined;
++export interface SelectionTextOptions {
++    /** Whether a renderable's text is copied the way it is cut off on the screen, instead of whole. */
++    clips: (renderable: Renderable) => boolean;
++    /**
++     * Sees what the screen shows of each renderable `clips` names, from the top down, and may return other text to put in
++     * its place, or an empty string to leave it out.
++     */
++    edit?: (renderable: Renderable, shown: ShownSelection) => string | undefined;
+ }
  export interface LocalSelectionBounds {
      anchorX: number;
-     anchorY: number;
 diff --git a/renderables/TextBufferRenderable.d.ts b/renderables/TextBufferRenderable.d.ts
 index b5f0f5695c43bab918750af04de205d7d1737673..afc45755f030ea556a2d799441117e8aca57b030 100644
 --- a/renderables/TextBufferRenderable.d.ts

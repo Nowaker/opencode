@@ -2,19 +2,21 @@
 import { expect, test } from "bun:test"
 import { ScrollBoxRenderable, TextRenderable } from "@opentui/core"
 import { testRender, type JSX } from "@opentui/solid"
-import { copiedMessage, markCollapsed, selectedText } from "../../src/ui/collapsed-copy"
+import { copiedMessage, markCollapsed, markTranscript, selectedText } from "../../src/ui/collapsed-copy"
 
 // Draws `view`, selects from one cell to another and hands the selection to `check`.
 async function select(
   view: () => JSX.Element,
   range: { from: [number, number]; to: [number, number] },
   check: (selection: NonNullable<ReturnType<Awaited<ReturnType<typeof testRender>>["renderer"]["getSelection"]>>, frame: string) => void,
+  chat = true,
 ) {
   const app = await testRender(view, { width: 20, height: 12 })
   try {
     await app.renderOnce()
     const anchor = app.renderer.root.findDescendantById("anchor")
     if (!anchor) throw new Error("no anchor drawn")
+    if (chat) markTranscript(app.renderer.root)
     app.renderer.startSelection(anchor, ...range.from)
     app.renderer.updateSelection(undefined, ...range.to)
     check(app.renderer.getSelection()!, app.captureCharFrame())
@@ -53,6 +55,49 @@ test("text cut off by a box, by the width or by an ellipsis copies the way it is
       // Reading the copy leaves the selection as it was.
       expect(selectedText(selection, "shown")).toEqual(shown)
     },
+  )
+})
+
+test("a shortened label copies the part selected of it, its dots only when the selection crosses them", async () => {
+  const long = "abcdefghijklmnopqrstuvwxyz0123456789"
+  const label = () => (
+    <text id="anchor" height={1} wrapMode="none" truncate>
+      {long}
+    </text>
+  )
+  for (const [from, to, shown, whole] of [
+    [0, 4, "abcd", "abcd"],
+    [0, 8, "abcdefgh", "abcdefgh"],
+    [2, 15, "cdefgh...1234", long.slice(2, 31)],
+    [12, 20, "23456789", "23456789"],
+    [0, 20, "abcdefgh...123456789", long],
+  ] as const) {
+    const range: { from: [number, number]; to: [number, number] } = { from: [from, 0], to: [to, 0] }
+    await select(label, range, (selection) => expect(selectedText(selection, "shown").text).toBe(shown))
+    // Outside the chat it copies as it always has: the text behind the dots too.
+    await select(label, range, (selection) => expect(selectedText(selection, "shown").text).toBe(whole), false)
+  }
+})
+
+test("outside the chat, text cut off by a box or the width copies whole and counts as nothing hidden", async () => {
+  await select(
+    () => (
+      <box flexDirection="column">
+        <text id="anchor">First</text>
+        <box height={1} overflow="hidden">
+          <text wrapMode="none">a row wider than its dialog</text>
+        </box>
+        <text>Last</text>
+      </box>
+    ),
+    { from: [0, 0], to: [4, 2] },
+    (selection) => {
+      const copy = { text: "First\na row wider than its dialog\nLast", hiddenLines: 0 }
+      expect(selectedText(selection, "shown")).toEqual(copy)
+      expect(selectedText(selection, "expanded")).toEqual(copy)
+      expect(selection.getSelectedText()).toBe(copy.text)
+    },
+    false,
   )
 })
 

@@ -18,12 +18,13 @@ export function getRevertDiffFiles(diffText: string) {
 }
 
 /**
- * A diff's lines the way a copy of the drawn diff has them: the line numbers and signs beside them are not text. A diff
- * that does not parse is drawn, and copied, as it is.
+ * A diff's lines the way a copy of the drawn diff has them: only its first file is drawn, and the line numbers and signs
+ * are not text. A diff that does not parse is drawn, and copied, as it is.
  */
 export function diffText(diff: string) {
   try {
     return parsePatch(diff)
+      .slice(0, 1)
       .flatMap((file) => file.hunks)
       .flatMap((hunk) => hunk.lines)
       .flatMap((line) => (line.startsWith("\\") ? [] : [line.slice(1)]))

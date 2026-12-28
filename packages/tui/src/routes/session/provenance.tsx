@@ -8,7 +8,7 @@ import { useTheme } from "../../context/theme"
 import { toolInputColors } from "../../theme/tool-code"
 import { SplitBorder } from "../../ui/border"
 import { copyText, onClick } from "../../ui/click"
-import { markCollapsed } from "../../ui/collapsed-copy"
+import { COLLAPSE_HINT, markCollapsed } from "../../ui/collapsed-copy"
 import { idUnder } from "../../ui/id-click"
 import { useToast } from "../../ui/toast"
 import { yamlSegments } from "../../util/message-blocks"
@@ -140,9 +140,9 @@ export function VibetermSection(props: { head: VibetermHead; children?: JSX.Elem
   const colors = createMemo(() => toolInputColors(theme))
   const hint = () =>
     expanded()
-      ? "▾ Click to collapse"
+      ? `▾ ${COLLAPSE_HINT}`
       : `▸ ${expansion()?.count} ${expansion()?.count === 1 ? "field" : "fields"} in the full record · Click to expand`
-  // The fields stand for the full record while it is closed; with none shown, the hint does.
+  // The fields stand for what a click on the section shows; with none shown, the hint does.
   const collapsed = () => {
     const found = expanded() ? undefined : expansion()
     if (!found) return

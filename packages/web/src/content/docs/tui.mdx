@@ -1068,7 +1068,9 @@ Unset, plugin and MCP input follows `syntax.tool_input`: one row per value with 
 ```
 
 - `"shown"` (default) copies what the screen shows, hints such as **Click to expand** included. Lines a collapsed part hides, and the ends of lines cut off at its edge, stay out. When a copy passes hidden lines, the toast says how many it left out: `Copied to clipboard without 12 hidden lines`.
-- `"expanded"` copies as if every collapsed part were open, without the hints; the time beside a hint stays. That goes for commands, tool input and output, written files, diffs, thoughts, Vibeterm sections, automatic input and the entries [Chat visibility](#transcript-filter) keeps to one line. A part is copied in full when the selection covers everything the screen shows of it. If the selection starts or ends inside the part, that part is copied as shown.
+- `"expanded"` copies as if every collapsed part were open, without the hints; the time beside a hint stays. That goes for commands, tool input and output, written files, diffs, thoughts, Vibeterm sections, automatic input and the entries [Chat visibility](#transcript-filter) keeps to one line. What is copied is what you would see after opening the part. A part is copied in full when everything the screen shows of it is selected, also when the selection starts at its first character. A part of which only some is selected is copied as shown, and keeps its hint.
+
+Both modes are about the transcript. Text you select in a dialog, the sidebar or the prompt is copied whole.
 
 In either mode a diff's line numbers and signs, and the file preview that a click on a read or search call opens, are not part of a copy unless that preview is open.
 
