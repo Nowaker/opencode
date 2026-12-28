@@ -190,6 +190,12 @@ export function sessionPromptSpace(columnHeight: number, railRows: number = Sess
   return columnHeight - Session.paddingBottom - railRows
 }
 
+// Rows from the top of an empty session prompt to the bottom of the screen, with the row above the prompt.
+export function sessionPromptMinRows(input: { min?: Size; max?: Size; height: number; optionsRows: number }) {
+  const text = promptRows({ ...input, terminalHeight: input.height, space: sessionPromptSpace(input.height) }).min
+  return text + promptChromeRows(1, input.optionsRows) + Session.paddingBottom + Session.gap
+}
+
 // The rows of the home column from the top: the spacer, the gap above the logo, the gap below it
 // and the home_bottom block (the tips), given the logo's rows (0 when hidden) and the rows of
 // everything from the update notice to the prompt's bottom. The prompt sits in the middle, or at

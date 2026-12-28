@@ -163,6 +163,10 @@ export const Sidebar = Schema.Struct({
   hidden: Schema.optional(Schema.Array(Schema.String)).annotate({
     description: "Sidebar sections to hide, by name (context, mcp, lsp, todo, files) or plugin id",
   }),
+  float: Schema.optional(Schema.Boolean).annotate({
+    description:
+      "Beside a wide enough transcript, let a session sidebar whose content ends above the prompt lie over the transcript's top right corner instead of taking a column, so the transcript and the prompt have the whole width (default: false). A longer sidebar takes its column again",
+  }),
   mcp_summary: Schema.optional(SidebarMcpSummary),
   mcp_list: Schema.optional(SidebarMcpList),
   mcp_access: Schema.optional(Schema.Boolean).annotate({
