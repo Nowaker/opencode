@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `feat/subagent-view-parity` (on `0976097edf`), then `subagent-screen` (on `6b432bee62`)
 - First local commit: `0730b7acdc`
-- Current local commit(s): `7d0a3bdb35`, `3501896327`, `01b5f41b74`, `1d3001c557`; the first two rebased from `0730b7acdc`, `c20c1839b8`
+- Current local commit(s): `7d0a3bdb35`, `3501896327`, `01b5f41b74`, `1d3001c557`, `2bdc15a3b1`; the first two rebased from `0730b7acdc`, `c20c1839b8`
 - Upstream base when introduced: `0976097edf` (`dev-nowaker`)
 - Last checked against upstream: `f5019b302d`
 
@@ -36,8 +36,8 @@
 
 - The TUI keeps only `transcript.max_messages` (100) messages per session, so a total runtime computed from loaded messages undercounts long subagents. `GET /session/:sessionID/runtime` computes it from every stored message's timing fields; the TUI adds the wall time since its reply while a turn runs.
 - The total counts a step up to now only when it is the newest one since the run in progress started (`Busy.since(session, "session.turn")`). A step a crash left unfinished in an earlier turn used to count all the idle time after it.
-- MCP access follows `Permission.disabled`, but the TUI does not know a server's tools: it says `No access` only when a rule denies every `<server>_*` name and no later rule could allow one of them.
-- A person's prompt or command unpauses the session it goes to, except a subagent paused with its parent: the server holds it, as it holds any other session's prompt, since the pause belongs to the parent. The line under the prompt says so, and `/unpause` on either one is the way out. A pause a parent left behind after it went on is the subagent's own.
+- MCP access follows `Permission.disabled`, but the TUI does not know a server's tools: it says `No access` only when a rule names all of them (`*` or `<server>_*`) and no later rule could allow one.
+- A person's prompt or command unpauses the session it goes to, except on the screen of a subagent under the same pause as its parent: there Enter keeps the text, for prompts, `/` commands of the server and `!` lines, until either is unpaused. This lives in the TUI only. A first version held such prompts on the server and was taken out again on 2026-12-28: an accepted prompt could stay unanswered once the parent was unpaused, a command had already worked before it was held, and a retry was stored twice. When the TUI's status is a moment old and a prompt goes out after all, it unpauses the subagent as before. A pause a parent left behind after it went on is the subagent's own.
 
 - opencode's parent and previous/next keys are plain arrows, for a screen without a prompt, and the session's keys beat the text field's. So with a prompt on that screen, left, right and up left the subagent in the middle of a word. An empty prompt gives the arrows to the subagents, before the prompt history, as the row under it says; a prompt with text keeps them.
 - Oh My OpenAgent replaces the `session_prompt` slot with opencode's own prompt, so what the session's screen passes to its prompt never arrived there: no `Subagent 1 of 3`, no arrows. The place among the subagents is a context (`SubagentPlace`) that reaches either prompt.
@@ -49,7 +49,8 @@
 | Commit | Workday | Change | Stable seam |
 |---|---|---|---|
 | `7d0a3bdb35` | 2026-12-15 | Session runtime endpoint and SDK | `SessionRuntime` (`packages/opencode/src/session/runtime.ts`), `session.runtime` route |
-| `01b5f41b74` | 2026-12-28 | a subagent paused with its parent holds what is typed to it; unfinished old steps count no idle time; `No access` only when sure | `pausedWithParent` in `packages/opencode/src/session/prompt.ts`; `Running` in `runtime.ts`; `matchesBelow` in `util/session.ts` |
+| `2bdc15a3b1` | 2026-12-28 | Enter keeps the text while a subagent is paused with its parent, in the TUI only; `No access` only for a rule that names the whole server | `pausedWithParent` in `component/prompt/index.tsx`; `mcpDenied` in `util/session.ts` |
+| `01b5f41b74` | 2026-12-28 | unfinished old steps count no idle time; its holding of prompts on the server is out again with `2bdc15a3b1` | `Running` in `runtime.ts` |
 | `1d3001c557` | 2026-12-28 | the subagent's place reaches a prompt a plugin puts there; the reason of an inherited pause is whole | `SubagentPlace` and `pausedAbove` in `component/prompt/index.tsx` |
 | `3501896327` | 2026-12-15 | Subagent screen options, runtime, state badge, MCP access | `TuiConfig.Subagent`, `Prompt.runtime`/`state_badge`, `Sidebar.mcp_access`, `subagentOrder`/`subagentEntry`, `sessionOutcome`/`mcpDenied` (`packages/tui/src/util/session.ts`), `local.agent` subagent inclusion; `statusKeys` and the two subagent bindings in `component/prompt/index.tsx` |
 

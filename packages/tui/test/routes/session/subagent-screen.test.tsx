@@ -283,17 +283,68 @@ test("a plugin that replaces the prompt keeps the subagent's place and keys", as
   )
 })
 
-test("a subagent paused with its parent says so whole, before the keys", async () => {
-  const paused = { at: 1, mode: "soft", state: "paused", source: { kind: "tui" }, root: parentID }
-  const answer = subagents()
+const paused = (root?: string, at = 1) => ({ at, mode: "soft", state: "paused", source: { kind: "tui" }, root })
+
+test("while a subagent is paused with its parent, Enter keeps the text, and sends it once after /unpause", async () => {
+  const sent: { sessionID: string; body: { agent?: string } }[] = []
+  const answer = subagents({ sent })
   const fetch = async (url: URL, request: Request) =>
-    url.pathname === "/session/status" ? json({ [older.id]: { type: "idle", paused } }) : answer(url, request)
+    url.pathname === "/session/status"
+      ? json({ [parentID]: { type: "idle", paused: paused() }, [older.id]: { type: "idle", paused: paused(parentID) } })
+      : url.pathname === "/command"
+        ? json([{ name: "init", template: "Look around", hints: [] }])
+        : answer(url, request)
   await withPrompt(
     async (rig) => {
-      const frame = await open(rig, older.id, (frame) => frame.includes("/unpause"))
-      expect(line(frame, "/unpause")).toContain("its parent is paused, so new prompts wait")
-      expect(line(frame, "/unpause")).toContain("parent")
+      const frame = await open(rig, older.id, (frame) => frame.includes("/unpause to send."))
+      expect(line(frame, "/unpause to send.")).toContain("Paused with its parent. /unpause to send.")
+      expect(line(frame, "/unpause to send.")).toContain("parent")
+      for (const text of ["/init now", "!ls", "look again"]) {
+        for (const key of text) await rig.press(key)
+        await rig.press("\r")
+        await rig.settle()
+        // The ! only turns the prompt into a shell line.
+        expect(rig.text()).toBe(text.replace("!", ""))
+        if (text !== "look again") for (const _ of text) await rig.press("\x7f")
+      }
+      rig.emit({
+        directory,
+        payload: { id: "evt_idle", type: "session.status", properties: { sessionID: older.id, status: { type: "idle" } } },
+      })
+      await wait(() => {
+        void rig.settle()
+        return !rig.frame().includes("/unpause")
+      })
+      expect(sent).toEqual([])
+      expect(rig.paths.filter((path) => /^\/session\/.*\/(command|shell)$/.test(path))).toEqual([])
+      await rig.press("\r")
+      await wait(() => sent.length > 0)
+      await rig.settle()
+      expect(sent.map((item) => item.sessionID)).toEqual([older.id])
     },
     { width: 110, fetch, config: { subagent: { prompt: true }, prompt: { runtime: true } } },
   )
+})
+
+test("a subagent paused by itself, or left behind by its parent's pause, sends as any session does", async () => {
+  for (const above of [undefined, paused(undefined, 2)]) {
+    const sent: { sessionID: string; body: { agent?: string } }[] = []
+    const answer = subagents({ sent })
+    const status = { [older.id]: { type: "idle", paused: paused(above && parentID) }, ...(above && { [parentID]: { type: "idle", paused: above } }) }
+    await withPrompt(
+      async (rig) => {
+        const frame = await open(rig, older.id, (frame) => frame.includes("/unpause"))
+        expect(frame).not.toContain("Paused with its parent")
+        await rig.press("look again")
+        await rig.press("\r")
+        await wait(() => sent.length > 0)
+        expect(sent).toHaveLength(1)
+      },
+      {
+        width: 110,
+        fetch: async (url, request) => (url.pathname === "/session/status" ? json(status) : answer(url, request)),
+        config: { subagent: { prompt: true } },
+      },
+    )
+  }
 })

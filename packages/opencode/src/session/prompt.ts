@@ -628,8 +628,7 @@ function turnAt(msgs: SessionV1.WithParts[]) {
 /*
  * Which prompts a paused session holds until unpause. Decided 2026-11-14: everything that does not ask to unpause,
  * which is all automated input (other sessions' prompts, schedules, OMO and bash notices); a person's send from the
- * TUI composer or Portal passes `unpause: true` and runs the deferred calls first, then itself. A subagent paused
- * with its parent holds that one too (`pausedWithParent`): the parent's pause covers it until an unpause of either.
+ * TUI composer or Portal passes `unpause: true` and runs the deferred calls first, then itself.
  */
 function heldWhilePaused(input: PromptInput) {
   return input.unpause !== true
@@ -1945,8 +1944,7 @@ const layer = Layer.effect(
           const pause = input.noReply === true ? undefined : yield* pauses.get(input.sessionID)
           const releaseInput = { sessionID: input.sessionID, source: { kind: "api", client: "prompt" } } as const
           const escape = pause && liftedByRoute(pause, admittedInfo)
-          const holds = heldWhilePaused(input) || (pause !== undefined && (yield* pausedWithParent(pause)))
-          const cleared = pause && (!holds || escape)
+          const cleared = pause && (!heldWhilePaused(input) || escape)
             ? yield* clearPause(releaseInput, escape ? { kind: "escape", messageID: admittedInfo.id } : undefined)
                 .pipe(Effect.catchTag("PauseChangedError", Effect.die))
             : undefined
@@ -1994,7 +1992,7 @@ const layer = Layer.effect(
             yield* sessions.createMessage(receipt.info)
             yield* sessions.updatePart(receipt.part)
           }
-          const held = input.noReply !== true && holds && (yield* hold(input.sessionID, message))
+          const held = input.noReply !== true && heldWhilePaused(input) && (yield* hold(input.sessionID, message))
           // Written here rather than after the commit, where a wait for the writer left an accepted prompt with no run
           // to show or stop. A new profile, a cleared pause or a held prompt has already updated the session's time.
           const permission = Object.entries(input.tools ?? {}).map(
@@ -2244,13 +2242,6 @@ const layer = Layer.effect(
         const nested = yield* Effect.forEach(children, (child) => descendants(child.id))
         return [...children, ...nested.flat()]
       })
-
-    // Whether the session holds a pause it got from one above it that is still paused. One left behind by a root that is
-    // no longer paused is the session's own by now.
-    const pausedWithParent = (pause: SessionPause.Info) =>
-      pause.root === undefined
-        ? Effect.succeed(false)
-        : pauses.get(SessionID.make(pause.root)).pipe(Effect.map((above) => above !== undefined))
 
     const canInheritPauseChange = (sessionID: SessionID, unarchived = false) =>
       sessions.requireExecutionHome(sessionID).pipe(
@@ -5084,7 +5075,7 @@ export const PromptInput = Schema.Struct({
   unarchive: Unarchive,
   unpause: Schema.optional(Schema.Boolean).annotate({
     description:
-      "Unpause a paused session before this prompt: its deferred tool calls run first, then the prompt. Without it a prompt to a paused session is stored and held until unpause, and so is any prompt to a subagent paused with its parent.",
+      "Unpause a paused session before this prompt: its deferred tool calls run first, then the prompt. Without it a prompt to a paused session is stored and held until unpause.",
   }),
   tools: Schema.optional(Schema.Record(Schema.String, Schema.Boolean)).annotate({
     description:

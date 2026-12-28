@@ -1,5 +1,4 @@
 import type { Message, PermissionRuleset } from "@opencode-ai/sdk/v2"
-import { Wildcard } from "@opencode-ai/core/util/wildcard"
 
 export function isDefaultTitle(title: string) {
   return /^(New session - |Child session - )\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(title)
@@ -14,20 +13,20 @@ export function sessionOutcome(messages: readonly Message[]) {
   return "finished"
 }
 
-// Whether a session's permission rules are sure to deny every tool of an MCP server, as opencode hides a tool whose
-// last matching rule denies it for every pattern. The server's tools are not known here, so any later rule that could
-// allow one of them counts as doing so.
+// Whether a session's permission rules are sure to deny every tool of an MCP server: one denies all tools or all of the
+// server's by name (`*`, `github_*`), and no later one could allow a tool of it. The TUI does not know the server's
+// tools, so a server whose tools are denied one by one is not called denied.
 export function mcpDenied(server: string, rules: PermissionRuleset) {
   // Tool names as opencode's McpCatalog.toolName builds them: `<server>_<tool>`, each part sanitized.
   const prefix = `${server.replace(/[^a-zA-Z0-9_-]/g, "_")}_`
   const denies = (rule: PermissionRuleset[number]) => rule.pattern === "*" && rule.action === "deny"
-  const blanket = rules.findLastIndex((rule) => denies(rule) && Wildcard.match(`${prefix}*`, rule.permission))
-  return blanket !== -1 && rules.slice(blanket + 1).every((rule) => denies(rule) || !matchesBelow(rule.permission, prefix))
-}
-
-// Whether a wildcard pattern matches any longer name that starts with `prefix`.
-function matchesBelow(pattern: string, prefix: string): boolean {
-  if (!prefix) return pattern !== ""
-  if (pattern[0] === "*") return matchesBelow(pattern.slice(1), prefix) || matchesBelow(pattern, prefix.slice(1))
-  return (pattern[0] === "?" || pattern[0] === prefix[0]) && matchesBelow(pattern.slice(1), prefix.slice(1))
+  const blanket = rules.findLastIndex((rule) => denies(rule) && ["*", `${prefix}*`].includes(rule.permission))
+  if (blanket === -1) return false
+  return rules.slice(blanket + 1).every((rule) => {
+    if (denies(rule)) return true
+    const wildcard = rule.permission.search(/[*?]/)
+    if (wildcard === -1) return !rule.permission.startsWith(prefix)
+    const start = rule.permission.slice(0, wildcard)
+    return !start.startsWith(prefix) && !prefix.startsWith(start)
+  })
 }

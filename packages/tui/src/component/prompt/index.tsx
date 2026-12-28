@@ -319,6 +319,14 @@ export function Prompt(props: PromptProps) {
   const dialog = useDialog()
   const toast = useToast()
   const status = createMemo(() => sync.data.session_status?.[props.sessionID ?? ""] ?? { type: "idle" })
+  const paused = createMemo(() => status().paused)
+  // A subagent under the very pause its parent is under. Sending would lift it here only, so Enter keeps the text until
+  // either is unpaused. A pause of its own, or one its parent has left behind, ends with the next prompt as in any session.
+  const pausedWithParent = createMemo(() => {
+    const own = paused()
+    const above = own?.root ? sync.data.session_status?.[own.root]?.paused : undefined
+    return own !== undefined && above?.at === own.at
+  })
   // What the running turn is doing, beside the spinner; its clock ticks only while a stage is shown.
   const stage = createMemo(() => {
     const value = status()
@@ -632,7 +640,7 @@ export function Prompt(props: PromptProps) {
     return text ? `${text} total` : undefined
   })
   const [statusWidth, setStatusWidth] = createSignal(0)
-  const pausedAbove = "its parent is paused, so new prompts wait"
+  const pausedAbove = "Paused with its parent. /unpause to send."
   const usageWidth = createMemo(() =>
     Bun.stringWidth([runtime(), usage()?.context, usage()?.cost].filter(Boolean).join(" · ")),
   )
@@ -644,8 +652,8 @@ export function Prompt(props: PromptProps) {
     const parent = { command: "session.parent", shortcut: parentShortcut(), label: "parent" }
     const previous = { command: "session.child.previous", shortcut: previousShortcut(), label: "prev" }
     const next = { command: "session.child.next", shortcut: nextShortcut(), label: "next" }
-    // Why a subagent's prompts wait goes before the keys.
-    const state = status().paused?.root ? Bun.stringWidth(`   paused   /unpause   ${pausedAbove} `) : 0
+    // Why Enter does not send goes before the keys.
+    const state = pausedWithParent() ? Bun.stringWidth(`    /unpause   ${pausedAbove} `) : 0
     const room =
       statusWidth() - Math.max(TuiLayout.Prompt.stateMinWidth, state) - TuiLayout.Prompt.statusGap - usageWidth()
     const needed = (keys: (typeof commands)[]) =>
@@ -747,7 +755,6 @@ export function Prompt(props: PromptProps) {
     })
   }
 
-  const paused = createMemo(() => status().paused)
   const approvedRunning = createMemo(
     () => !!props.sessionID && sdk.approvedAction?.get(props.sessionID)?.phase === "running",
   )
@@ -2189,6 +2196,7 @@ export function Prompt(props: PromptProps) {
       void exit()
       return true
     }
+    if (pausedWithParent()) return false
     const selectedModel = local.model.current()
     if (!selectedModel) {
       void promptModelWarning()
@@ -3664,9 +3672,14 @@ export function Prompt(props: PromptProps) {
                       setStageWidth(this.width)
                     }}
                   >
-                    <text fg={theme.textMuted} wrapMode="none">
-                      {stageText()}
-                    </text>
+                    <Show
+                      when={!pausedWithParent()}
+                      fallback={<StatusMessage title="Session paused" text={pausedAbove} fg={theme.warning} />}
+                    >
+                      <text fg={theme.textMuted} wrapMode="none">
+                        {stageText()}
+                      </text>
+                    </Show>
                   </box>
                 </Show>
                 {/* Only a notice gives way here; the interrupt hint stays whole beside a stage or a retry error. */}
@@ -3702,7 +3715,9 @@ export function Prompt(props: PromptProps) {
             </Match>
             <Match when={paused()}>
               <box flexDirection="row" gap={TuiLayout.Prompt.statusGap} paddingLeft={3} flexShrink={0}>
-                <text fg={theme.warning}>paused</text>
+                <Show when={!pausedWithParent()}>
+                  <text fg={theme.warning}>paused</text>
+                </Show>
                 <StatusButton label="/unpause" onPress={() => pauseAction("unpause")} />
               </box>
               {/* Only the message gives way, down to its ellipsis. /discard drops work, so it is named here but only typed. */}
@@ -3717,9 +3732,8 @@ export function Prompt(props: PromptProps) {
                 <StatusMessage
                   title="Session paused"
                   text={[
+                    pausedWithParent() && pausedAbove,
                     pauseTools().deferred > 0 && `${pauseTools().deferred} deferred, /discard`,
-                    // The server holds what is sent here: the pause belongs to the parent.
-                    paused()?.root && pausedAbove,
                     paused()?.reason,
                   ]
                     .filter(Boolean)
