@@ -1,4 +1,5 @@
 import { openUrl } from "@opencode-ai/core/open"
+import type { VcsBranchPage } from "@opencode-ai/sdk/v2"
 import type { MouseEvent } from "@opentui/core"
 import type { TuiPluginApi } from "@opencode-ai/plugin/tui"
 import type { TuiConfig } from "../config"
@@ -25,9 +26,14 @@ export function branchClick(
 
 async function open(api: TuiPluginApi, branch: string) {
   const page = (await api.client.vcs.branchPage(undefined, { throwOnError: true })).data
-  if (page?.url) return openUrl(page.url)
-  api.ui.toast({
-    message: page?.remote ? `${page.remote} has no page for ${branch}. Is it pushed?` : `${branch} has no remote`,
-    variant: "info",
-  })
+  // The label can be older than the checkout, and another branch's page is not what was clicked.
+  if (page?.url && page.branch === branch) return openUrl(page.url)
+  api.ui.toast({ message: noPage(page, branch), variant: "info" })
+}
+
+function noPage(page: VcsBranchPage | undefined, branch: string) {
+  if (page?.branch && page.branch !== branch) return `The checkout is on ${page.branch} now, not on ${branch}`
+  if (page?.alias) return `${page.alias} is an SSH alias, so the web address of ${page.remote} is not known`
+  if (page?.remote) return `${page.remote} has no page for ${branch}. Is it pushed?`
+  return `${branch} has no remote`
 }

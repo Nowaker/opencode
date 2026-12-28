@@ -26,7 +26,7 @@ const branch = "fix/a-branch-name-that-is-too-long-for-one-row"
 const root = path.dirname(path.dirname(directory))
 const shown = path.relative(root, directory)
 
-async function withFooter(options: { open: boolean; home?: boolean; url?: string }, body: (rig: PromptRig) => Promise<void>) {
+async function withFooter(options: { open: boolean; home?: boolean; url?: string; page?: object }, body: (rig: PromptRig) => Promise<void>) {
   await withPrompt(body, {
     width: 160,
     home: options.home,
@@ -35,7 +35,7 @@ async function withFooter(options: { open: boolean; home?: boolean; url?: string
     clipboard: { write: async (text) => void copied.push(text) },
     fetch: (url) => {
       if (url.pathname === "/vcs") return json({ branch })
-      if (url.pathname === "/vcs/branch-page") return json({ branch, remote: "origin", url: options.url })
+      if (url.pathname === "/vcs/branch-page") return json({ branch, remote: "origin", url: options.url, ...options.page })
     },
   })
 }
@@ -67,6 +67,21 @@ test("the home screen opens the branch too, and says when its remote has no page
     expect(frame).toContain("origin has no page for")
     expect(opened).toEqual([])
     expect(copied).toEqual([])
+  })
+})
+
+test("a checkout that moved to another branch opens nothing", async () => {
+  const page = { branch: "other", url: "https://gitlab.com/group/project/-/tree/other" }
+  await withFooter({ open: true, home: true, page }, async (rig) => {
+    expect(await click(rig, "too-long")).toContain("is on other now")
+    expect(opened).toEqual([])
+  })
+})
+
+test("a remote on an SSH alias says so", async () => {
+  await withFooter({ open: true, home: true, page: { alias: "work" } }, async (rig) => {
+    expect(await click(rig, "too-long")).toContain("work is an SSH alias")
+    expect(opened).toEqual([])
   })
 })
 

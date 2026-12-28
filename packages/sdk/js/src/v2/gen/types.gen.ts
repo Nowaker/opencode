@@ -2625,6 +2625,7 @@ export type VcsBranchPage = {
   branch?: string
   remote?: string
   url?: string
+  alias?: string
 }
 
 export type VcsFileStatus = {
