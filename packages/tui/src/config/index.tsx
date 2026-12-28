@@ -168,6 +168,10 @@ export const Sidebar = Schema.Struct({
   todo_summary: Schema.optional(SidebarTodoSummary),
   todo_summary_style: Schema.optional(SidebarTodoSummaryStyle),
   todo_completed: Schema.optional(SidebarTodoCompleted),
+  todo_filter: Schema.optional(Schema.Boolean).annotate({
+    description:
+      "Show the buttons [ ] [•] [✓] at the right of the sidebar Todo heading, which show (green) or hide (red) the open, current and completed todos (default: false). What they hide is remembered",
+  }),
 }).annotate({ description: "Session sidebar settings" })
 export type Sidebar = Schema.Schema.Type<typeof Sidebar>
 
