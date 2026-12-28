@@ -1257,7 +1257,10 @@ for (const ending of ["breaks after its tool ran", "stands still after its call 
       if (stalls) {
         expect(Bun.spawnSync(["mkfifo", file]).exitCode).toBe(0)
         yield* Effect.addFinalizer(() =>
-          Effect.try(() => closeSync(openSync(file, constants.O_WRONLY | constants.O_NONBLOCK))).pipe(Effect.ignore))
+          Effect.try({
+            try: () => closeSync(openSync(file, constants.O_WRONLY | constants.O_NONBLOCK)),
+            catch: (cause) => cause,
+          }).pipe(Effect.ignore))
       }
       fixture.enqueue("openai", { refusal: "quota_exhausted" })
       fixture.enqueue("anthropic",
