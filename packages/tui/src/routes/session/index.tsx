@@ -24,7 +24,13 @@ import { useProject } from "../../context/project"
 import { compareMessage, useSync, type HiddenEdge } from "../../context/sync"
 import { HiddenMessagesDivider, loadAllNote } from "./hidden-divider"
 import { HistoryErrorRow } from "./history-error"
-import { BashBackgroundAction } from "./bash-background-action"
+import {
+  BashBackgroundAction,
+  BashBackgroundButton,
+  bashBackgroundWidth,
+  useBashBackground,
+  type BashBackground,
+} from "./bash-background-action"
 import type { ApprovedActionActivity } from "@opencode-ai/plugin"
 import { activityShown, approvedPreviewLines, describeActivity, isReceipt } from "./approved-action"
 import { useEvent } from "../../context/event"
@@ -3327,6 +3333,8 @@ type ToolBox = {
   readonly timestamp: () => string | undefined
   /** Whether the output's own hint is the last line, so the time goes on after it. */
   readonly endsWithHint: () => boolean
+  /** What a running Bash command offers in the last row, where its actions come once it has ended. */
+  readonly background: () => BashBackground | undefined
 }
 const toolBox = createContext<ToolBox>()
 
@@ -3341,6 +3349,7 @@ function ToolBoxProvider(props: {
   output: boolean
   held?: boolean
   hint?: boolean
+  background?: BashBackground
   children: JSX.Element
 }) {
   const ctx = use()
@@ -3349,12 +3358,21 @@ function ToolBoxProvider(props: {
   const callCompact = () => call?.compact() === true
   const outputCompact = () => outputIsCompact(ctx, props.part, callCompact(), props.held)
   const joined = createMemo(() => props.output && !(callCompact() && outputCompact()))
-  const timestamp = createMemo(() =>
-    joined() ? formatToolTimestamp(props.part.state, toolFooter(ctx, props.part)) : undefined,
-  )
   const endsWithHint = () => props.hint === true && !outputCompact() && props.part.state.status !== "error"
+  const timestamp = createMemo(() => {
+    if (!joined()) return
+    const footer = toolFooter(ctx, props.part)
+    const button = props.background ? bashBackgroundWidth(props.background) : 0
+    if (button === 0) return formatToolTimestamp(props.part.state, footer)
+    // The button and the hint stay whole on their row: the message ID gives way first, then the time, then the stopwatch.
+    // Taken off the width: the bar and indent (3), a scrollbar (2), the gap before the button (2) and the longer hint.
+    const room = ctx.width - 7 - button - (endsWithHint() ? "Click to collapse · ".length : 0)
+    return [footer, { ...footer, messageID: undefined }, { ...footer, messageID: undefined, time: false }]
+      .map((show) => formatToolTimestamp(props.part.state, show))
+      .find((text) => text !== undefined && text.length <= room)
+  })
   return (
-    <toolBox.Provider value={{ part: () => props.part, joined, callCompact, outputCompact, hover, setHover, timestamp, endsWithHint }}>
+    <toolBox.Provider value={{ part: () => props.part, joined, callCompact, outputCompact, hover, setHover, timestamp, endsWithHint, background: () => props.background }}>
       {props.children}
     </toolBox.Provider>
   )
@@ -3419,11 +3437,32 @@ function ToolBoxEnd(props: { box: ToolBox }) {
             <text ref={markOwnIds} flexGrow={1} flexShrink={1} fg={theme.textMuted}>
               {props.box.timestamp()}
             </text>
-            <ToolActions part={props.box.part()} />
+            <ToolBoxControls box={props.box} />
           </box>
         </ToolBoxPiece>
       </Show>
+      <Show when={props.box.background()?.error()}>
+        {(error) => (
+          <ToolBoxPiece>
+            <text fg={theme.warning}>{error()}</text>
+          </ToolBoxPiece>
+        )}
+      </Show>
     </>
+  )
+}
+
+// At the right end of the last row: the actions of a call that has ended, before that what a running one offers.
+function ToolBoxControls(props: { box: ToolBox }) {
+  return (
+    <Show
+      when={toolSettled(props.box.part())}
+      fallback={
+        <Show when={props.box.background()}>{(background) => <BashBackgroundButton background={background()} />}</Show>
+      }
+    >
+      <ToolActions part={props.box.part()} />
+    </Show>
   )
 }
 
@@ -4432,6 +4471,7 @@ function BlockTool(props: {
   onClick?: () => void
   part?: ToolPart
   spinner?: boolean
+  /** Below everything else while the call has no output; its box has it in the last row after that. */
   action?: JSX.Element
 }) {
   const { theme } = useTheme()
@@ -4451,8 +4491,13 @@ function BlockTool(props: {
   })
   const settled = () => props.part !== undefined && toolSettled(props.part)
   const actions = () => (
-    <Show when={joined() ? (!props.part && box!.endsWithHint() ? box!.part() : undefined) : props.part}>
-      {(part) => <ToolActions part={part()} />}
+    <Show
+      when={joined()}
+      fallback={<Show when={props.part}>{(part) => <ToolActions part={part()} />}</Show>}
+    >
+      <Show when={!props.part && box!.endsWithHint()}>
+        <ToolBoxControls box={box!} />
+      </Show>
     </Show>
   )
   return (
@@ -4524,7 +4569,7 @@ function BlockTool(props: {
           {actions()}
         </box>
       </Show>
-      {props.action}
+      <Show when={!joined()}>{props.action}</Show>
     </box>
   )
 }
@@ -4534,6 +4579,12 @@ function Shell(props: ToolProps) {
   const summary = useToolCallSummary(props.part)
   const ctx = use()
   const call = useContext(toolCallScope)
+  const background = useBashBackground({
+    get part() {
+      return props.part
+    },
+    sessionID: ctx.sessionID,
+  })
   const isRunning = createMemo(() => props.part.state.status === "running")
   const output = createMemo(() => stripAnsi(stringValue(props.metadata.output)?.trim() ?? ""))
   const [commandExpanded, setCommandExpanded] = createSignal(false)
@@ -4587,7 +4638,7 @@ function Shell(props: ToolProps) {
   }
 
   return (
-    <ToolBoxProvider part={props.part} output={Boolean(output())} hint={collapsed().overflow}>
+    <ToolBoxProvider part={props.part} output={Boolean(output())} hint={collapsed().overflow} background={background}>
       <ToolCallDisclosure
         part={props.part}
         copyText={() => [summary.text(), `$ ${command()}`].filter(Boolean).join("\n\n")}
@@ -4604,7 +4655,7 @@ function Shell(props: ToolProps) {
             title={summary.text()}
             titleRef={summary.ref}
             part={props.part}
-            action={<BashBackgroundAction part={props.part} sessionID={ctx.sessionID} />}
+            action={<BashBackgroundAction background={background} />}
             hint={expandHint(commandOverflow(), commandExpanded())}
             collapsed={() => hiddenBehindHint(commandLimit(), commandExpanded() || searchCommand(), `$ ${command()}`)}
             onClick={commandOverflow() || expandableOutput() ? toggleCall : undefined}

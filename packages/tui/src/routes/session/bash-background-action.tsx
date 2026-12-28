@@ -20,11 +20,13 @@ export type BashBackgroundOwner = {
   readonly move: (target: BashBackgroundTarget) => Promise<string | undefined>
 }
 
-export function BashBackgroundAction(props: { readonly part: ToolPart; readonly sessionID: string }) {
-  const { theme } = useTheme()
+/**
+ * What the button that moves a running Bash command to the background says and does. The call keeps this rather than the
+ * button, which changes place once there is output.
+ */
+export function useBashBackground(props: { readonly part: ToolPart; readonly sessionID: string }) {
   const sdk = useSDK()
   const project = useProject()
-  const [hover, setHover] = createSignal(false)
   const [moving, setMoving] = createSignal(false)
   const [error, setError] = createSignal<string>()
 
@@ -63,10 +65,6 @@ export function BashBackgroundAction(props: { readonly part: ToolPart; readonly 
     }
     setMoving(false)
   }
-  const click = onClick((event: MouseEvent) => {
-    event.stopPropagation()
-    void move()
-  })
 
   useBindings(() => ({
     commands: enabled()
@@ -85,34 +83,68 @@ export function BashBackgroundAction(props: { readonly part: ToolPart; readonly 
       : [],
   }))
 
+  const label = createMemo(() => {
+    if (!show() || error()) return
+    return moving() ? "Sending to background..." : "Send to background"
+  })
+  return {
+    /** The button's text; undefined while there is no button. */
+    label,
+    enabled,
+    error: () => (show() ? error() : undefined),
+    move: () => void move(),
+  }
+}
+
+export type BashBackground = ReturnType<typeof useBashBackground>
+
+/** The columns the button takes. */
+export function bashBackgroundWidth(background: BashBackground) {
+  const label = background.label()
+  return label === undefined ? 0 : label.length + 2
+}
+
+export function BashBackgroundButton(props: { readonly background: BashBackground }) {
+  const { theme } = useTheme()
+  const [hover, setHover] = createSignal(false)
+  const click = onClick((event: MouseEvent) => {
+    event.stopPropagation()
+    props.background.move()
+  })
   return (
-    <Show when={show()}>
-      <box flexDirection="column" alignItems="flex-end" paddingRight={1}>
-        <Show
-          when={error()}
-          fallback={
-            <box
-              paddingLeft={1}
-              paddingRight={1}
-              backgroundColor={hover() && enabled() ? theme.backgroundMenu : theme.backgroundElement}
-              onMouseOver={() => setHover(true)}
-              onMouseOut={() => setHover(false)}
-              onMouseDown={(event) => {
-                event.stopPropagation()
-                click.onMouseDown(event)
-              }}
-              onMouseUp={(event) => {
-                event.stopPropagation()
-                click.onMouseUp(event)
-              }}
-            >
-              <text fg={moving() ? theme.textMuted : theme.text}>
-                {moving() ? "Sending to background..." : "Send to background"}
-              </text>
-            </box>
-          }
+    <Show when={props.background.label()}>
+      {(label) => (
+        <box
+          flexShrink={0}
+          paddingLeft={1}
+          paddingRight={1}
+          backgroundColor={hover() && props.background.enabled() ? theme.backgroundMenu : theme.backgroundElement}
+          onMouseOver={() => setHover(true)}
+          onMouseOut={() => setHover(false)}
+          onMouseDown={(event) => {
+            event.stopPropagation()
+            click.onMouseDown(event)
+          }}
+          onMouseUp={(event) => {
+            event.stopPropagation()
+            click.onMouseUp(event)
+          }}
         >
-          <text fg={theme.warning}>{error()}</text>
+          <text fg={props.background.enabled() ? theme.text : theme.textMuted}>{label()}</text>
+        </box>
+      )}
+    </Show>
+  )
+}
+
+/** The button on a row of its own, for a command that has no output yet. */
+export function BashBackgroundAction(props: { readonly background: BashBackground }) {
+  const { theme } = useTheme()
+  return (
+    <Show when={props.background.label() || props.background.error()}>
+      <box flexDirection="column" alignItems="flex-end" paddingRight={1}>
+        <Show when={props.background.error()} fallback={<BashBackgroundButton background={props.background} />}>
+          {(error) => <text fg={theme.warning}>{error()}</text>}
         </Show>
       </box>
     </Show>
