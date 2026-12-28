@@ -2621,6 +2621,13 @@ export type VcsInfo = {
   default_branch?: string
 }
 
+export type VcsBranchPage = {
+  branch?: string
+  remote?: string
+  url?: string
+  alias?: string
+}
+
 export type VcsFileStatus = {
   file: string
   additions: number
@@ -9240,6 +9247,34 @@ export type VcsGetResponses = {
 }
 
 export type VcsGetResponse = VcsGetResponses[keyof VcsGetResponses]
+
+export type VcsBranchPageData = {
+  body?: never
+  path?: never
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/vcs/branch-page"
+}
+
+export type VcsBranchPageErrors = {
+  /**
+   * Bad request
+   */
+  400: BadRequestError
+}
+
+export type VcsBranchPageError = VcsBranchPageErrors[keyof VcsBranchPageErrors]
+
+export type VcsBranchPageResponses = {
+  /**
+   * VCS branch page
+   */
+  200: VcsBranchPage
+}
+
+export type VcsBranchPageResponse = VcsBranchPageResponses[keyof VcsBranchPageResponses]
 
 export type VcsStatusData = {
   body?: never

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { testRender } from "@opentui/solid"
-import { abbreviateHome } from "../src/runtime"
+import { abbreviateHome, displayPath } from "../src/runtime"
 import { TuiPathsProvider, useTuiPaths } from "../src/context/runtime"
 
 test("abbreviates paths within home boundaries", () => {
@@ -34,4 +34,15 @@ test("provides focused immutable runtime inputs", async () => {
   } finally {
     app.renderer.destroy()
   }
+})
+
+test("a directory shows below its deepest root, or else with the home directory as ~", () => {
+  const show = (input: string) => displayPath(input, "/home/test", ["~/projects", "/home/test/projects/work/", "/Volumes/code"])
+  expect(show("/home/test/projects/group/app")).toBe("group/app")
+  expect(show("/home/test/projects/work/app")).toBe("app")
+  expect(show("/Volumes/code/group/app")).toBe("group/app")
+  expect(show("/home/test/projects")).toBe("~/projects")
+  expect(show("/home/test/projects-old/app")).toBe("~/projects-old/app")
+  expect(show("/srv/app")).toBe("/srv/app")
+  expect(displayPath("/home/test/app", "/home/test", ["~"])).toBe("app")
 })

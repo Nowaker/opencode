@@ -872,6 +872,17 @@ export const Startup = Schema.Struct({
   }),
 }).annotate({ description: "Startup settings" })
 
+export const PathDisplay = Schema.Struct({
+  roots: Schema.optional(Schema.Array(Schema.String)).annotate({
+    description:
+      "Directories that hold your projects, such as '~/projects'. The prompt, the sidebar and the home screen show a directory inside one by its path below it, such as 'group/app' for ~/projects/group/app; the deepest one wins. Any other directory shows in full, with your home directory as ~ (default: none)",
+  }),
+  open_branch: Schema.optional(Schema.Boolean).annotate({
+    description:
+      "A click on the branch after the directory in the sidebar and on the home screen opens it on GitLab, GitHub or wherever its remote is, instead of copying the directory (default: false)",
+  }),
+}).annotate({ description: "How directories show in the prompt, the sidebar and the home screen" })
+
 const AgentDisplayName = (where: string, fallback: string) =>
   Schema.optional(Schema.Literals(["full", "shortened", "none"])).annotate({
     description: [
@@ -951,6 +962,7 @@ export const Info = Schema.Struct({
   }),
   footer: Schema.optional(Footer),
   agent_display: Schema.optional(AgentDisplay),
+  path_display: Schema.optional(PathDisplay),
   datetime_format: Schema.optional(DateTimeFormat),
   tool_output: Schema.optional(ToolOutput),
   tool_input: Schema.optional(ToolInput),
