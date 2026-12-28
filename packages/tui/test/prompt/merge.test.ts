@@ -145,4 +145,24 @@ describe("mergeFailedPrompt", () => {
     expect(placeholders(merged!.prompt)).toEqual(["[Pasted ~4 lines]"])
     expect(merged?.caret(0)).toBe(failedText.length + 6)
   })
+
+  test("below, the failed draft moves with its parts, a shell line gets its mark back, and the caret stays", () => {
+    const text = "see [Image 1]"
+    const failedText = "cat [Image 1] [Pasted ~3 lines]"
+    const other = { ...image(failedText, "[Image 1]"), url: "data:image/png;base64,BB==" } as PromptInfo["parts"][number]
+    const failed = { input: failedText, mode: "shell" as const, parts: [other, pasted(failedText, "[Pasted ~3 lines]")] }
+    const merged = mergeFailedPrompt(failed, { input: text, mode: "normal", parts: [image(text, "[Image 1]")] }, "below")!
+    expect(merged.prompt.input).toBe(`${text}\n\n--\n\n!cat [Image 2] [Pasted ~3 lines]`)
+    expect(placeholders(merged.prompt)).toEqual(["[Image 1]", "[Image 2]", "[Pasted ~3 lines]"])
+    expect(merged.caret(4)).toBe(4)
+  })
+
+  test("a top text that would run gets a line above it, and its parts and the caret move with it", () => {
+    const text = "/work @explore"
+    const current = { input: text, parts: [agent(text, "@explore")] }
+    const merged = mergeFailedPrompt({ input: "/work b", parts: [] }, current, "below", (top) => top.startsWith("/work"))!
+    expect(merged.prompt.input).toBe(`--\n\n${text}\n\n--\n\n/work b`)
+    expect(placeholders(merged.prompt)).toEqual(["@explore"])
+    expect(merged.caret(text.length)).toBe("--\n\n".length + text.length)
+  })
 })

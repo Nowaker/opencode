@@ -33,8 +33,8 @@ When the terminal reports that OpenCode has lost focus, spinner updates and cont
 
 The prompt clears as soon as you press Enter. In the transcript, a **SUBMITTING** preview stands in for the prompt until its stored message and text are available. If submission takes longer than a moment, the status line below the prompt shows **Submitting prompt**.
 
-- **The server rejects it.** The TUI shows **Failed to send prompt** and puts your text and attachments back in the prompt, ready to send again. If you have typed something new in the meantime, the rejected prompt goes above it, separated by a `--` line, and the cursor stays where it was in your new text. If your new text already contains the rejected prompt, nothing changes. The status line keeps a note of what happened until you send another prompt.
-- **The outcome is unknown.** When the connection drops or a proxy answers with a gateway error, the server may still have received the prompt. The TUI checks by looking the message up, and keeps checking every 5 seconds for two minutes. Until it is found, the transcript marks it **UNCONFIRMED** and the status line shows **Prompt may not have been received**. Click **Resend** beside it, or run **Resend unconfirmed prompt** from the command palette, to send it again. To edit it before sending, run **Restore unconfirmed prompt** instead.
+- **The server rejects it.** The TUI shows **Failed to send prompt** and puts your text and attachments back in the prompt, ready to send again. If you have typed something new in the meantime, the rejected prompt goes above it, separated by a `--` line, and the cursor stays where it was in your new text. A slash command or a `!command` that was not sent goes below your new text instead, as you typed it. What stands in the prompt then is one message: <kbd>enter</kbd> sends it and runs nothing. Several that come back at once keep the order you sent them in. If your new text already contains the rejected prompt, nothing changes. The status line keeps a note of what happened until you send another prompt. The transcript keeps the reason for longer: a [**Not sent** box](#prompts-that-were-not-sent) where the prompt would have been.
+- **The outcome is unknown.** When the connection drops or a proxy answers instead of the server, the server may still have received the prompt. The TUI checks by looking the message up, and keeps checking every 5 seconds for two minutes. Until it is found, the transcript marks it **UNCONFIRMED** and the status line shows **Prompt may not have been received**. Click **Resend** beside it, or run **Resend unconfirmed prompt** from the command palette, to send it again. To edit it before sending, run **Restore unconfirmed prompt** instead.
 - **The server accepted it, but the transcript has not caught up.** If live updates were missed, the preview reads **ACCEPTED** and the status line shows **Prompt accepted · syncing transcript**. OpenCode retries only the read, up to 24 attempts, with five seconds between attempts. The preview gives way to the stored row when its message and text are available. If the stored row is already in hidden history, load that history to see it. If readback runs out of attempts, the preview reads **ACCEPTED · TRANSCRIPT NOT LOADED** and automatic reads stop. Reopen the session in a fresh TUI to read it again; don't resend an accepted prompt. Deleting the session clears any remaining preview.
 
 A resend looks the message up first and reuses the same message ID, so a prompt that did arrive is never stored or answered twice. The server treats a prompt whose message ID it already has as the same prompt: it waits for the first send if that is still in progress, and otherwise returns the reply it already has instead of starting another turn, even when that turn failed or was interrupted.
@@ -158,6 +158,7 @@ These parts of the screen act when you click them. Where a keybind or slash comm
 | Directory | Below the prompt, the session sidebar footer, the home screen footer | Copies the directory's path. On the home screen footer, a plugin can take the click instead (see below) |
 | Model in a message footer | After `▣` and the agent below an answer | Opens the model picker with the model that turn ran on highlighted |
 | Vibeterm section | The top of a delivered prompt | Opens or closes the full delivery record; a right click copies the blocks. Never opens the message actions. See [Delivery provenance](#delivery-provenance) |
+| **details**, **copy** and the request ID | In the box of a [failed turn](#failed-turns) | Opens the complete error, copies it, copies the ID |
 | Apply revert | The revert card at the end of the transcript, after `/undo` | Makes the revert permanent. See [Apply revert](#apply-revert). The rest of the card asks to redo |
 | Session title | Top of the session sidebar | Renames the session (`/rename`) |
 | Session ID | Below the session title in the sidebar | Copies the ID |
@@ -830,7 +831,7 @@ Wait for **Saved to …**: the TUI needs the bridge to confirm the save. If a sa
 | Key          | Shows                                                                                    | Applies to                                                                  | Default            |
 | ------------ | ---------------------------------------------------------------------------------------- | --------------------------------------------------------------------------- | ------------------ |
 | `agent`      | The agent that ran the turn                                                              | `assistant`                                                                 | `"all"`            |
-| `model`      | The model the turn ran on, named per `model_label`                                       | `assistant`                                                                 | `"all"`            |
+| `model`      | The model the turn ran on, named per `model_label`                                       | `assistant`, `error`                                                        | `"all"`            |
 | `variant`    | The variant the turn ran with, such as its reasoning effort (`high`), after the model    | `assistant`                                                                 | `"none"`           |
 | `machine`    | The Vibeterm machine that wrote the message, as `@mini`, after the variant               | `user`, `assistant`                                                         | `"assistant"`      |
 | `time`       | When the entry happened                                                                  | `user`, `assistant`, `text`, `reasoning`, `tool`, `error`, `compaction`     | see below          |
@@ -845,7 +846,7 @@ Wait for **Saved to …**: the TUI needs the bridge to confirm the save. If a sa
 | `text`       | Below an assistant text block, when it finished               |
 | `reasoning`  | In the thinking block header                                  |
 | `tool`       | Every tool call, plugin and MCP tools included                |
-| `error`      | In the error box of a failed turn                             |
+| `error`      | In the box of a failed turn                                   |
 | `compaction` | In the compaction divider, when compaction started            |
 
 A type a key does not apply to has no effect, so `"all"` and `"important"` select only the entries listed under _Applies to_. A turn's last message always has a footer; `time`, `duration` and `message_id` also give its earlier messages, such as tool-call steps, a footer once they finish. A time from today shows the time of day; an older one shows the date, then the time, written per [`datetime_format`](#date-and-time-format). On a tool call, `time`, `duration` and `message_id` follow the call on one line, `· 9:16 PM · 1.5s · msg_...`; a call drawn as a block, or one whose arguments span lines, puts them on its own last line so a long command or prompt cannot push them out of sight. A block that ends in a hint keeps them on that line: `Click to expand · 9:16 PM · 1.5s`.
@@ -872,6 +873,29 @@ A prompt's footer sits one blank line below the prompt's text, unless the text a
 ```
 
 The `/timestamps`, `/turn-times` and `/turn-durations` commands flip prompt times, turn times and turn durations, as described in [Settings with a toggle](#settings-with-a-toggle).
+
+### Failed turns
+
+When a turn ends with an error, a box in the transcript says what went wrong: the error's first sentence, then the time and the model it ran on, which [`footer.time` and `footer.model`](#footer) can hide. Click **details** for the complete error as OpenCode stored it, with everything the provider sent along. Beside it, **copy** copies all of that, and a click on the request ID, where there is one, copies the ID. Find in chat searches the complete error too, and opens the details on a match inside them.
+
+A TUI plugin can word these boxes with `api.turnErrors.register({ describe, act })`:
+
+- `describe(input, change)` gets the error with its session, message, provider and model IDs, and `newest`: whether the turn is the session's last one with nothing after it. It returns a `title`, a `details` function that gives the complete error, and optionally a `next` line, a `requestID` and `actions`. OpenCode asks once per box and again when one of those inputs or the stored error changes, never on a repaint. It calls `details` once, when somebody first opens, copies or searches the error.
+- To change the words later, such as for a countdown to the next try, call `change` with a new answer, until `input.signal` aborts.
+- `actions` are labels shown before **details**; a click hands the action's ID to `act`.
+
+The error toast shows the same title.
+
+### Prompts that were not sent
+
+When the server certainly did not store a prompt or a slash command, the same kind of box stands in the transcript where it would have been. It starts with **Not sent:** and says where your text went: back in the prompt, above anything you typed since.
+
+- A prompt refused on purpose, by a [plugin](/docs/plugins#refuse-a-prompt) or by OpenCode itself, shows the message written for you. Past 4,000 characters it is cut, and says so.
+- An error the server did not expect, after which the prompt is not in the session, shows a title and opens the error with **details**, as a failed turn does: its message, and the reference that finds it in the server log. `api.turnErrors` words it too: `describe` gets it without a `messageID`, and `newest` is `false`.
+
+When it isn't certain, there is no such box. A prompt whose answer was lost, or that a proxy gave up on, reads **UNCONFIRMED** (see [above](#when-a-prompt-fails-to-send)). When the message is found in the session, only not with the text you sent because a plugin replaced it, it reads **ALREADY STORED**: there is nothing to resend, and **Restore text** below the prompt brings your text back. A slash command or `!` command has no such check: its text comes back to the prompt with the note **It isn't known whether this was sent**, so look before you send it again.
+
+The TUI keeps the last 20 of these boxes until it exits; they are not stored with the session. The **Errors** choice of Chat visibility and `footer.time` apply to them.
 
 ### Agent names
 

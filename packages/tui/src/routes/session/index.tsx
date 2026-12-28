@@ -148,6 +148,7 @@ import {
 } from "../../util/tool-input"
 import parsers from "../../parsers-config"
 import { errorMessage } from "../../util/error"
+import { createTurnErrorCard, createTurnErrorTexts } from "../../plugin/turn-errors"
 import { Toast, useToast } from "../../ui/toast"
 import { useKV } from "../../context/kv.tsx"
 import stripAnsi from "strip-ansi"
@@ -199,7 +200,7 @@ import { genericOutputIsData } from "../../util/generic-output"
 import type { TuiTextClickHandler } from "@opencode-ai/plugin/tui"
 import { secondTicker } from "../../util/ticker"
 import { RunningToolProgress } from "./tool-live-progress"
-import { isClick, onClick } from "../../ui/click"
+import { copyText, isClick, onClick } from "../../ui/click"
 import { DialogModel } from "../../component/dialog-model"
 import { TranscriptFilter } from "./transcript-filter"
 import { toolOutputRowID, TranscriptDisclosure } from "./transcript-disclosure"
@@ -220,7 +221,7 @@ import { toolBodySources, type ToolBodySource } from "./find-tool-body"
 import { toolCallText } from "./tool-call-text"
 import type { createSessionChatVisibility } from "./session-chat-visibility"
 import type { ThinkingMode } from "./transcript-visibility"
-import { usePromptAdmission } from "../../prompt/admission"
+import { usePromptAdmission, type Refusal } from "../../prompt/admission"
 
 addDefaultParsers(parsers.parsers)
 
@@ -506,6 +507,19 @@ export function Session(props: {
   })
 
   const backgroundEnd = createBackgroundEnds(messagesBeforeRevert, (messageID) => sync.data.part[messageID] ?? [])
+
+  // A refused prompt stands where it would have been stored: before the first message that came after it was sent.
+  const refused = createMemo(() => {
+    const positions = new Map<string | undefined, Refusal[]>()
+    const refusals = admission.refusals(route.sessionID)
+    if (!refusals.length) return positions
+    const drawn = transcript().slice(0, messagesBeforeRevert().length)
+    for (const refusal of refusals) {
+      const before = drawn.find((item) => item.time.created > refusal.time.created)?.id
+      positions.set(before, [...(positions.get(before) ?? []), refusal])
+    }
+    return positions
+  })
 
   const lastAssistant = createMemo(() => {
     return messages().findLast((x) => x.role === "assistant")
@@ -1944,6 +1958,7 @@ export function Session(props: {
     const reach = genericFindReach(part, showGenericToolOutput(part.tool), tuiConfig.syntax?.tool_input === true, filter().tool_outputs.shown)
     return toolBodySources(part, { kind: "generic", input: yaml ? "yaml" : "inline", error: yaml ? "block" : "inline", output: reach, syntax: tuiConfig.syntax?.tool_output })
   }
+  const findTurnError = createTurnErrorTexts(pluginRuntime.turnErrors)
   const find = useSessionFind({
     sessionID: () => route.sessionID,
     available: () => !!session() && visible() && !applyingRevert() && prompt?.current.mode !== "shell",
@@ -1965,7 +1980,7 @@ export function Session(props: {
         }
       },
       project: (record, budget) => findReceipt(record.info, record.parts) ? { complete: true, leaves: [] }
-        : projectOlderFindBody(record, { localizeUser: findUserTimes, preparation: findPreparation(), tool: findTool, hasUnindexedToolText }, budget),
+        : projectOlderFindBody(record, { localizeUser: findUserTimes, preparation: findPreparation(), tool: findTool, turnError: findTurnError, hasUnindexedToolText }, budget),
     },
     messageAnchor: (messageID) => {
       const loaded = new Map(bodyMessages().map((record) => [record.info.id, record]))
@@ -1988,6 +2003,7 @@ export function Session(props: {
     messages: bodyMessages,
     localizeUser: findUserTimes,
     tool: findTool,
+    turnError: findTurnError,
     hasUnindexedToolText,
     preparation: findPreparation,
     register: find.registerProjected,
@@ -2144,6 +2160,7 @@ export function Session(props: {
                       <Show when={index() === approvedAnchor() ? approvedActivity() : undefined}>
                         {(activity) => <ApprovedActionRow activity={activity()} />}
                       </Show>
+                      <For each={refused().get(message.id)}>{(refusal) => <RefusedPrompt refusal={refusal} />}</For>
                       <For each={submitting().positions.get(message.id)}>
                         {(entry) => <SubmittingPrompt entry={entry} />}
                       </For>
@@ -2316,6 +2333,7 @@ export function Session(props: {
                 <Show when={approvedAnchor() === -1 ? approvedActivity() : undefined}>
                   {(activity) => <ApprovedActionRow activity={activity()} />}
                 </Show>
+                <For each={refused().get(undefined)}>{(refusal) => <RefusedPrompt refusal={refusal} />}</For>
                 <For each={submitting().positions.get(undefined)}>{(entry) => <SubmittingPrompt entry={entry} />}</For>
                 <Show when={nextTurnPending()}>{(profile) => <NextTurnNotice kind="pending" profile={profile()} />}</Show>
               </scrollbox>
@@ -2525,7 +2543,9 @@ function SubmittingPrompt(props: { entry: SubmittingEntry }) {
                 : props.entry.state === "confirmed"
                   ? "ACCEPTED"
                   : props.entry.state === "unknown"
-                    ? "UNCONFIRMED"
+                    ? props.entry.stored
+                      ? "ALREADY STORED"
+                      : "UNCONFIRMED"
                     : "SUBMITTING"}{" "}
             </span>
           </text>
@@ -2859,6 +2879,7 @@ function AssistantMessage(props: { message: AssistantMessage; parts: Part[]; las
   const { theme } = useTheme()
   const sync = useSync()
   const messages = createMemo(() => sync.data.message[props.message.sessionID] ?? [])
+  const newest = createMemo(() => !props.busy && messages().at(-1)?.id === props.message.id)
   const model = createMemo(() =>
     Model.label(ctx.providers(), props.message.providerID, props.message.modelID, ctx.tui.model_label),
   )
@@ -2993,31 +3014,10 @@ function AssistantMessage(props: { message: AssistantMessage; parts: Part[]; las
           </text>
         </box>
       </Show>
-      <Show when={props.message.error && props.message.error.name !== "MessageAbortedError"}>
-        <TranscriptDisclosure compact={!ctx.filter().errors.shown} label="Turn error" id={`${props.message.id}:error`} findReveal={ctx.find.revealing(`${props.message.id}:error`)} copyText={() => errorMessage(props.message.error)}>
-          <box
-            id={ctx.filter().errors.shown ? `${props.message.id}:error` : undefined}
-            ref={(el: BoxRenderable) => alwaysSeparate.add(el)}
-            border={["left"]}
-            paddingTop={1}
-            paddingBottom={1}
-            paddingLeft={2}
-            marginTop={1}
-            backgroundColor={theme.backgroundPanel}
-            customBorderChars={SplitBorder.customBorderChars}
-            borderColor={theme.error}
-          >
-            <text fg={theme.textMuted} ref={findTextRef(props.message.id, `${props.message.id}:error`, `${props.message.id}:error`, findBodyOrdinal(props.parts.length))}>{errorMessage(props.message.error)}</text>
-            <Show when={ctx.footer("time", "error", props.message.id)}>
-              <text fg={theme.textMuted}>
-                {Locale.todayTimeOrDateFirst(
-                  props.message.time.completed ?? props.message.time.created,
-                  ctx.tui.datetime_format,
-                )}
-              </text>
-            </Show>
-          </box>
-        </TranscriptDisclosure>
+      <Show when={props.message.error?.name !== "MessageAbortedError" && props.message.error}>
+        {(error) => (
+          <TurnError message={props.message} error={error()} model={model()} newest={newest()} ordinal={props.parts.length} />
+        )}
       </Show>
       <Switch>
         <Match when={props.last || final() || props.message.error?.name === "MessageAbortedError" || completed()}>
@@ -3058,6 +3058,200 @@ function AssistantMessage(props: { message: AssistantMessage; parts: Part[]; las
         </Match>
       </Switch>
     </>
+  )
+}
+
+// What went wrong with a turn, and what happens next as long as nothing followed it. The words come from a plugin
+// when one gives them; the stored error opens below them.
+function TurnError(props: {
+  message: AssistantMessage
+  error: NonNullable<AssistantMessage["error"]>
+  model: string
+  newest: boolean
+  ordinal: number
+}) {
+  const ctx = use()
+  const runtime = usePluginRuntime()
+  const messageID = props.message.id
+  const anchor = `${messageID}:error`
+  const card = createTurnErrorCard(runtime.turnErrors, () => ({
+    sessionID: props.message.sessionID,
+    messageID,
+    providerID: props.message.providerID,
+    modelID: props.message.modelID,
+    error: props.error,
+    newest: props.newest,
+  }))
+  const found = () =>
+    ctx.find.revealed() === anchor &&
+    ctx.find.find.active()?.id === findBodyKey(messageID, { key: `${anchor}.details` }, "root")
+  const footer = createMemo(() => [
+    ...(ctx.footer("time", "error", messageID)
+      ? [{ text: Locale.todayTimeOrDateFirst(props.message.time.completed ?? props.message.time.created, ctx.tui.datetime_format) }]
+      : []),
+    ...(ctx.footer("model", "error", messageID) ? [{ text: props.model }] : []),
+    ...(card().actions ?? []).map((action) => ({
+      text: action.label,
+      run: () => runtime.turnErrors()?.act?.({ sessionID: props.message.sessionID, messageID, actionID: action.id }),
+    })),
+  ])
+  return (
+    <TranscriptDisclosure
+      compact={!ctx.filter().errors.shown}
+      label="Turn error"
+      id={anchor}
+      findReveal={ctx.find.revealing(anchor)}
+      copyText={() => [card().title, card().next].filter(Boolean).join("\n")}
+    >
+      <ErrorBox
+        id={ctx.filter().errors.shown ? anchor : undefined}
+        title={card().title}
+        titleRef={findTextRef(messageID, anchor, anchor, findBodyOrdinal(props.ordinal))}
+        next={card().next}
+        footer={footer()}
+        details={card().details}
+        detailsRef={findTextRef(messageID, anchor, `${anchor}.details`, findBodyOrdinal(props.ordinal, 1))}
+        requestID={card().requestID}
+        reveal={found()}
+      />
+    </TranscriptDisclosure>
+  )
+}
+
+// The box stays after the text is sent or cleared, so it says where it went, not where it is.
+const RETURNED: Record<Refusal["returned"], string> = {
+  restored: "Your text went back to the prompt.",
+  merged: "Your text went back to the prompt, above what you had typed since.",
+  below: "Your text went back to the prompt, below the text that was there.",
+  present: "Your text was still in the prompt.",
+}
+
+// Why the server did not take a prompt. Words written for the sender stand here whole; a fault it did not expect is
+// worded like a failed turn's, with the stored error behind "details". The draft is back in the prompt, so the box
+// says that instead of showing it a second time.
+function RefusedPrompt(props: { refusal: Refusal }) {
+  const ctx = use()
+  const runtime = usePluginRuntime()
+  const card = createTurnErrorCard(runtime.turnErrors, () => ({
+    sessionID: props.refusal.sessionID,
+    error: props.refusal.error,
+    newest: false,
+  }))
+  const title = () => `Not sent: ${props.refusal.deliberate ? errorMessage(props.refusal.error) : card().title}`
+  return (
+    <TranscriptDisclosure
+      compact={!ctx.filter().errors.shown}
+      label="Prompt not sent"
+      copyText={() => [title(), RETURNED[props.refusal.returned]].join("\n")}
+    >
+      <ErrorBox
+        title={title()}
+        next={RETURNED[props.refusal.returned]}
+        footer={
+          ctx.footer("time", "error", props.refusal.messageID)
+            ? [{ text: Locale.todayTimeOrDateFirst(props.refusal.time.refused, ctx.tui.datetime_format) }]
+            : []
+        }
+        details={props.refusal.deliberate ? undefined : card().details}
+        requestID={card().requestID}
+      />
+    </TranscriptDisclosure>
+  )
+}
+
+type ErrorBoxItem = { text: string; run?: () => void }
+
+// The one look of everything that went wrong in the chat: what, what now, and the complete error once opened.
+function ErrorBox(props: {
+  id?: string
+  title: string
+  titleRef?: (el: TextRenderable) => void
+  next?: string
+  /** Shown before "details". */
+  footer: readonly ErrorBoxItem[]
+  /** The complete error; without one there is nothing to open. */
+  details?: () => string
+  detailsRef?: (el: TextRenderable) => void
+  /** Copied on a click once the details are open. */
+  requestID?: string
+  /** Opens the details from outside, for a find that matched inside them. */
+  reveal?: boolean
+}) {
+  const { theme } = useTheme()
+  const clipboard = useClipboard()
+  const toast = useToast()
+  const [open, setOpen] = createSignal(false)
+  const expanded = () => props.details !== undefined && (open() || props.reveal === true)
+  const copy = (text: string, label?: string) => copyText(clipboard, toast.show, text, label)
+  const footer = createMemo((): ErrorBoxItem[] => {
+    const { details, requestID } = props
+    if (!details) return [...props.footer]
+    return [
+      ...props.footer,
+      { text: expanded() ? "hide details" : "details", run: () => setOpen(!expanded()) },
+      ...(expanded() ? [{ text: "copy", run: () => copy(details(), "the error") }] : []),
+      ...(expanded() && requestID ? [{ text: requestID, run: () => copy(requestID) }] : []),
+    ]
+  })
+  return (
+    <box
+      id={props.id}
+      ref={(el: BoxRenderable) => alwaysSeparate.add(el)}
+      border={["left"]}
+      paddingTop={1}
+      paddingBottom={1}
+      paddingLeft={2}
+      marginTop={1}
+      flexShrink={0}
+      backgroundColor={theme.backgroundPanel}
+      customBorderChars={SplitBorder.customBorderChars}
+      borderColor={theme.error}
+    >
+      <text fg={theme.text} ref={props.titleRef}>
+        {props.title}
+      </text>
+      <Show when={props.next}>
+        <text fg={theme.textMuted}>{props.next}</text>
+      </Show>
+      <box flexDirection="row" flexWrap="wrap">
+        <For each={footer()}>
+          {(item, index) => (
+            <>
+              <Show when={index() > 0}>
+                <text fg={theme.textMuted}> · </text>
+              </Show>
+              <ErrorBoxFooterItem {...item} />
+            </>
+          )}
+        </For>
+      </box>
+      <Show when={expanded()}>
+        <text fg={theme.textMuted} marginTop={1} ref={props.detailsRef}>
+          {props.details?.()}
+        </text>
+      </Show>
+    </box>
+  )
+}
+
+function ErrorBoxFooterItem(props: ErrorBoxItem) {
+  const { theme } = useTheme()
+  const [hover, setHover] = createSignal(false)
+  const click = onClick(() => props.run?.())
+  return (
+    <text
+      selectable={!props.run}
+      fg={props.run && !hover() ? theme.primary : props.run ? theme.text : theme.textMuted}
+      onMouseOver={() => setHover(true)}
+      onMouseOut={() => setHover(false)}
+      onMouseDown={click.onMouseDown}
+      onMouseUp={(event: MouseEvent) => {
+        if (props.run) event.stopPropagation()
+        click.onMouseUp(event)
+      }}
+    >
+      {props.text}
+    </text>
   )
 }
 

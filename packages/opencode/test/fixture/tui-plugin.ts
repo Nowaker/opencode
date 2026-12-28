@@ -230,6 +230,9 @@ export function createTuiPluginApi(opts: Opts = {}): HostPluginApi {
     sessionOptions: {
       register: () => () => {},
     },
+    turnErrors: {
+      register: () => () => {},
+    },
     keys: {
       formatSequence: () => "",
       formatBindings: () => undefined,
