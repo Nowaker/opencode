@@ -9,7 +9,8 @@
  * A message counts only when it was created before `PAST_FAST_BEFORE_MS`, came
  * from the provider behind Meridian, and its price is exactly double the regular
  * one at the rates below, the rates of that time, never a catalog's current
- * ones. The price is compared with the message's tokens, which are those of its
+ * ones. At exactly the regular price its stored cost was corrected since: it
+ * keeps that price and still gets the model that ran. The price is compared with the message's tokens, which are those of its
  * last step, so a message of several steps isn't recognized and stays as stored.
  *
  * This is a copy of `_lib/effective-model/past-fast.ts` in Vibeterm's
@@ -27,14 +28,15 @@ const PAST_FAST_PROVIDER = "anthropic"
  * Messages created from this time on are never assumed to be regular. It lies
  * before the first Meridian code that could pass the fast speed on (written
  * 2026-12-26 23:06 UTC) and before any opencode that prices a step by the speed
- * it ran at, so "exactly double" can only be the overcharge.
+ * it ran at, so "exactly double" can only be the overcharge, and the regular
+ * price only a correction of it.
  *
  * 0 switches the rule off; so does anything that isn't a time. Set it in
  * opencode-tools too: the steps are in `_lib/effective-model/README.md` there.
  */
 export const PAST_FAST_BEFORE_MS: number = Date.parse("2026-12-26T23:00:00Z")
 
-/** How far a stored price may be from double: rounding, far below one token. */
+/** How far a stored price may be from double or regular: rounding, far below one token. */
 const PAST_FAST_TOLERANCE_USD = 1e-9
 
 type StoredFields = Readonly<Record<string, unknown>>
@@ -44,7 +46,7 @@ const fields = (value: unknown): StoredFields =>
 const count = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value) && value >= 0
 const named = (value: unknown): boolean => typeof value === "string" && value !== ""
 
-/** The model and regular price of a message charged double for `asked`. */
+/** The model and regular price of a message charged double for `asked`, or corrected since. */
 function regular(
   asked: unknown,
   priced: StoredFields,
@@ -60,7 +62,8 @@ function regular(
   if (!count(input) || !count(output) || !count(reasoning) || !count(read) || !count(write)) return null
   const usd =
     (input * rate.input + (output + reasoning) * rate.output + read * rate.cacheRead + write * rate.cacheWrite) / 1e6
-  return Math.abs(cost - 2 * usd) <= PAST_FAST_TOLERANCE_USD ? { effectiveModelID: rate.ran, cost: cost / 2 } : null
+  if (Math.abs(cost - 2 * usd) <= PAST_FAST_TOLERANCE_USD) return { effectiveModelID: rate.ran, cost: cost / 2 }
+  return Math.abs(cost - usd) <= PAST_FAST_TOLERANCE_USD ? { effectiveModelID: rate.ran, cost } : null
 }
 
 function regularMessage(message: StoredFields, before: number | null) {

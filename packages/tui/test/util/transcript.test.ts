@@ -102,7 +102,11 @@ describe("transcript", () => {
       const later = Date.parse("2026-12-27T12:00:00Z")
       const time = { created: later, completed: later + 5400 }
       expect(formatAssistantHeader({ ...past, time }, true)).toBe(`${asked} · 5.4s)\n\n`)
-      expect(formatAssistantHeader({ ...past, cost: 0.02 }, true)).toBe(`${asked} · 5.4s)\n\n`)
+      // The stored cost was corrected since; any other price proves nothing.
+      expect(formatAssistantHeader({ ...past, cost: 0.02 }, true)).toBe(
+        `${asked} (ran as claude-opus-5-5) · 5.4s)\n\n`,
+      )
+      expect(formatAssistantHeader({ ...past, cost: 0.03 }, true)).toBe(`${asked} · 5.4s)\n\n`)
     })
 
     test("excludes metadata when disabled", () => {
