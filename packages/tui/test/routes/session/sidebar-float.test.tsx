@@ -56,3 +56,11 @@ test("sidebar.float leaves a sidebar that would reach the prompt its column", as
 test("without sidebar.float a short sidebar keeps its column", async () => {
   await withTodos(4, false, (_, frame) => expect(chatEnd(frame)).toBe(column - 2))
 })
+
+test("sidebar.float floats a sidebar that has nothing between its title and its footer", async () => {
+  await withPrompt(async (rig) => expect(chatEnd(await rig.settle())).toBe(width - 2), {
+    width,
+    height: 30,
+    config: { sidebar: { float: true, pin_title: true } },
+  })
+})
