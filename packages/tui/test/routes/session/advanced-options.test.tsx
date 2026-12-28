@@ -2,7 +2,8 @@ import { expect, setDefaultTimeout, test } from "bun:test"
 import type { TuiSessionOptionRow, TuiSessionOptionsSource } from "@opencode-ai/plugin/tui"
 import { TextAttributes } from "@opentui/core"
 import { withPrompt, wait } from "../../fixture/prompt-app"
-import { ENTER, rgb, sessionID, withApp, type Rig } from "../../fixture/apply-revert"
+import { directory, json } from "../../fixture/tui-sdk"
+import { ENTER, forkID, rgb, sessionID, withApp, type Rig } from "../../fixture/apply-revert"
 import type { NextTurnSource, NextTurnState } from "../../../src/component/prompt/next-turn"
 import { contrast } from "../../../src/util/contrast"
 
@@ -184,6 +185,27 @@ test.each([
   }, { nextTurn: owner.source })
 })
 
+test.each(["saves", "refuses"] as const)("another session closes the menu, and what the first one's owner %s then opens nothing there", async (answer) => {
+  const owner = slowOwner()
+  await inOptions(async (rig) => {
+    await rig.click("Next turn", "test/other")
+    await opened(rig, "Next turn")
+    await rig.click("Agent", "Session's agent")
+    await opened(rig, "Next turn: agent")
+    await rig.click("Plan")
+    await rig.until("the write", () => owner.held.length === 1)
+    rig.api.route.navigate("session", { sessionID: forkID })
+    await rig.until("the other session's prompt", () => rig.api.prompt.snapshot().sessionID === forkID && rig.api.prompt.snapshot().ready)
+    expect(rig.api.ui.dialog.open).toBe(false)
+    await owner.held[0][answer]()
+    expect(rig.api.ui.dialog.open).toBe(false)
+    if (answer === "refuses") await rig.until("the refusal, with the session it is about", () => rig.frame().includes("Apply revert: The owner refused it."))
+    // The other session's prompt has the keyboard.
+    await rig.press("x")
+    await rig.until("the typed text", () => rig.draft().input === "x")
+  }, { nextTurn: owner.source })
+})
+
 test("Clear, answered after everything was closed, opens nothing", async () => {
   const owner = slowOwner()
   await inOptions(async (rig) => {
@@ -255,7 +277,7 @@ test("a choice that follows something says, dimmed, what that comes to now", asy
   })
 })
 
-test.each([[true, process.cwd()], [undefined, undefined]] as const)("the home prompt names its folder to a source that takes one (%p)", async (supportsHomeDirectory, expected) => {
+test.each([[true, directory], [undefined, undefined]] as const)("the home prompt names its folder to a source that takes one (%p)", async (supportsHomeDirectory, expected) => {
   await withPrompt(async (rig) => {
     const targets: Parameters<TuiSessionOptionsSource["read"]>[0][] = []
     rig.api.sessionOptions.register({
@@ -269,4 +291,53 @@ test.each([[true, process.cwd()], [undefined, undefined]] as const)("the home pr
     expect(targets[0]).toMatchObject({ agent: "build", model: "test/model" })
     expect(targets[0].directory).toBe(expected)
   }, { home: true })
+})
+
+test("the home prompt goes by the folder the session will start in, and says nothing for a worktree still to be made", async () => {
+  await withPrompt(async (rig) => {
+    const targets: Parameters<TuiSessionOptionsSource["read"]>[0][] = []
+    rig.api.sessionOptions.register({
+      supportsHomeDirectory: true,
+      read: async (target) => {
+        targets.push(target)
+        return { sessionID: null, rows: [row("prompt.autoSwitch", "Auto-switch", { scope: "prompt", choices: [{ value: "inherit", label: "Inherit", detail: `On · in ${target.directory}` }] })] }
+      },
+    })
+    const shows = async (text: string) => {
+      for (let attempt = 0; attempt < 200 && !(await rig.settle()).includes(text); attempt++) await Bun.sleep(10)
+      expect(rig.frame()).toContain(text)
+    }
+    const autoSwitch = async () => {
+      await rig.press(CTRL_O)
+      await shows("Advanced options")
+      await rig.press("auto-switch")
+      await rig.press(ENTER)
+      await shows("Inherit")
+      const frame = await rig.settle()
+      await rig.press(CTRL_C)
+      return frame.split("\n").find((line) => line.includes("Inherit"))?.trim()
+    }
+    const move = async () => {
+      rig.api.keymap.dispatchCommand("session.move")
+      await shows("/elsewhere")
+    }
+    await wait(() => targets.length > 0)
+
+    await move()
+    await rig.press("elsewhere")
+    await rig.press(ENTER)
+    await wait(() => targets.at(-1)?.directory === "/elsewhere")
+    expect(await autoSwitch()).toContain("Inherit   On · in /elsewhere")
+
+    await move()
+    rig.api.keymap.dispatchCommand("dialog.move_session.new")
+    await wait(() => targets.at(-1)?.directory === undefined)
+    expect(await autoSwitch()).toMatch(/Inherit$/)
+  }, {
+    home: true,
+    fetch: (url) => {
+      if (url.pathname.endsWith("/directories")) return json([{ directory }, { directory: "/elsewhere" }])
+      if (url.pathname.endsWith("/refresh")) return json({})
+    },
+  })
 })

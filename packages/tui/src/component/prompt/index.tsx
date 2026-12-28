@@ -72,6 +72,7 @@ import { formatStage } from "../../prompt/stage"
 import { usageColors } from "../../util/usage-color"
 import { busyIndicator } from "../../ui/spinner"
 import { useDialog } from "../../ui/dialog"
+import { useSessionDialog } from "../../ui/session-dialog"
 import { DialogProvider as DialogProviderConnect } from "../dialog-provider"
 import { DialogConfirm } from "../../ui/dialog-confirm"
 import { useToast } from "../../ui/toast"
@@ -309,6 +310,7 @@ export function Prompt(props: PromptProps) {
   const sync = useSync()
   const tuiConfig = useTuiConfig()
   const dialog = useDialog()
+  const sessionDialog = useSessionDialog()
   const toast = useToast()
   const status = createMemo(() => sync.data.session_status?.[props.sessionID ?? ""] ?? { type: "idle" })
   // What the running turn is doing, beside the spinner; its clock ticks only while a stage is shown.
@@ -444,9 +446,11 @@ export function Prompt(props: PromptProps) {
   }
 
   // The session's own advanced options, from a host's options source (Vibeterm registers one). Read when the
-  // session changes, when the modal opens and after a write, never on a keypress.
+  // session or a new one's folder changes, when the modal opens and after a write, never on a keypress.
   const pluginRuntime = usePluginRuntime()
   const [sessionOptions, setSessionOptions] = createSignal<TuiSessionOptions>()
+  // Where a session started here would run, as the submit decides it; undefined while that worktree does not exist yet.
+  const newSessionDirectory = () => (move.pendingNew() ? undefined : (move.directory() ?? location()?.directory ?? paths.cwd))
   let optionsRead = 0
   function readSessionOptions() {
     const source = pluginRuntime.sessionOptions()
@@ -456,7 +460,7 @@ export function Prompt(props: PromptProps) {
     const target = props.sessionID
       ? { sessionID: props.sessionID }
       : {
-          ...(source.supportsHomeDirectory ? { directory: location()?.directory ?? paths.cwd } : {}),
+          ...(source.supportsHomeDirectory ? { directory: newSessionDirectory() } : {}),
           agent: local.agent.current()?.name,
           model: model ? `${model.providerID}/${model.modelID}` : undefined,
           variant: local.model.variant.current(),
@@ -466,12 +470,21 @@ export function Prompt(props: PromptProps) {
       () => read === optionsRead && setSessionOptions(undefined),
     )
   }
-  createEffect(on([() => props.sessionID, () => pluginRuntime.sessionOptions()], readSessionOptions))
+  createEffect(
+    on([() => props.sessionID, () => pluginRuntime.sessionOptions(), createMemo(() => !props.sessionID && newSessionDirectory())], () => {
+      if (!props.sessionID) setSessionOptions(undefined)
+      readSessionOptions()
+    }),
+  )
   createEffect(on(() => autoSwitch.state.status?.revision, () => props.sessionID && readSessionOptions(), { defer: true }))
   // The modal's session rows: the host's, completed with this engine's own auto-switch state.
   const modalOptions = createMemo(() => {
     const sessionID = props.sessionID
-    if (!sessionID) return sessionOptions()
+    if (!sessionID) {
+      const options = sessionOptions()
+      // Rules on its folder decide a new session's auto-switch, so nothing is said of it before that folder exists.
+      return options && move.pendingNew() ? { ...options, rows: options.rows.filter((row) => row.key !== "prompt.autoSwitch") } : options
+    }
     const view = autoSwitch.view()
     return withEngineSessionRows(sessionOptions(), {
       sessionID,
@@ -501,6 +514,12 @@ export function Prompt(props: PromptProps) {
   ])
   const summary = createMemo(() => optionsSummary(changedOptions(), promptOptionsKey()))
   const showSummary = createMemo(() => showsOptionsSummary(tuiConfig.prompt?.options_summary, changedOptions()))
+  // A save can be refused after another session was opened, so it then says whose it was.
+  function refusal(sessionID: string, error: unknown) {
+    const message = errorMessage(error)
+    if (route.data.type === "session" && route.data.sessionID === sessionID) return message
+    return `${sync.session.get(sessionID)?.title ?? sessionID}: ${message}`
+  }
   function chooseSessionOption(row: TuiSessionOptionRow, value: string) {
     const sessionID = props.sessionID
     if (!sessionID) return
@@ -515,14 +534,14 @@ export function Prompt(props: PromptProps) {
       (options) => {
         if (options) setSessionOptions(options)
       },
-      (error) => toast.show({ message: errorMessage(error), variant: "error", duration: 5000 }),
+      (error) => toast.show({ message: refusal(sessionID, error), variant: "error", duration: 5000 }),
     )
   }
   function openAdvancedOptions() {
     readSessionOptions()
     const sessionID = props.sessionID
     if (sessionID) sdk.nextTurn.refresh(sessionID)
-    dialog.replace(() => (
+    sessionDialog.replace(() => (
       <DialogAdvancedOptions
         options={promptOptions}
         defaultPriority={defaultPriority}
@@ -535,7 +554,10 @@ export function Prompt(props: PromptProps) {
             ? {
                 state: nextTurnState,
                 row: nextTurnRow,
-                write: (profile: NextTurnProfile | null) => sdk.nextTurn.write(sessionID, profile),
+                write: (profile: NextTurnProfile | null) =>
+                  sdk.nextTurn.write(sessionID, profile).catch((error: unknown) => {
+                    throw new Error(refusal(sessionID, error))
+                  }),
               }
             : undefined
         }

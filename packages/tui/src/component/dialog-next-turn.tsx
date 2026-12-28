@@ -2,8 +2,8 @@ import { createMemo, type Accessor } from "solid-js"
 import { useLocal } from "../context/local"
 import { useSync } from "../context/sync"
 import { useTheme } from "../context/theme"
-import { useDialog } from "../ui/dialog"
 import { DialogSelect, type DialogSelectRef } from "../ui/dialog-select"
+import { useSessionDialog } from "../ui/session-dialog"
 import { useToast } from "../ui/toast"
 import { Locale } from "../util/locale"
 import { hasProfile, type NextTurnProfile, type NextTurnState } from "./prompt/next-turn"
@@ -31,7 +31,7 @@ const SESSION = ""
 export function DialogNextTurn(props: Props) {
   const local = useLocal()
   const sync = useSync()
-  const dialog = useDialog()
+  const dialog = useSessionDialog()
   const toast = useToast()
   const { theme } = useTheme()
   const pending = createMemo(() => props.state()?.pending ?? {})
@@ -43,8 +43,8 @@ export function DialogNextTurn(props: Props) {
     return () => reopen(cursor, filter)
   }
 
-  // Saves a choice made in the open dialog. The owner can take a while; whoever left that dialog meanwhile stays where
-  // they went, and the save goes on.
+  // Saves a choice made in the open dialog. The owner can take a while; whoever left that dialog or its session
+  // meanwhile stays where they went, and the save goes on.
   function write(profile: NextTurnProfile | null, then: { saved: () => void; failed?: () => void }) {
     const from = dialog.stack.at(-1)
     const go = (next?: () => void) => dialog.stack.at(-1) === from && next?.()

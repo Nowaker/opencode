@@ -3,8 +3,8 @@ import { useTerminalDimensions } from "@opentui/solid"
 import { createMemo, type Accessor } from "solid-js"
 import { useLocal } from "../context/local"
 import { useTheme } from "../context/theme"
-import { useDialog } from "../ui/dialog"
 import { DialogSelect, type DialogSelectRef } from "../ui/dialog-select"
+import { useSessionDialog } from "../ui/session-dialog"
 import { Locale } from "../util/locale"
 import { DialogNextTurn } from "./dialog-next-turn"
 import type { NextTurnProfile, NextTurnState } from "./prompt/next-turn"
@@ -45,7 +45,7 @@ const rowKey = (row: AdvancedRow) =>
 // The prompt's advanced options: one row per option with what it is set to and why. Enter opens that
 // option's choices and comes back here, as Escape does; a read-only row shows what it is made of.
 export function DialogAdvancedOptions(props: Props) {
-  const dialog = useDialog()
+  const dialog = useSessionDialog()
   const { theme } = useTheme()
   const local = useLocal()
   const dimensions = useTerminalDimensions()

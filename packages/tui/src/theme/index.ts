@@ -355,7 +355,7 @@ export function tint(base: RGBA, overlay: RGBA, alpha: number): RGBA {
 export function weakerText(text: RGBA, bg: RGBA): RGBA {
   for (const alpha of [0.4, 0.35, 0.3, 0.25, 0.2, 0.15, 0.1, 0.05]) {
     const weaker = tint(text, bg, alpha)
-    // WCAG's lower bound for text that is not the main one.
+    // Our own limit for dimming, not a WCAG level: the text it starts from can already be below it.
     if (contrast(weaker, bg) >= 3) return weaker
   }
   return text
