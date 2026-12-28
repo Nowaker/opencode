@@ -234,6 +234,7 @@ carries every feature forward unchanged. That commit includes the full
 - [Let a plugin keep tool schemas behind the provider's tool search](./features/2026-11-07-tool-deferral-hook.md)
 - [Skip the doom_loop ask for provider-executed tool calls](./features/2026-11-09-doom-loop-provider-executed.md)
 - [Let a plugin take a click on the home footer's directory](./features/2026-11-09-home-directory-click.md)
+- [Short directories, and a branch that opens on its forge](./features/2026-12-28-short-paths.md)
 - [Tell the model about links, size, line endings and stale files](./features/2026-11-10-file-tool-metadata.md)
 - [Wait for an index.lock another process holds in the snapshot store](./features/2026-11-10-snapshot-index-lock.md)
 - [Choose when a running turn reads queued prompts](./features/2026-11-10-queued-prompt-timing.md)
