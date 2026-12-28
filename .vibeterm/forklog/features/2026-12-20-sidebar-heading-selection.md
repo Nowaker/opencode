@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `sidebar-drag-grip` (on `d564a7224a`, three commits), then `sidebar-headings` (the same three on `6b432bee62`, and the focus fix)
 - First local commit: `67782bbe68`, rebased as `bf21b8243b`
-- Current local commit(s): `bf21b8243b`, `088f9b0181`, `95653b48ec`, `fdb9fab9a5`
+- Current local commit(s): `bf21b8243b`, `088f9b0181`, `95653b48ec`, `fdb9fab9a5`, `ffa74df48f`
 - Upstream base when introduced: `f5019b302d`
 - Last checked against upstream: `f5019b302d`
 
@@ -24,8 +24,8 @@
 
 - One gesture cannot both select and move, so the plain drag selects and the claimed ones move. A press claims the gesture on the heading row only, with ctrl or on the grip.
 - The grip stands in the gutter the side bar already had, so headings and counts keep their place. It is not selectable and never copied.
-- opentui answers ctrl and a press with extending the selection. Its patch now offers that press to the renderable first and extends only when nothing claimed it.
-- Losing the terminal's focus drops the move. opentui marks the gesture aborted on focus loss, but still sends the release as a drop to whatever is under the pointer, so the side bar forgets the pressed section itself.
+- opentui answers ctrl and a press with extending the selection. Its patch now offers that press to `onSelectionPress` of what is under the pointer, which only a side bar section sets, and extends the selection when none takes it. An ordinary `onMouseDown` never hears it: the first version sent it one, and a ctrl press on the ✕ of the Getting started card closed the card.
+- Losing the terminal's focus drops the move. opentui marks the gesture aborted on focus loss, but still sends the release as a drop to whatever is under the pointer, so the side bar forgets the pressed section itself. Closing the side bar, or opening another session, while a section is held drops the move too and releases the pointer.
 - No setting: it replaces a gesture and adds no display to choose.
 
 ## Changes
@@ -36,6 +36,7 @@
 | `088f9b0181` | 2026-12-20 | headings select, grip and ctrl move | `wrap` in `packages/tui/src/plugin/slots.tsx`; `onHeaderClick` in `packages/tui/src/feature-plugins/sidebar/click.ts` |
 | `95653b48ec` | 2026-12-20 | docs | `packages/web/src/content/docs/tui.mdx` |
 | `fdb9fab9a5` | 2026-12-28 | a drag that loses focus moves nothing | `cancel` in `slots.tsx` |
+| `ffa74df48f` | 2026-12-28 | a ctrl press reaches only a registered gesture; closing the side bar drops a held section | `onSelectionPress` in the opentui patch; `grab` in `slots.tsx` |
 
 ## Verification
 
