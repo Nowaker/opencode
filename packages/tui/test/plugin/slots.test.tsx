@@ -171,6 +171,32 @@ test("a section drags by its grip", async () => {
   }
 })
 
+test.each(["grip", "ctrl"])("losing focus during a %s drag drops the move, and the next drag still works", async (gesture) => {
+  const sidebar = await renderDraggableSidebar()
+  const { mockMouse, renderer } = sidebar.app
+  const focus = (sequence: string, event: string) =>
+    new Promise<void>((resolve) => {
+      renderer.once(event, () => resolve())
+      renderer.stdin.emit("data", Buffer.from(sequence))
+    })
+  const start = gesture === "grip" ? 29 : 0
+  const options = { modifiers: { ctrl: gesture === "ctrl" } }
+  try {
+    await mockMouse.pressDown(start, 3, MouseButtons.LEFT, options)
+    await mockMouse.moveTo(start, 2, options)
+    await focus("\x1b[O", "blur")
+    await focus("\x1b[I", "focus")
+    await mockMouse.moveTo(start, 0, options)
+    await mockMouse.release(start, 0, MouseButtons.LEFT, options)
+    expect(sidebar.order()).toBeUndefined()
+
+    await mockMouse.drag(start, 3, start, 0, MouseButtons.LEFT, options)
+    expect(sidebar.order()).toEqual(["mcp", "context"])
+  } finally {
+    renderer.destroy()
+  }
+})
+
 test.each([false, true])("a body drag with ctrl=%s never moves the section", async (ctrl) => {
   const sidebar = await renderDraggableSidebar()
   try {
