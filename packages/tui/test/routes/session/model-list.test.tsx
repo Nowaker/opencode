@@ -263,28 +263,36 @@ test.each(pickers)("%s: on a narrow terminal the provider of an ID is cut and th
   })
 })
 
-const long = "claude-sonnet-5-6-extended-thinking-preview-20261101"
-const accounts = [
-  { id: "azure-anthropic-prioritized-east", name: "Azure Anthropic Prioritized East", models: [{ id: long, name: "Claude Sonnet 5.6 Extended", release_date: "2026-11-01" }] },
-  { id: "azure-anthropic-prioritized-west", name: "Azure Anthropic Prioritized West", models: [{ id: long, name: "Claude Sonnet 5.6 Extended", release_date: "2026-11-01" }] },
+// They share their model, and with each other their start, their end or the word searched for.
+const long = { id: "claude-opus-5-6-20261221-long-context-preview", name: "Claude Opus 5.6 Long Context Preview (2026-12-21)", release_date: "2026-12-21" }
+const siblings = [
+  { id: "azure-cognitive-services-eastus2-prioritized", name: "Azure Cognitive Services East US 2 Prioritized", models: [long] },
+  { id: "azure-cognitive-services-westus3-prioritized", name: "Azure Cognitive Services West US 3 Prioritized", models: [long] },
+  { id: "google-vertex-anthropic-europe-west4-prioritized", name: "Google Vertex Anthropic Europe West 4 Prioritized", models: [long] },
 ]
 
-test.each(pickers)("%s: one long model of two long providers says which is which on a narrow terminal", async (picker) => {
-  await withApp({ width: 60, height: 60, providers: accounts, nextTurn: owner().source, config: byID }, async (rig) => {
+test.each(
+  pickers.flatMap((picker) =>
+    [60, 44].flatMap((width) => ["prior long", "opus"].map((words) => [picker, width, words] as const)),
+  ),
+)("%s: one long model of three long providers says which is which at %i columns (%s)", async (picker, width, words) => {
+  await withApp({ width, height: 60, providers: siblings, nextTurn: owner().source, config: byID }, async (rig) => {
     await open(rig, picker)
-    await search(rig, picker, "prior")
-    const lines = models(rig, picker).slice(0, 2)
-    expect(lines[0]).toMatch(/^…prior…\S*east\/claude\S*20261101$/)
-    expect(lines[1]).toMatch(/^…prior…\S*west\/claude\S*20261101$/)
+    await search(rig, picker, words)
+    const lines = models(rig, picker).slice(0, 3)
+    for (const provider of ["azu\\S*eastus2", "azu\\S*westus3", "goo"])
+      expect(lines).toContainEqual(expect.stringMatching(new RegExp(`^${provider}\\S*/claude-opus-5${words === "opus" ? "-6" : ""}\\S*$`)))
+  })
+  await withApp({ width, height: 60, providers: siblings, nextTurn: owner().source }, async (rig) => {
+    await open(rig, picker)
+    await search(rig, picker, words)
+    const lines = models(rig, picker).slice(0, 3)
+    for (const provider of ["Azu.*…East US 2", "Azu.*…West US 3", "Goo"])
+      expect(lines).toContainEqual(expect.stringMatching(new RegExp(`^Claude Opus 5${words === "opus" ? "\\.6" : ""}.* ${provider}`)))
   })
 })
 
-test.each(pickers)("%s: a long provider's name is cut around the letters that matched, and no cut ID follows it", async (picker) => {
-  await withApp({ width: 44, height: 60, providers: accounts, nextTurn: owner().source }, async (rig) => {
-    await open(rig, picker)
-    await search(rig, picker, "prior")
-    expect(models(rig, picker)[0]).toMatch(/^Claude\S* .*…Prior…\S*East$/)
-  })
+test.each(pickers)("%s: a filtered line shows its ID whole or not at all", async (picker) => {
   await withApp({ width: 120, height: 60, providers, nextTurn: owner().source }, async (rig) => {
     await open(rig, picker)
     await search(rig, picker, "opus")
