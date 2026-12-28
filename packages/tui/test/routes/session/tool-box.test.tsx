@@ -267,6 +267,75 @@ test("a patch over several files is one box with a hint per file, and a plugin t
   })
 })
 
+// What a running command carries when its owner can move it to the background.
+const movable = { foregroundJobID: "job_1" }
+const running = (output: string, run = command) => bash(0, output, { status: "running", metadata: { output, ...movable } }, run)
+const owner = (moved: string[] = []) => ({
+  available: async () => true,
+  move: async (target: { jobID: string }) => {
+    moved.push(target.jobID)
+    return target.jobID
+  },
+})
+
+test("Send to background stands under a command without output, then at the end of the box, and gives way to the actions", async () => {
+  await withApp({ width: 60, height: 60, config: collapsed, bashBackground: owner() }, async (rig) => {
+    const button = () => rows(rig)[rowOf(rig, "Send to background")]
+    await turn(rig, [running("")], "Send to background")
+    expect(button()).toMatch(/^  ┃ +Send to background$/)
+    send(rig, running("so far"))
+    await rig.until("the output", () => rig.frame().includes("so far"))
+    expect(button()).toMatch(/^  ┃  \d+.* +Send to background$/)
+    expect(rowOf(rig, "Send to background")).toBe(rowOf(rig, "so far") + 2)
+    send(rig, running(lines("result", 5).join("\n")))
+    await rig.until("the hint of the output", () => button().includes("Click to expand"))
+    send(rig, bash(0, lines("result", 5).join("\n")))
+    await rig.until("the actions", () => rows(rig).some((row) => /Click to expand · 3ms +\[ actions \]/.test(row)))
+    expect(rig.frame()).not.toContain("Send to background")
+  })
+})
+
+test("on a narrow row the time gives way first, then the stopwatch, never the hint or the button", async () => {
+  const config: Config = { ...collapsed, footer: { time: "tool", duration: "tool" }, datetime_format: { date: "[on] D", time: "HH:mm:ss" } }
+  const seen: string[] = []
+  for (const width of [100, 60, 47])
+    await withApp({ width, height: 60, config, bashBackground: owner() }, async (rig) => {
+      await turn(rig, [running(lines("result", 5).join("\n"))], "Send to background")
+      seen.push(rows(rig)[rowOf(rig, "Send to background")].replace(/on \d+ \d+:\d+:\d+/, "TIME").replace(/\d+d \d+h/, "STOPWATCH").replace(/ {2,}/g, "  "))
+    })
+  expect(seen).toEqual([
+    "  ┃  Click to expand · TIME · STOPWATCH  Send to background",
+    "  ┃  Click to expand · STOPWATCH  Send to background",
+    "  ┃  Click to expand  Send to background",
+  ])
+})
+
+test("a click on Send to background only sends it there and leaves the output beside it closed", async () => {
+  const moved: string[] = []
+  await withApp({ width: 80, height: 60, config: collapsed, bashBackground: owner(moved) }, async (rig) => {
+    await turn(rig, [running(lines("result", 5).join("\n"))], "Send to background")
+    await rig.click("Send to background")
+    await rig.until("the move", () => moved.length > 0 && rig.frame().includes("Sending to background..."))
+    // A second click, on the button while it is at it, does nothing either.
+    await rig.click("Sending to background...")
+    await frame(rig)
+    expect(moved).toEqual(["job_1"])
+    expect(rig.frame()).toContain("Click to expand")
+    expect(rig.frame()).not.toContain("result 5")
+    expect(rig.frame()).not.toContain("echo step 2")
+  })
+})
+
+test("a move that fails says so below the last row", async () => {
+  const failing = { ...owner(), move: async () => undefined }
+  await withApp({ width: 60, height: 60, config: collapsed, bashBackground: failing }, async (rig) => {
+    await turn(rig, [running("so far")], "Send to background")
+    await rig.click("Send to background")
+    await rig.until("the reason", () => rig.frame().includes("Could not move this Bash command to the background."))
+    expect(rowOf(rig, "Could not move")).toBe(rowOf(rig, "so far") + 4)
+  })
+})
+
 const whole: Config = { tool_output: { collapse: { bash: "never" } }, tool_input: { collapse: { bash: 2 } } }
 const output = lines("result", 60).join("\n")
 const timed: Config = { ...whole, footer: { time: "tool", duration: "tool" } }
@@ -278,8 +347,9 @@ for (const [name, config, run] of [
 ] as const)
   for (const place of ["at the bottom", "in the output", "at the command"] as const)
     test(`a call that finishes ${name} does not move the text of a reader ${place}`, async () => {
-      await withApp({ width: 60, height: 40, config }, async (rig) => {
-        await turn(rig, [bash(0, output, { status: "running" }, run)], "result 60")
+      await withApp({ width: 60, height: 40, config, bashBackground: owner() }, async (rig) => {
+        await turn(rig, [running(output, run)], "result 60")
+        await rig.until("the button", () => rig.frame().includes("Send to background"))
         if (place !== "at the bottom") {
           const target = place === "in the output" ? "result 20" : run.split("\n").at(-1) === run ? run : "echo step 1"
           for (let turns = 0; turns < 40 && !rig.frame().includes(target); turns++) {

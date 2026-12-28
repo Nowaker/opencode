@@ -7,6 +7,7 @@ import { Effect } from "effect"
 import { Global } from "@opencode-ai/core/global"
 import type { BuiltinTuiPlugin } from "../../src/feature-plugins/builtins"
 import type { ApprovedActivitySource } from "../../src/routes/session/approved-action"
+import type { BashBackgroundOwner } from "../../src/routes/session/bash-background-action"
 import type { NextTurnSource } from "../../src/component/prompt/next-turn"
 import { tmpdir } from "./fixture"
 import { pluginMeta, withSlots } from "./sidebar"
@@ -97,6 +98,8 @@ export async function withApp(
     withoutMessageCut?: boolean
     /** The embedded owner's approved action activity; without it the TUI runs with no owner capability. */
     approvedAction?: ApprovedActivitySource
+    /** The owner's move of a running Bash command to the background; without it the TUI offers none. */
+    bashBackground?: BashBackgroundOwner
     /** The owner's next-turn override; without it the TUI offers none. */
     nextTurn?: NextTurnSource
     /** Built-in plugins to load, such as sidebar sections; the rig loads none by default. */
@@ -230,6 +233,7 @@ export async function withApp(
         fetch,
         events: events.source,
         approvedAction: options.approvedAction,
+        bashBackground: options.bashBackground,
         nextTurn: options.nextTurn,
         clipboard,
         args: { continue: true },
