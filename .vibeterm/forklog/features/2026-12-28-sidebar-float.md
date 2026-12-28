@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `floating-sidebar` (on `6b432bee62`)
 - First local commit: `26d0b1b8fa`
-- Current local commit(s): `26d0b1b8fa`
+- Current local commit(s): `26d0b1b8fa`, `cb03f69c50`
 - Upstream base when introduced: `f5019b302d`
 - Last checked against upstream: `f5019b302d`
 
@@ -32,10 +32,11 @@
 | Commit | Workday | Change | Stable seam |
 |---|---|---|---|
 | `26d0b1b8fa` | 2026-12-28 | `sidebar.float` | `sidebarFloats` in `packages/tui/src/routes/session/index.tsx`; `Sidebar` in `routes/session/sidebar.tsx`; `sessionPromptMinRows` in `packages/tui/src/layout.ts` |
+| `cb03f69c50` | 2026-12-28 | an empty side bar counts as measured | `contentRows` in `routes/session/sidebar.tsx` |
 
 ## Verification
 
-- `test/routes/session/sidebar-float.test.tsx`, 3 pass: a short side bar floats and a growing prompt does not dock it, a long one docks, without the setting it docks. `bun typecheck` in `packages/tui` is clean.
+- `test/routes/session/sidebar-float.test.tsx`, 4 pass: a short side bar floats and a growing prompt does not dock it, a long one docks, without the setting it docks, one with nothing between title and footer floats. `bun typecheck` in `packages/tui` is clean.
 - Manual surface, from source on the NAS in a throwaway tmux at 200, 160 and 60 columns. At 60 the side bar is an overlay as before.
 
 ## Timeline
@@ -44,4 +45,5 @@
 
 ## Current maintenance notes
 
+- opentui reports an empty box as one row high, so an empty side bar is measured one row too tall.
 - Known gap: the startup screen (`instant/frame.ts`) draws the prompt beside a docked side bar, so with `sidebar.float` on, the prompt widens once when the session has loaded.

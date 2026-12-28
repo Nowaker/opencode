@@ -82,13 +82,14 @@ export function Sidebar(props: { sessionID: string; floating?: number; onRows?: 
   const pinned = () => sidebarTitlePinned(tuiConfig, kv)
   const showSessionID = () => sidebarShowsSessionID(tuiConfig, kv)
   const [titleRows, setTitleRows] = createSignal(0)
-  const [contentRows, setContentRows] = createSignal(0)
+  // Undefined until it is measured: an empty sidebar measures zero rows.
+  const [contentRows, setContentRows] = createSignal<number>()
   const [footerRows, setFooterRows] = createSignal(0)
   const rows = createMemo(
-    () => 2 * TuiLayout.Sidebar.paddingY + (pinned() ? titleRows() : 0) + contentRows() + footerRows(),
+    () => 2 * TuiLayout.Sidebar.paddingY + (pinned() ? titleRows() : 0) + (contentRows() ?? 0) + footerRows(),
   )
   createEffect(() => {
-    if (contentRows() > 0) props.onRows?.(rows())
+    if (contentRows() !== undefined) props.onRows?.(rows())
   })
   const title = () => (
     <pluginRuntime.Slot
