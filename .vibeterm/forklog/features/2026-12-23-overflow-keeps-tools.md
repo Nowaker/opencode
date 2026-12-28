@@ -60,7 +60,7 @@ Review of [the retry in a new step](./2026-12-23-retry-after-tool-ran.md): an ov
 - Taking out a rule makes a test for it fail.
 - `eda08fe09d`, on m4max: `prompt` 346 pass, `task` 24, the subagent tests of `pause` 31. The new tests fail without the change: an answer in front of a summary that succeeds or fails, a background result that was not read, the ID on the delivered result, and a background turn behind a failed prompt.
 - `5935962fb2`: a turn refused every time, with and without a tool before it, ends after two compactions, and the next prompt is answered; before, it went on for as long as the test server refused. A turn with an answered step between its compactions may have three.
-- The picture sent during another prompt's second compaction is refused once, compacted and answered. Two prompts that never fit end after five refusals and four summaries.
+- The picture sent during another prompt's second compaction is refused once, compacted and answered. Two prompts that never fit, on one model or two, end after five refusals and four summaries: both callers get the error, and both prompts are in the last request. Traced on the NAS; with one count for the run's last prompt (`78dd3e063a`) they took turns for as long as the test server refused.
 - On m4max, second commit: `prompt` and `compaction` 356 pass and one failed, the test that downloads from npm and is fixed on `prompt-tests-without-npm`; `pause` and `processor-effect` 113, `message-v2` and `auto-switch-v1-matrix` 96, structured output 23; `bun typecheck` clean. Not tried against a real provider.
 
 ## Timeline

@@ -5316,37 +5316,41 @@ it.instance("a prompt that arrives while another one is compacted for the second
   30_000,
 )
 
-it.instance("two prompts that never fit do not take turns forever", () =>
-  Effect.gen(function* () {
-    const { llm, prompt, sessions, sessionID } = yield* imageTurn()
-    yield* llm.text("earlier answer")
-    yield* prompt.prompt(typedInput(sessionID, "an earlier prompt"))
-    const gate = yield* Deferred.make<void>()
-    yield* llm.error(413, tooLarge)
-    yield* llm.push(reply().wait(deferredAsPromise(gate)).text("summary 1").stop())
-    for (const round of [2, 3, 4, 5, 6, 7, 8]) {
+for (const [on, override] of [["the same model", {}], ["two models", { model: other }]] as const) {
+  it.instance(`two prompts on ${on} that never fit do not take turns forever`, () =>
+    Effect.gen(function* () {
+      const { llm, prompt, sessions, sessionID } = yield* imageTurn()
+      yield* llm.text("earlier answer")
+      yield* prompt.prompt(typedInput(sessionID, "an earlier prompt"))
+      const gate = yield* Deferred.make<void>()
       yield* llm.error(413, tooLarge)
-      yield* llm.text(`summary ${round}`)
-    }
-    const first = yield* prompt.prompt(typedInput(sessionID, "the first one")).pipe(Effect.forkChild)
-    yield* llm.wait(3)
-    const second = yield* prompt.prompt(typedInput(sessionID, "the second one")).pipe(Effect.forkChild)
-    yield* pollWithTimeout(sessions.messages({ sessionID }).pipe(Effect.map((messages) =>
-      messages.some((msg) => msg.parts.some((part) => part.type === "text" && part.text === "the second one")) || undefined)),
-      "the second prompt was never stored")
-    yield* Deferred.succeed(gate, undefined)
-    for (const turn of [first, second]) {
-      const { info } = yield* awaitWithTimeout(Fiber.join(turn), "a turn never ended", "20 seconds")
-      expect(info.role === "assistant" && info.error).toMatchObject({
-        name: "ContextOverflowError", data: { message: expect.stringContaining("compacting it twice did not help") },
-      })
-    }
-    // The earlier answer, then five refusals, first, second, first, second, first, with a summary after all but the last.
-    expect(yield* llm.calls).toBe(10)
-  }),
-  { git: true },
-  30_000,
-)
+      yield* llm.push(reply().wait(deferredAsPromise(gate)).text("summary 1").stop())
+      for (const round of [2, 3, 4, 5, 6, 7, 8]) {
+        yield* llm.error(413, tooLarge)
+        yield* llm.text(`summary ${round}`)
+      }
+      const first = yield* prompt.prompt(typedInput(sessionID, "the first one")).pipe(Effect.forkChild)
+      yield* llm.wait(3)
+      const second = yield* prompt.prompt(typedInput(sessionID, "the second one", override)).pipe(Effect.forkChild)
+      yield* pollWithTimeout(sessions.messages({ sessionID }).pipe(Effect.map((messages) =>
+        messages.some((msg) => msg.parts.some((part) => part.type === "text" && part.text === "the second one")) || undefined)),
+        "the second prompt was never stored")
+      yield* Deferred.succeed(gate, undefined)
+      // Both callers get the same message, so this reads its text: a matcher can change the object it is given.
+      for (const turn of [first, second]) {
+        const { info } = yield* awaitWithTimeout(Fiber.join(turn), "a turn never ended", "20 seconds")
+        const error = info.role === "assistant" ? info.error : undefined
+        expect(error?.name === "ContextOverflowError" && error.data.message).toContain("compacting it twice did not help")
+      }
+      // The earlier answer, then five refusals: first, second, first, second, first, with a summary after all but the last.
+      expect(yield* llm.calls).toBe(10)
+      const last = JSON.stringify((yield* llm.inputs).at(-1))
+      for (const text of ["the first one", "the second one"]) expect(last).toContain(text)
+    }),
+    { git: true },
+    30_000,
+  )
+}
 
 it.instance("a turn that goes on between its compactions may need more than two", () =>
   Effect.gen(function* () {
