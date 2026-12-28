@@ -185,6 +185,7 @@ carries every feature forward unchanged. That commit includes the full
 - [Show the provider and model id in message footers](./features/2026-10-06-tui-model-label.md)
 - [Instant home and session prompt and early input at startup](./features/2026-10-06-tui-instant-prompt.md)
 - [Show the session ID in the sidebar](./features/2026-10-06-sidebar-session-id.md)
+- [Oh My OpenAgent's version below OpenCode's in the side bar](./features/2026-12-28-sidebar-plugin-versions.md)
 - [Single-press session abort, /abort and immediate "aborting…" feedback](./features/2026-10-06-tui-session-abort.md)
 - [Show and load the messages a long session hides](./features/2026-10-06-tui-history-crop.md)
 - [Read and place the composer caret from a TUI plugin](./features/2026-10-06-tui-composer-caret.md)
