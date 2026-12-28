@@ -66,6 +66,7 @@ import type {
 } from "@opencode-ai/sdk/v2"
 import { Locale } from "../../util/locale"
 import { AgentDisplay } from "../../util/agent-display"
+import { displayPath } from "../../runtime"
 import { errorMessage } from "../../util/error"
 import { formatDuration } from "../../util/format"
 import { formatStage } from "../../prompt/stage"
@@ -3800,7 +3801,7 @@ export function Prompt(props: PromptProps) {
                       fg={theme.textMuted}
                       {...onClick(() => copyText(clipboard, toast.show, location()?.directory ?? paths.cwd))}
                     >
-                      {location()?.directory ?? paths.cwd}
+                      {displayPath(location()?.directory ?? paths.cwd, paths.home, tuiConfig.path_display?.roots)}
                     </text>
                   </box>
                 </Show>

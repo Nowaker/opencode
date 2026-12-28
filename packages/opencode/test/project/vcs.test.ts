@@ -1,4 +1,4 @@
-import { afterEach, describe, expect } from "bun:test"
+import { afterEach, describe, expect, test } from "bun:test"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { FSUtil } from "@opencode-ai/core/fs-util"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
@@ -17,6 +17,7 @@ import { EventV2Bridge } from "../../src/event-v2-bridge"
 import { Watcher } from "@opencode-ai/core/filesystem/watcher"
 import { Git } from "../../src/git"
 import { Vcs } from "@/project/vcs"
+import { BranchPage } from "@/project/branch-page"
 import { testEffect } from "../lib/effect"
 
 // ---------------------------------------------------------------------------
@@ -153,6 +154,50 @@ describe("Vcs", () => {
       }),
     { git: true },
   )
+})
+
+describe("Vcs branch page", () => {
+  afterEach(async () => {
+    await disposeAllInstances()
+  })
+
+  it.instance(
+    "branchPage() names the page of a pushed branch on the remote it follows",
+    () =>
+      Effect.gen(function* () {
+        const test = yield* TestInstance
+        const run = (...args: string[]) => git(test.directory, args)
+        yield* run("checkout", "-b", "feat/one#page")
+        yield* run("remote", "add", "origin", "git@gitlab.com:group/sub/project.git")
+        const vcs = yield* init()
+        expect(yield* vcs.branchPage()).toEqual({ branch: "feat/one#page", remote: "origin", url: undefined })
+
+        yield* run("update-ref", "refs/remotes/origin/feat/one#page", "HEAD")
+        expect((yield* vcs.branchPage()).url).toBe("https://gitlab.com/group/sub/project/-/tree/feat/one%23page")
+
+        yield* run("remote", "add", "fork", "https://user:secret@github.com/me/project.git")
+        yield* run("update-ref", "refs/remotes/fork/feat/one#page", "HEAD")
+        yield* run("config", "branch.feat/one#page.remote", "fork")
+        expect(yield* vcs.branchPage()).toEqual({
+          branch: "feat/one#page",
+          remote: "fork",
+          url: "https://github.com/me/project/tree/feat/one%23page",
+        })
+      }),
+    { git: true },
+  )
+
+  test.each([
+    ["ssh://git@git.example.com:2222/group/project.git", "https://git.example.com/group/project/-/tree/main"],
+    ["http://localhost:8080/group/project", "http://localhost:8080/group/project/-/tree/main"],
+    ["ssh://git@github.example.com/me/project.git", "https://github.example.com/me/project/tree/main"],
+    ["https://codeberg.org/me/project.git", "https://codeberg.org/me/project/src/branch/main"],
+    ["/srv/git/project.git", undefined],
+    ["file:///srv/git/project.git", undefined],
+    ["C:\\git\\project", undefined],
+  ])("the page of main on %s is %s", (remote, page) => {
+    expect(BranchPage.url(remote, "main")).toBe(page)
+  })
 })
 
 describe("Vcs diff", () => {
