@@ -208,8 +208,9 @@ import { useSessionFind } from "./find-session"
 import { findBarStatus } from "./find-status"
 import { findAffixedDisplay, type FindDisplay } from "./find-preview-render"
 import { findBodyKey, findBodyOrdinal, indexLoadedFindBodies, projectOlderFindBody } from "./find-body-index"
-import { userBodyKey, userBodySources } from "./find-projection"
+import { savedContextRowID, userBodyKey, userBodySources } from "./find-projection"
 import { shownOpenQuestions, splitOpenQuestions } from "../../util/open-questions"
+import { openSavedContext, splitSavedContext } from "../../util/saved-context"
 import { toolBodySources, type ToolBodySource } from "./find-tool-body"
 import { toolCallText } from "./tool-call-text"
 import type { createSessionChatVisibility } from "./session-chat-visibility"
@@ -2942,7 +2943,7 @@ function AssistantMessage(props: { message: AssistantMessage; parts: Part[]; las
                 label={kind() === "answers" ? "Final answer" : "Progress note"}
                 id={part.id}
                 findReveal={ctx.find.revealed() === part.id}
-                copyText={() => shownOpenQuestions(part.text).trim()}
+                copyText={() => shownOpenQuestions(props.message.summary ? openSavedContext(part.text) : part.text).trim()}
               >
                 <TextPart part={part} message={props.message} id={compact() ? undefined : part.id} findOrdinal={index()} />
               </TranscriptDisclosure>
@@ -3226,19 +3227,14 @@ function ReasoningHeader(props: {
 
 function TextPart(props: { part: TextPart; message: AssistantMessage; id?: string; findOrdinal: number }) {
   const ctx = use()
-  const { theme, syntax } = useTheme()
-  const written = createMemo(() => splitOpenQuestions(props.part.text))
+  const { theme } = useTheme()
+  const saved = createMemo(() => (props.message.summary ? splitSavedContext(props.part.text) : { body: props.part.text }))
+  const written = createMemo(() => splitOpenQuestions(saved().body))
   const text = createMemo(() => written().body.trim())
-  // Times are read in the text as written: the trim drops indentation that makes a first line code,
-  // and blocks alone cannot tell the whole text is one JSON document.
-  const times = localizeMarkdown({
-    createdAt: () => props.message.time.created,
-    format: () => ctx.tui.datetime_format,
-    written: () => written().body,
-  })
-  const ordinal = findBodyOrdinal(props.findOrdinal)
+  const context = () => saved().context
+  const contextRow = savedContextRowID(props.part.id)
   return (
-    <Show when={text() || written().questions}>
+    <Show when={text() || written().questions || context()}>
       <box
         id={props.id}
         ref={(el: BoxRenderable) => alwaysSeparate.add(el)}
@@ -3246,31 +3242,14 @@ function TextPart(props: { part: TextPart; message: AssistantMessage; id?: strin
         marginTop={1}
         flexShrink={0}
       >
-        <Show
-          when={text().length <= TRANSCRIPT_MARKDOWN_LIMIT}
-          fallback={
-            <LocalizedText
-              fg={theme.markdownText}
-              text={text()}
-              source={written().body}
-              createdAt={props.message.time.created}
-              format={ctx.tui.datetime_format}
-              ref={findTextRef(props.message.id, props.part.id, `${props.part.id}:body`, ordinal)}
-            />
-          }
-        >
-          <markdown
-            ref={findRichRef(props.message.id, props.part.id, `${props.part.id}:body`, ordinal, times)}
-            syntaxStyle={syntax()}
-            streaming={true}
-            internalBlockMode="top-level"
-            content={text()}
-            tableOptions={{ style: "grid" }}
-            conceal={ctx.conceal()}
-            fg={theme.markdownText}
-            bg={theme.background}
-          />
-        </Show>
+        <SpeechText
+          text={text()}
+          written={written().body}
+          message={props.message}
+          anchorID={props.part.id}
+          findKey={`${props.part.id}:body`}
+          ordinal={findBodyOrdinal(props.findOrdinal)}
+        />
         <Show when={written().questions}>
           {(questions) => (
             <box marginTop={text() ? 1 : 0} flexShrink={0}>
@@ -3285,10 +3264,84 @@ function TextPart(props: { part: TextPart; message: AssistantMessage; id?: strin
             </box>
           )}
         </Show>
+        <Show when={context()}>
+          {(context) => (
+            <box marginTop={text() || written().questions ? 1 : 0} flexShrink={0}>
+              <TranscriptDisclosure
+                compact
+                open={ctx.tui.transcript?.collapse_saved_context === false}
+                label={context().label}
+                id={contextRow}
+                findReveal={ctx.find.revealed() === contextRow}
+                copyText={() => context().text}
+              >
+                <box marginTop={1} flexShrink={0}>
+                  <SpeechText
+                    text={context().text}
+                    written={context().text}
+                    message={props.message}
+                    anchorID={contextRow}
+                    findKey={contextRow}
+                    ordinal={findBodyOrdinal(props.findOrdinal, 2)}
+                  />
+                </box>
+              </TranscriptDisclosure>
+            </box>
+          )}
+        </Show>
         <Show when={ctx.footer("time", "text", props.message.id, props.part.id) && props.part.time?.end}>
           {(end) => <text fg={theme.textMuted}>{Locale.todayTimeOrDateFirst(end(), ctx.tui.datetime_format)}</text>}
         </Show>
       </box>
+    </Show>
+  )
+}
+
+// What the agent wrote, as Markdown up to a size. `written` is `text` before it was trimmed.
+function SpeechText(props: {
+  text: string
+  written: string
+  message: AssistantMessage
+  anchorID: string
+  findKey: string
+  ordinal: number
+}) {
+  const ctx = use()
+  const { theme, syntax } = useTheme()
+  // Times are read in the text as written: the trim drops indentation that makes a first line code,
+  // and blocks alone cannot tell the whole text is one JSON document.
+  const times = localizeMarkdown({
+    createdAt: () => props.message.time.created,
+    format: () => ctx.tui.datetime_format,
+    written: () => props.written,
+  })
+  return (
+    <Show when={props.text}>
+      <Show
+        when={props.text.length <= TRANSCRIPT_MARKDOWN_LIMIT}
+        fallback={
+          <LocalizedText
+            fg={theme.markdownText}
+            text={props.text}
+            source={props.written}
+            createdAt={props.message.time.created}
+            format={ctx.tui.datetime_format}
+            ref={findTextRef(props.message.id, props.anchorID, props.findKey, props.ordinal)}
+          />
+        }
+      >
+        <markdown
+          ref={findRichRef(props.message.id, props.anchorID, props.findKey, props.ordinal, times)}
+          syntaxStyle={syntax()}
+          streaming={true}
+          internalBlockMode="top-level"
+          content={props.text}
+          tableOptions={{ style: "grid" }}
+          conceal={ctx.conceal()}
+          fg={theme.markdownText}
+          bg={theme.background}
+        />
+      </Show>
     </Show>
   )
 }

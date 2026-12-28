@@ -54,7 +54,7 @@ const text = (index: number, value: string): Part => ({
 })
 
 /** An answer holding `parts` between the lines "Start here." and "End here.", drawn whole. */
-async function answer(rig: Rig, parts: (index: number) => Part[]) {
+async function answer(rig: Rig, parts: (index: number) => Part[], summary = false) {
   await rig.ready("second answer")
   const list = [text(0, "Start here."), ...parts(1)]
   list.push(text(list.length, "End here."))
@@ -71,6 +71,7 @@ async function answer(rig: Rig, parts: (index: number) => Part[]) {
           parentID: "msg_0003",
           mode: "build",
           agent: "build",
+          summary,
           providerID: "test",
           modelID: "model",
           path: { cwd: directory, root: directory },
@@ -558,4 +559,18 @@ test("a drag upwards goes on through what scrolls by while output arrives", asyn
     await frame(rig)
     expect(rig.copied.at(-1)).toBe(lines("line", 60).slice(49).join("\n"))
   })
+})
+
+test("the saved context of a summary copies as its line, and in full in an expanded copy", async () => {
+  const saved = "## Commits\n\n### abc one"
+  const parts = (index: number) => [text(index, `Goal.\n\n<!-- vibeterm-ledger:begin -->\n${saved}\n<!-- vibeterm-ledger:end -->`)]
+  for (const copy_mode of ["shown", "expanded"] as const)
+    await withApp({ width: 60, height: 60, config: { copy_mode } }, async (rig) => {
+      await answer(rig, parts, true)
+      const copied = await all(rig)
+      if (copy_mode === "shown") {
+        expect(copied).toContain("▸ Saved context · 1 record")
+        expect(copied).not.toContain("abc one")
+      } else expect(copied).toContain(`▾ Saved context · 1 record\n${saved}`)
+    })
 })

@@ -3,7 +3,7 @@ import { createEffect, onCleanup, untrack } from "solid-js"
 import type { FindLeaf } from "./find-corpus"
 import { findLeafID } from "./find-corpus"
 import { prepareFindBody, type FindPrepareOptions } from "./find-prepare"
-import { assistantBodySources, userBodySources, type FindBodySource } from "./find-projection"
+import { assistantBodySources, savedContextRowID, userBodySources, type FindBodySource } from "./find-projection"
 import { toolOutputRowID } from "./transcript-disclosure"
 import type { ToolBodySource } from "./find-tool-body"
 
@@ -30,7 +30,7 @@ export function findBodyAnchor(id: string) {
   const owner = block[0].slice(0, split)
   const kind = block[0].slice(split + 1)
   if (kind === "output" || kind.startsWith("output.")) return toolOutputRowID(owner)
-  if (kind === "error" && leaf[0] === owner) return block[0]
+  if ((kind === "error" && leaf[0] === owner) || kind === "context") return block[0]
   return owner
 }
 
@@ -39,7 +39,7 @@ export function findBodyLocation(message: FindMessageBody, body: FindBodySource,
   const part = message.info.role === "assistant" ? message.parts[partOrdinal] : undefined
   return {
     messageID: message.info.id,
-    anchorID: part && body.kind === "tool-output" ? toolOutputRowID(part.id) : part?.id ?? (message.info.role === "assistant" ? `${message.info.id}:error` : message.info.id),
+    anchorID: part && body.key === savedContextRowID(part.id) ? body.key : part && body.kind === "tool-output" ? toolOutputRowID(part.id) : part?.id ?? (message.info.role === "assistant" ? `${message.info.id}:error` : message.info.id),
     ordinal: findBodyOrdinal(partOrdinal, bodyOrdinal, ordinal + ("leaf" in body ? body.leaf ?? 0 : 0)),
   }
 }

@@ -14,6 +14,8 @@ export function TranscriptDisclosure(props: {
   readonly id?: string
   readonly expandable?: boolean
   readonly findReveal?: boolean
+  /** Whether it starts open. */
+  readonly open?: boolean
   /** What opening it shows, as text, for a copy that takes collapsed parts in full. */
   readonly copyText?: () => string | undefined
   /** Draws the label as a piece of the box around it, such as a tool call's. */
@@ -30,7 +32,7 @@ export function TranscriptDisclosure(props: {
         const { theme } = useTheme()
         const [hover, setHover] = createSignal(false)
         // Full and opaque modes retire the local reveal. Label and body updates do not.
-        const [expanded, setExpanded] = createSignal(false)
+        const [expanded, setExpanded] = createSignal(props.open === true)
         const open = () => expanded() || (mode === "disclosure" && props.findReveal)
         const label = () => props.label.replace(/\s+/g, " ").trim()
         const collapsed = () => {
