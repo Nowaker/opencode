@@ -7,9 +7,9 @@
 - Agent/platform: Sisyphus - ultraworker / Linux (nas)
 - Repository: `~/projects/webapps/opencode`
 - Integration branch: `dev-nowaker`
-- Development branch(es): `fix/prompt-keeps-chat-visible`
+- Development branch(es): `fix/prompt-keeps-chat-visible`; `fix/drag-from-chat-keeps-caret` on top of it
 - Upstream base: `f5019b302d`
-- Source result commit(s): `cd4432e8a8`, `b8a8939518`, `9c9d0e1649`
+- Source result commit(s): `cd4432e8a8`, `b8a8939518`, `9c9d0e1649`, `235f0d8816`
 - Forklog commit: this file's introducing commit
 
 ## User requests
@@ -44,8 +44,11 @@ The outside review of `520e7043a2` found three points, fixed in `b8a8939518`:
 - With text selected, the wheel could leave the cursor drawn outside the box.
 - "At least 4 rows, whatever the setting says" is not true in a terminal of about 10 rows. One row to type in comes first.
 
+Asked by the coordinator after the clearance: a drag from the chat into the prompt. It took the caret along, with or without the wheel. The chat has the focus then, so the next letter typed nothing, but the first one after the prompt had the focus again, for example after closing find, landed in the middle of the text. Fixed in `235f0d8816` on `fix/drag-from-chat-keeps-caret`.
+
 ## Verification
 
+- `235f0d8816`: `bun typecheck` clean; the whole suite 1770 pass, 1 skip, 0 fail; the new test failed before it. Real tab from source at 120x40 with Oh My OpenAgent's TUI plugin and a 500-word draft, the drag with and without the wheel before it. After find was opened and closed, a letter lands in the middle of the text on `88346201ad` and at the old caret with the fix.
 - `9c9d0e1649`: `bun typecheck` clean; the whole suite 1769 pass, 1 skip, 0 fail; the new test failed before it. Real tab from source with Oh My OpenAgent's TUI plugin loaded and a draft longer than the screen, at 120x24, 120x50, 60x24 and 60x50: a branch without the fix shows neither the chat, the end of the draft nor the status line at `999`, and no chat at 60x24 with `"50%"`. With the fix all three are visible at every size, with `999` and `"50%"`.
 - `packages/tui`: `bun typecheck` clean; the whole suite 1765 pass, 1 skip, 0 fail. The new tests failed before the change.
 - `b8a8939518`: `bun typecheck` clean; the whole suite 1768 pass, 1 skip, 0 fail. The tests of the first two points failed before it. In a real tab at 120x24, a letter typed after the wheel and a right click lands at the old caret, and the cursor is hidden while selected text is wheeled out of view.
