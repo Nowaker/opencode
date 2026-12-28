@@ -20,7 +20,7 @@ import type {
   TuiSessionOptionRow,
   TuiSessionOptions,
 } from "@opencode-ai/plugin/tui"
-import { batch, createEffect, createMemo, onMount, createSignal, onCleanup, on, untrack, Show, Switch, Match, For } from "solid-js"
+import { batch, createContext, createEffect, createMemo, onMount, createSignal, onCleanup, on, untrack, useContext, Show, Switch, Match, For } from "solid-js"
 import { registerOpencodeSpinner } from "../register-spinner"
 import path from "path"
 import { fileURLToPath } from "url"
@@ -129,6 +129,12 @@ import { discardLine } from "../../util/line-discard"
 
 registerOpencodeSpinner()
 
+/**
+ * Rows the whole prompt may take on the screen that shows it; the text area never grows past what is left of them.
+ * Offered to whatever stands in the prompt's place, because a plugin can draw its own there through `api.ui.Prompt`.
+ */
+export const PromptSpace = createContext<() => number | undefined>(() => undefined)
+
 export type PromptProps = {
   sessionID?: string
   visible?: boolean
@@ -139,8 +145,6 @@ export type PromptProps = {
   hint?: JSX.Element
   right?: JSX.Element
   showPlaceholder?: boolean
-  // Rows the whole prompt may take on screen; the text area never grows past what is left of them.
-  space?: number
   placeholders?: {
     normal?: string[]
     shell?: string[]
@@ -3202,14 +3206,17 @@ export function Prompt(props: PromptProps) {
       setChrome(anchor.height - input.height)
     })
   // The home prompt (no session) takes the home.prompt_* heights, falling back to prompt.*.
-  const rows = createMemo(() =>
-    TuiLayout.promptRows({
+  const offered = useContext(PromptSpace)
+  const rows = createMemo(() => {
+    const space = offered()
+    return TuiLayout.promptRows({
       min: (props.sessionID ? undefined : tuiConfig.home?.prompt_min_height) ?? tuiConfig.prompt?.min_height,
       max: (props.sessionID ? undefined : tuiConfig.home?.prompt_max_height) ?? tuiConfig.prompt?.max_height,
       terminalHeight: dimensions().height,
-      space: props.space === undefined ? undefined : props.space - chrome(),
-    }),
-  )
+      space: space === undefined ? undefined : space - chrome(),
+      keep: props.sessionID ? TuiLayout.Session.transcriptMinRows : 0,
+    })
+  })
   // A click on a paste placeholder opens its text; the press has already put the caret there.
   const pasteClick = onClick(() => {
     if (!disabled()) openPaste()
