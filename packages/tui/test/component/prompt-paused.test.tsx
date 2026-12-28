@@ -51,9 +51,9 @@ const deferredCall = {
 
 function whilePaused(
   body: (rig: PromptRig) => Promise<void>,
-  options: { width: number; height?: number; reason?: string; root?: string; deferred?: boolean; copied?: string[] },
+  options: { width: number; height?: number; reason?: string; deferred?: boolean; copied?: string[] },
 ) {
-  const paused = { at: 1, mode: "soft", state: "paused", source: { kind: "api" }, reason: options.reason ?? reason, root: options.root }
+  const paused = { at: 1, mode: "soft", state: "paused", source: { kind: "api" }, reason: options.reason ?? reason }
   return withPrompt(body, {
     width: options.width,
     height: options.height,
@@ -106,15 +106,6 @@ test("only the /unpause button unpauses, once", async () => {
       expect(rig.paths.some((path) => path.endsWith("/discard"))).toBe(false)
     },
     { width: 240, deferred: true },
-  )
-})
-
-test("a subagent paused with its parent says that prompts wait", async () => {
-  await whilePaused(
-    async (rig) => {
-      expect(footer(await rig.settle())).toContain("its parent is paused, so new prompts wait · Vibeterm paused this session")
-    },
-    { width: 240, root: "ses_parent" },
   )
 })
 

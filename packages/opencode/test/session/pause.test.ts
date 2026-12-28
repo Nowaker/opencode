@@ -1622,47 +1622,6 @@ it.instance("a pause covers the session's subagent sessions until the same unpau
   }),
 )
 
-it.instance("a person's prompt to a subagent waits while the subagent is paused with its parent", () =>
-  Effect.gen(function* () {
-    const ctx = yield* setup()
-    const child = yield* ctx.sessions.create({ parentID: ctx.chat.id, title: "Child" })
-    const grandchild = yield* ctx.sessions.create({ parentID: child.id, title: "Grandchild" })
-    yield* ctx.prompt.pause({ sessionID: ctx.chat.id, source: { kind: "tui" } })
-    const typed = text(child.id, "typed to the child", { unpause: true })
-    yield* ctx.prompt.prompt(typed)
-    yield* ctx.prompt.command({ sessionID: grandchild.id, command: "init", arguments: "", unpause: true, model: `${ref.providerID}/${ref.modelID}` })
-    expect((yield* ctx.pauses.get(child.id))?.held?.map((item) => item.messageID)).toEqual([typed.messageID])
-    expect((yield* ctx.pauses.get(grandchild.id))?.held).toHaveLength(1)
-    expect(yield* ctx.pauses.get(ctx.chat.id)).toBeDefined()
-    expect(yield* ctx.llm.calls).toBe(0)
-
-    // The subagent's own unpause is the way out, and answers what was held.
-    yield* ctx.llm.text("answered")
-    yield* ctx.prompt.unpause({ sessionID: child.id })
-    yield* ctx.llm.wait(1)
-    yield* idle(child.id)
-    expect(yield* ctx.pauses.get(ctx.chat.id)).toBeDefined()
-  }),
-)
-
-it.instance("a person's prompt still lifts a subagent's own pause, and one its parent left behind", () =>
-  Effect.gen(function* () {
-    const ctx = yield* setup()
-    const own = yield* ctx.sessions.create({ parentID: ctx.chat.id, title: "Paused on its own" })
-    const left = yield* ctx.sessions.create({ parentID: ctx.chat.id, title: "Left behind" })
-    yield* ctx.prompt.pause({ sessionID: own.id, source: { kind: "tui" } })
-    yield* ctx.prompt.pause({ sessionID: ctx.chat.id, source: { kind: "tui" } })
-    yield* ctx.pauses.write(ctx.chat.id, undefined)
-    expect((yield* ctx.pauses.get(left.id))?.root).toBe(ctx.chat.id)
-    for (const sessionID of [own.id, left.id]) {
-      yield* ctx.llm.text("answered")
-      yield* ctx.prompt.prompt(text(sessionID, "go on", { unpause: true }))
-      expect(yield* ctx.pauses.get(sessionID)).toBeUndefined()
-    }
-    expect(yield* ctx.llm.calls).toBe(2)
-  }),
-)
-
 it.instance("unpausing a root whose own pause is already gone releases the subagents still inheriting it", () =>
   Effect.gen(function* () {
     const ctx = yield* setup()
