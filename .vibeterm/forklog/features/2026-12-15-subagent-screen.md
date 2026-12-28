@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `feat/subagent-view-parity` (on `0976097edf`), then `subagent-screen` (on `6b432bee62`)
 - First local commit: `0730b7acdc`
-- Current local commit(s): `7d0a3bdb35`, `3501896327`, `01b5f41b74`; the first two rebased from `0730b7acdc`, `c20c1839b8`
+- Current local commit(s): `7d0a3bdb35`, `3501896327`, `01b5f41b74`, `1d3001c557`; the first two rebased from `0730b7acdc`, `c20c1839b8`
 - Upstream base when introduced: `0976097edf` (`dev-nowaker`)
 - Last checked against upstream: `f5019b302d`
 
@@ -40,6 +40,8 @@
 - A person's prompt or command unpauses the session it goes to, except a subagent paused with its parent: the server holds it, as it holds any other session's prompt, since the pause belongs to the parent. The line under the prompt says so, and `/unpause` on either one is the way out. A pause a parent left behind after it went on is the subagent's own.
 
 - opencode's parent and previous/next keys are plain arrows, for a screen without a prompt, and the session's keys beat the text field's. So with a prompt on that screen, left, right and up left the subagent in the middle of a word. An empty prompt gives the arrows to the subagents, before the prompt history, as the row under it says; a prompt with text keeps them.
+- Oh My OpenAgent replaces the `session_prompt` slot with opencode's own prompt, so what the session's screen passes to its prompt never arrived there: no `Subagent 1 of 3`, no arrows. The place among the subagents is a context (`SubagentPlace`) that reaches either prompt.
+- A subagent paused with its parent says why its prompts wait before the row gives room to keys.
 - The row under the prompt needs up to 85 columns with all keys. When it is narrower it leaves out previous and next, then commands, then parent, and never cuts the badge or the usage.
 
 ## Changes
@@ -48,6 +50,7 @@
 |---|---|---|---|
 | `7d0a3bdb35` | 2026-12-15 | Session runtime endpoint and SDK | `SessionRuntime` (`packages/opencode/src/session/runtime.ts`), `session.runtime` route |
 | `01b5f41b74` | 2026-12-28 | a subagent paused with its parent holds what is typed to it; unfinished old steps count no idle time; `No access` only when sure | `pausedWithParent` in `packages/opencode/src/session/prompt.ts`; `Running` in `runtime.ts`; `matchesBelow` in `util/session.ts` |
+| `1d3001c557` | 2026-12-28 | the subagent's place reaches a prompt a plugin puts there; the reason of an inherited pause is whole | `SubagentPlace` and `pausedAbove` in `component/prompt/index.tsx` |
 | `3501896327` | 2026-12-15 | Subagent screen options, runtime, state badge, MCP access | `TuiConfig.Subagent`, `Prompt.runtime`/`state_badge`, `Sidebar.mcp_access`, `subagentOrder`/`subagentEntry`, `sessionOutcome`/`mcpDenied` (`packages/tui/src/util/session.ts`), `local.agent` subagent inclusion; `statusKeys` and the two subagent bindings in `component/prompt/index.tsx` |
 
 ## Verification
