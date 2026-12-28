@@ -5,32 +5,61 @@ import { freePlaceholder } from "./part"
 
 export const FAILED_PROMPT_SEPARATOR = "\n\n--\n\n"
 
+/** Where a draft that comes back goes when the composer holds other text. */
+export type FailedPromptPlace = "above" | "below"
+
 /**
- * Puts a prompt that failed to send above what was typed in the composer since, separated by a `--` line,
- * unless the composer already contains it. Pasted and attached parts of both keep their places: part offsets
- * are display cells, so the current prompt's parts move by the width of everything put before them. A file of
- * the current prompt whose placeholder the failed one has too gets a free number. `caret` gives the place in the
+ * Puts a prompt that failed to send above or below what was typed in the composer since, separated by a `--` line,
+ * unless the composer already contains it. The result is always an ordinary message: a shell line of either gets its
+ * `!` back, and a top text that `runs` as a command of the server gets a `--` line above it. Pasted and attached parts
+ * of both keep their places: part offsets are display cells, so they move by the width of everything put before them.
+ * A file of the lower text whose placeholder the upper one has too gets a free number. `caret` gives the place in the
  * merged text of a character offset in the current one.
  */
-export function mergeFailedPrompt(failed: PromptInfo, current: PromptInfo) {
-  const text = failed.input.trimEnd()
+export function mergeFailedPrompt(
+  failed: PromptInfo,
+  current: PromptInfo,
+  place: FailedPromptPlace = "above",
+  runs: (text: string) => boolean = () => false,
+) {
+  const back = asTyped(trimmed(failed))
+  const own = asTyped(current)
   const attached = (part: Part) =>
     part.type !== "file" || current.parts.some((other) => other.type === "file" && other.url === part.url)
-  if (current.input.includes(text) && failed.parts.every(attached)) return
-  const prefix = text + FAILED_PROMPT_SEPARATOR
-  const width = promptOffsetWidth(prefix)
-  const kept = promptOffsetWidth(text)
-  const below = renumbered(current, text)
+  if (own.input.includes(back.input) && failed.parts.every(attached)) return
+  const [upper, lower] = place === "above" ? [back, own] : [own, back]
+  const lead = runs(upper.input) ? FAILED_PROMPT_SEPARATOR.trimStart() : ""
+  const prefix = lead + upper.input + FAILED_PROMPT_SEPARATOR
+  const below = renumbered(lower, upper.input)
   return {
-    caret: (offset: number) => prefix.length + below.caret(offset),
+    caret: (offset: number) =>
+      place === "above" ? prefix.length + below.caret(offset + own.shift) : lead.length + offset + own.shift,
     prompt: {
       ...current,
+      ...(current.mode && { mode: "normal" as const }),
       input: prefix + below.input,
       parts: [
-        ...failed.parts.filter((part) => (range(part)?.end ?? 0) <= kept),
-        ...below.parts.map((part) => moved(part, width)),
+        ...upper.parts.map((part) => moved(part, promptOffsetWidth(lead))),
+        ...below.parts.map((part) => moved(part, promptOffsetWidth(prefix))),
       ],
     } satisfies PromptInfo,
+  }
+}
+
+function trimmed(prompt: PromptInfo): PromptInfo {
+  const input = prompt.input.trimEnd()
+  const kept = promptOffsetWidth(input)
+  return { ...prompt, input, parts: prompt.parts.filter((part) => (range(part)?.end ?? 0) <= kept) }
+}
+
+// The composer keeps a shell line without the `!` that began it. The composer's prompt is a store, whose proxies cannot
+// be cloned.
+function asTyped(prompt: PromptInfo) {
+  const mark = prompt.mode === "shell" ? "!" : ""
+  return {
+    input: mark + prompt.input,
+    shift: mark.length,
+    parts: structuredClone(unwrap(prompt.parts)).map((part) => moved(part, mark.length)),
   }
 }
 
@@ -52,10 +81,7 @@ function moved(part: Part, by: number) {
   return part
 }
 
-// The composer's prompt is a store, whose proxies cannot be cloned.
-function renumbered(prompt: PromptInfo, above: string) {
-  const parts = structuredClone(unwrap(prompt.parts))
-  let input = prompt.input
+function renumbered({ input, parts }: Pick<PromptInfo, "input" | "parts">, above: string) {
   const grown: { end: number; by: number }[] = []
   for (const part of parts) {
     const span = part.type === "file" ? part.source?.text : undefined

@@ -3076,6 +3076,7 @@ function TurnError(props: {
 const RETURNED: Record<Refusal["returned"], string> = {
   restored: "Your text went back to the prompt.",
   merged: "Your text went back to the prompt, above what you had typed since.",
+  below: "Your text went back to the prompt, below the text that was there.",
   present: "Your text was still in the prompt.",
 }
 

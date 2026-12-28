@@ -84,7 +84,7 @@ export type Refusal = ServerAnswer & {
   sessionID: string
   time: { created: number; refused: number }
   /** Where the draft went. */
-  returned: "restored" | "merged" | "present"
+  returned: "restored" | "merged" | "below" | "present"
 }
 
 /**
