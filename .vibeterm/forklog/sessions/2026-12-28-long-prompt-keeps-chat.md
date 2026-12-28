@@ -9,7 +9,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `fix/prompt-keeps-chat-visible`
 - Upstream base: `f5019b302d`
-- Source result commit(s): `cd4432e8a8`
+- Source result commit(s): `cd4432e8a8`, `b8a8939518`
 - Forklog commit: this file's introducing commit
 
 ## User requests
@@ -34,11 +34,20 @@ Damian, 2026-12-14 (`msg_276e08614001cr1cxKAa6w37ud`), relayed verbatim by the f
 
 | Feature | Outcome | Evidence |
 |---|---|---|
-| [Prompt start height, percentage sizes and home screen layout](../features/2026-10-12-home-screen-layout.md) | changed: `cd4432e8a8` | `layout.test.ts`, `home-layout.test.tsx`, `prompt-wheel.test.tsx`, real tab |
+| [Prompt start height, percentage sizes and home screen layout](../features/2026-10-12-home-screen-layout.md) | changed: `cd4432e8a8`, `b8a8939518` | `layout.test.ts`, `home-layout.test.tsx`, `prompt-wheel.test.tsx`, real tab |
+
+## Review
+
+The outside review of `520e7043a2` found three points, fixed in `b8a8939518`:
+
+- A right or middle click after the wheel dropped the parked caret, and the next letter landed in the middle of the text.
+- With text selected, the wheel could leave the cursor drawn outside the box.
+- "At least 4 rows, whatever the setting says" is not true in a terminal of about 10 rows. One row to type in comes first.
 
 ## Verification
 
 - `packages/tui`: `bun typecheck` clean; the whole suite 1765 pass, 1 skip, 0 fail. The new tests failed before the change.
+- `b8a8939518`: `bun typecheck` clean; the whole suite 1768 pass, 1 skip, 0 fail. The tests of the first two points failed before it. In a real tab at 120x24, a letter typed after the wheel and a right click lands at the old caret, and the cursor is hidden while selected text is wheeled out of view.
 - Real tab on a throwaway tmux socket with scratch directories, the TUI run from this branch's source: with `"50%"`, the default and `999`, the last answer and the end of the draft are visible at 120x40, 120x24, 60x24 and 80x14.
 - The same tab with an 800-word paragraph at 120x40, 60x40, 120x24, 60x24, 170x40 with the side bar and 80x14, and on the home screen at 120x40 and 60x24: typed letters show as they are typed, the wheel scrolls the paragraph, a letter typed after the wheel lands at the old caret, and a raw paste of 200 lines shows its end. The 80x14 wheel was checked with a pasted 300-word paragraph.
 
