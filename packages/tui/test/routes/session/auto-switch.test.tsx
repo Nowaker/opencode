@@ -46,7 +46,7 @@ const ESC = "\x1b"
 // Picks `value` for the session row showing `shown`: a click opens its choices, typing filters them.
 async function choose(rig: Rig, row: "Auto-switch" | "Auto-return", shown: string, value: "Inherit" | "On" | "Off") {
   await rig.click(shown, row)
-  await rig.until(`the ${row} choices`, () => rig.frame().includes("Inherit") && !rig.frame().includes("This session"))
+  await rig.until(`the ${row} choices`, () => rig.frame().includes("Inherit") && !rig.frame().includes("This session") && rig.filterFocused())
   await rig.press(value)
   await rig.press(ENTER)
 }

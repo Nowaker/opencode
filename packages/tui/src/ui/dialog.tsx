@@ -73,6 +73,7 @@ function init() {
     stack: [] as {
       element: JSX.Element
       onClose?: () => void
+      back?: () => void
     }[],
     size: "medium" as "medium" | "large" | "xlarge",
   })
@@ -104,6 +105,18 @@ function init() {
     }, 1)
   }
 
+  function clear(options?: { readonly restoreFocus?: boolean }) {
+    if (options?.restoreFocus === false) focus = null
+    for (const item of store.stack) {
+      if (item.onClose) item.onClose()
+    }
+    batch(() => {
+      setStore("size", "medium")
+      setStore("stack", [])
+    })
+    if (options?.restoreFocus !== false) refocus()
+  }
+
   useBindings(() => ({
     enabled: store.stack.length > 0 && !renderer.getSelection()?.getSelectedText(),
     bindings: [
@@ -116,6 +129,7 @@ function init() {
             renderer.clearSelection()
           }
           const current = store.stack.at(-1)
+          if (current?.back) return current.back()
           current?.onClose?.()
           setStore("stack", store.stack.slice(0, -1))
           refocus()
@@ -139,18 +153,15 @@ function init() {
   }))
 
   return {
-    clear(options?: { readonly restoreFocus?: boolean }) {
-      if (options?.restoreFocus === false) focus = null
-      for (const item of store.stack) {
-        if (item.onClose) item.onClose()
-      }
-      batch(() => {
-        setStore("size", "medium")
-        setStore("stack", [])
-      })
-      if (options?.restoreFocus !== false) refocus()
+    clear,
+    /** One step back: to the dialog the shown one was opened from, if it named one, else closed. */
+    back() {
+      const step = store.stack.at(-1)?.back
+      if (step) return step()
+      clear()
     },
-    replace(input: any, onClose?: () => void) {
+    /** `back` opens the dialog this one was opened from; Escape then goes there instead of closing. */
+    replace(input: any, onClose?: () => void, back?: () => void) {
       if (store.stack.length === 0) {
         focus = renderer.currentFocusedRenderable
         focus?.blur()
@@ -163,6 +174,7 @@ function init() {
         {
           element: input,
           onClose,
+          back,
         },
       ])
     },
