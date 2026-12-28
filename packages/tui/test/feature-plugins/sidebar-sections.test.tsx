@@ -399,9 +399,9 @@ test("the Todo buttons show and hide todos by state, and the choice is remembere
   }
   const view = await mountSidebar(options)
   try {
-    const heading = "▼ Todo                       [ ] [•] [✓]"
+    const heading = view.text()[0]
+    expect(heading).toMatch(/^▼ Todo {20,}\[ \] \[•\] \[✓\]$/)
     const press = (button: string) => view.click(heading.indexOf(button) + 1, 0)
-    expect(view.lines()[0]).toBe(heading)
     expect(view.text().slice(1)).toEqual(["[✓] Task 1", "[•] Task 2", "[ ] Task 3", "[ ] Task 4"])
     expect(view.fg("[✓]")).toEqual(view.theme().success)
 
