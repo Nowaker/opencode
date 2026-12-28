@@ -467,6 +467,32 @@ test("an expanded copy has the todos, questions, subagent and error that opening
     })
 })
 
+test("the two sides of a diff are one part: with one side partly selected both copy as shown", async () => {
+  const config: Config = { ...collapsed, copy_mode: "expanded" }
+  await withApp({ width: 200, height: 60, config }, async (rig) => {
+    const side = (name: string, sign: string) => lines(name, 9).map((line) => `${sign}${line}`)
+    const diff = ["--- a.txt", "+++ a.txt", "@@ -1,9 +1,9 @@", ...side("before", "-"), ...side("after", "+")].join("\n")
+    await answer(rig, (index) => [tool(index, "edit", { filePath: `${directory}/a.txt` }, { metadata: { diff, diagnostics: {} } })])
+    const left = at(rig, "before 1")
+    expect(rows(rig)[left.y]).toContain("after 1")
+    // Below the diff and as far right as it goes: a selection takes only what its columns touch.
+    const end = { x: at(rig, "after 1").end + 20, y: at(rig, "End here.").y }
+    const partly = await drag(rig, { x: left.x + 4, y: left.y }, end)
+    expect(partly).toContain("Click to expand")
+    expect(partly).toContain("after 3")
+    expect(partly).not.toContain("after 4")
+    expect(partly).not.toContain("before 4")
+    const right = at(rig, "after 1")
+    const half = await drag(rig, { x: right.x, y: right.y }, end)
+    expect(half).toContain("Click to expand")
+    expect(half).not.toContain("after 4")
+    const whole = await drag(rig, { x: left.x, y: left.y }, end)
+    expect(whole).not.toContain("Click to expand")
+    expect(whole).toContain("before 9")
+    expect(whole).toContain("after 9")
+  })
+})
+
 test("the command palette switches the copy mode of this TUI and says which one is on", async () => {
   await withApp({ width: 80, height: 60, config: collapsed }, async (rig) => {
     await answer(rig, (index) => [bash(index, command, output)])

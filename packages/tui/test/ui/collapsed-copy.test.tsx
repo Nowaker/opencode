@@ -144,6 +144,36 @@ test("an expanded copy puts a part in full before what is below it, and drops th
   )
 })
 
+test("a word copied from a long text reads that word, not the text before it", async () => {
+  const rows = Array.from({ length: 400 }, (_, index) => `row ${index + 1}`)
+  for (const height of [rows.length, rows.length - 5])
+    await select(
+      () => (
+        <scrollbox height={8} stickyScroll stickyStart="bottom" ref={(box: ScrollBoxRenderable) => (box.verticalScrollBar.visible = false)}>
+          <box maxHeight={height} overflow="hidden" flexShrink={0}>
+            <text id="anchor" flexShrink={0}>
+              {rows.join("\n")}
+            </text>
+          </box>
+        </scrollbox>
+      ),
+      { from: [0, 4], to: [3, 4] },
+      (selection) => {
+        const [target] = selection.selectedRenderables
+        const read = target.getSelectedText.bind(target)
+        const lengths: number[] = []
+        target.getSelectedText = () => {
+          const text = read()
+          lengths.push(text.length)
+          return text
+        }
+        for (const mode of ["shown", "expanded"] as const)
+          expect(selectedText(selection, mode)).toEqual({ text: "row", hiddenLines: 0 })
+        expect(Math.max(...lengths)).toBe(3)
+      },
+    )
+})
+
 test("the toast names the hidden lines a copy left out", () => {
   expect([0, 1, 12].map(copiedMessage)).toEqual([
     "Copied to clipboard",

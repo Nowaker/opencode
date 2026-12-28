@@ -198,7 +198,7 @@ import { isClick, onClick } from "../../ui/click"
 import { DialogModel } from "../../component/dialog-model"
 import { TranscriptFilter } from "./transcript-filter"
 import { toolOutputRowID, TranscriptDisclosure } from "./transcript-disclosure"
-import { COLLAPSE_HINT, markCollapsed, markTranscript } from "../../ui/collapsed-copy"
+import { COLLAPSE_HINT, markCollapsed, markPart, markTranscript } from "../../ui/collapsed-copy"
 import { deliveryBadge, inboxWake, promptDeliveries, overruledProfile, transcriptOrder, type PromptDelivery } from "./prompt-delivery"
 import { DialogTranscriptFilter } from "./dialog-transcript-filter"
 import { ChatVisibilitySaveControls } from "./chat-visibility-save"
@@ -5491,6 +5491,7 @@ function Edit(props: ToolProps) {
               <ClippedRows limit={collapse.limit()} expanded={collapse.expanded()} onClip={collapse.setClipped}>
                 <box paddingLeft={1}>
                   <diff
+                    ref={markPart}
                     diff={diffContent()}
                     view={view()}
                     filetype={ft()}
@@ -5537,6 +5538,7 @@ function ApplyPatch(props: ToolProps) {
     return (
       <box paddingLeft={1}>
         <diff
+          ref={markPart}
           diff={p.diff}
           view={view()}
           filetype={fileLanguage(ctx, p.filePath, p.diff)}

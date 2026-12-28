@@ -1068,11 +1068,17 @@ Unset, plugin and MCP input follows `syntax.tool_input`: one row per value with 
 ```
 
 - `"shown"` (default) copies what the screen shows, hints such as **Click to expand** included. Lines a collapsed part hides, and the ends of lines cut off at its edge, stay out. When a copy passes hidden lines, the toast says how many it left out: `Copied to clipboard without 12 hidden lines`.
-- `"expanded"` copies as if every collapsed part were open, without the hints; the time beside a hint stays. That goes for commands, tool input and output, written files, diffs, thoughts, Vibeterm sections, automatic input and the entries [Chat visibility](#transcript-filter) keeps to one line. What is copied is what you would see after opening the part. A part is copied in full when everything the screen shows of it is selected, also when the selection starts at its first character. A part of which only some is selected is copied as shown, and keeps its hint.
+- `"expanded"` copies as if every collapsed part were open, without the hints; the time beside a hint stays. That goes for commands, tool input and output, written files, diffs, thoughts, Vibeterm sections, automatic input and the entries [Chat visibility](#transcript-filter) keeps to one line. What is copied is what you would see after opening the part, with three exceptions listed below. A part is copied in full when everything the screen shows of it is selected, also when the selection starts at its first character. A part of which only some is selected is copied as shown, and keeps its hint. The two sides of a diff are one part.
+
+An expanded copy differs from the opened view in three places:
+
+- Answers and thoughts kept to one line copy their Markdown with its markers, which the opened view hides.
+- A tool call drawn as one line, while Chat visibility keeps it to a label, copies without its icon and time.
+- A subagent task kept to one line copies without its number of tool calls and duration until its messages have been loaded, which happens when you open it.
 
 Both modes are about the transcript. Text you select in a dialog, the sidebar or the prompt is copied whole.
 
-In either mode a diff's line numbers and signs, and the file preview that a click on a read or search call opens, are not part of a copy unless that preview is open.
+In either mode a diff's line numbers and signs are not part of a copy. Neither is the file preview that a click on a read or search call opens, as long as nothing on screen stands for it. When the transcript shows a closed **▸ File preview** or **▸ Tool output** label for it, that label is a collapsed part like any other: an expanded copy that takes in the label has the file's text.
 
 **Switch copy mode** in the command palette changes the mode of this TUI until it exits, and its title says which one is on.
 

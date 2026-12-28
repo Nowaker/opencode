@@ -1,5 +1,5 @@
 import { createMemo, createResource, createSignal, Show } from "solid-js"
-import type { MouseEvent } from "@opentui/core"
+import { MouseButton, type MouseEvent } from "@opentui/core"
 import type { ToolPart } from "@opencode-ai/sdk/v2"
 import { useProject } from "../../context/project"
 import { useSDK } from "../../context/sdk"
@@ -124,6 +124,8 @@ export function BashBackgroundButton(props: { readonly background: BashBackgroun
           onMouseDown={(event) => {
             event.stopPropagation()
             click.onMouseDown(event)
+            // Else OpenTUI begins a selection here, and a drag from the button copies what it passes.
+            if (event.button === MouseButton.LEFT) event.preventDefault()
           }}
           onMouseUp={(event) => {
             event.stopPropagation()

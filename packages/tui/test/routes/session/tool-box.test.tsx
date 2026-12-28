@@ -330,7 +330,7 @@ test("a click on Send to background only sends it there and leaves the output be
   })
 })
 
-test("Send to background is a button, not text: a copy leaves it out and a drag from it runs nothing", async () => {
+test("Send to background is a button, not text: a copy leaves it out and a drag from it copies and runs nothing", async () => {
   const moved: string[] = []
   await withApp({ width: 80, height: 60, config: collapsed, bashBackground: owner(moved) }, async (rig) => {
     await turn(rig, [running("so far")], "Send to background")
@@ -346,8 +346,9 @@ test("Send to background is a button, not text: a copy leaves it out and a drag 
     }
     expect(await drag({ x: 5, y: rowOf(rig, "so far") }, { x: button.x + 18, y: button.y })).not.toContain("background")
     expect(rig.copied.at(-1)).toContain("so far")
+    const copies = rig.copied.length
     await drag({ x: button.x + 2, y: button.y }, { x: 5, y: rowOf(rig, "so far") })
-    expect(rig.copied.at(-1) ?? "").not.toContain("background")
+    expect(rig.copied).toHaveLength(copies)
     expect(moved).toEqual([])
   })
 })

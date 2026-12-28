@@ -1,4 +1,4 @@
-import type { Renderable, Selection } from "@opentui/core"
+import { TextBufferRenderable, type Renderable, type Selection, type ShownSelection } from "@opentui/core"
 import { createSignal } from "solid-js"
 import type { TuiConfig } from "../config"
 
@@ -33,6 +33,7 @@ type Collapsed = {
 
 const collapsed = new WeakMap<Renderable, () => Collapsed | undefined>()
 const transcripts = new WeakSet<Renderable>()
+const parts = new WeakSet<Renderable>()
 
 /** Says what `target` stands for. `read` runs when something is copied, and answers nothing while the part is open. */
 export function markCollapsed(target: Renderable, read: () => Collapsed | undefined) {
@@ -42,6 +43,11 @@ export function markCollapsed(target: Renderable, read: () => Collapsed | undefi
 /** Says that `target` holds the chat. Only text inside it copies as it is cut off; any other copies whole. */
 export function markTranscript(target: Renderable) {
   transcripts.add(target)
+}
+
+/** Says that the texts in `target`, such as the two sides of a diff, are one part: taken in full together or not at all. */
+export function markPart(target: Renderable) {
+  parts.add(target)
 }
 
 /**
@@ -54,22 +60,23 @@ export function selectedText(selection: Pick<Selection, "getSelectedText">, mode
   const taken: Renderable[] = []
   const cut: Renderable[] = []
   const text = selection.getSelectedText({
-    clips: (target) => within(target, (box) => transcripts.has(box)),
-    edit: (target, shown) => {
+    clips: (target) => closest(target, (box) => transcripts.has(box)) !== undefined,
+    edit: (target, shown, selected) => {
       const part = collapsed.get(target)?.()
       const hint = part?.hint
       const beside = (list: readonly Renderable[]) =>
-        list.some((other) => within(other, (box) => box === (part?.around ?? target.parent)))
+        list.some((other) => closest(other, (box) => box === (part?.around ?? target.parent)))
       const incomplete = hint !== undefined && beside(cut)
-      if (mode === "expanded" && shown.whole && !incomplete && (part?.full !== undefined || shown.hiddenLines > 0)) {
+      const hides = part?.full !== undefined || shown.hiddenLines > 0
+      if (mode === "expanded" && hides && !incomplete && partSelected(target, shown, selected)) {
         taken.push(target)
         const full = part?.full ?? shown.full()
         return hint === undefined ? full : [full, withoutHint(shown.text, hint, 0)].filter(Boolean).join("\n\n")
       }
       skipped.lines += shown.hiddenLines
-      if (shown.whole || CUT.test(shown.text)) skipped.lines += part?.hiddenLines ?? 0
+      if (part?.hiddenLines && (CUT.test(shown.text) || shown.whole)) skipped.lines += part.hiddenLines
       if (hint === undefined) {
-        if (part?.full !== undefined || shown.hiddenLines > 0) cut.push(target)
+        if (hides) cut.push(target)
         return
       }
       if (mode === "expanded" && (hint.endsWith(COLLAPSE_HINT) || (!incomplete && beside(taken))))
@@ -79,9 +86,21 @@ export function selectedText(selection: Pick<Selection, "getSelectedText">, mode
   return { text, hiddenLines: skipped.lines }
 }
 
-function within(target: Renderable, holds: (box: Renderable) => boolean) {
-  for (let box: Renderable | null = target; box; box = box.parent) if (holds(box)) return true
-  return false
+// Whether the selection takes in everything the screen shows of the part `target` belongs to. A side without any text,
+// such as the old one of a new file, has nothing to take.
+function partSelected(target: Renderable, shown: ShownSelection, selected: ReadonlyMap<Renderable, ShownSelection>) {
+  const part = closest(target, (box) => parts.has(box))
+  if (!part) return shown.whole
+  return texts(part).every((text) => selected.get(text)?.whole || !text.plainText.trim())
+}
+
+function texts(box: Renderable): TextBufferRenderable[] {
+  if (box instanceof TextBufferRenderable) return box.selectable ? [box] : []
+  return box.getChildren().flatMap(texts)
+}
+
+function closest(target: Renderable, matches: (box: Renderable) => boolean) {
+  for (let box: Renderable | null = target; box; box = box.parent) if (matches(box)) return box
 }
 
 /** What the toast says after a copy that left `hiddenLines` out. */
