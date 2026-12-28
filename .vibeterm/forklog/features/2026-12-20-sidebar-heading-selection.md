@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `sidebar-drag-grip` (on `d564a7224a`, three commits), then `sidebar-headings` (the same three on `6b432bee62`, and the focus fix)
 - First local commit: `67782bbe68`, rebased as `bf21b8243b`
-- Current local commit(s): `bf21b8243b`, `088f9b0181`, `95653b48ec`, `cfe107b598`
+- Current local commit(s): `bf21b8243b`, `088f9b0181`, `95653b48ec`, `fdb9fab9a5`
 - Upstream base when introduced: `f5019b302d`
 - Last checked against upstream: `f5019b302d`
 
@@ -35,7 +35,7 @@
 | `bf21b8243b` | 2026-12-20 | a mouse handler can claim a ctrl press that would extend a selection | `processSingleMouseEvent` and the public `setCapturedRenderable` in `patches/@opentui%2Fcore@0.4.5.patch` |
 | `088f9b0181` | 2026-12-20 | headings select, grip and ctrl move | `wrap` in `packages/tui/src/plugin/slots.tsx`; `onHeaderClick` in `packages/tui/src/feature-plugins/sidebar/click.ts` |
 | `95653b48ec` | 2026-12-20 | docs | `packages/web/src/content/docs/tui.mdx` |
-| `cfe107b598` | 2026-12-28 | a drag that loses focus moves nothing | `cancel` in `slots.tsx` |
+| `fdb9fab9a5` | 2026-12-28 | a drag that loses focus moves nothing | `cancel` in `slots.tsx` |
 
 ## Verification
 

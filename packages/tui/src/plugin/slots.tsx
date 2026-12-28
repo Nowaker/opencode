@@ -164,8 +164,8 @@ export function createSlots() {
       const cancel = () => {
         pressed = undefined
         setDragging(undefined)
+        api.renderer.off(CliRenderEvents.BLUR, cancel)
       }
-      api.renderer.on(CliRenderEvents.BLUR, cancel)
 
       // OpenTUI releases the captured origin before delivering the drop to its target.
       const release = () => {
@@ -194,6 +194,7 @@ export function createSlots() {
                 if (event.y !== this.y) return
                 if (!event.modifiers.ctrl && event.x !== this.x + this.width - 1) return
                 pressed = { name }
+                api.renderer.once(CliRenderEvents.BLUR, cancel)
                 event.preventDefault()
                 api.renderer.clearSelection()
                 api.renderer.setCapturedRenderable(this)
@@ -236,7 +237,6 @@ export function createSlots() {
           return () => disposers.forEach((dispose) => dispose())
         },
         dispose() {
-          api.renderer.off(CliRenderEvents.BLUR, cancel)
           disposeOrder()
           setView(() => empty)
         },
