@@ -3208,6 +3208,7 @@ export function Prompt(props: PromptProps) {
       max: (props.sessionID ? undefined : tuiConfig.home?.prompt_max_height) ?? tuiConfig.prompt?.max_height,
       terminalHeight: dimensions().height,
       space: props.space === undefined ? undefined : props.space - chrome(),
+      keep: props.sessionID ? TuiLayout.Session.transcriptMinRows : 0,
     }),
   )
   // A click on a paste placeholder opens its text; the press has already put the caret there.

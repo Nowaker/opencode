@@ -36,6 +36,9 @@ export type PromptRig = {
   renderer: Awaited<ReturnType<typeof createTestRenderer>>["renderer"]
   press(bytes: string): Promise<void>
   click(x: number, y: number): Promise<void>
+  // One turn of the wheel; `drawn` false goes on without waiting for the frame.
+  scroll(x: number, y: number, direction: "up" | "down", drawn?: boolean): Promise<void>
+  cursor(): { x: number; y: number; visible: boolean }
   frame(): string
   // Renders until the frame stops changing, for layout that follows measured sizes.
   settle(): Promise<string>
@@ -167,6 +170,16 @@ export async function withPrompt(
           await setup.mockMouse.click(x, y)
           await Bun.sleep(30)
           await render()
+        },
+        async scroll(x, y, direction, drawn = true) {
+          await setup.mockMouse.scroll(x, y, direction)
+          if (!drawn) return
+          await Bun.sleep(30)
+          await render()
+        },
+        cursor() {
+          const { x, y, visible } = setup.renderer.getCursorState()
+          return { x, y, visible }
         },
         frame: () => setup.captureCharFrame(),
         async settle() {

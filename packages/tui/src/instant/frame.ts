@@ -129,6 +129,7 @@ function promptGeometry(input: Input, promptWidth: number, space: number) {
     max: (input.session ? undefined : input.config.homePromptMaxHeight) ?? input.config.promptMaxHeight,
     terminalHeight: input.height,
     space: space - chrome,
+    keep: input.session ? TuiLayout.Session.transcriptMinRows : 0,
   })
   const textRows = Math.min(Math.max(rows.min, lines.length), rows.max)
   return { textWidth, lines, textRows, status, height: chrome + textRows }

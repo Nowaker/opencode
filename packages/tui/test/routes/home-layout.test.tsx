@@ -5,6 +5,7 @@ import { InstantEditor } from "../../src/instant/editor"
 import { InstantFrame } from "../../src/instant/frame"
 import type { InstantConfig } from "../../src/instant/config"
 import type { Info } from "../../src/config"
+import { TuiLayout } from "../../src/layout"
 import { withPrompt } from "../fixture/prompt-app"
 import { directory } from "../fixture/tui-sdk"
 
@@ -265,16 +266,21 @@ describe("home screen layout", () => {
 })
 
 describe("session prompt layout", () => {
-  test("a prompt taller than the screen stays on it", async () => {
-    const screen = await home({ width: 100, height: 24, lines: 40, config: { prompt: { max_height: 999 } } }, "session")
-    const last = screen.rows.findLastIndex((row) => row.includes("interrupt"))
-    expect(last).toBe(24 - 2)
-    expect(screen.prompt).toBe(1)
-  }, 30_000)
+  test("a prompt taller than the screen stays on it and leaves the transcript its rows", async () => {
+    for (const max_height of [999, "100%", undefined])
+      for (const height of [40, 24, 14]) {
+        const screen = await home({ width: 100, height, lines: 60, config: { prompt: { max_height } } }, "session")
+        const last = screen.rows.findLastIndex((row) => row.includes("interrupt"))
+        expect(last).toBe(height - 2)
+        // The gap above the prompt, then at least four rows of transcript.
+        expect(screen.prompt).toBeGreaterThanOrEqual(1 + TuiLayout.Session.transcriptMinRows)
+      }
+  }, 60_000)
 
   test("the instant session screen sizes the prompt the same way", async () => {
     for (const options of [
       { width: 100, height: 24, lines: 40, config: { prompt: { max_height: 999 } } },
+      { width: 100, height: 14, lines: 40, config: {} },
       { width: 100, height: 24, lines: 2, config: { prompt: { min_height: "30%", max_height: "50%" } } },
     ] satisfies Options[]) {
       const screen = await home(options, "session")
