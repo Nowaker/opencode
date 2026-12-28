@@ -33,6 +33,8 @@ export const Prompt = {
   // The advanced options summary under the agent/model row, when prompt.options_summary shows it.
   optionsRows: 1,
   statusGap: 2,
+  // What the state at the start of the row under the prompt needs: the spinner with "esc interrupt", or a badge.
+  stateMinWidth: 17,
   defaultMaxWidth: 75,
   autoWidthRatio: 0.7,
   minMaxHeight: 6,
