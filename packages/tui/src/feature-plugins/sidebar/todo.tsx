@@ -7,8 +7,13 @@ import { TodoItem } from "../../component/todo-item"
 import { useTuiConfig } from "../../config"
 import { useClipboard } from "../../context/clipboard"
 import { copyText, onClick } from "../../ui/click"
+import type { MouseEvent } from "@opentui/core"
 
 const id = "internal:sidebar-todo"
+
+const marks = ["[ ]", "[•]", "[✓]"] as const
+type Mark = (typeof marks)[number]
+const mark = (status: string): Mark => (status === "completed" ? "[✓]" : status === "in_progress" ? "[•]" : "[ ]")
 
 function View(props: { api: TuiPluginApi; session_id: string }) {
   const [open, setOpen] = createSignal(true)
@@ -25,6 +30,14 @@ function View(props: { api: TuiPluginApi; session_id: string }) {
     if (when === "never" || (when === "collapsed" && (list().length <= 2 || open()))) return ""
     return todoSummary(list(), tuiConfig.sidebar?.todo_summary_style ?? "progress")
   })
+
+  const buttons = () => tuiConfig.sidebar?.todo_filter ?? false
+  const hidden = createMemo(() => (buttons() ? props.api.kv.get<readonly Mark[]>("sidebar_todo_hidden", []) : []))
+  const toggle = (item: Mark) =>
+    props.api.kv.set(
+      "sidebar_todo_hidden",
+      marks.filter((other) => hidden().includes(other) !== (other === item)),
+    )
 
   // "collapsed" folds the list when its last item completes and unfolds it when
   // open work returns; a click in between still toggles it as usual.
@@ -47,9 +60,27 @@ function View(props: { api: TuiPluginApi; session_id: string }) {
           <Show when={summary()}>
             <text fg={theme().text}>{summary()}</text>
           </Show>
+          {/* Shown with the list they filter; a list too short to collapse is too short to filter. */}
+          <Show when={buttons() && list().length > 2 && open()}>
+            <box flexDirection="row" gap={1} flexGrow={1} flexShrink={0} justifyContent="flex-end">
+              <For each={marks}>
+                {(item) => (
+                  <text
+                    fg={hidden().includes(item) ? theme().error : theme().success}
+                    {...onClick((event: MouseEvent) => {
+                      event.stopPropagation()
+                      toggle(item)
+                    })}
+                  >
+                    {item}
+                  </text>
+                )}
+              </For>
+            </box>
+          </Show>
         </box>
         <Show when={list().length <= 2 || open()}>
-          <For each={list()}>
+          <For each={list().filter((item) => !hidden().includes(mark(item.status)))}>
             {(item) => (
               <box {...onClick(() => pick(props.api, clipboard, item.content))}>
                 <TodoItem status={item.status} content={item.content} />
