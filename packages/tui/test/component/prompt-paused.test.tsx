@@ -1,3 +1,4 @@
+import type { SessionPause } from "@opencode-ai/sdk/v2"
 import { expect, setDefaultTimeout, test } from "bun:test"
 import { directory, json } from "../fixture/tui-sdk"
 import { wait, withPrompt, type PromptRig } from "../fixture/prompt-app"
@@ -109,6 +110,47 @@ test("only the /unpause button unpauses, once", async () => {
     },
     { width: 240, deferred: true },
   )
+})
+
+/*
+ * 2026-12-28, NAS: 145 sessions copied from a machine that spells the repository's remote in another case carried another
+ * project ID than their folder. The status lists the pauses of the folder's project, so their tabs opened without a footer.
+ */
+test("the open session's own pause shows when the status list does not name it, until it is unpaused", async () => {
+  const pause: SessionPause = { at: 1, mode: "soft", state: "paused", source: { kind: "api" }, reason }
+  await withPrompt(
+    async (rig) => {
+      expect(footer(await rig.settle())).toContain(reason)
+      expect(rig.api.state.session.status(sessionID)).toEqual({ type: "idle", paused: pause })
+      rig.emit({
+        directory,
+        payload: { id: "evt_idle", type: "session.status", properties: { sessionID, status: { type: "idle" } } },
+      })
+      await wait(() => {
+        void rig.settle()
+        return !rig.frame().includes(button)
+      })
+    },
+    {
+      width: 240,
+      session: { metadata: { pause } },
+      fetch: async (url) => (url.pathname === "/session/status" ? json({}) : undefined),
+    },
+  )
+})
+
+test("a stored pause that is cleared or malformed shows nothing", async () => {
+  for (const pause of [null, { at: "yesterday", state: "paused" }])
+    await withPrompt(
+      async (rig) => {
+        expect(await rig.settle()).not.toContain(button)
+      },
+      {
+        width: 240,
+        session: { metadata: { pause } },
+        fetch: async (url) => (url.pathname === "/session/status" ? json({}) : undefined),
+      },
+    )
 })
 
 test("a cut-off reason opens whole in a dialog that copies it", async () => {

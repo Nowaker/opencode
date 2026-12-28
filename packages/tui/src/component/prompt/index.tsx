@@ -63,6 +63,7 @@ import type {
   SubtaskPartInput,
   TextPartInput,
   UserMessage,
+  SessionStatus,
 } from "@opencode-ai/sdk/v2"
 import { Locale } from "../../util/locale"
 import { AgentDisplay } from "../../util/agent-display"
@@ -310,7 +311,7 @@ export function Prompt(props: PromptProps) {
   const tuiConfig = useTuiConfig()
   const dialog = useDialog()
   const toast = useToast()
-  const status = createMemo(() => sync.data.session_status?.[props.sessionID ?? ""] ?? { type: "idle" })
+  const status = createMemo((): SessionStatus => sync.session.reported(props.sessionID ?? "") ?? { type: "idle" })
   // What the running turn is doing, beside the spinner; its clock ticks only while a stage is shown.
   const stage = createMemo(() => {
     const value = status()
