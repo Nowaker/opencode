@@ -31,7 +31,8 @@ function View(props: { api: TuiPluginApi; session_id: string }) {
     return todoSummary(list(), tuiConfig.sidebar?.todo_summary_style ?? "progress")
   })
 
-  const buttons = () => tuiConfig.sidebar?.todo_filter ?? false
+  // A list too short to collapse has no buttons, and without them nothing may be hidden.
+  const buttons = () => tuiConfig.sidebar?.todo_filter === true && list().length > 2
   const hidden = createMemo(() => (buttons() ? props.api.kv.get<readonly Mark[]>("sidebar_todo_hidden", []) : []))
   const toggle = (item: Mark) =>
     props.api.kv.set(
@@ -60,8 +61,8 @@ function View(props: { api: TuiPluginApi; session_id: string }) {
           <Show when={summary()}>
             <text fg={theme().text}>{summary()}</text>
           </Show>
-          {/* Shown with the list they filter; a list too short to collapse is too short to filter. */}
-          <Show when={buttons() && list().length > 2 && open()}>
+          {/* Shown with the list they filter. */}
+          <Show when={buttons() && open()}>
             <box flexDirection="row" gap={1} flexGrow={1} flexShrink={0} justifyContent="flex-end">
               <For each={marks}>
                 {(item) => (
