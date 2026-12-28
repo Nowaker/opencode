@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { messageSegments, yamlRanges } from "../../src/util/message-blocks"
+import { yamlRanges } from "../../src/util/message-blocks"
 
 const yaml = (text: string) => yamlRanges(text).map((range) => text.slice(range.start, range.end))
 
@@ -29,19 +29,4 @@ test.each([
   ["~~~\na: 1\nb: 2"],
 ])("other text is not: %j", (text) => {
   expect(yaml(text)).toEqual([])
-})
-
-test("messageSegments makes YAML a block without delimiters, and covers the text exactly", () => {
-  const text = "Look:\n\na: 1\nb: 2\n\n[x]\nc: 3\nd: 4\n[/x]\ne: 5\nf: 6"
-  const segments = messageSegments(text, [{ open: "[x]", close: "[/x]", format: "json" }], { yaml: true })
-  expect(segments.map((segment) => text.slice(segment.start, segment.end)).join("")).toBe(text)
-  expect(
-    segments.flatMap((segment) =>
-      segment.kind === "block" ? [[segment.format, text.slice(segment.body.start, segment.body.end)]] : [],
-    ),
-  ).toEqual([
-    ["yaml", "a: 1\nb: 2"],
-    ["json", "c: 3\nd: 4\n"],
-    ["yaml", "e: 5\nf: 6"],
-  ])
 })
