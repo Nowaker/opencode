@@ -2295,6 +2295,11 @@ export function Session(props: {
                               id={message.id}
                               profile={profile()}
                               visible={filter().notices.shown}
+                              time={
+                                footer("time", "user", message.id)
+                                  ? Locale.todayTimeOrDateFirst(message.time.created, tuiConfig.datetime_format)
+                                  : undefined
+                              }
                             />
                           )}
                         </Match>
@@ -2548,12 +2553,19 @@ function SubmittingPrompt(props: { entry: SubmittingEntry }) {
                       : "UNCONFIRMED"
                     : "SUBMITTING"}{" "}
             </span>
+            <Show when={ctx.footer("time", "user", props.entry.messageID)}>
+              {" "}
+              {Locale.todayTimeOrDateFirst(props.entry.time.created, ctx.tui.datetime_format)}
+            </Show>
           </text>
         </box>
       </box>
     </box>
   )
 }
+
+// A prompt read sooner than this did not wait: every turn takes a few seconds to start.
+const PROMPT_WAIT_MS = 10_000
 
 function UserMessage(props: {
   message: UserMessage
@@ -2607,15 +2619,20 @@ function UserMessage(props: {
   const machine = createMemo(() =>
     ctx.footer("machine", "user", props.message.id) ? messageMachine(props.message) : undefined,
   )
-  // When it arrived, then when a step read it. Without times, only a read inside a running turn is worth a word.
+  // When it arrived, then when a step read it and after how long. Without either, only a read inside a running turn is
+  // worth a word.
   const details = createMemo(() => {
     const { created } = props.message.time
     const taken = read()
-    const label = taken && (taken.state === "mid-turn" ? "read mid-turn" : "turn started")
+    const waited = taken && ctx.footer("duration", "user", props.message.id) ? taken.step.time.created - created : 0
+    const reading = taken && [
+      taken.state === "mid-turn" ? "read mid-turn" : "turn started",
+      time() && Locale.timeAfter(taken.step.time.created, created, ctx.tui.datetime_format),
+      waited >= PROMPT_WAIT_MS && `after ${Locale.duration(waited)}`,
+    ].flatMap((word) => word || [])
     return [
       time() && Locale.todayTimeOrDateFirst(created, ctx.tui.datetime_format),
-      taken && time() && `${label} ${Locale.timeAfter(taken.step.time.created, created, ctx.tui.datetime_format)}`,
-      taken?.state === "mid-turn" && !time() && label,
+      reading && (reading.length > 1 || taken?.state === "mid-turn") && reading.join(" "),
       machine() && `@${machine()}`,
       messageID() && props.message.id,
     ].flatMap((detail) => (detail ? [detail] : []))

@@ -835,7 +835,7 @@ Wait for **Saved to …**: the TUI needs the bridge to confirm the save. If a sa
 | `variant`    | The variant the turn ran with, such as its reasoning effort (`high`), after the model    | `assistant`                                                                 | `"none"`           |
 | `machine`    | The Vibeterm machine that wrote the message, as `@mini`, after the variant               | `user`, `assistant`                                                         | `"assistant"`      |
 | `time`       | When the entry happened                                                                  | `user`, `assistant`, `text`, `reasoning`, `tool`, `error`, `compaction`     | see below          |
-| `duration`   | How long the entry took                                                                  | `assistant`, `reasoning`, `tool`                                            | `"reasoning"`      |
+| `duration`   | How long the entry took                                                                  | `user`, `assistant`, `reasoning`, `tool`                                    | `"reasoning"`      |
 | `total`      | Time from your prompt to the end of the turn                                             | `assistant`, final message of a turn only                                   | `"all"`            |
 | `message_id` | The message ID (`msg_...`), which you can click or select to copy                        | `user`, `assistant`, `tool`                                                 | `"none"`           |
 
@@ -857,7 +857,7 @@ Each message ID appears once. A tool call belongs to its assistant message, so t
 
 While a tool call runs, its footer shows when it started and a stopwatch that ticks every second in whole seconds: `16:25:29 · 37s`, `16:25:29 · 2m 5s`. Once it finishes, the footer shows when it finished and how long it ran, with tenths of a second up to 11 minutes: `4.8s`, `2m 5.3s`, then `11m 0s`. One clock drives every running call, and it stops when none is running.
 
-A prompt's `time` shows when it was sent and, once the model read it, when the step that read it began: `16:25:29 · turn started 16:25:31`, or `16:25:29 · read mid-turn 16:27:04` for one a running turn took in. While it waits, the footer shows its badge and the time it was sent: `QUEUED 16:25:29`. A prompt that ran on another agent, model or variant than it asked for shows both first, the one it asked for crossed out, and its left border takes the color of the agent that ran. The second time leaves out the date when it is the same day.
+A prompt's `time` shows when it was sent and, once the model read it, when the step that read it began: `16:25:29 · turn started 16:25:31`, or `16:25:29 · read mid-turn 16:27:04` for one a running turn took in. With `duration` on `user` it also says how long the prompt waited until a turn or step took it, from 10 seconds up: `read mid-turn 16:27:04 after 1m 35s`. While it waits, the footer shows its badge and the time it was sent: `QUEUED 16:25:29`. A prompt still on its way to the server shows it too: `SUBMITTING 16:25:29`, and so does the note that a turn used the next-turn override. A prompt that ran on another agent, model or variant than it asked for shows both first, the one it asked for crossed out, and its left border takes the color of the agent that ran. The second time leaves out the date when it is the same day.
 
 A prompt's footer sits one blank line below the prompt's text, unless the text already ends with a blank line or file chips sit between them.
 
