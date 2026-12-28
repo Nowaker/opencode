@@ -5,11 +5,11 @@ import { pathToFileURL } from "node:url"
 import { findPlugin, pluginVersion } from "../../src/util/plugin-version"
 import { tmpdir } from "../fixture/fixture"
 
-test("a plugin is found by its directory's or its package's name", () => {
+test("a plugin with a checkout is found by its directory's name", () => {
   const specs = ["file:///work/tools/route-plugin/index.ts", "file:///work/oh-my-openagent", "@scope/other@1.2.3"]
   expect(findPlugin(specs, "OhMyOpenAgent")).toBe(specs[1])
   expect(findPlugin(specs, "route plugin")).toBe(specs[0])
-  expect(findPlugin(specs, "@scope/other")).toBe(specs[2])
+  expect(findPlugin(specs, "@scope/other")).toBeUndefined()
   expect(findPlugin(specs, "missing")).toBeUndefined()
 })
 
@@ -36,6 +36,5 @@ test("a plugin's version counts the commits its checkout is ahead of the release
   await Bun.write(path.join(plugin, "nested/index.ts"), "")
   expect(await pluginVersion(pathToFileURL(path.join(plugin, "nested/index.ts")).href)).toBe("0.1.0")
 
-  expect(await pluginVersion("other@1.2.3")).toBe("1.2.3")
   expect(await pluginVersion(pathToFileURL(path.join(tmp.path, "gone")).href)).toBeUndefined()
 })

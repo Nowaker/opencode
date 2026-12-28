@@ -5,25 +5,28 @@ import { promisify } from "node:util"
 
 const exec = promisify(execFile)
 
-// The configured plugin a name such as "OhMyOpenAgent" stands for: its package name or, for one loaded from disk,
-// its directory's, whatever the case and the punctuation.
+// The configured plugin with a checkout on this machine that a name such as "OhMyOpenAgent" stands for: its directory's
+// name, whatever the case and the punctuation. One from npm is left out: its spec says what was asked for, not what is
+// installed.
 export function findPlugin(specs: readonly string[], name: string) {
-  return specs.find((spec) => plain(local(spec)?.name ?? npm(spec).name) === plain(name))
+  return specs.find((spec) => {
+    const directory = checkout(spec)
+    return directory !== undefined && plain(path.basename(directory)) === plain(name)
+  })
 }
 
-// A plugin's version: the one its spec asks npm for, or its package.json's when it is loaded from disk. A git checkout
-// that is ahead of that release adds how far, as opencode's own fork builds do: 5.1.90-vt-348-51654f5 is 348 commits
+// The version of a plugin's checkout: its package.json's. A git checkout that is ahead of that release adds how far, as opencode's own fork builds do: 5.1.90-vt-348-51654f5 is 348 commits
 // on top of release 5.1.90, which is commit 51654f5.
 export async function pluginVersion(spec: string) {
-  const plugin = local(spec)
-  if (!plugin) return npm(spec).version
-  const version: unknown = await Bun.file(path.join(plugin.directory, "package.json"))
+  const directory = checkout(spec)
+  if (!directory) return
+  const version: unknown = await Bun.file(path.join(directory, "package.json"))
     .json()
     .then((manifest) => manifest.version)
     .catch(() => undefined)
   if (typeof version !== "string") return
   const git = (...args: string[]) =>
-    exec("git", ["-C", plugin.directory, ...args]).then(
+    exec("git", ["-C", directory, ...args]).then(
       (result) => result.stdout.trim(),
       () => "",
     )
@@ -38,15 +41,7 @@ export async function pluginVersion(spec: string) {
 
 const plain = (name: string) => name.toLowerCase().replace(/[^a-z0-9]/g, "")
 
-function local(spec: string) {
+function checkout(spec: string) {
   const file = spec.startsWith("file://") ? fileURLToPath(spec) : path.isAbsolute(spec) ? spec : undefined
-  if (!file) return
-  const directory = path.extname(file) ? path.dirname(file) : file
-  return { directory, name: path.basename(directory) }
-}
-
-function npm(spec: string) {
-  const at = spec.lastIndexOf("@")
-  if (at <= 0) return { name: spec, version: "latest" }
-  return { name: spec.slice(0, at), version: spec.slice(at + 1) }
+  return file && path.extname(file) ? path.dirname(file) : file
 }

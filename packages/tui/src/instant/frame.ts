@@ -458,14 +458,13 @@ function paintSession(c: Canvas, input: Input & { session: SessionView }) {
   }
   c.spin(x, y, TuiLayout.StartupNotice.loading, muted, panel)
 
-  // The sidebar footer: the directory, a gap, then "• OpenCode <version>" and the plugins whose version the TUI adds.
-  const plugins = input.config.sidebarPluginVersions ?? []
+  // The sidebar footer: the directory, a gap, then "• OpenCode <version>".
   const path = abbreviateHome(input.cwd, input.home) + (input.entry?.branch ? ":" + input.entry.branch : "")
   const nameAt = path.lastIndexOf("/") + 1
   const pathLines = InstantEditor.layout(path, inner)
   const version = "• OpenCode " + input.version
   const versionLines = InstantEditor.layout(version, inner)
-  const versionY = input.height - B.paddingY - plugins.length - versionLines.length
+  const versionY = input.height - B.paddingY - versionLines.length
   const pathY = versionY - B.footerGap - pathLines.length
   pathLines.forEach((line, index) =>
     line.cells.forEach((cell) =>
@@ -481,11 +480,6 @@ function paintSession(c: Canvas, input: Input & { session: SessionView }) {
   versionLines.forEach((line, index) =>
     line.cells.forEach((cell) => c.put(x + cell.col, versionY + index, cell.text, versionStyle(cell.offset))),
   )
-  plugins.forEach((name, index) => {
-    const at = versionY + versionLines.length + index
-    c.put(x, at, "•", { fg: success, bg: panel })
-    c.put(x + 2, at, name, { fg: muted, bg: panel, bold: true })
-  })
   return result
 }
 

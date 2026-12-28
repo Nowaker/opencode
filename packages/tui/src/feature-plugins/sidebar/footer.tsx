@@ -22,9 +22,11 @@ function PluginVersion(props: { api: TuiPluginApi; name: string; spec: string })
     void read.then(setVersion)
   })
   return (
-    <text fg={props.api.theme.current.textMuted}>
-      <span style={{ fg: props.api.theme.current.success }}>•</span> <b>{props.name}</b> {version() ?? ""}
-    </text>
+    <Show when={version()}>
+      <text fg={props.api.theme.current.textMuted}>
+        <span style={{ fg: props.api.theme.current.success }}>•</span> <b>{props.name}</b> {version()}
+      </text>
+    </Show>
   )
 }
 
