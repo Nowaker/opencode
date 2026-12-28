@@ -3971,11 +3971,17 @@ const layer = Layer.effect(
         // how many in all, which do not use up the agent's steps.
         let failures = 0
         let brokenSteps = 0
-        // The prompt whose steps the provider refused as too large since the last one it answered, by its newest ID, and how
-        // often. A prompt that came in meanwhile was never compacted, so it starts at one.
-        let overflowed: { readonly prompt: MessageID; readonly times: number } | undefined
+        // How often the provider refused a step as too large since the last one it answered, for each prompt by its newest
+        // ID, and the prompt it refused last. Two prompts can take turns: a compaction asks the refused one again and puts
+        // the other behind it.
+        const overflows = new Map<string, number>()
+        let refusedLast: string | undefined
         const onReplayed = (from: string, to: MessageID) => {
-          if (overflowed?.prompt === from) overflowed = { ...overflowed, prompt: to }
+          const times = overflows.get(from)
+          if (times === undefined) return
+          overflows.delete(from)
+          overflows.set(to, times)
+          if (refusedLast === from) refusedLast = to
         }
         let nextInput: MessageID | undefined
         let activeRelease: MessageID | undefined
@@ -4954,7 +4960,7 @@ const layer = Layer.effect(
               }
               if (handle.refusal) return "park" as const
 
-              if (handle.message.finish && !handle.message.error) overflowed = undefined
+              if (handle.message.finish && !handle.message.error) overflows.clear()
               const finished = handle.message.finish && !["tool-calls", "unknown"].includes(handle.message.finish)
               if (finished && !handle.message.error) {
                 // Surface any content-filter finish (e.g. Anthropic stop_reason:
@@ -5005,12 +5011,15 @@ const layer = Layer.effect(
                   childHandoff = undefined
                 }
                 if (!handle.message.finish) {
-                  // Work that goes on after a compaction does so under a continuation, which counts as the same prompt.
+                  // Work that goes on after a compaction does so under a continuation, which counts on from its prompt.
                   const prompt = handle.message.parentID
-                  const again = overflowed && (overflowed.prompt === prompt ||
-                    history.some((msg) => msg.info.id === prompt && !!continuationPart(msg)))
-                  overflowed = { prompt, times: again && overflowed ? overflowed.times + 1 : 1 }
-                  if (overflowed.times > 2) {
+                  const continued = refusedLast !== undefined &&
+                    history.some((msg) => msg.info.id === prompt && !!continuationPart(msg)) ? overflows.get(refusedLast) : undefined
+                  const times = (overflows.get(prompt) ?? continued ?? 0) + 1
+                  overflows.set(prompt, times)
+                  refusedLast = prompt
+                  if (times > 2) {
+                    overflows.clear()
                     handle.message.error = tooLarge(history, prompt, "compacting it twice did not help")
                     handle.message.finish = "error"
                     yield* sessions.updateMessage(handle.message)
