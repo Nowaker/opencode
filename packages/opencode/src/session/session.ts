@@ -34,6 +34,7 @@ import type { SQL } from "drizzle-orm"
 import { MessageTable, PartTable, SessionTable } from "@opencode-ai/core/session/sql"
 import { ProjectTable } from "@opencode-ai/core/project/sql"
 import { MessageV2 } from "./message-v2"
+import { SessionAbort } from "./abort"
 import { MachineProvenance } from "./machine-provenance"
 import { hasApprovedCallbackClaim, mergeMetadata } from "@opencode-ai/schema/machine-provenance"
 import { ApprovedCallbackClaim } from "./approved-callback-claim"
@@ -912,7 +913,10 @@ const layer: Layer.Layer<
         // The event takes a format only as an instance of its class, and one read back from the database is plain.
         const info = msg.role === "user" && msg.format ? { ...msg, format: decodeFormat(msg.format) } : msg
         yield* events.publish(SessionV1.Event.MessageUpdated, { sessionID: msg.sessionID, info }, {
-          commit: () => DatabaseTransaction.afterCommit(Effect.sync(() => MessageV2.forgetInfo(msg.id))),
+          commit: () => DatabaseTransaction.afterCommit(Effect.sync(() => {
+            MessageV2.forgetInfo(msg.id)
+            SessionAbort.noteStored(msg.sessionID, msg.time.created)
+          })),
         })
         return msg
       }).pipe(Effect.withSpan("Session.updateMessage"))

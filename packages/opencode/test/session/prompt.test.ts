@@ -8651,14 +8651,22 @@ it.instance("a rejected permission ends the turn, also in a conversation that ne
   30_000,
 )
 
-/** A turn held as its second step begins, before that reads the history. */
-const heldBetweenSteps = Effect.fn("test.heldBetweenSteps")(function* (config: Partial<ConfigV1.Info> = {}) {
+/**
+ * A turn held as its second step begins, before that reads the history. With `unread` it is held at its first one, in a
+ * session ahead of the clock.
+ */
+const heldBetweenSteps = Effect.fn("test.heldBetweenSteps")(function* (config: Partial<ConfigV1.Info> = {}, unread = false) {
   const { llm } = yield* useServerConfig((url) => ({ ...takeoverConfig(url, "next_step"), ...config }))
   const compaction = yield* SessionCompaction.Service
   const events = yield* EventV2Bridge.Service
   const prompt = yield* SessionPrompt.Service
   const sessions = yield* Session.Service
   const { id: sessionID } = yield* sessions.create({ title: "Pinned", permission: allowAll })
+  if (unread) {
+    yield* llm.text("the first answer")
+    yield* prompt.prompt(typedInput(sessionID, "the first prompt"))
+    yield* moveAhead(sessionID)
+  }
   const between = yield* Deferred.make<void>()
   const release = yield* Deferred.make<void>()
   let seen = false
@@ -8666,14 +8674,14 @@ const heldBetweenSteps = Effect.fn("test.heldBetweenSteps")(function* (config: P
     if (event.type !== SessionStatus.Event.Status.type) return Effect.void
     const { status } = event.data as { status: SessionStatus.Info }
     // Only the first turn's: a test can start another one while this is held.
-    if (seen || status.type !== "busy" || status.stage?.path.at(-1)?.detail !== "2") return Effect.void
+    if (seen || status.type !== "busy" || status.stage?.path.at(-1)?.detail !== (unread ? "1" : "2")) return Effect.void
     seen = true
     return Deferred.succeed(between, undefined).pipe(Effect.andThen(Deferred.await(release)))
   })
   yield* Effect.addFinalizer(() => off)
-  yield* llm.push(reply().tool("first", { value: "a" }))
+  if (!unread) yield* llm.push(reply().tool("first", { value: "a" }))
   const turn = yield* prompt.prompt(typedInput(sessionID, "canceled work")).pipe(Effect.forkChild)
-  yield* awaitWithTimeout(Deferred.await(between), "the second step never began", "20 seconds")
+  yield* awaitWithTimeout(Deferred.await(between), "the held step never began", "20 seconds")
   const cancel = (options: SessionAbort.CancelOptions) =>
     Effect.gen(function* () {
       yield* cancelHeld(sessionID, release, options)
@@ -8707,9 +8715,9 @@ for (const [name, options, ended] of [
   )
 }
 
-it.instance("a cancel that is still ending its run leaves the turn started since alone", () =>
+for (const unread of [false, true]) it.instance(`a cancel that is still ending its run${unread ? ", which had read nothing ahead of the clock," : ""} leaves the turn started since alone`, () =>
   Effect.gen(function* () {
-    const { llm, prompt, sessions, sessionID, release, turn } = yield* heldBetweenSteps()
+    const { llm, prompt, sessions, sessionID, release, turn } = yield* heldBetweenSteps({}, unread)
     const reading = yield* Deferred.make<void>()
     const read = yield* Deferred.make<void>()
     // The held run's next read is the one its cancel makes.
@@ -8740,7 +8748,9 @@ it.instance("a cancel that is still ending its run leaves the turn started since
     yield* Fiber.join(next)
 
     const steps = (yield* sessions.messages({ sessionID })).flatMap(({ info }) => (info.role === "assistant" ? [info] : []))
-    expect(steps.map((step) => [step.finish, step.ended])).toEqual([["tool-calls", "cancel"], ["tool-calls", undefined], ["stop", undefined]])
+    expect(steps.map((step) => [step.finish, step.ended])).toEqual([
+      unread ? ["stop", undefined] : ["tool-calls", "cancel"], ["tool-calls", undefined], ["stop", undefined],
+    ])
   }),
   30_000,
 )
@@ -10180,6 +10190,54 @@ test("a cancel covers what its run had read ahead of the clock, and nothing that
   expect(SessionAbort.canceledUntil(early.canceled!, [{ created: ahead }])).toBe(ahead)
   expect(SessionAbort.canceledUntil(early.canceled!, [{ created: 1 }])).toBe(early.canceled!.at)
 })
+
+test("a cancel covers what was stored ahead of the clock before it, whether its run had read that or not", () => {
+  const ahead = Date.now() + 60_000
+  for (const newest of [undefined, ahead - 1]) {
+    const sessionID = SessionID.descending()
+    SessionAbort.noteStored(sessionID, ahead)
+    const state: SessionAbort.State = { sessionID, newest }
+    SessionAbort.markCanceled(state)
+    SessionAbort.noteStored(sessionID, ahead + 1)
+    expect(SessionAbort.canceledUntil(state.canceled!, [{ created: ahead }, { created: ahead + 1 }])).toBe(ahead)
+  }
+  const sessionID = SessionID.descending()
+  SessionAbort.noteStored(sessionID, 1)
+  const state: SessionAbort.State = { sessionID }
+  SessionAbort.markCanceled(state)
+  expect(state.canceled).not.toHaveProperty("newest")
+})
+
+test("input goes behind the newest row, also one from the same millisecond", () => {
+  expect([4, 5, 6].map((newest) => MessageV2.arrivesAfter(newest, 5))).toEqual([5, 6, 7])
+})
+
+for (const ahead of [false, true]) {
+  it.instance(`a /compact sent during a step is canceled with it${ahead ? ", also ahead of the clock" : ""}`, () =>
+    Effect.gen(function* () {
+      const { llm } = yield* useServerConfig((url) => takeoverConfig(url, "next_step"))
+      const compaction = yield* SessionCompaction.Service
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const { id: sessionID } = yield* sessions.create({ title: "Pinned", permission: allowAll })
+      yield* llm.text("the first answer")
+      yield* prompt.prompt(typedInput(sessionID, "the first prompt"))
+      if (ahead) yield* moveAhead(sessionID)
+      yield* llm.hang
+      const turn = yield* prompt.prompt(typedInput(sessionID, "canceled work")).pipe(Effect.forkChild)
+      yield* llm.wait(2)
+      yield* compaction.create({ sessionID, agent: "build", model: ref, auto: false })
+      yield* prompt.cancel(sessionID, { requester: "tui", endsTurn: true })
+      yield* awaitWithTimeout(Fiber.await(turn), "the canceled turn never returned", "10 seconds")
+
+      for (const text of ["the answer", "asked again", "and again"]) yield* llm.text(text)
+      const last = yield* prompt.prompt(typedInput(sessionID, "the next prompt"))
+      expect(last.parts.some((part) => part.type === "text" && part.text === "the answer")).toBe(true)
+      expect((yield* sessions.messages({ sessionID })).filter(({ info }) => info.role === "assistant" && info.summary)).toEqual([])
+    }),
+    30_000,
+  )
+}
 
 /** Puts every row the session has ahead of this machine's clock, by a minute if not told otherwise. */
 const moveAhead = Effect.fn("test.moveAhead")(function* (sessionID: SessionID, by = 60_000) {

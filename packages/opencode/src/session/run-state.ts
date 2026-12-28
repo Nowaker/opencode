@@ -99,7 +99,7 @@ const layer = Layer.effect(
       let abort: SessionAbort.State = {}
       const next = Runner.make<SessionV1.WithParts, MachineProvenance.ExecutionError>(data.scope, {
         prepare: (work) => {
-          abort = { metadata: data.disposal.metadata }
+          abort = { sessionID, metadata: data.disposal.metadata }
           return work.pipe(
             Effect.provideService(SessionAbort.Current, abort),
             Effect.provideService(DatabaseTransaction.Deadline, runDeadline(() => abort.metadata !== undefined)),

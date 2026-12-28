@@ -1545,11 +1545,11 @@ export const nextTime = (sessionID: SessionID) => newestTime(sessionID).pipe(Eff
 
 /**
  * The time for input that is stored now: when it `arrived` by this machine's clock, or just behind the newest row if that
- * is later. The row can be from the future, or have come in while the input was prepared. Input stored before a prompt that
+ * is no earlier. The row can be from the future, or have come in while the input was prepared. Input stored before a prompt that
  * already has its answer counts as read, and is never answered.
  */
 export function arrivesAfter(newest = 0, arrived = Date.now()) {
-  return newest > arrived ? newest + 1 : arrived
+  return newest >= arrived ? newest + 1 : arrived
 }
 
 export const arrivalTime = (sessionID: SessionID, arrived?: number) =>
