@@ -768,11 +768,13 @@ test("a model bump is followed also while the session's own agent is gone, but n
     await rig.until("the footer to show the bumped model", () => rig.frame().includes("Build · Other"))
     expect(await picked(rig, 1)).toEqual(bumped("max"))
 
+    // The transcript says "Build · Model" too, so this asks for the row.
     bump(rig, "model", "default", "retired")
-    await rig.until("the footer to show the next one", () => rig.frame().includes("Build · Model"))
+    await synced(rig, "model", "retired")
+    await rig.until("the prompt to follow the next one", () => rig.api.prompt.profile?.().model?.modelID === "model")
     await byHand.agent(rig)
     bump(rig, "other", "high", "retired")
-    await synced(rig, "other")
+    await synced(rig, "other", "retired")
     expect(await picked(rig, 2)).toEqual({ ...initial, agent: "plan" })
     // Kept out, it is due once the person goes back to the old choice.
     await rig.press("\t")
@@ -785,7 +787,7 @@ test("a session's row that names a subagent leaves the pick alone, model include
   await withApp({ width: 100, turns: true, choices: true }, async (rig) => {
     await rig.ready("second answer")
     bump(rig, "other", "max", "explore")
-    await synced(rig, "other")
+    await synced(rig, "other", "explore")
     expect(await picked(rig, 1)).toEqual(initial)
   })
 })
