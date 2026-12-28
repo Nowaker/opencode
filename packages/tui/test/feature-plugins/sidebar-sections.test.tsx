@@ -432,4 +432,14 @@ test("the Todo buttons show and hide todos by state, and the choice is remembere
   } finally {
     plain.destroy()
   }
+
+  // Nor does a list too short for the buttons hide anything; the choice stays for longer ones.
+  const todo = () => [{ content: "Only one", status: "pending", priority: "medium" }]
+  const short = await mountSidebar({ ...options, kv, state: { session: { todo } } })
+  try {
+    expect(short.text()).toEqual(["Todo", "[ ] Only one"])
+    expect(short.kv().store).toEqual(kv)
+  } finally {
+    short.destroy()
+  }
 })
