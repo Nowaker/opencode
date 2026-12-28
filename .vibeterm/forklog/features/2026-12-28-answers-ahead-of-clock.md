@@ -29,7 +29,7 @@ The forks coordinator [`ses_d63d4bd4cffe1wuhnRs1HsBQAu`](https://portal.vibeterm
 ## Non-goals
 
 - No stored row changes its time, so copies of the session on other machines only ever append.
-- Input keeps the time at which it arrived in a session that is not ahead of the clock.
+- Input keeps the time at which it arrived, unless another row came in or lay ahead of it by the time it is stored. Then it goes behind that row, with a right clock too.
 
 ## Changes
 
@@ -40,8 +40,9 @@ The forks coordinator [`ses_d63d4bd4cffe1wuhnRs1HsBQAu`](https://portal.vibeterm
 
 ## Verification
 
-- `prompt.test.ts`, tests with "ahead of the clock". The results are in the coordinator's landing record.
-- Manual surface: not yet tried in a real tab.
+- On the NAS at `ef2c508be2`: type check clean; `prompt` 362, `compaction` 86, `pause` 143, `message-v2` 96, `auto-switch-v1-matrix` 45 and seven smaller files pass. The eight tests with "ahead of the clock" fail on the source of `6b432bee62`; the one for a cancel only because `canceledUntil` is missing there, so it proves nothing about the old behavior.
+- `prompt.test.ts`, "a prompt is answered once when the clock passes the rows ahead of it while the prompt is prepared": found by the outside review of `ef2c508be2`.
+- Real tab from source at `ef2c508be2`, throwaway tmux server, OMO loaded, fake model: rows moved five minutes ahead, the session opened again, one prompt. One request and one stored answer, with only the newest answer ahead and with every row ahead. The source of `6b432bee62` sent the same prompt eight times in the first case, where the fake model stopped answering.
 
 ## Timeline
 
@@ -50,3 +51,8 @@ The forks coordinator [`ses_d63d4bd4cffe1wuhnRs1HsBQAu`](https://portal.vibeterm
 ## Current maintenance notes
 
 - The linked resubmission changes the same lines. Where the two differ, its side is the later one.
+
+### Known gaps, only while a session is ahead of the clock
+
+- A Stop does not cover a `/compact` sent during a step: it is stored behind what the run has seen, and runs later (`canceledUntil`).
+- A Stop before the run has read anything also covers a prompt sent right after it. Recording the newest row when the Stop comes would tell them apart.
