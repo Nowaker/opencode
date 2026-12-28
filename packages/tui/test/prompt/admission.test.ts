@@ -1,6 +1,6 @@
 import { describe, expect, jest, test } from "bun:test"
 import { createRoot } from "solid-js"
-import { createPromptAdmission, type AdmissionLookup, type AdmissionSend } from "../../src/prompt/admission"
+import { createPromptAdmission, serverAnswer, type AdmissionLookup, type AdmissionSend } from "../../src/prompt/admission"
 import type { SessionArchive } from "@opencode-ai/schema/session-archive"
 
 type Body = { messageID: string; textPartID: string; text: string }
@@ -19,14 +19,14 @@ function createServer() {
     /** Next send stores the message and answers ok. */
     accept: () => behaviors.push(async (body) => (store(body), { type: "ok" })),
     /** Next send stores nothing; the server answers with an error. */
-    reject: (message = "database is locked", archive?: SessionArchive.Details) => behaviors.push(async () => ({ type: "rejected", message, archive })),
+    reject: (message = "database is locked", archive?: SessionArchive.Details) => behaviors.push(async () => ({ type: "rejected", message, answer: serverAnswer(message, 500), archive })),
     /** Next send is stored, but the response is lost on the way back. */
     lose: () => behaviors.push(async (body) => (store(body), { type: "ambiguous", message: "bad gateway" })),
     /** Next send never reaches the server, and nothing comes back. */
     drop: () => behaviors.push(async () => ({ type: "ambiguous", message: "connection reset" })),
     /** Next send stores the message but not its text part, then fails. */
     partial: () =>
-      behaviors.push(async (body) => (messages.set(body.messageID, []), { type: "rejected", message: "locked" })),
+      behaviors.push(async (body) => (messages.set(body.messageID, []), { type: "rejected", message: "locked", answer: serverAnswer("locked", 500) })),
     /** Next send stays in flight until released. */
     hold: () => {
       const gate = Promise.withResolvers<AdmissionSend>()

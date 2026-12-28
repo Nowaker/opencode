@@ -9,7 +9,8 @@ import type { PromptInfo } from "./history"
 import type { SessionArchive } from "@opencode-ai/schema/session-archive"
 import { archiveError } from "./archive"
 import { executionHomeDivergence, type ExecutionHomeDivergence } from "./execution-home"
-import type { TuiComposerAdmissionRequest } from "@opencode-ai/plugin/tui"
+import type { TuiComposerAdmissionRequest, TuiTurnErrorInput } from "@opencode-ai/plugin/tui"
+import { isRecord } from "../util/record"
 
 /*
  * A submitted prompt is held here, with the draft it came from, until the
@@ -45,6 +46,8 @@ export type Admission<Body> = {
   state: "sending" | "checking" | "unknown" | "confirmed" | "readback-exhausted" | "rejected"
   slow: boolean
   error?: string
+  /** The server's own answer, when it gave one. */
+  answer?: ServerAnswer
   archive?: SessionArchive.Details
   /** The engine refused it because sending here would make the session's history diverge from its execution home. */
   divergence?: ExecutionHomeDivergence
@@ -61,9 +64,45 @@ export type Admission<Body> = {
   partial?: boolean
 }
 
+/** What the server said when it turned something down, held the way a failed turn stores its error. */
+export type ServerAnswer = {
+  error: TuiTurnErrorInput["error"]
+  /** Turned down on purpose, in words meant for the sender. Otherwise the server hit a fault it did not expect. */
+  deliberate: boolean
+}
+
+/** Something a person sent that the server did not store, kept so the chat still says why after the draft went back. */
+export type Refusal = ServerAnswer & {
+  messageID: string
+  sessionID: string
+  time: { created: number; refused: number }
+  /** Where the draft went. */
+  returned: "restored" | "merged" | "present"
+}
+
+// Enough for every recent refusal of a long session, without a list that grows for as long as the TUI runs.
+const REFUSALS_KEPT = 20
+
+export function serverAnswer(error: unknown, status: number | undefined): ServerAnswer {
+  const name = isRecord(error) && [error.name, error._tag].find((item) => typeof item === "string")
+  return {
+    error: {
+      name: typeof name === "string" ? name : "UnknownError",
+      data: { ...(isRecord(error) ? (isRecord(error.data) ? error.data : error) : {}), message: errorMessage(error) },
+    },
+    deliberate: status !== undefined && status < 500,
+  }
+}
+
 export type AdmissionSend =
   | { type: "ok" }
-  | { type: "rejected"; message: string; archive?: SessionArchive.Details; divergence?: ExecutionHomeDivergence }
+  | {
+      type: "rejected"
+      message: string
+      answer: ServerAnswer
+      archive?: SessionArchive.Details
+      divergence?: ExecutionHomeDivergence
+    }
   | { type: "ambiguous"; message: string }
 
 export type AdmissionLookup =
@@ -83,7 +122,7 @@ export type AdmissionIO<Body> = {
 }
 
 export function createPromptAdmission<Body>(io: AdmissionIO<Body>) {
-  const [store, setStore] = createStore({ entries: [] as Admission<Body>[] })
+  const [store, setStore] = createStore({ entries: [] as Admission<Body>[], refusals: [] as Refusal[] })
   const timers = new Set<ReturnType<typeof setTimeout>>()
   // Each send or ambiguous outcome starts a fresh lookup chain and retires the previous one.
   const chains = new Map<string, number>()
@@ -146,7 +185,7 @@ export function createPromptAdmission<Body>(io: AdmissionIO<Body>) {
     if (result.type === "rejected" && (result.archive || result.divergence)) {
       if (entry.delivery) return remove(messageID)
       return update(messageID, {
-        state: "rejected", error: result.message, archive: result.archive, divergence: result.divergence,
+        state: "rejected", error: result.message, answer: result.answer, archive: result.archive, divergence: result.divergence,
       })
     }
     await reconcile(messageID, result)
@@ -155,7 +194,9 @@ export function createPromptAdmission<Body>(io: AdmissionIO<Body>) {
   async function reconcile(messageID: string, cause: Exclude<AdmissionSend, { type: "ok" }>) {
     const entry = find(messageID)
     if (!entry) return
-    update(messageID, { state: "checking", error: cause.message })
+    update(messageID, {
+      state: "checking", error: cause.message, answer: cause.type === "rejected" ? cause.answer : undefined,
+    })
     const found = await lookup(entry)
     if (find(messageID) !== entry) return
     if (settled(entry, found)) return remove(messageID)
@@ -232,10 +273,19 @@ export function createPromptAdmission<Body>(io: AdmissionIO<Body>) {
     acknowledge(messageID: string, partID: string) {
       if (find(messageID)?.textPartID === partID) remove(messageID)
     },
+    refusals(sessionID: string) {
+      return store.refusals.filter((refusal) => refusal.sessionID === sessionID)
+    },
+    refuse(refusal: Omit<Refusal, "time"> & { created: number }) {
+      const { created, ...rest } = refusal
+      const kept = { ...rest, time: { created, refused: Date.now() } }
+      setStore("refusals", (refusals) => [...refusals, kept].slice(-REFUSALS_KEPT))
+    },
     retireSession(sessionID: string) {
       const retired = store.entries.filter((entry) => entry.sessionID === sessionID)
       for (const entry of retired) chains.delete(entry.messageID)
       setStore("entries", (entries) => entries.filter((entry) => entry.sessionID !== sessionID))
+      setStore("refusals", (refusals) => refusals.filter((refusal) => refusal.sessionID !== sessionID))
       for (const entry of retired) releaseHold(entry.messageID)
     },
     /** Look the submission up by ID, and send it again with the same IDs only if it is not there. */
@@ -280,15 +330,16 @@ export const { use: usePromptAdmission, provider: PromptAdmissionProvider } = cr
         if ("thrown" in result) return { type: "ambiguous", message: errorMessage(result.thrown) }
         if (!result.error) return { type: "ok" }
         const message = errorMessage(result.error)
+        const answer = serverAnswer(result.error, result.response?.status)
         const archive = archiveError(result.error)
-        if (archive) return { type: "rejected", message, archive }
+        if (archive) return { type: "rejected", message, answer, archive }
         const divergence = executionHomeDivergence(result.error)
-        if (divergence) return { type: "rejected", message, divergence }
+        if (divergence) return { type: "rejected", message, answer, divergence }
         // A gateway error or a missing response says nothing about whether the
         // server stored the prompt; any other status is the server's own answer.
         const status = result.response?.status
         if (!status || status === 502 || status === 503 || status === 504) return { type: "ambiguous", message }
-        return { type: "rejected", message }
+        return { type: "rejected", message, answer }
       },
       async lookup(sessionID, messageID, entry): Promise<AdmissionLookup> {
         if (!entry.delivery) return sync.session.readPrompt(entry, () => mounted && admission.entries().includes(entry))

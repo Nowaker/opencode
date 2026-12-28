@@ -15,14 +15,16 @@ test("a prompt a chat.message hook refused comes back whole and shows the hook's
       const draft = { text: rig.text(), parts: rig.parts() }
       expect(draft.parts).toMatchObject([{ type: "text", text: "one\ntwo\nthree" }])
       await rig.press("\r")
-      await wait(() => rig.frame().replace(/\s+/g, " ").includes(refusal))
+      await wait(() => rig.frame().includes("Failed to send prompt"))
+      expect(rig.frame().replace(/\s+/g, " ")).toContain(refusal)
       expect(sends).toHaveLength(1)
       expect(rig.text()).toBe(draft.text)
       expect(rig.parts()).toEqual(draft.parts)
-      expect(rig.frame()).toContain("Failed to send prompt")
       expect(rig.frame()).toContain("restored to the prompt")
     },
     {
+      // Wide enough for the toast to stand beside the chat.
+      width: 200,
       height: 30,
       fetch: async (url, request) => {
         if (!url.pathname.endsWith("/message") || request.method !== "POST") return

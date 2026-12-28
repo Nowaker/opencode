@@ -46,7 +46,7 @@ import { expandPastedTextPlaceholders, expandTrackedPastedText, freePlaceholder 
 import { pasteLabel, pasteSummary } from "../../prompt/paste"
 import { copyPromptParts, createPromptUndo, PromptUndoDepthDefault, type PromptUndoState } from "../../prompt/undo"
 import { usePromptStash } from "../../prompt/stash"
-import { usePromptAdmission } from "../../prompt/admission"
+import { serverAnswer, usePromptAdmission, type Refusal, type ServerAnswer } from "../../prompt/admission"
 import { mergeFailedPrompt } from "../../prompt/merge"
 import { Identifier } from "@opencode-ai/core/id/id"
 import { DialogStash } from "../dialog-stash"
@@ -217,6 +217,8 @@ type SentKind = {
   readonly kind: "prompt" | "command" | "shell"
   /** Exactly as sent, IDs included. */
   readonly parts: readonly (TextPartInput | FilePartInput | AgentPartInput | SubtaskPartInput)[]
+  readonly sessionID: string
+  readonly created: number
 }
 /** Where a refused draft went, as the notice says it. */
 const givenBack = {
@@ -1651,11 +1653,17 @@ export function Prompt(props: PromptProps) {
     return "merged"
   }
 
+  // The toast and the note below the prompt go away; the chat keeps the reason.
+  function keepRefusal(sent: Pick<SentKind, "messageID" | "sessionID" | "created">, answer: ServerAnswer, returned: Refusal["returned"]) {
+    admission.refuse({ ...answer, messageID: sent.messageID, sessionID: sent.sessionID, created: sent.created, returned })
+  }
+
   // The engine refused the prompt because this copy is not the session's execution home. Only a person who typed it
   // is told where the session runs and how to move it here; anything else gets the engine's own message.
   // Plugins hear of a typed refusal only once its draft is back, so the composer they see already holds it.
-  function refuseDivergence(refusal: ExecutionHomeDivergence, draft: PromptInfo, sent: SentKind) {
+  function refuseDivergence(refusal: ExecutionHomeDivergence, draft: PromptInfo, sent: SentKind, answer: ServerAnswer) {
     const restored = giveBack(draft)
+    keepRefusal(sent, answer, restored)
     const where = givenBack[restored]
     const notice = sent.typed ? divergenceNotice(refusal, where) : `Not sent (${refusal.message}) - ${where}`
     setUnsent(notice)
@@ -1700,14 +1708,18 @@ export function Prompt(props: PromptProps) {
     }, true)
   }
 
-  function sendAction(send: (unarchive: boolean) => Promise<{ error?: unknown }>, draft: PromptInfo, unarchive: boolean, sent: SentKind) {
+  function sendAction(send: (unarchive: boolean) => Promise<{ error?: unknown; response?: Response }>, draft: PromptInfo, unarchive: boolean, sent: SentKind) {
     void send(unarchive).then((result) => {
       if (!result.error) return
       const archive = archiveError(result.error)
       if (archive) return recoverArchived(archive, draft, () => sendAction(send, draft, true, sent))
       const divergence = executionHomeDivergence(result.error)
-      if (divergence) return refuseDivergence(divergence, draft, sent)
-      const notice = `Not sent (${errorMessage(result.error)}) - ${givenBack[giveBack(draft)]}`
+      const answer = serverAnswer(result.error, result.response?.status)
+      if (divergence) return refuseDivergence(divergence, draft, sent, answer)
+      const returned = giveBack(draft)
+      // A command or shell run answers when it is over, so after a server fault it may well have been stored.
+      if (answer.deliberate) keepRefusal(sent, answer, returned)
+      const notice = `Not sent (${errorMessage(result.error)}) - ${givenBack[returned]}`
       toast.show({ title: "Failed to send prompt", message: notice, variant: "error" })
     }).catch((error: unknown) => {
       const notice = `Not sent (${errorMessage(error)}) - ${givenBack[giveBack(draft)]}`
@@ -1783,6 +1795,9 @@ export function Prompt(props: PromptProps) {
         const claim = entry.claim && !entry.partial ? structuredClone(unwrap(entry.claim)) : undefined
         // A store proxy cannot be structured-cloned, and the refusal reaches plugins as a clone.
         const divergence = entry.divergence && structuredClone(unwrap(entry.divergence))
+        const { messageID, sessionID } = entry
+        const created = entry.time.created
+        const answer = entry.answer ? structuredClone(unwrap(entry.answer)) : serverAnswer(error, undefined)
         const draft = admission.release(entry.messageID)
         if (!draft) return
         if (claim) releaseAdmission({ sessionID: claim.sessionID, messageID: claim.messageID, reason: "rejected" })
@@ -1801,9 +1816,11 @@ export function Prompt(props: PromptProps) {
         })
         if (divergence)
           return refuseDivergence(divergence, draft, {
-            typed: entry.typed === true, messageID: entry.messageID, kind: "prompt", parts: body.parts ?? [],
-          })
-        const notice = `Not sent (${error}) - ${givenBack[giveBack(draft)]}`
+            typed: entry.typed === true, messageID, sessionID, created, kind: "prompt", parts: body.parts ?? [],
+          }, answer)
+        const returned = giveBack(draft)
+        keepRefusal({ messageID, sessionID, created }, answer, returned)
+        const notice = `Not sent (${error}) - ${givenBack[returned]}`
         setUnsent(notice)
         toast.show({ title: "Failed to send prompt", message: notice, variant: "error" })
       }),
@@ -2274,7 +2291,7 @@ export function Prompt(props: PromptProps) {
         },
         command: inputText,
         unarchive,
-      }), draft, unarchive, { typed: options.typed === true, messageID, kind: "shell", parts: [] })
+      }), draft, unarchive, { typed: options.typed === true, messageID, sessionID, created: timeMs, kind: "shell", parts: [] })
       setStore("mode", "normal")
     } else if (serverCommand) {
       move.startSubmit()
@@ -2297,7 +2314,7 @@ export function Prompt(props: PromptProps) {
         parts: fileParts,
         unpause: true,
         unarchive,
-      }), draft, unarchive, { typed: options.typed === true, messageID, kind: "command", parts: fileParts })
+      }), draft, unarchive, { typed: options.typed === true, messageID, sessionID, created: timeMs, kind: "command", parts: fileParts })
     } else {
       // The claim is the last step before admission, with no await between, so nothing it allowed is left unsent.
       if (admissionRequest) {
