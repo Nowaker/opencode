@@ -89,6 +89,7 @@ import type { TuiTextClickEvent } from "@opencode-ai/plugin/tui"
 import { createDirectoryClick, DirectoryClickContext } from "./ui/directory-click"
 import { createTuiApi } from "./plugin/api"
 import { createPluginRuntime, PluginRuntimeProvider, usePluginRuntime, type TuiPluginHost } from "./plugin/runtime"
+import { describeTurnError } from "./plugin/turn-errors"
 import { CommandPaletteDialog } from "./component/command-palette"
 import {
   COMMAND_PALETTE_COMMAND,
@@ -178,21 +179,6 @@ export type TuiInput = {
   startupProgress?: StartupProgress
   // The clipboard copies go to; the system clipboard when omitted.
   clipboard?: ClipboardService
-}
-
-function errorMessage(error: unknown) {
-  if (
-    typeof error === "object" &&
-    error !== null &&
-    "data" in error &&
-    typeof error.data === "object" &&
-    error.data !== null &&
-    "message" in error.data &&
-    typeof error.data.message === "string"
-  ) {
-    return error.data.message
-  }
-  return error instanceof Error ? error.message : String(error)
 }
 
 export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
@@ -523,6 +509,7 @@ function App(props: { instant: Accessor<boolean>; onSnapshot?: () => Promise<str
       click: { on: ids.on, onDirectory: directories.on, onText: textClicks.on },
       blocks: { register: pluginRuntime.registerBlock },
       sessionOptions: { register: pluginRuntime.registerSessionOptions },
+      turnErrors: { register: pluginRuntime.registerTurnErrors },
     }),
     (seal) => {
       if (!composerSeal?.commit(seal)) return { status: "stale" }
@@ -1251,11 +1238,12 @@ function App(props: { instant: Accessor<boolean>; onSnapshot?: () => Promise<str
     if (workspace !== project.workspace.current()) return
     const error = evt.properties.error
     if (error && typeof error === "object" && error.name === "MessageAbortedError") return
-    const message = errorMessage(error)
 
     toast.show({
       variant: "error",
-      message,
+      message: error
+        ? describeTurnError(pluginRuntime.turnErrors(), { sessionID: evt.properties.sessionID, error, newest: false }).title
+        : "Unknown error",
       duration: 5000,
     })
   })

@@ -156,6 +156,7 @@ These parts of the screen act when you click them. Where a keybind or slash comm
 | Directory | Below the prompt, the session sidebar footer, the home screen footer | Copies the directory's path. On the home screen footer, a plugin can take the click instead (see below) |
 | Model in a message footer | After `▣` and the agent below an answer | Opens the model picker with the model that turn ran on highlighted |
 | Vibeterm section | The top of a delivered prompt | Opens or closes the full delivery record; a right click copies the blocks. Never opens the message actions. See [Delivery provenance](#delivery-provenance) |
+| **details**, **copy** and the request ID | In the box of a [failed turn](#failed-turns) | Opens the complete error, copies it, copies the ID |
 | Apply revert | The revert card at the end of the transcript, after `/undo` | Makes the revert permanent. See [Apply revert](#apply-revert). The rest of the card asks to redo |
 | Session title | Top of the session sidebar | Renames the session (`/rename`) |
 | Session ID | Below the session title in the sidebar | Copies the ID |
@@ -825,7 +826,7 @@ Wait for **Saved to …**: the TUI needs the bridge to confirm the save. If a sa
 | Key          | Shows                                                                                    | Applies to                                                                  | Default            |
 | ------------ | ---------------------------------------------------------------------------------------- | --------------------------------------------------------------------------- | ------------------ |
 | `agent`      | The agent that ran the turn                                                              | `assistant`                                                                 | `"all"`            |
-| `model`      | The model the turn ran on, named per `model_label`                                       | `assistant`                                                                 | `"all"`            |
+| `model`      | The model the turn ran on, named per `model_label`                                       | `assistant`, `error`                                                        | `"all"`            |
 | `variant`    | The variant the turn ran with, such as its reasoning effort (`high`), after the model    | `assistant`                                                                 | `"none"`           |
 | `machine`    | The Vibeterm machine that wrote the message, as `@mini`, after the variant               | `user`, `assistant`                                                         | `"assistant"`      |
 | `time`       | When the entry happened                                                                  | `user`, `assistant`, `text`, `reasoning`, `tool`, `error`, `compaction`     | see below          |
@@ -840,7 +841,7 @@ Wait for **Saved to …**: the TUI needs the bridge to confirm the save. If a sa
 | `text`       | Below an assistant text block, when it finished               |
 | `reasoning`  | In the thinking block header                                  |
 | `tool`       | Every tool call, plugin and MCP tools included                |
-| `error`      | In the error box of a failed turn                             |
+| `error`      | In the box of a failed turn                                   |
 | `compaction` | In the compaction divider, when compaction started            |
 
 A type a key does not apply to has no effect, so `"all"` and `"important"` select only the entries listed under _Applies to_. A turn's last message always has a footer; `time`, `duration` and `message_id` also give its earlier messages, such as tool-call steps, a footer once they finish. A time from today shows the time of day; an older one shows the date, then the time, written per [`datetime_format`](#date-and-time-format). On a tool call, `time`, `duration` and `message_id` follow the call on one line, `· 9:16 PM · 1.5s · msg_...`; a call drawn as a block, or one whose arguments span lines, puts them on its own last line so a long command or prompt cannot push them out of sight. A block that ends in a hint keeps them on that line: `Click to expand · 9:16 PM · 1.5s`.
@@ -867,6 +868,18 @@ A prompt's footer sits one blank line below the prompt's text, unless the text a
 ```
 
 The `/timestamps`, `/turn-times` and `/turn-durations` commands flip prompt times, turn times and turn durations, as described in [Settings with a toggle](#settings-with-a-toggle).
+
+### Failed turns
+
+When a turn ends with an error, a box in the transcript says what went wrong: the error's first sentence, then the time and the model it ran on, which [`footer.time` and `footer.model`](#footer) can hide. Click **details** for the complete error as OpenCode stored it, with everything the provider sent along. Beside it, **copy** copies all of that, and a click on the request ID, where there is one, copies the ID. Find in chat searches the complete error too, and opens the details on a match inside them.
+
+A TUI plugin can word these boxes with `api.turnErrors.register({ describe, act })`:
+
+- `describe(input, change)` gets the error with its session, message, provider and model IDs, and `newest`: whether the turn is the session's last one with nothing after it. It returns a `title`, a `details` function that gives the complete error, and optionally a `next` line, a `requestID` and `actions`. OpenCode asks once per box and again when one of those inputs or the stored error changes, never on a repaint. It calls `details` once, when somebody first opens, copies or searches the error.
+- To change the words later, such as for a countdown to the next try, call `change` with a new answer, until `input.signal` aborts.
+- `actions` are labels shown before **details**; a click hands the action's ID to `act`.
+
+The error toast shows the same title.
 
 ### Agent names
 

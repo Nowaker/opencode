@@ -134,6 +134,7 @@ import {
 } from "../../util/tool-input"
 import parsers from "../../parsers-config"
 import { errorMessage } from "../../util/error"
+import { createTurnErrorCard, createTurnErrorTexts } from "../../plugin/turn-errors"
 import { Toast, useToast } from "../../ui/toast"
 import { useKV } from "../../context/kv.tsx"
 import stripAnsi from "strip-ansi"
@@ -185,7 +186,7 @@ import { genericOutputIsData } from "../../util/generic-output"
 import type { TuiTextClickHandler } from "@opencode-ai/plugin/tui"
 import { secondTicker } from "../../util/ticker"
 import { RunningToolProgress } from "./tool-live-progress"
-import { isClick, onClick } from "../../ui/click"
+import { copyText, isClick, onClick } from "../../ui/click"
 import { DialogModel } from "../../component/dialog-model"
 import { TranscriptFilter } from "./transcript-filter"
 import { toolOutputRowID, TranscriptDisclosure } from "./transcript-disclosure"
@@ -1924,6 +1925,7 @@ export function Session(props: {
     const reach = genericFindReach(part, showGenericToolOutput(part.tool), tuiConfig.syntax?.tool_input === true, filter().tool_outputs.shown)
     return toolBodySources(part, { kind: "generic", input: yaml ? "yaml" : "inline", error: yaml ? "block" : "inline", output: reach, syntax: tuiConfig.syntax?.tool_output })
   }
+  const findTurnError = createTurnErrorTexts(pluginRuntime.turnErrors)
   const find = useSessionFind({
     sessionID: () => route.sessionID,
     available: () => !!session() && visible() && !applyingRevert() && prompt?.current.mode !== "shell",
@@ -1945,7 +1947,7 @@ export function Session(props: {
         }
       },
       project: (record, budget) => findReceipt(record.info, record.parts) ? { complete: true, leaves: [] }
-        : projectOlderFindBody(record, { localizeUser: findUserTimes, preparation: findPreparation(), tool: findTool, hasUnindexedToolText }, budget),
+        : projectOlderFindBody(record, { localizeUser: findUserTimes, preparation: findPreparation(), tool: findTool, turnError: findTurnError, hasUnindexedToolText }, budget),
     },
     messageAnchor: (messageID) => {
       const loaded = new Map(bodyMessages().map((record) => [record.info.id, record]))
@@ -1968,6 +1970,7 @@ export function Session(props: {
     messages: bodyMessages,
     localizeUser: findUserTimes,
     tool: findTool,
+    turnError: findTurnError,
     hasUnindexedToolText,
     preparation: findPreparation,
     register: find.registerProjected,
@@ -2820,6 +2823,7 @@ function AssistantMessage(props: { message: AssistantMessage; parts: Part[]; las
   const { theme } = useTheme()
   const sync = useSync()
   const messages = createMemo(() => sync.data.message[props.message.sessionID] ?? [])
+  const newest = createMemo(() => !props.busy && messages().at(-1)?.id === props.message.id)
   const model = createMemo(() =>
     Model.label(ctx.providers(), props.message.providerID, props.message.modelID, ctx.tui.model_label),
   )
@@ -2953,31 +2957,12 @@ function AssistantMessage(props: { message: AssistantMessage; parts: Part[]; las
           </text>
         </box>
       </Show>
-      <Show when={props.message.error && props.message.error.name !== "MessageAbortedError"}>
-        <TranscriptDisclosure compact={!ctx.filter().errors.shown} label="Turn error" id={`${props.message.id}:error`} findReveal={ctx.find.revealed() === `${props.message.id}:error`}>
-          <box
-            id={ctx.filter().errors.shown ? `${props.message.id}:error` : undefined}
-            ref={(el: BoxRenderable) => alwaysSeparate.add(el)}
-            border={["left"]}
-            paddingTop={1}
-            paddingBottom={1}
-            paddingLeft={2}
-            marginTop={1}
-            backgroundColor={theme.backgroundPanel}
-            customBorderChars={SplitBorder.customBorderChars}
-            borderColor={theme.error}
-          >
-            <text fg={theme.textMuted} ref={findTextRef(props.message.id, `${props.message.id}:error`, `${props.message.id}:error`, findBodyOrdinal(props.parts.length))}>{errorMessage(props.message.error)}</text>
-            <Show when={ctx.footer("time", "error", props.message.id)}>
-              <text fg={theme.textMuted}>
-                {Locale.todayTimeOrDateFirst(
-                  props.message.time.completed ?? props.message.time.created,
-                  ctx.tui.datetime_format,
-                )}
-              </text>
-            </Show>
-          </box>
-        </TranscriptDisclosure>
+      <Show when={props.message.error?.name !== "MessageAbortedError" && props.message.error}>
+        {(error) => (
+          <TranscriptDisclosure compact={!ctx.filter().errors.shown} label="Turn error" id={`${props.message.id}:error`} findReveal={ctx.find.revealed() === `${props.message.id}:error`}>
+            <TurnError message={props.message} error={error()} model={model()} newest={newest()} ordinal={props.parts.length} />
+          </TranscriptDisclosure>
+        )}
       </Show>
       <Switch>
         <Match when={props.last || final() || props.message.error?.name === "MessageAbortedError" || completed()}>
@@ -3018,6 +3003,121 @@ function AssistantMessage(props: { message: AssistantMessage; parts: Part[]; las
         </Match>
       </Switch>
     </>
+  )
+}
+
+// What went wrong with a turn, and what happens next as long as nothing followed it. The words come from a plugin
+// when one gives them; the stored error opens below them.
+function TurnError(props: {
+  message: AssistantMessage
+  error: NonNullable<AssistantMessage["error"]>
+  model: string
+  newest: boolean
+  ordinal: number
+}) {
+  const ctx = use()
+  const { theme } = useTheme()
+  const runtime = usePluginRuntime()
+  const clipboard = useClipboard()
+  const toast = useToast()
+  const [open, setOpen] = createSignal(false)
+  const messageID = props.message.id
+  const anchor = `${messageID}:error`
+  const card = createTurnErrorCard(runtime.turnErrors, () => ({
+    sessionID: props.message.sessionID,
+    messageID,
+    providerID: props.message.providerID,
+    modelID: props.message.modelID,
+    error: props.error,
+    newest: props.newest,
+  }))
+  const found = () =>
+    ctx.find.revealed() === anchor &&
+    ctx.find.find.active()?.id === findBodyKey(messageID, { key: `${anchor}.details` }, "root")
+  const expanded = () => open() || found()
+  const copy = (text: string, label?: string) => copyText(clipboard, toast.show, text, label)
+  const footer = createMemo((): { text: string; run?: () => void }[] => {
+    const { requestID, details, actions } = card()
+    return [
+      ctx.footer("time", "error", messageID) && {
+        text: Locale.todayTimeOrDateFirst(
+          props.message.time.completed ?? props.message.time.created,
+          ctx.tui.datetime_format,
+        ),
+      },
+      ctx.footer("model", "error", messageID) && { text: props.model },
+      ...(actions ?? []).map((action) => ({
+        text: action.label,
+        run: () =>
+          runtime.turnErrors()?.act?.({ sessionID: props.message.sessionID, messageID, actionID: action.id }),
+      })),
+      { text: expanded() ? "hide details" : "details", run: () => setOpen(!expanded()) },
+      expanded() && { text: "copy", run: () => copy(details(), "the error") },
+      expanded() && requestID && { text: requestID, run: () => copy(requestID) },
+    ].flatMap((item) => (item ? [item] : []))
+  })
+  return (
+    <box
+      id={ctx.filter().errors.shown ? anchor : undefined}
+      ref={(el: BoxRenderable) => alwaysSeparate.add(el)}
+      border={["left"]}
+      paddingTop={1}
+      paddingBottom={1}
+      paddingLeft={2}
+      marginTop={1}
+      backgroundColor={theme.backgroundPanel}
+      customBorderChars={SplitBorder.customBorderChars}
+      borderColor={theme.error}
+    >
+      <text fg={theme.text} ref={findTextRef(messageID, anchor, anchor, findBodyOrdinal(props.ordinal))}>
+        {card().title}
+      </text>
+      <Show when={card().next}>
+        <text fg={theme.textMuted}>{card().next}</text>
+      </Show>
+      <box flexDirection="row" flexWrap="wrap">
+        <For each={footer()}>
+          {(item, index) => (
+            <>
+              <Show when={index() > 0}>
+                <text fg={theme.textMuted}> · </text>
+              </Show>
+              <TurnErrorFooterItem {...item} />
+            </>
+          )}
+        </For>
+      </box>
+      <Show when={expanded()}>
+        <text
+          fg={theme.textMuted}
+          marginTop={1}
+          ref={findTextRef(messageID, anchor, `${anchor}.details`, findBodyOrdinal(props.ordinal, 1))}
+        >
+          {card().details()}
+        </text>
+      </Show>
+    </box>
+  )
+}
+
+function TurnErrorFooterItem(props: { text: string; run?: () => void }) {
+  const { theme } = useTheme()
+  const [hover, setHover] = createSignal(false)
+  const click = onClick(() => props.run?.())
+  return (
+    <text
+      selectable={!props.run}
+      fg={props.run && !hover() ? theme.primary : props.run ? theme.text : theme.textMuted}
+      onMouseOver={() => setHover(true)}
+      onMouseOut={() => setHover(false)}
+      onMouseDown={click.onMouseDown}
+      onMouseUp={(event: MouseEvent) => {
+        if (props.run) event.stopPropagation()
+        click.onMouseUp(event)
+      }}
+    >
+      {props.text}
+    </text>
   )
 }
 
