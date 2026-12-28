@@ -397,8 +397,10 @@ test("another key, the editor or a held key makes no run of backticks", async ()
         }
         pass(801)
         await rig.press("\x1b[96;1:1u")
-        for (let held = 0; held < 4; held++) await rig.press("\x1b[96;1:2u")
-        expect(wraps(rig)).toEqual(["` "])
+        for (let held = 0; held < 4; held++) {
+          await rig.press("\x1b[96;1:2u")
+          expect(wraps(rig)).toEqual(["` "])
+        }
         await rig.press("\x1b[105;1:2u")
         expect(rig.frame()).toContain("[ ] insert inline")
       })
