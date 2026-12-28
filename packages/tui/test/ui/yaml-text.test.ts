@@ -1,7 +1,8 @@
-import { RGBA, type TextChunk } from "@opentui/core"
+import { BoxRenderable, RGBA, type TextChunk } from "@opentui/core"
+import { createTestRenderer } from "@opentui/core/testing"
 import { expect, test } from "bun:test"
 import { DEFAULT_THEMES, resolveTheme } from "../../src/theme"
-import { colorYaml } from "../../src/ui/yaml-text"
+import { answerYaml, colorYaml } from "../../src/ui/yaml-text"
 
 const theme = resolveTheme(DEFAULT_THEMES.opencode, "dark")
 const chunk = (text: string, extra: Partial<TextChunk> = {}): TextChunk => ({ __isChunk: true, text, ...extra })
@@ -30,4 +31,30 @@ test("more than 200 lines of YAML stay plain", () => {
   expect(colorYaml(most, most[0].text, theme).length).toBeGreaterThan(200)
   const more = [chunk(lines(201))]
   expect(colorYaml(more, more[0].text, theme)).toBe(more)
+})
+
+test("an answer's paragraphs share the limit, whatever is rewritten or taken away", async () => {
+  const { renderer } = await createTestRenderer({})
+  const redraws = { count: 0 }
+  const color = answerYaml(() => redraws.count++)
+  const block = () => new BoxRenderable(renderer, {})
+  const colored = (target: BoxRenderable, count: number) => {
+    const chunks = [chunk(Array.from({ length: count }, (_, index) => `key${index}: value`).join("\n"))]
+    return color(chunks, chunks[0].text, theme, target) !== chunks
+  }
+  try {
+    const [first, second] = [block(), block()]
+    expect(colored(first, 150)).toBe(true)
+    // The same paragraph again, as it streams: counted once.
+    expect(colored(first, 190)).toBe(true)
+    expect(colored(second, 11)).toBe(false)
+    expect(colored(second, 10)).toBe(true)
+    first.destroy()
+    expect(colored(first, 190)).toBe(false)
+    expect(colored(second, 200)).toBe(true)
+    await Promise.resolve()
+    expect(redraws.count).toBe(2)
+  } finally {
+    renderer.destroy()
+  }
 })

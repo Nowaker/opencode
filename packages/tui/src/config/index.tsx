@@ -81,7 +81,7 @@ export const Syntax = Schema.Struct({
   }),
   yaml_text: Schema.optional(Schema.Boolean).annotate({
     description:
-      "Color YAML in the text of prompts and answers like a tool input block: two or more lines of 'key: value' in a row, with the nested lines among them. Code blocks, lists, inline code and bold text keep their own colors, and copying gives the same as before. A message with more than 200 such lines stays plain (default: false)",
+      "Color YAML in the text of prompts and answers like a tool input block: two or more lines of 'key: value' in a row, with the nested lines among them. Code blocks, lists, inline code and bold text keep their own colors, and copying gives the same as before. A text block with more than 200 such lines stays plain (default: false)",
   }),
   blocks: Schema.optional(
     Schema.Array(
