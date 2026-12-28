@@ -21,8 +21,8 @@ export type BashBackgroundOwner = {
 }
 
 /**
- * What the button that moves a running Bash command to the background says and does. The call keeps this rather than the
- * button, which changes place once there is output.
+ * What the button that moves a running Bash command to the background says and does. The call keeps this while it runs
+ * rather than the button, which changes place once there is output.
  */
 export function useBashBackground(props: { readonly part: ToolPart; readonly sessionID: string }) {
   const sdk = useSDK()
@@ -130,7 +130,9 @@ export function BashBackgroundButton(props: { readonly background: BashBackgroun
             click.onMouseUp(event)
           }}
         >
-          <text fg={props.background.enabled() ? theme.text : theme.textMuted}>{label()}</text>
+          <text selectable={false} fg={props.background.enabled() ? theme.text : theme.textMuted}>
+            {label()}
+          </text>
         </box>
       )}
     </Show>

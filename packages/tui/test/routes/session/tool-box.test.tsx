@@ -124,7 +124,11 @@ test("a command and its output are one box, and each part opens on its own", asy
 test("hovering over either part lights up the whole box", async () => {
   await withApp({ width: 60, height: 60, config: collapsed }, async (rig) => {
     await turn(rig, [bash(0, lines("result", 5).join("\n")), text(1, "After.")], "After.")
-    const lit = (needle: string) => rig.hasBackground(needle, needle, rig.theme().backgroundMenu)
+    // Until both hints are drawn, the rows still move under the pointer.
+    await rig.until("both hints", () => rig.frame().match(/Click to expand/g)?.length === 2)
+    await frame(rig)
+    // One word: the command's colors, once there, split its line into several stretches.
+    const lit = (row: string) => rig.hasBackground(row.split(" ")[0], row, rig.theme().backgroundMenu)
     expect([lit("echo step 1"), lit("result 1")]).toEqual([false, false])
     await rig.mouse.moveTo(8, rowOf(rig, "result 1"))
     await rig.until("the box lit up", () => lit("echo step 1") && lit("result 1") && lit("[ actions ]"))
@@ -323,6 +327,85 @@ test("a click on Send to background only sends it there and leaves the output be
     expect(rig.frame()).toContain("Click to expand")
     expect(rig.frame()).not.toContain("result 5")
     expect(rig.frame()).not.toContain("echo step 2")
+  })
+})
+
+test("Send to background is a button, not text: a copy leaves it out and a drag from it runs nothing", async () => {
+  const moved: string[] = []
+  await withApp({ width: 80, height: 60, config: collapsed, bashBackground: owner(moved) }, async (rig) => {
+    await turn(rig, [running("so far")], "Send to background")
+    const button = { x: rows(rig)[rowOf(rig, "Send to background")].indexOf("Send"), y: rowOf(rig, "Send to background") }
+    const drag = async (from: { x: number; y: number }, to: { x: number; y: number }) => {
+      await rig.mouse.pressDown(from.x, from.y)
+      await frame(rig)
+      await rig.mouse.moveTo(to.x, to.y)
+      await frame(rig)
+      await rig.mouse.release(to.x, to.y)
+      await frame(rig)
+      return rig.copied.at(-1)
+    }
+    expect(await drag({ x: 5, y: rowOf(rig, "so far") }, { x: button.x + 18, y: button.y })).not.toContain("background")
+    expect(rig.copied.at(-1)).toContain("so far")
+    await drag({ x: button.x + 2, y: button.y }, { x: 5, y: rowOf(rig, "so far") })
+    expect(rig.copied.at(-1) ?? "").not.toContain("background")
+    expect(moved).toEqual([])
+  })
+})
+
+test("only a running command registers keys and commands for Send to background", async () => {
+  await withApp({ width: 60, height: 60, config: collapsed, bashBackground: owner() }, async (rig) => {
+    await turn(rig, [bash(0, "done")], "done")
+    const register = rig.api.keymap.registerLayer.bind(rig.api.keymap)
+    const layers = { count: 0 }
+    rig.api.keymap.registerLayer = (layer) => {
+      layers.count++
+      return register(layer)
+    }
+    send(rig, bash(1, "second"))
+    send(rig, bash(2, "third"))
+    await rig.until("both", () => rig.frame().includes("second") && rig.frame().includes("third"))
+    expect(layers.count).toBe(0)
+    send(rig, tool(3, "bash", { command: "make" }, { status: "running", metadata: { output: "fourth", ...movable } }))
+    await rig.until("the button", () => rig.frame().includes("Send to background"))
+    expect(layers.count).toBeGreaterThan(0)
+  })
+})
+
+test("a file preview opened from a read or a search is in one box with its call", async () => {
+  const config: Config = { syntax: { file_output: true }, footer: { duration: "tool" } }
+  const read = ["<path>a.txt</path>", "<type>file</type>", "<content>", "1: read line", "</content>"].join("\n")
+  await withApp({ width: 60, height: 60, config }, async (rig) => {
+    const parts = [
+      tool(0, "read", { filePath: `${directory}/a.txt` }, { output: read, metadata: { loaded: [`${directory}/b.md`] } }),
+      tool(1, "grep", { pattern: "needle" }, { output: "Found 1 matches\na.txt:\n  Line 1: needle", metadata: { matches: 1 } }),
+      text(2, "After."),
+    ]
+    await turn(rig, parts, "After.")
+    const closed = rows(rig).filter((row) => /Read a.txt|Grep|Loaded|match\)/.test(row))
+    expect(closed.every((row) => !row.includes("┃"))).toBe(true)
+    await click(rig, rowOf(rig, "Read a.txt"))
+    await rig.until("the file", () => rig.frame().includes("read line"))
+    expect(drawn(rig, "Read a.txt", "Click to collapse")).toEqual([
+      "",
+      "  ┃",
+      "  ┃  → Read a.txt",
+      "  ┃",
+      "  ┃  ↳ Loaded b.md",
+      "  ┃",
+      "  ┃  1: read line",
+      "  ┃",
+      "  ┃  Click to collapse · 3ms                   [ actions ]",
+      "  ┃",
+      "",
+    ])
+    await click(rig, rowOf(rig, "Click to collapse"))
+    await rig.until("the file folded", () => !rig.frame().includes("read line"))
+    await click(rig, rowOf(rig, "Grep"))
+    await rig.until("the matches", () => rig.frame().includes("Line 1: needle"))
+    const box = drawn(rig, "Grep", "Click to collapse")
+    expect(box.slice(1, -1).every((row) => row.startsWith("  ┃"))).toBe(true)
+    expect(box.join("\n")).toContain("(1 match)")
+    expect(box.at(-3)).toBe("  ┃  Click to collapse · 3ms                   [ actions ]")
   })
 })
 

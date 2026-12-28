@@ -483,6 +483,29 @@ test("the command palette switches the copy mode of this TUI and says which one 
   })
 })
 
+test("a drag that begins on a plugin tool's line goes on when the call gets its output", async () => {
+  const config: Config = { tool_output: { collapse: { generic: 5 } } }
+  await withApp({ width: 80, height: 60, config }, async (rig) => {
+    const call = (state: ToolPart["state"]): ToolPart => ({ ...tool(1, "plugin_probe", { key: "value" }, {}), state })
+    const time = { start: created + 12, end: created + 15 }
+    await answer(rig, () => [call({ status: "running", input: { key: "value" }, time: { start: time.start } })])
+    const from = at(rig, "plugin_probe")
+    await rig.mouse.pressDown(from.x, from.y)
+    await frame(rig)
+    await rig.mouse.moveTo(from.x + 5, from.y)
+    await frame(rig)
+    const done = call({ status: "completed", input: { key: "value" }, output: "found it", title: "", metadata: {}, time })
+    rig.emit({ id: "evt_done", type: "message.part.updated", properties: { sessionID, part: done, time: created } })
+    await rig.until("the output", () => rig.frame().includes("found it"))
+    const to = at(rig, "found it")
+    await rig.mouse.moveTo(to.end, to.y)
+    await frame(rig)
+    await rig.mouse.release(to.end, to.y)
+    await frame(rig)
+    expect(rig.copied.at(-1)?.split("\n").filter(Boolean)).toEqual(["plugin_probe [key=value]", "found it"])
+  })
+})
+
 test("a drag upwards goes on through what scrolls by while output arrives", async () => {
   const config: Config = { tool_output: { collapse: { bash: "never" } } }
   await withApp({ width: 80, height: 40, config }, async (rig) => {

@@ -5,6 +5,7 @@ import {
   createComputed,
   createEffect,
   createMemo,
+  createRenderEffect,
   createSignal,
   For,
   Match,
@@ -3366,17 +3367,26 @@ function ToolBoxProvider(props: {
   const outputCompact = () => outputIsCompact(ctx, props.part, callCompact(), props.held)
   const joined = createMemo(() => props.output && !(callCompact() && outputCompact()))
   const endsWithHint = () => props.hint === true && !outputCompact() && props.part.state.status !== "error"
-  const timestamp = createMemo(() => {
-    if (!joined()) return
-    const footer = toolFooter(ctx, props.part)
+  // Beside the button the hint and the button stay whole: the message ID gives way first, then the time, then the
+  // stopwatch. Decided by the widest stopwatch of a call under an hour, so nothing comes and goes as the seconds count.
+  const kept = createMemo(() => {
     const button = props.background ? bashBackgroundWidth(props.background) : 0
-    if (button === 0) return formatToolTimestamp(props.part.state, footer)
-    // The button and the hint stay whole on their row: the message ID gives way first, then the time, then the stopwatch.
+    if (!joined() || button === 0) return "all"
     // Taken off the width: the bar and indent (3), a scrollbar (2), the gap before the button (2) and the longer hint.
-    const room = ctx.width - 7 - button - (endsWithHint() ? "Click to collapse · ".length : 0)
-    return [footer, { ...footer, messageID: undefined }, { ...footer, messageID: undefined, time: false }]
-      .map((show) => formatToolTimestamp(props.part.state, show))
-      .find((text) => text !== undefined && text.length <= room)
+    const room = ctx.width - 7 - button - (endsWithHint() ? `${COLLAPSE_HINT} · `.length : 0)
+    const shows = toolFooterShows(ctx, props.part)
+    const stopwatch = shows.duration ? "59m 59s".length : 0
+    const time = shows.time ? (formatToolTimestamp(props.part.state, { time: true, duration: false, format: shows.format })?.length ?? 0) : 0
+    const both = time + stopwatch + (time && stopwatch ? 3 : 0)
+    if (both + (shows.messageID ? shows.messageID.length + 3 : 0) <= room) return "all"
+    if (both <= room) return "time"
+    return stopwatch && stopwatch <= room ? "stopwatch" : "none"
+  })
+  const timestamp = createMemo(() => {
+    if (!joined() || kept() === "none") return
+    const footer = toolFooter(ctx, props.part)
+    if (kept() === "all") return formatToolTimestamp(props.part.state, footer)
+    return formatToolTimestamp(props.part.state, { ...footer, messageID: undefined, time: footer.time && kept() === "time" })
   })
   return (
     <toolBox.Provider value={{ part: () => props.part, joined, callCompact, outputCompact, hover, setHover, timestamp, endsWithHint, background: () => props.background }}>
@@ -3386,23 +3396,12 @@ function ToolBoxProvider(props: {
 }
 
 // A piece of a call's box: the first one opens it, every other goes on below without a gap.
-function ToolBoxPiece(props: {
-  first?: boolean
-  id?: string
-  onMouseOver?: () => void
-  onMouseOut?: () => void
-  onMouseUp?: (event: MouseEvent) => void
-  children: JSX.Element
-}) {
+function ToolBoxPiece(props: { first?: boolean; children: JSX.Element }) {
   const { theme } = useTheme()
   const box = useContext(toolBox)
   return (
     <box
-      id={props.id}
       ref={(el: BoxRenderable) => alwaysSeparate.add(el)}
-      onMouseOver={props.onMouseOver}
-      onMouseOut={props.onMouseOut}
-      onMouseUp={props.onMouseUp}
       border={["left"]}
       paddingTop={props.first ? 1 : 0}
       paddingBottom={1}
@@ -3676,7 +3675,15 @@ function ToolOutputDisclosure(props: { part: ToolPart; copyText: () => string | 
   const box = useContext(toolBox)
   const compact = () => (box ? box.outputCompact() : outputIsCompact(ctx, props.part, call?.compact() === true))
   return (
-    <box id={toolOutputRowID(props.part.id)} flexDirection="column" flexShrink={0}>
+    <box
+      id={toolOutputRowID(props.part.id)}
+      flexDirection="column"
+      flexShrink={0}
+      ref={(el: BoxRenderable) =>
+        // What follows the call's box stands apart from it in the first frame already, before its height is known.
+        createRenderEffect(() => (box?.joined() ? alwaysSeparate.add(el) : alwaysSeparate.delete(el)))
+      }
+    >
       <TranscriptDisclosure
         compact={compact()}
         label="Tool output"
@@ -4326,10 +4333,11 @@ function InlineTool(props: {
       props.onClick?.()
     },
   }
-  const row = (inside: boolean) => (
+  return (
     <InlineToolRow
-      id={inside || call?.compact() ? undefined : props.part.id}
-      inside={inside}
+      id={call?.compact() ? undefined : props.part.id}
+      frame={joined() ? (box!.hover() ? theme.backgroundMenu : theme.backgroundPanel) : undefined}
+      frameBar={theme.background}
       icon={props.icon}
       iconColor={props.iconColor}
       color={fg()}
@@ -4349,24 +4357,21 @@ function InlineTool(props: {
       details={props.details}
       timestampColor={theme.textMuted}
       findRef={props.findRef}
-      {...(inside ? {} : pointer)}
+      {...pointer}
     >
       {props.children}
     </InlineToolRow>
-  )
-  return (
-    <Show when={joined()} fallback={row(false)}>
-      <ToolBoxPiece first id={props.part.id} {...pointer}>
-        {row(true)}
-      </ToolBoxPiece>
-    </Show>
   )
 }
 
 export function InlineToolRow(props: {
   id?: string
-  /** Drawn inside the call's box, which has the margins and the indent. */
-  inside?: boolean
+  /**
+   * The background it has as the first piece of its call's box. The row stays the same renderable when the box comes
+   * around it, so a selection that began on it goes on.
+   */
+  frame?: RGBA
+  frameBar?: RGBA
   icon: string
   iconColor?: RGBA
   color?: RGBA
@@ -4394,14 +4399,27 @@ export function InlineToolRow(props: {
   return (
     <box
       id={props.id}
-      paddingLeft={props.inside ? 0 : 3}
+      paddingLeft={props.frame ? 2 : 3}
+      paddingTop={props.frame ? 1 : 0}
+      paddingBottom={props.frame ? 1 : 0}
+      backgroundColor={props.frame}
       onMouseOver={props.onMouseOver}
       onMouseOut={props.onMouseOut}
       onMouseUp={props.onMouseUp}
       ref={(el: BoxRenderable) => {
-        if (props.separate) alwaysSeparate.add(el)
+        // Setting the color or the characters of a border turns it on, so it is taken off last.
+        createRenderEffect(() => {
+          if (props.frameBar) {
+            el.customBorderChars = SplitBorder.customBorderChars
+            el.borderColor = props.frameBar
+          }
+          el.border = props.frame ? ["left"] : false
+          if (props.frame || props.separate) alwaysSeparate.add(el)
+          else alwaysSeparate.delete(el)
+        })
         setPreLayoutSiblingMargin(el, (previous) => {
-          return props.separate ||
+          return props.frame ||
+            props.separate ||
             (previous instanceof BoxRenderable && (previous.height > 1 || alwaysSeparate.has(previous)))
             ? 1
             : 0
@@ -4610,13 +4628,19 @@ function Shell(props: ToolProps) {
   const summary = useToolCallSummary(props.part)
   const ctx = use()
   const call = useContext(toolCallScope)
-  const background = useBashBackground({
-    get part() {
-      return props.part
-    },
-    sessionID: ctx.sessionID,
-  })
   const isRunning = createMemo(() => props.part.state.status === "running")
+  // Only a running command has the button, and with it a check with the owner and a command in the palette.
+  const background = createMemo(() => {
+    if (!isRunning()) return
+    return untrack(() =>
+      useBashBackground({
+        get part() {
+          return props.part
+        },
+        sessionID: ctx.sessionID,
+      }),
+    )
+  })
   const output = createMemo(() => stripAnsi(stringValue(props.metadata.output)?.trim() ?? ""))
   const [commandExpanded, setCommandExpanded] = createSignal(false)
   const [outputExpanded, setOutputExpanded] = createSignal(false)
@@ -4669,7 +4693,7 @@ function Shell(props: ToolProps) {
   }
 
   return (
-    <ToolBoxProvider part={props.part} output={Boolean(output())} hint={collapsed().overflow} background={background}>
+    <ToolBoxProvider part={props.part} output={Boolean(output())} hint={collapsed().overflow} background={background()}>
       <ToolCallDisclosure
         part={props.part}
         copyText={() => [summary.text(), `$ ${command()}`, stringValue(props.metadata.output) === undefined ? "" : toolErrorText(props.part)].filter(Boolean).join("\n\n")}
@@ -4686,7 +4710,7 @@ function Shell(props: ToolProps) {
             title={summary.text()}
             titleRef={summary.ref}
             part={props.part}
-            action={<BashBackgroundAction background={background} />}
+            action={<Show when={background()}>{(background) => <BashBackgroundAction background={background()} />}</Show>}
             hint={expandHint(commandOverflow(), commandExpanded())}
             collapsed={() => hiddenBehindHint(commandLimit(), commandExpanded() || searchCommand(), `$ ${command()}`)}
             onClick={commandOverflow() || expandableOutput() ? toggleCall : undefined}
@@ -5201,19 +5225,22 @@ function Task(props: ToolProps) {
 }
 
 // The footer elements every tool call takes, whichever renderer draws it.
-function toolFooter(ctx: ReturnType<typeof use>, part: ToolPart) {
+function toolFooterShows(ctx: ReturnType<typeof use>, part: ToolPart) {
   const shows = (element: TuiConfig.FooterElement) => ctx.footer(element, "tool", part.messageID, part.id)
   const messageID = TuiConfig.toolFooterShowsMessageID((type) =>
     type === "tool" ? shows("message_id") : ctx.footer("message_id", "assistant", part.messageID),
   )
-  const duration = shows("duration")
   return {
     time: shows("time"),
-    duration,
+    duration: shows("duration"),
     messageID: messageID ? part.messageID : undefined,
     format: ctx.tui.datetime_format,
-    now: duration && part.state.status === "running" ? secondTicker.watch() : undefined,
   }
+}
+
+function toolFooter(ctx: ReturnType<typeof use>, part: ToolPart) {
+  const shows = toolFooterShows(ctx, part)
+  return { ...shows, now: shows.duration && part.state.status === "running" ? secondTicker.watch() : undefined }
 }
 
 // A tool's text output cut to `limit` lines and that many lines' worth of characters; undefined never cuts.
