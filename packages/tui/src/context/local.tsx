@@ -8,7 +8,7 @@ import { useTuiPaths } from "./runtime"
 import { useArgs } from "./args"
 import { useSDK } from "./sdk"
 import { RGBA } from "@opentui/core"
-import { readJson, writeJsonAtomic } from "../util/persistence"
+import { readJson, readSmallJsonSync, writeJsonAtomic } from "../util/persistence"
 import { useTheme } from "./theme"
 import { useToast } from "../ui/toast"
 import { useRoute } from "./route"
@@ -221,20 +221,27 @@ export const {
         }).catch((error) => console.error("Failed to write model state", { error }))
       }
 
-      readJson<unknown>(filePath)
-        .then((x) => {
-          if (!x || typeof x !== "object") return
-          const value = x as Record<string, unknown>
-          if (Array.isArray(value.recent)) setModelStore("recent", value.recent)
-          if (Array.isArray(value.favorite)) setModelStore("favorite", value.favorite)
-          if (typeof value.variant === "object" && value.variant !== null)
-            setModelStore("variant", value.variant as Record<string, string | undefined>)
-        })
-        .catch(() => {})
-        .finally(() => {
-          setModelStore("ready", true)
-          if (state.pending) save()
-        })
+      function load(x: unknown) {
+        if (!x || typeof x !== "object") return
+        const value = x as Record<string, unknown>
+        if (Array.isArray(value.recent)) setModelStore("recent", value.recent)
+        if (Array.isArray(value.favorite)) setModelStore("favorite", value.favorite)
+        if (typeof value.variant === "object" && value.variant !== null)
+          setModelStore("variant", value.variant as Record<string, string | undefined>)
+      }
+      // Read before the first frame: read any later, the prompt's line is drawn once without the picked variant.
+      const saved = readSmallJsonSync(filePath)
+      if (saved) {
+        load(saved.value)
+        setModelStore("ready", true)
+      } else
+        readJson<unknown>(filePath)
+          .then(load)
+          .catch(() => {})
+          .finally(() => {
+            setModelStore("ready", true)
+            if (state.pending) save()
+          })
 
       const fallbackModel = createMemo(() => {
         if (args.model) {
@@ -432,6 +439,21 @@ export const {
             if (!v) return undefined
             if (!this.list().includes(v)) return undefined
             return v
+          },
+          /**
+           * The variant a prompt from here runs at, for display: the picked one, else what the engine applies to a
+           * prompt that names none, the agent's own when it is pinned to this model or "default". Undefined for a
+           * model without variants, and until the saved picks are read.
+           */
+          shown() {
+            const m = currentModel()
+            const variants = this.list()
+            if (!m || !modelStore.ready || variants.length === 0) return undefined
+            const picked = this.current()
+            if (picked) return { name: picked, picked: true }
+            const a = agent.current()
+            const own = a?.model?.providerID === m.providerID && a.model.modelID === m.modelID ? a.variant : undefined
+            return { name: own && variants.includes(own) ? own : "default", picked: false }
           },
           list() {
             const m = currentModel()
