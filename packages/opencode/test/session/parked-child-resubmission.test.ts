@@ -2533,9 +2533,9 @@ it.instance("a linked turn refused on a later step parks as usual and carries on
   })),
 )
 
-// Admission stamps a linked input after the newest row of its history, and so is every row the engine stores since. Rows
-// written straight into the database get this machine's clock: a history an hour ahead of it, after the clock stepped back or
-// the child moved from a machine running ahead, sorts them before the linked input.
+// Admission stamps a linked input after the newest row of its history, and so is every row the engine stores since, and every
+// prompt or note Vibeterm writes straight into the database. In a history an hour ahead of this machine's clock, after the clock
+// stepped back or the child moved from a machine running ahead, a row dated by the clock would sort before the linked input.
 const HOUR = 60 * 60 * 1000
 const clocks = ["this machine's clock", "a history an hour ahead"] as const
 const restamp = Effect.fnUntraced(function* (messageID: MessageID, created: number) {
@@ -2553,8 +2553,8 @@ const shiftHistory = Effect.fnUntraced(function* (sessionID: Session.Info["id"],
       yield* restamp(info.id, info.time.created + by - (earlier.has(info.id) ? 5 * 60_000 : 0))
 })
 
-// Prompts queued behind a linked turn, stored by the engine or, in a history an hour ahead, dated by the clock as rows are that
-// are written straight into the database: those sort before the linked input.
+// Prompts queued behind a linked turn, stored by the engine or, in a history an hour ahead, dated by the clock: those sort before
+// the linked input. Nothing known writes such a prompt; a program that does not go by the newest row could.
 const queuedClocks = [...clocks, "queued prompts written straight into a history an hour ahead"] as const
 const writtenStraight = Effect.fnUntraced(function* (clock: (typeof queuedClocks)[number], sessionID: Session.Info["id"], queued: readonly MessageID[]) {
   if (clock !== "queued prompts written straight into a history an hour ahead") return
@@ -4365,8 +4365,8 @@ for (const clock of clocks) {
   )
 }
 
-// Behind rows dated ahead of this machine's clock, what is written straight into the database during the linked turn would sort
-// before it and never be answered. Such a child is not resubmitted.
+// Behind rows dated ahead of this machine's clock, a prompt that a program dates by the clock during the linked turn would sort
+// before it and never be answered. As a precaution such a child is not resubmitted.
 it.instance("a resubmission behind a history dated ahead of this machine's clock is refused, and nothing is sent to the chosen route", () =>
   withFixture((fixture) => Effect.gen(function* () {
     const sessions = yield* Session.Service

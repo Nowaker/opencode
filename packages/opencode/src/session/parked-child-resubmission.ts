@@ -51,9 +51,10 @@ const Receipt = Schema.Struct({
   waiterOwner: Schema.optional(SessionPause.Info.fields.waiter),
   refusedAssistantID: Schema.optional(MessageID),
   /**
-   * Prompts from before the linked input that a final recovery pause must tell apart from the ones stored since, which stored
-   * order cannot do for rows written straight into the database once this machine's clock is set back: those whose replies were all errors at admission (a cancel
-   * included), and those with no reply of their own. Neither is ever the run's result. One with no reply that a finished turn
+   * Prompts from before the linked input that a final recovery pause must tell apart from the ones stored since. Stored order
+   * would not do for a row dated by a clock that was set back, should a program write one straight into the database. Named are
+   * those whose replies were all errors at admission (a cancel included), and those with no reply of their own. Neither is ever
+   * the run's result. One with no reply that a finished turn
    * read gets no relaunch answer either; one no finished turn read (also in `unreadInputs`) does, since its sender may still wait. Names
    * only what no earlier receipt of the journal names the same way; the newest naming counts.
    */
@@ -172,9 +173,10 @@ export const admit = Effect.fnUntraced(function* (input: ParkedChildResubmission
       if (!pause.error?.model || (evidence.kind !== "source-changed" && pause.error.model.providerID === input.selection.model.providerID &&
           pause.error.model.modelID === input.selection.model.modelID)) return refused("unsupported-route")
 
-      // Behind rows dated ahead of this machine's clock the linked turn and the prompts it is sent would keep their order
-      // (MessageV2.arrivalTime), but what Vibeterm writes straight into the database is dated by the clock: it would sort
-      // before the linked input and never be answered.
+      // A precaution. Behind rows dated ahead of this machine's clock the linked turn and the prompts it is sent keep their
+      // order (MessageV2.arrivalTime), and Vibeterm puts the prompts and notes it writes straight into the database behind the
+      // newest row too. Only a prompt from a program that dates it by the clock would sort before the linked input and never be
+      // answered.
       const admittedAt = Date.now()
       const history = !read ? yield* messages
         : read.sequence === (yield* EventV2.latestSequence(db, input.sessionID)) ? read.history : undefined

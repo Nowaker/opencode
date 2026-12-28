@@ -3840,10 +3840,10 @@ const layer = Layer.effect(
       readonly agent: string
       readonly model: SessionV1.User["model"]
       readonly error: NonNullable<SessionV1.Assistant["error"]>
-      readonly created?: number
+      /** Behind the input it answers and all that is stored: `nextTime` or `timeAfter` of MessageV2. */
+      readonly created: number
     }) {
       const ctx = yield* InstanceState.context
-      const now = input.created ?? Date.now()
       return yield* sessions.createMessage({
         id: MessageID.ascending(),
         parentID: input.parentID,
@@ -3856,7 +3856,7 @@ const layer = Layer.effect(
         tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
         modelID: input.model.modelID,
         providerID: input.model.providerID,
-        time: { created: now, completed: now },
+        time: { created: input.created, completed: input.created },
         error: input.error,
         finish: "error",
         sessionID: input.sessionID,
@@ -3868,7 +3868,7 @@ const layer = Layer.effect(
      * since the linked input with no reply of their own. A note, the loop's own requests and the receipts' inputs and
      * sources are not among them, nor a prompt from before the linked input that a finished turn read: admission names it
      * in the receipt (`earlierInputs`), so stored order is never needed to tell the two apart: with a history ahead
-     * of this machine's clock, rows written straight into the database since sort before the linked input. Reads only the rows from the receipt's
+     * of this machine's clock, a row dated by the clock would sort before the linked input. Reads only the rows from the receipt's
      * bound on, through the session's time index, so it is cheap enough for the write lock.
      */
     const strandedPrompts = Effect.fnUntraced(function* (session: Session.Info, pause: SessionPause.Info, linkedID: MessageID,
@@ -4064,8 +4064,8 @@ const layer = Layer.effect(
                 Effect.provideService(Database.Service, database)))
               pickUp(run, answered)
               // The prompts the pause answered are the ones whose replies are all errors, but for those from before the linked
-              // input, which their receipt names (`earlierInputs`). Stored order cannot say which came after it, since with a
-              // history ahead of this machine's clock those written straight into the database sort before it.
+              // input, which their receipt names (`earlierInputs`). Stored order would not do for a row dated
+              // by the clock: with a history ahead of it, that one sorts before the linked input.
               const linkedIDs = new Set<string>(journal.flatMap(({ messageID, sourceID, retryUserID }) => [messageID, sourceID, retryUserID]))
               const earlier = ParkedChildResubmission.earlierInputs(journal)
               const replies = (msg: SessionV1.WithParts) =>
