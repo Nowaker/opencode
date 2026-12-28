@@ -1,11 +1,15 @@
-import { createMemo, type Accessor } from "solid-js"
+import { createMemo, createSignal, type Accessor } from "solid-js"
 import { useLocal } from "../context/local"
 import { useSync } from "../context/sync"
 import { useTheme } from "../context/theme"
+import { useTuiConfig } from "../config"
 import { DialogSelect, type DialogSelectRef } from "../ui/dialog-select"
 import { useSessionDialog } from "../ui/session-dialog"
 import { useToast } from "../ui/toast"
 import { Locale } from "../util/locale"
+import { parse } from "../util/model"
+import { searchedModel, searchModels, type SearchedModel } from "../util/model-search"
+import { createModelLines } from "./model-line"
 import { hasProfile, type NextTurnProfile, type NextTurnState } from "./prompt/next-turn"
 
 type Field = "agent" | "model" | "variant" | "clear"
@@ -91,24 +95,10 @@ export function DialogNextTurn(props: Props) {
   }
 
   function pickModel() {
-    const key = (model: { providerID: string; modelID: string }) => `${model.providerID}/${model.modelID}`
-    const current = local.model.current()
-    const options = sync.data.provider.flatMap((provider) =>
-      Object.values(provider.models).map((model) => ({
-        title: model.name ?? model.id,
-        value: key({ providerID: provider.id, modelID: model.id }),
-        category: provider.name,
-        footer: key({ providerID: provider.id, modelID: model.id }),
-      })),
-    )
     dialog.replace(() => (
-      <DialogSelect<string>
-        title="Next turn: model"
-        current={pending().model ? key(pending().model!) : SESSION}
-        options={[{ title: "Session's model", value: SESSION, footer: current ? key(current) : "" }, ...options]}
-        onSelect={(option) => {
-          const [providerID, ...rest] = option.value.split("/")
-          const model = option.value ? { providerID, modelID: rest.join("/") } : undefined
+      <ModelSelect
+        current={pending().model}
+        onSelect={(model) => {
           // A variant the new model does not have would make the turn fail, so it goes with the old model.
           const next = without("model", model)
           const keep = next.variant === undefined || variants(model ?? local.model.current()).includes(next.variant)
@@ -173,6 +163,72 @@ export function DialogNextTurn(props: Props) {
         if (option.value === "variant") return pickVariant()
         write(null, { saved: props.onCleared })
       }}
+    />
+  )
+}
+
+type ModelChoice = NonNullable<NextTurnProfile["model"]>
+
+/** Every model the server lists, after the session's own choice, which is `undefined`. */
+function ModelSelect(props: { current?: ModelChoice; onSelect: (model: ModelChoice | undefined) => void }) {
+  const local = useLocal()
+  const sync = useSync()
+  const tuiConfig = useTuiConfig()
+  const [query, setQuery] = createSignal("")
+  const lines = createModelLines(query)
+  const label = () => tuiConfig.model_label ?? "name"
+  const key = (model: ModelChoice) => `${model.providerID}/${model.modelID}`
+
+  // Everything about the models that no key press changes, so that typing only searches them.
+  const models = createMemo(() =>
+    sync.data.provider.flatMap((provider) =>
+      Object.values(provider.models).map((info) => {
+        const choice = { providerID: provider.id, modelID: info.id }
+        const name = info.name ?? info.id
+        return {
+          title: name,
+          value: key(choice),
+          category: provider.name,
+          model: searchedModel({ ...choice, provider: provider.name, name }),
+        }
+      }),
+    ),
+  )
+  const session = createMemo(() => {
+    const title = "Session's model"
+    const model = searchedModel({ providerID: "", modelID: "", provider: "", name: title })
+    const current = local.model.current()
+    const end = current && searchedModel({ ...current, provider: "", name: "" })
+    return { title, value: SESSION, model, draw: lines.draw({ model, label: "name", end }) }
+  })
+  const end = (model: SearchedModel) => (label() === "id" ? undefined : model)
+  const browsed = createMemo(() => [
+    session(),
+    ...models().map((option) => ({
+      ...option,
+      draw: lines.draw({ model: option.model, label: label(), end: end(option.model) }),
+    })),
+  ])
+  // Without headings, so every line names its provider.
+  const searched = createMemo(() => [
+    session(),
+    ...models().map((option) => ({
+      ...option,
+      category: undefined,
+      draw: lines.draw({ model: option.model, label: label(), provider: true, end: end(option.model) }),
+    })),
+  ])
+
+  return (
+    <DialogSelect<string>
+      title="Next turn: model"
+      current={props.current ? key(props.current) : SESSION}
+      options={lines.words().length ? searchModels(searched(), lines.words()) : browsed()}
+      onFilter={setQuery}
+      skipFilter={true}
+      selectFirstMatch={true}
+      keepRows={true}
+      onSelect={(option) => props.onSelect(option.value ? parse(option.value) : undefined)}
     />
   )
 }

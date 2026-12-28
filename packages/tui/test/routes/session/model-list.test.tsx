@@ -1,0 +1,318 @@
+import { expect, setDefaultTimeout, test } from "bun:test"
+import { TextAttributes } from "@opentui/core"
+import { ENTER, rgb, sessionID, withApp, type Rig } from "../../fixture/apply-revert"
+import type { NextTurnProfile, NextTurnSource } from "../../../src/component/prompt/next-turn"
+import { contrast } from "../../../src/util/contrast"
+
+// The first test in the file also pays for starting the whole app.
+setDefaultTimeout(60_000)
+
+const CTRL_O = "\x0f"
+// The rig counts one keypress per byte, so not the arrow key.
+const DOWN = "\x0e"
+
+// "cybersec" is only in a provider's ID, "prior" only in a provider's name, and "20261101" only in a model's ID,
+// so a search has to look in that field. "Omni Plus" holds the letters of "opus" scattered, and is the newest model.
+const providers = [
+  {
+    id: "anthropic-cybersec",
+    name: "Claude Security",
+    models: [
+      { id: "claude-opus-5-6", name: "Claude Opus 5.6", release_date: "2026-11-01" },
+      { id: "claude-5-6-sonnet", name: "Claude Sonnet 5.6", release_date: "2026-11-01" },
+    ],
+  },
+  {
+    id: "acct-blue",
+    name: "Anthropic Priority",
+    models: [{ id: "claude-opus-20261101", name: "Claude Opus 5.6", release_date: "2026-11-01" }],
+  },
+  {
+    id: "openai",
+    name: "OpenAI",
+    models: [
+      { id: "omni-plus", name: "Omni Plus", release_date: "2026-12-01" },
+      { id: "gpt-5-6", name: "GPT-5.6", release_date: "2026-10-01" },
+    ],
+  },
+]
+const favorite = { providerID: "acct-blue", modelID: "claude-opus-20261101" }
+
+function owner() {
+  const writes: (NextTurnProfile | null)[] = []
+  const state = { sessionID, ownerEpoch: "epoch-1", revision: "1" }
+  const source: NextTurnSource = {
+    read: async () => state,
+    write: async (input) => {
+      writes.push(input.profile)
+      return input.profile ? { ...state, revision: "2", pending: input.profile } : state
+    },
+    subscribe: () => () => {},
+    applied: () => undefined,
+  }
+  return { source, writes }
+}
+
+const MAIN = "Select model"
+const NEXT = "Next turn: model"
+type Picker = typeof MAIN | typeof NEXT
+
+async function open(rig: Rig, picker: Picker) {
+  await rig.ready("second answer")
+  if (picker === MAIN) rig.api.keymap.dispatchCommand("model.list")
+  if (picker === NEXT) {
+    await rig.press(CTRL_O)
+    await rig.until("the Next turn row", () => rig.frame().includes("Session's choice"))
+    await rig.click("Next turn")
+    await rig.until("the override's own screen", () => rig.frame().includes("Session's model"))
+    await rig.click("Session's model")
+  }
+  await rig.until(picker, () => rig.frame().includes(picker) && rig.filterFocused())
+}
+
+/** The dialog's own lines from its title down, without what shows beside it. */
+function dialog(rig: Rig, picker: Picker) {
+  const lines = rig.frame().split("\n")
+  const top = lines.findIndex((line) => line.includes(picker))
+  const left = lines[top].indexOf(picker) - 3
+  const right = lines[top].lastIndexOf("esc") + 3
+  return lines.slice(top).map((line) => line.slice(left, right).replace("●", " ").trim())
+}
+
+/** The list as drawn, headings included: it follows the filter and ends at an empty line before the footer or the end. */
+function list(rig: Rig, picker: Picker) {
+  const rows = dialog(rig, picker).slice(4)
+  const end = rows.findIndex((line, index) => line === "" && (rows[index + 1] === "" || rows[index + 1].startsWith("Connect provider")))
+  return rows.slice(0, end).filter((line) => line !== "")
+}
+
+const headings = ["Favorites", "Test", ...providers.map((provider) => provider.name)]
+const models = (rig: Rig, picker: Picker) => list(rig, picker).filter((line) => !headings.includes(line))
+
+async function search(rig: Rig, picker: Picker, words: string) {
+  await rig.press(words)
+  await rig.until(`"${words}" in the filter`, () => dialog(rig, picker)[2] === words)
+}
+
+// Which model a line stands for, however the line is drawn: how it is drawn has its own tests.
+const known = {
+  "red opus": /^Claude Opus 5\.6 .*(Claude Security|anthropic-cybersec)/,
+  "red sonnet": /^Claude Sonnet 5\.6 .*(Claude Security|anthropic-cybersec)/,
+  "blue opus": /^Claude Opus 5\.6 .*(Anthropic Priority|acct-blue)/,
+  "omni plus": /^Omni Plus/,
+}
+const found = (rig: Rig, picker: Picker) =>
+  models(rig, picker).map((line) => Object.entries(known).find(([, pattern]) => pattern.test(line))?.[0] ?? line)
+
+const pickers = [MAIN, NEXT] as const
+const searches = [
+  ["opus prior", ["blue opus"]],
+  ["prior opus", ["blue opus"]],
+  ["cybersec 5.6", ["red opus", "red sonnet"]],
+  ["5.6 cybersec", ["red opus", "red sonnet"]],
+  ["20261101 prior", ["blue opus"]],
+] as const
+
+test.each(pickers.flatMap((picker) => searches.map(([words, expected]) => [picker, words, expected] as const)))(
+  "%s: every word of \"%s\" matches in some field, in any order",
+  async (picker, words, expected) => {
+    await withApp({ width: 120, height: 60, providers, nextTurn: owner().source }, async (rig) => {
+      await open(rig, picker)
+      await search(rig, picker, words)
+      expect(found(rig, picker).toSorted()).toEqual([...expected])
+    })
+  },
+)
+
+test.each(pickers)("%s: a word start comes before a newer model with the same letters scattered", async (picker) => {
+  await withApp({ width: 120, height: 60, providers, nextTurn: owner().source }, async (rig) => {
+    await open(rig, picker)
+    await search(rig, picker, "opus")
+    const shown = found(rig, picker)
+    expect(shown.slice(0, 2).toSorted()).toEqual(["blue opus", "red opus"])
+    expect(shown.slice(2)).toEqual(["omni plus"])
+  })
+})
+
+test.each(pickers)("%s: a filtered line has the provider right after the model, once", async (picker) => {
+  await withApp({ width: 120, height: 60, providers, nextTurn: owner().source }, async (rig) => {
+    await open(rig, picker)
+    await search(rig, picker, "claude")
+    // Whatever stays at the right edge, such as the full ID, has to leave the provider's name whole.
+    const lines = models(rig, picker)
+    expect(lines.map((line) => line.split(/ {2,}/)[0]).toSorted()).toEqual([
+      "Claude Opus 5.6 Anthropic Priority",
+      "Claude Opus 5.6 Claude Security",
+      "Claude Sonnet 5.6 Claude Security",
+    ])
+    expect(lines.map((line) => line.match(/Anthropic Priority|Claude Security/g)?.length)).toEqual([1, 1, 1])
+  })
+})
+
+test("Select model: a filtered favorite names its provider like any other line", async () => {
+  await withApp({ width: 120, height: 60, providers, favorites: [favorite] }, async (rig) => {
+    await open(rig, MAIN)
+    await search(rig, MAIN, "priority")
+    expect(models(rig, MAIN)).toHaveLength(1)
+    expect(models(rig, MAIN)[0]).toBe("Claude Opus 5.6 Anthropic Priority (Favorite)")
+  })
+})
+
+const byID = { model_label: "id" } as const
+
+test("Select model: model_label id lists provider/model alone, sorted and grouped as by name", async () => {
+  await withApp({ width: 120, height: 60, providers, favorites: [favorite], config: byID }, async (rig) => {
+    await open(rig, MAIN)
+    expect(list(rig, MAIN)).toEqual([
+      "Favorites",
+      "acct-blue/claude-opus-20261101",
+      "Claude Security",
+      // By name, Opus before Sonnet; by ID it would be the other way around.
+      "anthropic-cybersec/claude-opus-5-6",
+      "anthropic-cybersec/claude-5-6-sonnet",
+      "OpenAI",
+      "openai/omni-plus",
+      "openai/gpt-5-6",
+      "Test",
+      "test/model",
+    ])
+  })
+})
+
+test("Next turn: model: model_label id lists provider/model alone, grouped as by name", async () => {
+  await withApp({ width: 120, height: 60, providers, nextTurn: owner().source, config: byID }, async (rig) => {
+    await open(rig, NEXT)
+    // The first line is the session's own choice, not a model of the list.
+    expect(list(rig, NEXT).slice(1)).toEqual([
+      "Test",
+      "test/model",
+      "Claude Security",
+      "anthropic-cybersec/claude-opus-5-6",
+      "anthropic-cybersec/claude-5-6-sonnet",
+      "Anthropic Priority",
+      "acct-blue/claude-opus-20261101",
+      "OpenAI",
+      "openai/omni-plus",
+      "openai/gpt-5-6",
+    ])
+  })
+})
+
+test.each(pickers)("%s: model_label id says the provider once on a filtered line", async (picker) => {
+  await withApp({ width: 120, height: 60, providers, nextTurn: owner().source, config: byID }, async (rig) => {
+    await open(rig, picker)
+    await search(rig, picker, "sonnet")
+    expect(models(rig, picker)).toEqual(["anthropic-cybersec/claude-5-6-sonnet"])
+  })
+})
+
+test("Next turn: model: Enter after a search across fields saves the model found", async () => {
+  const fake = owner()
+  await withApp({ width: 120, height: 60, providers, nextTurn: fake.source }, async (rig) => {
+    await open(rig, NEXT)
+    await search(rig, NEXT, "prior opus")
+    await rig.press(ENTER)
+    await rig.until("the way back to the override's screen", () => !rig.frame().includes(NEXT))
+    expect(fake.writes).toEqual([{ model: favorite }])
+  })
+})
+
+test("Next turn: model: Enter in the same burst as the search takes the first match, not the row the cursor was on", async () => {
+  const fake = owner()
+  await withApp({ width: 120, height: 60, providers, nextTurn: fake.source }, async (rig) => {
+    await open(rig, NEXT)
+    await rig.press(`${DOWN}${DOWN}${DOWN}prior opus${ENTER}`)
+    await rig.until("the way back to the override's screen", () => !rig.frame().includes(NEXT))
+    expect(fake.writes).toEqual([{ model: favorite }])
+  })
+})
+
+test.each(pickers.flatMap((picker) => (["dark", "light"] as const).map((mode) => [picker, mode] as const)))(
+  "%s: the matched letters are highlighted, readable on every line (%s)",
+  async (picker, mode) => {
+    await withApp({ width: 120, height: 60, mode, providers, nextTurn: owner().source, config: byID }, async (rig) => {
+      await open(rig, picker)
+      await search(rig, picker, "5.6 cybersec")
+      const theme = rig.theme()
+      // The first line is under the cursor, the second is not. "5.6" is written "5-6" in an ID.
+      for (const [line, background] of [
+        ["anthropic-cybersec/claude-opus-5-6", theme.primary],
+        ["anthropic-cybersec/claude-5-6-sonnet", theme.backgroundPanel],
+      ] as const) {
+        const plain = rig.span("anthropic-", line)
+        if (!plain) throw new Error(rig.frame())
+        expect(rgb(plain.bg)).toEqual(rgb(background))
+        for (const word of ["cybersec", "5-6"]) {
+          const span = rig.span(word, line)
+          if (!span) throw new Error(rig.frame())
+          expect(span.text).toBe(word)
+          expect(rgb(span.fg)).not.toEqual(rgb(plain.fg))
+          expect(contrast(span.fg, span.bg)).toBeGreaterThanOrEqual(4.5)
+        }
+      }
+      expect((rig.span("cybersec", "sonnet")?.attributes ?? 0) & TextAttributes.UNDERLINE).not.toBe(0)
+    })
+  },
+)
+
+test.each(pickers)("%s: on a narrow terminal the provider of an ID is cut and the model stays whole", async (picker) => {
+  await withApp({ width: 44, height: 60, providers, nextTurn: owner().source, config: byID }, async (rig) => {
+    await open(rig, picker)
+    await search(rig, picker, "sonnet")
+    expect(models(rig, picker)[0]).toBe("anthropi…ybersec/claude-5-6-sonnet")
+  })
+})
+
+const long = "claude-sonnet-5-6-extended-thinking-preview-20261101"
+const accounts = [
+  { id: "azure-anthropic-prioritized-east", name: "Azure Anthropic Prioritized East", models: [{ id: long, name: "Claude Sonnet 5.6 Extended", release_date: "2026-11-01" }] },
+  { id: "azure-anthropic-prioritized-west", name: "Azure Anthropic Prioritized West", models: [{ id: long, name: "Claude Sonnet 5.6 Extended", release_date: "2026-11-01" }] },
+]
+
+test.each(pickers)("%s: one long model of two long providers says which is which on a narrow terminal", async (picker) => {
+  await withApp({ width: 60, height: 60, providers: accounts, nextTurn: owner().source, config: byID }, async (rig) => {
+    await open(rig, picker)
+    await search(rig, picker, "prior")
+    const lines = models(rig, picker).slice(0, 2)
+    expect(lines[0]).toMatch(/^…prior…\S*east\/claude\S*20261101$/)
+    expect(lines[1]).toMatch(/^…prior…\S*west\/claude\S*20261101$/)
+  })
+})
+
+test.each(pickers)("%s: a long provider's name is cut around the letters that matched, and no cut ID follows it", async (picker) => {
+  await withApp({ width: 44, height: 60, providers: accounts, nextTurn: owner().source }, async (rig) => {
+    await open(rig, picker)
+    await search(rig, picker, "prior")
+    expect(models(rig, picker)[0]).toMatch(/^Claude\S* .*…Prior…\S*East$/)
+  })
+  await withApp({ width: 120, height: 60, providers, nextTurn: owner().source }, async (rig) => {
+    await open(rig, picker)
+    await search(rig, picker, "opus")
+    for (const line of models(rig, picker)) expect(line).not.toContain("…")
+  })
+})
+
+// A dialog that puts its cursor somewhere in a timer set it when the filter changed. One set now runs after it.
+const settled = () => new Promise((resolve) => setTimeout(resolve, 1))
+
+test("Next turn: model: an arrow typed right behind the search stays where it went", async () => {
+  const fake = owner()
+  await withApp({ width: 120, height: 60, providers, nextTurn: fake.source }, async (rig) => {
+    await open(rig, NEXT)
+    await rig.press(`opus${DOWN}`)
+    await settled()
+    await rig.press(ENTER)
+    await rig.until("the way back to the override's screen", () => !rig.frame().includes(NEXT))
+    expect(fake.writes).toEqual([{ model: favorite }])
+  })
+})
+
+test("Select model: Tab typed right behind the search keeps the footer's action focused", async () => {
+  await withApp({ width: 120, height: 60, providers }, async (rig) => {
+    await open(rig, MAIN)
+    await rig.press("opus\t")
+    await settled()
+    await rig.press(ENTER)
+    await rig.until("the providers to connect", () => rig.frame().includes("Connect a provider"))
+  })
+})
