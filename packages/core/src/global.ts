@@ -9,11 +9,14 @@ export const Path = GlobalPath.paths
 
 Flock.setGlobal({ state: Path.state })
 
+// Commands, plugins and language servers inherit it.
+if (process.platform === "linux") process.env.TMPDIR = GlobalPath.tmpRoot
+
 await Promise.all([
   fs.mkdir(Path.data, { recursive: true }),
   fs.mkdir(Path.config, { recursive: true }),
   fs.mkdir(Path.state, { recursive: true }),
-  fs.mkdir(Path.tmp, { recursive: true }),
+  fs.mkdir(Path.tmp, { recursive: true, mode: 0o700 }),
   fs.mkdir(Path.log, { recursive: true }),
   fs.mkdir(Path.bin, { recursive: true }),
   fs.mkdir(Path.repos, { recursive: true }),
