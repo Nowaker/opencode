@@ -4911,7 +4911,8 @@ const layer = Layer.effect(
                         return false
                       })
                   : undefined,
-              })
+                // The linked input was sent with this step. Its tool ran, so the turn goes on from there.
+              }, { goesOnAfterTool: !!handoff })
               if (handle.dispatchBlocked) return "blocked" as const
 
               // The answer is complete, whatever became of the stream after it.

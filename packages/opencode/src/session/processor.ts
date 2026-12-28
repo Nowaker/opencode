@@ -77,6 +77,11 @@ type SnapshotSkip = {
 export interface ProcessOptions {
   readonly draft?: boolean
   readonly dropped?: Effect.Effect<boolean>
+  /**
+   * For a step that is sent only once (`beforeDispatch` without retries): when its stream breaks after a tool ran, a new step
+   * goes on from the tool's result, as after any other step. That sends the conversation as it is by then, not this request.
+   */
+  readonly goesOnAfterTool?: boolean
 }
 
 export interface Handle {
@@ -310,6 +315,7 @@ const layer = Layer.effect(
       let tierRefusedBeforeInference = false
       let attempts = 0
       let singleDispatch = false
+      let goesOnAfterTool = false
       let toolCalled = false
       let streamAttempt: object | undefined
       // The model request of the current attempt and what it is doing: waiting for its first byte, reasoning, text.
@@ -1498,7 +1504,7 @@ const layer = Layer.effect(
           api_error: { name: error.name, statusCode: e.statusCode },
         } : MeridianRouting.loanerTier(input.model.providerID) ? undefined : SessionPause.refusal(error)
         const attempt = failures + attempts
-        const retry = toolCalled && !singleDispatch && !refusal
+        const retry = toolCalled && (!singleDispatch || goesOnAfterTool) && !refusal
           ? SessionRetry.next({ attempt, cause: e, provider: input.model.providerID, parse })
           : undefined
         if (toolCalled && (retry || refusal)) {
@@ -1649,6 +1655,7 @@ const layer = Layer.effect(
         dispatchBlocked = false
         attempts = 0
         singleDispatch = !!streamInput.beforeDispatch && streamInput.retries === 0
+        goesOnAfterTool = options?.goesOnAfterTool === true
         const replacement = singleDispatch && !streamInput.preferredReturn
         ctx.shouldBreak = (yield* config.get()).experimental?.continue_loop_on_deny !== true
         const tools = Object.fromEntries(Object.entries(streamInput.tools).map(([name, tool]) => {

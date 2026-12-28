@@ -21,6 +21,8 @@ export type Reply = string | boolean | {
   readonly stopReason?: string
   /** Anthropic only: the stream stops after its tool call and, once `wait` resolves, ends with this error instead. */
   readonly breakAfterTool?: { readonly error: "refusal" | "overloaded"; readonly wait?: Promise<void> }
+  /** Anthropic only: the stream stands still in the middle of this call, which follows its tool call, and never ends. */
+  readonly stallsInCall?: string
 }
 export type Captured = {
   readonly wire: Wire
@@ -64,6 +66,13 @@ function anthropic(reply: StreamReply, id: number) {
     index++
   }
   if (reply.breakAfterTool) return events
+  if (reply.stallsInCall) {
+    events.push(
+      { type: "content_block_start", index, content_block: { type: "tool_use", id: `toolu_${id}_half`, name: reply.stallsInCall, input: {} } },
+      { type: "content_block_delta", index, delta: { type: "input_json_delta", partial_json: '{"half":' } },
+    )
+    return events
+  }
   if (reply.text !== undefined) {
     events.push(
       { type: "content_block_start", index, content_block: { type: "text", text: "" } },
@@ -123,6 +132,14 @@ const streamHeaders = { "content-type": "text/event-stream; charset=utf-8", "cac
 
 function eventStream(events: ReadonlyArray<Record<string, unknown>>) {
   return new Response(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""), { headers: streamHeaders })
+}
+
+function stalledStream(events: ReadonlyArray<Record<string, unknown>>) {
+  return new Response(new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const event of events) controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`))
+    },
+  }), { headers: streamHeaders })
 }
 
 function brokenStream(events: ReadonlyArray<Record<string, unknown>>, broken: NonNullable<StreamReply["breakAfterTool"]>) {
@@ -244,6 +261,7 @@ export function createProviderFixture(gptModel = "gpt-6.2-sol", port = 0) {
           }, { status: 429, headers: reply.omitResponseMarker ? {} : { "x-meridian-route-refusal": "1" } })
         }
         if (wire === "anthropic" && reply.breakAfterTool) return brokenStream(anthropic(reply, id), reply.breakAfterTool)
+        if (wire === "anthropic" && reply.stallsInCall) return stalledStream(anthropic(reply, id))
         return eventStream(wire === "anthropic" ? anthropic(reply, id) : openai(reply, id))
       } catch (error) {
         return Response.json({ error: String(error) }, { status: 400 })
