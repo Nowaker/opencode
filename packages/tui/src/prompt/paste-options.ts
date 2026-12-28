@@ -1,16 +1,18 @@
 // What the paste dialog can do with a paste before it goes into the prompt. The dialog shows the
 // options in this order; every one is off until the user turns it on, and the last choice is kept.
+// `hint` is the key as its row shows it, and `keys` the bindings of it; the two wraps share the backtick
+// (`backtickOption`).
 export const PasteOptionList = [
-  { key: "inline", label: "insert inline" },
-  { key: "fence", label: "wrap with ```" },
-  { key: "code", label: "wrap with `" },
-  { key: "quote", label: "quote with >" },
-  { key: "trim", label: "trim whitespace" },
-  { key: "dedent", label: "normalize indents" },
-  { key: "unindent", label: "remove indents" },
-  { key: "collapse", label: "collapse blank lines" },
-  { key: "join", label: "join into one line" },
-  { key: "ansi", label: "strip ANSI escapes" },
+  { key: "inline", label: "insert inline", hint: "i", keys: ["i"] },
+  { key: "fence", label: "wrap with ```", hint: "```", keys: [] },
+  { key: "code", label: "wrap with `", hint: "`", keys: [] },
+  { key: "quote", label: "quote with >", hint: "> .", keys: [">", "."] },
+  { key: "trim", label: "trim whitespace", hint: "space", keys: ["space"] },
+  { key: "dedent", label: "normalize indents", hint: "n", keys: ["n"] },
+  { key: "unindent", label: "remove indents", hint: "r", keys: ["r"] },
+  { key: "collapse", label: "collapse blank lines", hint: "b", keys: ["b"] },
+  { key: "join", label: "join into one line", hint: "o", keys: ["o"] },
+  { key: "ansi", label: "strip ANSI escapes", hint: "e", keys: ["e"] },
 ] as const
 
 // Where the last choices are kept in kv.json, so the next paste starts from them.
@@ -47,6 +49,16 @@ export function togglePasteOption(options: PasteOptions, key: PasteOptionKey): P
   if (key === "fence" && next.fence) next.code = false
   if (key === "code" && next.code) next.fence = false
   return next
+}
+
+/**
+ * The wrap the `press`th backtick in a row toggles: the first inline code, the third the code block. When the block was
+ * on before the first, three turn it off, so the same keys undo it.
+ */
+export function backtickOption(options: PasteOptions, press: number, fenced: boolean): PasteOptionKey | undefined {
+  if (press === 1) return "code"
+  if (press === 3) return options.fence === fenced ? "fence" : fenced ? "code" : undefined
+  return undefined
 }
 
 // Off and greyed out in the dialog, keeping its stored value: inline code for text of more than one
