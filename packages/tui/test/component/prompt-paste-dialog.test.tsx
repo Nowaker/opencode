@@ -7,7 +7,6 @@ setDefaultTimeout(30_000)
 const UNDO = "\x1b[45;5u"
 const ESCAPE = "\x1b"
 const ENTER = "\r"
-const SPACE = " "
 const DOWN = "\x1b[B"
 const UP = "\x1b[A"
 const TAB = "\t"
@@ -32,11 +31,7 @@ async function closed(rig: PromptRig) {
   await wait(() => !rig.frame().includes("enter paste"))
 }
 
-// The option rows are, in order: insert inline, ```, `, >, trim, normalize indents, remove indents,
-// collapse, join into one line, ANSI.
-async function select(rig: PromptRig, index: number) {
-  for (let step = 0; step < index; step++) await rig.press(DOWN)
-}
+const row = (rig: PromptRig, label: string) => rig.frame().split("\n")[find(rig, label).y]
 
 test("a paste opens the dialog, and its preview follows the options", async () => {
   await withPrompt(
@@ -45,12 +40,10 @@ test("a paste opens the dialog, and its preview follows the options", async () =
       expect(rig.text()).toBe("")
       expect(rig.frame()).toContain("[ ] insert inline")
       expect(rig.frame()).toMatch(/┃\s+ {4}def f\(\):/)
-      await select(rig, 5)
-      await rig.press(SPACE)
+      await rig.press("n")
       expect(rig.frame()).toContain("[x] normalize indents")
       expect(rig.frame()).toMatch(/┃\s{2}def f\(\):/)
-      await select(rig, 6) // down six more wraps round to ```
-      await rig.press(SPACE)
+      await rig.press("```")
       expect(rig.frame()).toContain("[x] wrap with ```")
       expect(rig.frame()).toMatch(/┃\s{2}```/)
       await rig.press(ENTER)
@@ -67,8 +60,7 @@ test("inline code is greyed out and cannot be turned on for more than one line",
   await withPrompt(
     async (rig) => {
       await paste(rig, "a\nb")
-      await select(rig, 2)
-      await rig.press(SPACE)
+      await rig.press("`")
       expect(rig.frame()).toContain("[ ] wrap with `")
       await rig.press(ENTER)
       await closed(rig)
@@ -82,7 +74,7 @@ test("insert inline puts the text in the prompt, and the choice is kept for the 
   await withPrompt(
     async (rig) => {
       await paste(rig, "one\ntwo")
-      await rig.press(SPACE)
+      await rig.press("i")
       await rig.press(ENTER)
       await closed(rig)
       expect(rig.text()).toBe("one\ntwo")
@@ -118,7 +110,7 @@ test("undo right after a paste takes it back and reopens the dialog with it", as
       await rig.press(UNDO)
       await wait(() => rig.frame().includes("enter paste"))
       expect(rig.text()).toBe("see")
-      await rig.press(SPACE)
+      await rig.press("i")
       await rig.press(ENTER)
       await closed(rig)
       expect(rig.text()).toBe("seea\nb\nc")
@@ -131,8 +123,7 @@ test("a click on a placeholder reopens it with its options, and esc leaves it as
   await withPrompt(
     async (rig) => {
       await paste(rig, "a\nb\nc")
-      await select(rig, 3)
-      await rig.press(SPACE)
+      await rig.press(">")
       await rig.press(ENTER)
       await closed(rig)
       expect(rig.parts()).toMatchObject([{ type: "text", text: "> a\n> b\n> c" }])
@@ -140,7 +131,7 @@ test("a click on a placeholder reopens it with its options, and esc leaves it as
       await rig.click(at.x, at.y)
       await wait(() => rig.frame().includes("enter paste"))
       expect(rig.frame()).toContain("[x] quote with >")
-      await rig.press(SPACE) // the selection starts on insert inline
+      await rig.press("i")
       await rig.press(ENTER)
       await closed(rig)
       expect(rig.text()).toBe("> a\n> b\n> c ")
@@ -163,7 +154,7 @@ test("tab moves to the editor, where space and letters type and enter still past
       await rig.press(TAB)
       for (const char of "X Y") await rig.press(char)
       await rig.press(TAB)
-      await rig.press(UP) // back in the options: wraps round to the last one
+      await rig.press(UP) // back in the options, where it scrolls them
       await rig.press(TAB)
       await rig.press(ENTER)
       await closed(rig)
@@ -178,14 +169,15 @@ test("tab moves to the editor, where space and letters type and enter still past
 const messy = "\n\n    alpha   \n\n\n\n        beta  \n    \x1b[31mgamma\x1b[0m\n\n"
 const keys = ["fence", "code", "quote", "trim", "dedent", "unindent", "collapse", "join", "ansi"] as const
 
-// Moves the selection to an option row and toggles it, tracking the row the selection is on.
+const typed = {
+  inline: "i", fence: "```", code: "`", quote: ".", trim: " ", dedent: "n", unindent: "r", collapse: "b", join: "o", ansi: "e",
+}
+
+// Presses the option's key. Another key first ends a run of backticks, however fast the two follow each other.
 function options(rig: PromptRig) {
-  let row = 0
   return async (key: (typeof keys)[number] | "inline") => {
-    const target = ["inline", ...keys].indexOf(key)
-    while (row < target) await rig.press(DOWN), row++
-    while (row > target) await rig.press(UP), row--
-    await rig.press(SPACE)
+    await rig.press(UP)
+    await rig.press(typed[key])
   }
 }
 
@@ -275,19 +267,19 @@ test("remove indents greys out normalize indents, and join greys out collapse bl
   )
 })
 
-// The dialog starts a quarter of the way down, so a 16-row screen leaves the options 6 rows: the list
-// scrolls to keep the selection on screen.
-test("on a short screen the options scroll with the selection", async () => {
+// The dialog starts a quarter of the way down, so a 16-row screen leaves the options 4 rows.
+test("on a short screen up and down scroll the options, and every key works", async () => {
   await withPrompt(
     async (rig) => {
       await paste(rig, "a\nb")
       expect(rig.frame()).toContain("[ ] insert inline")
       expect(rig.frame()).not.toContain("strip ANSI escapes")
-      await select(rig, 9)
-      expect(rig.frame()).toContain("strip ANSI escapes")
+      await rig.press("e")
+      for (let step = 0; step < 9; step++) await rig.press(DOWN)
+      expect(rig.frame()).toContain("[x] strip ANSI escapes")
       expect(rig.frame()).not.toContain("insert inline")
       expect(rig.frame()).toContain("enter paste")
-      await rig.press(DOWN) // wraps round to the first
+      for (let step = 0; step < 9; step++) await rig.press(UP)
       expect(rig.frame()).toContain("insert inline")
     },
     { config, height: 16 },
@@ -302,7 +294,7 @@ test("right arrow in the editor moves the caret instead of leaving it", async ()
       await rig.press(RIGHT)
       await rig.press("X")
       await rig.press(TAB)
-      await rig.press(SPACE) // insert inline
+      await rig.press("i")
       await rig.press(ENTER)
       await closed(rig)
       expect(rig.text()).toBe("aXb")
@@ -322,4 +314,82 @@ test("esc on a new paste puts nothing in the prompt", async () => {
     },
     { config },
   )
+})
+
+test("every option shows its key, below a line that explains the keys and the backticks", async () => {
+  for (const width of [60, 120])
+    await withPrompt(
+      async (rig) => {
+        await paste(rig, "  one  \n  two")
+        const shown = rig.frame().replace(/\s+/g, " ")
+        expect(shown).toContain("Press an option's key to turn it on or off.")
+        expect(shown).toContain("Press ` once for inline code, three times for a code block.")
+        for (const [label, key] of [
+          ["insert inline", "i"], ["wrap with ```", "```"], ["wrap with ` ", "`"], ["quote with >", "> ."],
+          ["trim whitespace", "space"], ["normalize indents", "n"], ["remove indents", "r"],
+          ["collapse blank lines", "b"], ["join into one line", "o"], ["strip ANSI escapes", "e"],
+        ])
+          expect(row(rig, label).split(label)[1].trimStart().startsWith(key), `${label}: ${row(rig, label)}`).toBe(true)
+        await rig.press(ESCAPE)
+        await closed(rig)
+      },
+      { config, width, height: 40 },
+    )
+})
+
+test("one backtick is inline code, three are a code block, and the same keys take each back", async () => {
+  await withPrompt(
+    async (rig) => {
+      const toggle = options(rig)
+      const on = () => ["```", "` "].filter((ticks) => row(rig, `wrap with ${ticks}`).includes("[x]"))
+      await paste(rig, "x")
+      await toggle("code")
+      expect(on()).toEqual(["` "])
+      await toggle("code")
+      expect(on()).toEqual([])
+      await toggle("fence")
+      expect(on()).toEqual(["```"])
+      await toggle("code")
+      expect(on()).toEqual(["` "])
+      await toggle("fence")
+      expect(on()).toEqual(["```"])
+      await toggle("fence")
+      expect(on()).toEqual([])
+    },
+    { config },
+  )
+})
+
+test("in the editor the keys type", async () => {
+  await withPrompt(
+    async (rig) => {
+      await paste(rig, "x")
+      await rig.press(TAB)
+      for (const char of "inrboe>. `") await rig.press(char)
+      expect(rig.frame()).not.toContain("[x]")
+      await rig.press(ENTER)
+      await closed(rig)
+      expect(rig.parts()).toMatchObject([{ type: "text", text: "inrboe>. `x" }])
+    },
+    { config },
+  )
+})
+
+// The explanation takes two rows at 60 columns, and the options give one up for it.
+test("the whole dialog fits a small terminal", async () => {
+  for (const [width, height] of [[60, 24], [60, 16], [120, 16]] as const)
+    await withPrompt(
+      async (rig) => {
+        await paste(rig, "a\nb")
+        await rig.settle()
+        const rows = rig.frame().split("\n")
+        const last = rows.findIndex((line) => line.includes("esc cancel"))
+        // Its bottom padding is still on screen below it, and where there is room a margin.
+        expect(last, rig.frame()).toBeLessThanOrEqual(height - (width === 60 && height === 16 ? 2 : 3))
+        expect(rows[last]).toContain("enter paste")
+        await rig.press(ESCAPE)
+        await closed(rig)
+      },
+      { config, width, height },
+    )
 })

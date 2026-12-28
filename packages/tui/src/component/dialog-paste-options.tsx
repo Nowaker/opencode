@@ -1,6 +1,6 @@
-import { ScrollBoxRenderable, TextareaRenderable, TextAttributes, type RGBA } from "@opentui/core"
+import { ScrollBoxRenderable, TextareaRenderable, TextAttributes, type BoxRenderable, type RGBA } from "@opentui/core"
 import { useTerminalDimensions } from "@opentui/solid"
-import { createEffect, createSignal, For, onMount } from "solid-js"
+import { createSignal, For, onMount } from "solid-js"
 import { useTheme } from "../context/theme"
 import { useKV } from "../context/kv"
 import { useTuiConfig } from "../config"
@@ -10,6 +10,7 @@ import { onClick } from "../ui/click"
 import { TuiLayout } from "../layout"
 import { pasteLabel } from "../prompt/paste"
 import {
+  backtickOption,
   cleanPaste,
   pasteOptionDisabled,
   PasteOptionList,
@@ -28,10 +29,16 @@ import { PromptFrame, promptFrameRows } from "./prompt/frame"
 export type PasteOrigin = { source: string; options: PasteOptions; body?: string }
 export type PasteResult = { text: string; inline: boolean; origin: PasteOrigin }
 
+const LABEL_WIDTH = Math.max(...PasteOptionList.map((option) => option.label.length))
+const HINT_WIDTH = Math.max(...PasteOptionList.map((option) => option.hint.length))
+
+// Backticks that follow each other within this time are one run (`backtickOption`).
+const BACKTICK_RUN_MS = 800
+
 // The paste dialog of prompt.paste_mode 'dialog': the options on the left, and on the right the
 // paste as it will go in, in the prompt's own editor and box, updated as options change and
-// editable. Space toggles the selected option, enter pastes, esc cancels. Right or tab moves from the
-// options to the editor, where space and arrows work as usual and enter still pastes; tab goes back.
+// editable. Each option has a key of its own, shown on its row; enter pastes, esc cancels. Right or tab
+// moves from the options to the editor, where every key types and enter still pastes; tab goes back.
 export function DialogPasteOptions(props: { origin: PasteOrigin; color: RGBA; onPaste(result: PasteResult): void }) {
   const dialog = useDialog()
   const { theme, syntax } = useTheme()
@@ -42,35 +49,29 @@ export function DialogPasteOptions(props: { origin: PasteOrigin; color: RGBA; on
   const [body, setBody] = createSignal(props.origin.body ?? cleanPaste(props.origin.source, props.origin.options))
   const [text, setText] = createSignal(wrapPaste(body(), options()))
   const [focus, setFocus] = createSignal<"options" | "editor">("options")
-  const [selected, setSelected] = createSignal(0)
   const [rows, setRows] = createSignal(1)
   const [target, setTarget] = createSignal<TextareaRenderable>()
   let edited = props.origin.body !== undefined
+  const ticks = { press: 0, at: 0, fenced: false }
   let textarea: TextareaRenderable
   let list: ScrollBoxRenderable | undefined
+  let explanation: BoxRenderable
 
-  // The dialog starts a quarter of the way down the screen (ui/dialog.tsx). Around the editor it has
-  // 6 rows: its top padding, the title, a gap, the hint row under the box, its bottom padding and a
-  // one-row margin, plus the prompt box's own rows. The editor is as tall as the paste once wrapped,
-  // and at least as tall as the options beside it, up to the room left; longer text scrolls.
+  // The dialog starts a quarter of the way down the screen (ui/dialog.tsx). Around the options and the
+  // editor it has 7 rows: its top padding, the title, a gap above and below the explanation, the hint row,
+  // its bottom padding and a one-row margin; plus the explanation, which wraps on a narrow screen. The
+  // editor is as tall as the paste once wrapped, and with its box at least as tall as the options beside
+  // it, up to the room left; longer text scrolls.
+  const [explained, setExplained] = createSignal(1)
+  const roomBelow = () => dimensions().height - Math.ceil(dimensions().height / 4) - 7 - explained()
   const editorHeight = () => {
-    const room = dimensions().height - Math.ceil(dimensions().height / 4) - 6 - promptFrameRows(true)
-    const beside = listHeight() - promptFrameRows(true) - 1
+    const room = roomBelow() - promptFrameRows(true)
+    const beside = listHeight() - promptFrameRows(true)
     return Math.max(1, Math.min(room, Math.max(beside, rows())))
   }
 
-  // The options get the same rows as the editor's column; on a short screen they scroll, following
-  // the selection.
-  const listHeight = () =>
-    Math.max(1, Math.min(PasteOptionList.length, dimensions().height - Math.ceil(dimensions().height / 4) - 6))
-
-  createEffect(() => {
-    const index = selected()
-    const height = listHeight()
-    if (!list || list.isDestroyed) return
-    if (index < list.scrollTop) list.scrollTo(index)
-    if (index >= list.scrollTop + height) list.scrollTo(index - height + 1)
-  })
+  // The options get the same rows as the editor's column; on a short screen they scroll.
+  const listHeight = () => Math.max(1, Math.min(PasteOptionList.length, roomBelow()))
 
   function measure() {
     if (!textarea || textarea.isDestroyed) return
@@ -94,6 +95,26 @@ export function DialogPasteOptions(props: { origin: PasteOrigin; color: RGBA; on
     if (!edited) setBody(cleanPaste(props.origin.source, next))
     if (edited && next[key]) setBody(cleanPaste(body(), { ...PasteOptionsDefault, [key]: true }))
     show()
+  }
+
+  function press(key: PasteOptionKey) {
+    ticks.press = 0
+    toggle(key)
+  }
+
+  function backtick() {
+    const now = Date.now()
+    if (ticks.press === 3 || now - ticks.at > BACKTICK_RUN_MS) ticks.press = 0
+    ticks.at = now
+    ticks.press++
+    if (ticks.press === 1) ticks.fenced = options().fence
+    const key = backtickOption(options(), ticks.press, ticks.fenced)
+    if (key) toggle(key)
+  }
+
+  function scroll(rows: number) {
+    ticks.press = 0
+    if (list && !list.isDestroyed) list.scrollBy(rows)
   }
 
   // The editor reports a change a microtask after it happened, so the dialog's own setText reaches
@@ -155,24 +176,12 @@ export function DialogPasteOptions(props: { origin: PasteOrigin; color: RGBA; on
     bindings: [
       ...tuiConfig.keybinds.get("input.submit").map((binding) => ({ ...binding, cmd: "dialog.paste.paste" })),
       { key: "right", desc: "To the editor", group: "Dialog", cmd: () => focusOn("editor") },
-      {
-        key: "space",
-        desc: "Toggle paste option",
-        group: "Dialog",
-        cmd: () => toggle(PasteOptionList[selected()].key),
-      },
-      {
-        key: "up",
-        desc: "Previous paste option",
-        group: "Dialog",
-        cmd: () => setSelected((index) => (index + PasteOptionList.length - 1) % PasteOptionList.length),
-      },
-      {
-        key: "down",
-        desc: "Next paste option",
-        group: "Dialog",
-        cmd: () => setSelected((index) => (index + 1) % PasteOptionList.length),
-      },
+      ...PasteOptionList.flatMap((option) =>
+        option.keys.map((key) => ({ key, desc: option.label, group: "Dialog", cmd: () => press(option.key) })),
+      ),
+      { key: "`", desc: "Wrap with ` once, with ``` three times", group: "Dialog", cmd: backtick },
+      { key: "up", desc: "Scroll the paste options up", group: "Dialog", cmd: () => scroll(-1) },
+      { key: "down", desc: "Scroll the paste options down", group: "Dialog", cmd: () => scroll(1) },
     ],
   }))
 
@@ -192,92 +201,90 @@ export function DialogPasteOptions(props: { origin: PasteOrigin; color: RGBA; on
           {options().inline ? "goes in as text" : `goes in as ${pasteLabel(text(), tuiConfig.prompt?.paste_summary)}`}
         </text>
       </box>
-      <box flexDirection="row" gap={2}>
-        {/* A scroll box grows to fill the row unless told otherwise; this one is as wide as its rows:
-            the widest label, its checkbox and its padding. */}
-        <scrollbox
-          flexGrow={0}
-          flexShrink={0}
-          width={Math.max(...PasteOptionList.map((option) => option.label.length)) + 6}
-          height={listHeight()}
-          scrollbarOptions={{ visible: false }}
-          ref={(value: ScrollBoxRenderable) => (list = value)}
-        >
-          <For each={PasteOptionList}>
-            {(option, index) => {
-              const current = () => selected() === index()
-              const disabled = () => pasteOptionDisabled(option.key, body(), options())
-              return (
-                <box
-                  paddingLeft={1}
-                  paddingRight={1}
-                  backgroundColor={
-                    current() ? (focus() === "options" ? theme.primary : theme.backgroundElement) : undefined
-                  }
-                  {...onClick(() => {
-                    setSelected(index())
-                    focusOn("options")
-                    toggle(option.key)
-                  })}
-                >
-                  <text
-                    fg={
-                      current() && focus() === "options"
-                        ? theme.selectedListItemText
-                        : disabled()
-                          ? theme.textMuted
-                          : theme.text
-                    }
-                    wrapMode="none"
+      <box
+        ref={(value: BoxRenderable) => (explanation = value)}
+        onSizeChange={() => queueMicrotask(() => explanation.isDestroyed || setExplained(explanation.height))}
+      >
+        <text fg={theme.textMuted}>
+          Press an option's key to turn it on or off. Press ` once for inline code, three times for a code block.
+        </text>
+      </box>
+      <box>
+        <box flexDirection="row" gap={2}>
+          {/* A scroll box grows to fill the row unless told otherwise; this one is as wide as its rows:
+              the widest label and key, the checkbox, the gap between them and the padding. */}
+          <scrollbox
+            flexGrow={0}
+            flexShrink={0}
+            width={LABEL_WIDTH + HINT_WIDTH + 8}
+            height={listHeight()}
+            scrollbarOptions={{ visible: false }}
+            ref={(value: ScrollBoxRenderable) => (list = value)}
+          >
+            <For each={PasteOptionList}>
+              {(option) => {
+                const disabled = () => pasteOptionDisabled(option.key, body(), options())
+                return (
+                  <box
+                    paddingLeft={1}
+                    paddingRight={1}
+                    flexDirection="row"
+                    justifyContent="space-between"
+                    {...onClick(() => {
+                      focusOn("options")
+                      press(option.key)
+                    })}
                   >
-                    {checked(option.key) ? "[x] " : "[ ] "}
-                    {option.label}
-                  </text>
-                </box>
-              )
-            }}
-          </For>
-        </scrollbox>
-        <box flexGrow={1} flexShrink={1}>
-          <PromptFrame color={props.color} padBottom>
-            <textarea
-              width="100%"
-              height={editorHeight()}
-              initialValue={text()}
-              ref={(value: TextareaRenderable) => {
-                textarea = value
-                setTarget(value)
+                    <text fg={disabled() ? theme.textMuted : theme.text} wrapMode="none">
+                      {checked(option.key) ? "[x] " : "[ ] "}
+                      {option.label}
+                    </text>
+                    {/* In the editor the keys type, so they are no offer there. */}
+                    <text fg={disabled() || focus() === "editor" ? theme.textMuted : theme.accent} wrapMode="none">
+                      {option.hint}
+                    </text>
+                  </box>
+                )
               }}
-              onContentChange={adoptEdit}
-              onSizeChange={measure}
-              onMouseDown={() => focusOn("editor")}
-              textColor={theme.text}
-              focusedTextColor={theme.text}
-              backgroundColor={theme.backgroundElement}
-              focusedBackgroundColor={theme.backgroundElement}
-              cursorColor={theme.text}
-              cursorStyle={tuiConfig.cursor}
-              syntaxStyle={syntax()}
-            />
-          </PromptFrame>
-          {/* Placed like the prompt's own hints under its box, such as ctrl+p commands. */}
-          <box flexDirection="row" justifyContent="flex-end" gap={TuiLayout.Prompt.statusGap}>
-            {focus() === "options" ? (
-              <text fg={theme.text}>
-                space <span style={{ fg: theme.textMuted }}>toggle</span>
-              </text>
-            ) : undefined}
-            <text fg={theme.text} {...onClick(() => focusOn(focus() === "editor" ? "options" : "editor"))}>
-              {focus() === "editor" ? "tab" : "→/tab"}{" "}
-              <span style={{ fg: theme.textMuted }}>{focus() === "editor" ? "options" : "edit"}</span>
-            </text>
-            <text fg={theme.text} {...onClick(paste)}>
-              enter <span style={{ fg: theme.textMuted }}>paste</span>
-            </text>
-            <text fg={theme.text} {...onClick(() => dialog.clear())}>
-              esc <span style={{ fg: theme.textMuted }}>cancel</span>
-            </text>
+            </For>
+          </scrollbox>
+          <box flexGrow={1} flexShrink={1}>
+            <PromptFrame color={props.color} padBottom>
+              <textarea
+                width="100%"
+                height={editorHeight()}
+                initialValue={text()}
+                ref={(value: TextareaRenderable) => {
+                  textarea = value
+                  setTarget(value)
+                }}
+                onContentChange={adoptEdit}
+                onSizeChange={measure}
+                onMouseDown={() => focusOn("editor")}
+                textColor={theme.text}
+                focusedTextColor={theme.text}
+                backgroundColor={theme.backgroundElement}
+                focusedBackgroundColor={theme.backgroundElement}
+                cursorColor={theme.text}
+                cursorStyle={tuiConfig.cursor}
+                syntaxStyle={syntax()}
+              />
+            </PromptFrame>
           </box>
+        </box>
+        {/* Placed like the prompt's own hints under its box, such as ctrl+p commands, but as wide as the dialog: beside
+            the options a narrow terminal has no room for them. */}
+        <box flexDirection="row" justifyContent="flex-end" gap={TuiLayout.Prompt.statusGap}>
+          <text fg={theme.text} {...onClick(() => focusOn(focus() === "editor" ? "options" : "editor"))}>
+            {focus() === "editor" ? "tab" : "→/tab"}{" "}
+            <span style={{ fg: theme.textMuted }}>{focus() === "editor" ? "options" : "edit"}</span>
+          </text>
+          <text fg={theme.text} {...onClick(paste)}>
+            enter <span style={{ fg: theme.textMuted }}>paste</span>
+          </text>
+          <text fg={theme.text} {...onClick(() => dialog.clear())}>
+            esc <span style={{ fg: theme.textMuted }}>cancel</span>
+          </text>
         </box>
       </box>
     </box>

@@ -1245,22 +1245,22 @@ With `prompt.paste_mode` set to `"dialog"`, pasting text opens a dialog before a
 }
 ```
 
-The options are on the left. The paste as it will go in is on the right, in the prompt's own editor, and it changes as you pick options:
+The options are on the left, each with its key. The paste as it will go in is on the right, in the prompt's own editor, and it changes as you pick options:
 
-- **insert inline** - puts the text itself in the prompt. Off, it goes in as a placeholder such as `[Pasted ~12 lines]`, however short it is; the title shows which.
-- **wrap with \`\`\`** - a code block. Its fence is longer than any run of backticks in the text.
-- **wrap with \`** - inline code. Greyed out for text of more than one line. It and the code block exclude each other.
-- **quote with >** - a Markdown quote on every line, outside the code block.
-- **trim whitespace** - removes trailing whitespace from each line and blank lines at the start and the end. Leading whitespace is indentation and stays.
-- **normalize indents** - removes the indentation every non-blank line shares. Tabs and spaces are compared character for character, so a tab is never counted as some number of spaces.
-- **remove indents** - removes all leading spaces and tabs from every line, shared or not. While it is on, normalize indents is greyed out: there is no indentation left for it to remove.
-- **collapse blank lines** - leaves at most one blank line in a row.
-- **join into one line** - makes the paste one line. Blank lines are dropped, and the other lines are joined with a single space, without the trailing whitespace before each break or the indentation after it; spaces inside a line, and at the start and end of the paste, stay. A Windows line ending (`\r\n`) counts as one break. While it is on, collapse blank lines is greyed out, and inline code is no longer greyed out for a multi-line paste.
-- **strip ANSI escapes** - removes terminal colors and other escape sequences, as in copied command output.
+- **insert inline** (<kbd>i</kbd>) - puts the text itself in the prompt. Off, it goes in as a placeholder such as `[Pasted ~12 lines]`, however short it is; the title shows which.
+- **wrap with \`\`\`** (<kbd>\`</kbd> three times) - a code block. Its fence is longer than any run of backticks in the text.
+- **wrap with \`** (<kbd>\`</kbd> once) - inline code. Greyed out for text of more than one line. It and the code block exclude each other.
+- **quote with >** (<kbd>></kbd> or <kbd>.</kbd>) - a Markdown quote on every line, outside the code block.
+- **trim whitespace** (<kbd>space</kbd>) - removes trailing whitespace from each line and blank lines at the start and the end. Leading whitespace is indentation and stays.
+- **normalize indents** (<kbd>n</kbd>) - removes the indentation every non-blank line shares. Tabs and spaces are compared character for character, so a tab is never counted as some number of spaces.
+- **remove indents** (<kbd>r</kbd>) - removes all leading spaces and tabs from every line, shared or not. While it is on, normalize indents is greyed out: there is no indentation left for it to remove.
+- **collapse blank lines** (<kbd>b</kbd>) - leaves at most one blank line in a row.
+- **join into one line** (<kbd>o</kbd>) - makes the paste one line. Blank lines are dropped, and the other lines are joined with a single space, without the trailing whitespace before each break or the indentation after it; spaces inside a line, and at the start and end of the paste, stay. A Windows line ending (`\r\n`) counts as one break. While it is on, collapse blank lines is greyed out, and inline code is no longer greyed out for a multi-line paste.
+- **strip ANSI escapes** (<kbd>e</kbd>) - removes terminal colors and other escape sequences, as in copied command output.
 
 The cleanups run before the wraps and the quote, so a wrap goes around the cleaned-up text, and join into one line comes after the other cleanups, so a code block or inline code goes around the joined line.
 
-<kbd>up</kbd> and <kbd>down</kbd> select an option, <kbd>space</kbd> or a click toggles it, <kbd>enter</kbd> pastes and <kbd>esc</kbd> cancels. The options you pick are kept for the next paste, also after a restart. <kbd>right</kbd> or <kbd>tab</kbd> moves from the options to the editor, where you can change the text by hand: <kbd>space</kbd> and the arrow keys work as usual there, <kbd>enter</kbd> still pastes, and <kbd>tab</kbd> goes back to the options (<kbd>shift+tab</kbd> also switches either way). Until you type or delete text in the editor, every option undoes itself: turning it off gives back what it changed, and with every option off the editor holds the paste exactly as it came. Moving the caret or the focus is not an edit. After an edit, turning a cleanup off no longer restores what the edit replaced; the wraps can still be turned on and off.
+An option's key, or a click on it, turns it on or off. Backticks count as one press after another while no more than 0.8 seconds pass between them, and the same presses take a wrap back. <kbd>enter</kbd> pastes and <kbd>esc</kbd> cancels. Where the screen is too short for all options, <kbd>up</kbd> and <kbd>down</kbd> scroll them. The options you pick are kept for the next paste, also after a restart. <kbd>right</kbd> or <kbd>tab</kbd> moves from the options to the editor, where you can change the text by hand: letters, <kbd>space</kbd> and the arrow keys work as usual there, <kbd>enter</kbd> still pastes, and <kbd>tab</kbd> goes back to the options (<kbd>shift+tab</kbd> also switches either way). Until you type or delete text in the editor, every option undoes itself: turning it off gives back what it changed, and with every option off the editor holds the paste exactly as it came. Moving the caret or the focus is not an edit. After an edit, turning a cleanup off no longer restores what the edit replaced; the wraps can still be turned on and off.
 
 Undo right after a paste takes it back and opens the dialog again with the same text and options, without reading the clipboard again, which may hold something else by then. A click on a placeholder from the dialog opens it with the options it was pasted with.
 
