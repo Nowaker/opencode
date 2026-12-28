@@ -117,14 +117,19 @@ function withBashOwner<A>(
   )
 }
 
-/** Follows the commands an earlier process left running for the session this one was opened on; nothing waits for it. */
+/**
+ * Follows the commands an earlier process left running for the session this one was opened on; nothing waits for it.
+ * Loading a project keeps the owner busy, so that is left to whoever needs the project, or to a command that is there.
+ */
 function followCommands(sessionID: SessionID) {
   void AppRuntime.runPromise(
     Effect.gen(function* () {
       const adoption = yield* ShellAdoption.Service
       const store = yield* InstanceStore.Service
+      const instance = yield* store.existing(process.cwd())
+      if (instance) yield* adoption.open(sessionID).pipe(Effect.provideService(InstanceRef, instance))
       // A subagent's command can belong to another directory than its session's.
-      for (const directory of new Set([process.cwd(), ...(yield* adoption.directories(sessionID))]))
+      for (const directory of yield* adoption.directories(sessionID))
         yield* store.provide({ directory }, adoption.open(sessionID))
     }),
   ).catch((error) => errors.record(error, "unhandledRejection"))
