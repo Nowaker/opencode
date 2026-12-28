@@ -2553,6 +2553,17 @@ const shiftHistory = Effect.fnUntraced(function* (sessionID: Session.Info["id"],
       yield* restamp(info.id, info.time.created + by - (earlier.has(info.id) ? 5 * 60_000 : 0))
 })
 
+// Prompts queued behind a linked turn, stored by the engine or, in a history an hour ahead, dated by the clock as rows are that
+// are written straight into the database: those sort before the linked input.
+const queuedClocks = [...clocks, "queued prompts written straight into a history an hour ahead"] as const
+const writtenStraight = Effect.fnUntraced(function* (clock: (typeof queuedClocks)[number], sessionID: Session.Info["id"], queued: readonly MessageID[]) {
+  if (clock !== "queued prompts written straight into a history an hour ahead") return
+  for (const messageID of queued) {
+    yield* untilStored(sessionID, messageID)
+    yield* restamp(messageID, Date.now())
+  }
+})
+
 for (const clock of clocks) {
   it.instance(`a linked turn refused without proof after a finished step parks as usual, with ${clock}`, () =>
     withFixture((fixture) => Effect.gen(function* () {
@@ -2596,7 +2607,7 @@ for (const clock of clocks) {
   )
 }
 
-for (const clock of [...clocks, "prompts written straight into a history an hour ahead"] as const) {
+for (const clock of queuedClocks) {
   it.instance(`prompts queued behind a linked first step refused without proof are each answered once, an earlier one never, with ${clock}`, () =>
     withFixture((fixture) => Effect.gen(function* () {
       const sessions = yield* Session.Service
@@ -2618,17 +2629,13 @@ for (const clock of [...clocks, "prompts written straight into a history an hour
       yield* pollWithTimeout(Effect.sync(() => fixture.captured.find(({ wire }) => wire === "anthropic")),
         "the provider did not receive the claimed input", "10 seconds")
       // The earlier prompt and its answer, a few minutes before the linked input, are inside the lookups' margin.
-      yield* shiftHistory(child.id, clock === "this machine's clock" ? 0 : HOUR, new Set([earlierID, earlier.info.id]))
+      yield* shiftHistory(child.id, clock === clocks[0] ? 0 : HOUR, new Set([earlierID, earlier.info.id]))
       const queued = [MessageID.ascending(), MessageID.ascending()]
       const callers: Fiber.Fiber<SessionV1.WithParts, unknown>[] = []
       for (const [index, messageID] of queued.entries())
         callers.push(yield* prompts.prompt({ sessionID: child.id, messageID, model: source, variant: source.variant, agent: "general",
           parts: [{ type: "text", text: `Prompt ${index + 1} queued behind the linked turn` }] }).pipe(Effect.forkChild))
-      if (clock === "prompts written straight into a history an hour ahead")
-        for (const messageID of queued) {
-          yield* untilStored(child.id, messageID)
-          yield* restamp(messageID, Date.now())
-        }
+      yield* writtenStraight(clock, child.id, queued)
       yield* boundary.open
       yield* expectRelaunchReply(waiter, child.id, handoff.messageID)
       const reason = (yield* (yield* SessionPause.Service).get(child.id))?.reason
@@ -4069,7 +4076,7 @@ it.instance("known limit: a child whose parent aborted its task call during an a
 
 // A final recovery pause after such an admission: the prompt the parent's abort cancelled gets no relaunch answer, and no
 // caller gets its old cancel as the answer, also when the history is dated ahead of this machine's clock.
-for (const clock of clocks) {
+for (const clock of queuedClocks) {
   it.instance(`a prompt the parent's abort cancelled before a linked input gets no relaunch answer, and no caller gets its cancel, with ${clock}`, () =>
     withFixture((fixture) => Effect.gen(function* () {
       const sessions = yield* Session.Service
@@ -4089,12 +4096,13 @@ for (const clock of clocks) {
       expect(yield* prompts.resubmitParkedChild(handoff)).toMatchObject({ kind: "accepted", messageID: handoff.messageID })
       yield* pollWithTimeout(Effect.sync(() => fixture.captured.find(({ wire }) => wire === "anthropic")),
         "the provider did not receive the claimed input", "10 seconds")
-      yield* shiftHistory(child.id, clock === "a history an hour ahead" ? HOUR : 0, new Set([earlierID, ...stopped]))
+      yield* shiftHistory(child.id, clock === clocks[0] ? 0 : HOUR, new Set([earlierID, ...stopped]))
       const queued = [MessageID.ascending(), MessageID.ascending()]
       const callers: Fiber.Fiber<SessionV1.WithParts, unknown>[] = []
       for (const [index, messageID] of queued.entries())
         callers.push(yield* prompts.prompt({ sessionID: child.id, messageID, model: source, variant: source.variant, agent: "general",
           parts: [{ type: "text", text: `Prompt ${index + 1} queued behind the linked turn` }] }).pipe(Effect.forkChild))
+      yield* writtenStraight(clock, child.id, queued)
       yield* boundary.open
       yield* expectRelaunchReply(waiter, child.id, handoff.messageID)
       const reason = (yield* (yield* SessionPause.Service).get(child.id))?.reason
@@ -4275,7 +4283,7 @@ for (const kind of ["a queued notice a later turn answered", "a note stored whil
 // relaunch answer, and no caller gets a wrong one. A note asks for no run; a queued input a later finished turn read was
 // answered by that turn.
 for (const kind of ["a note stored while the child was idle", "a queued input a later finished turn read"] as const) {
-  for (const clock of clocks) {
+  for (const clock of queuedClocks) {
     it.instance(`${kind} before a linked input gets no relaunch answer from a final recovery pause, with ${clock}`, () =>
       withFixture((fixture) => Effect.gen(function* () {
         const sessions = yield* Session.Service
@@ -4307,12 +4315,13 @@ for (const kind of ["a note stored while the child was idle", "a queued input a 
         expect(yield* prompts.resubmitParkedChild(handoff)).toMatchObject({ kind: "accepted", messageID: handoff.messageID })
         yield* pollWithTimeout(Effect.sync(() => fixture.captured.find(({ wire }) => wire === "anthropic")),
           "the provider did not receive the claimed input", "10 seconds")
-        yield* shiftHistory(child.id, clock === "a history an hour ahead" ? HOUR : 0, shifted)
+        yield* shiftHistory(child.id, clock === clocks[0] ? 0 : HOUR, shifted)
         const queued = [MessageID.ascending(), MessageID.ascending()]
         const callers: Fiber.Fiber<SessionV1.WithParts, unknown>[] = []
         for (const [index, messageID] of queued.entries())
           callers.push(yield* prompts.prompt({ sessionID: child.id, messageID, model: source, variant: source.variant, agent: "general",
             parts: [{ type: "text", text: `Prompt ${index + 1} queued behind the linked turn` }] }).pipe(Effect.forkChild))
+        yield* writtenStraight(clock, child.id, queued)
         yield* boundary.open
         yield* expectRelaunchReply(waiter, child.id, handoff.messageID)
         const reason = (yield* (yield* SessionPause.Service).get(child.id))?.reason
@@ -4726,7 +4735,7 @@ it.instance("a person's prompt the refused request read with the refused prompt 
   })),
 )
 
-for (const clock of clocks) {
+for (const clock of queuedClocks) {
   it.instance(`a person's prompt the refused request read gets the relaunch answer once from a final recovery pause, with ${clock}`, () =>
     withFixture((fixture) => Effect.gen(function* () {
       const sessions = yield* Session.Service
@@ -4745,12 +4754,13 @@ for (const clock of clocks) {
       expect(yield* prompts.resubmitParkedChild(handoff)).toMatchObject({ kind: "accepted", messageID: handoff.messageID })
       yield* pollWithTimeout(Effect.sync(() => fixture.captured.find(({ wire }) => wire === "anthropic")),
         "the provider did not receive the claimed input", "10 seconds")
-      yield* shiftHistory(child.id, clock === "a history an hour ahead" ? HOUR : 0, new Set([person.id]))
+      yield* shiftHistory(child.id, clock === clocks[0] ? 0 : HOUR, new Set([person.id]))
       const queued = [MessageID.ascending(), MessageID.ascending()]
       const callers: Fiber.Fiber<SessionV1.WithParts, unknown>[] = []
       for (const [index, messageID] of queued.entries())
         callers.push(yield* prompts.prompt({ sessionID: child.id, messageID, model: source, variant: source.variant, agent: "general",
           parts: [{ type: "text", text: `Prompt ${index + 1} queued behind the linked turn` }] }).pipe(Effect.forkChild))
+      yield* writtenStraight(clock, child.id, queued)
       yield* boundary.open
       yield* expectRelaunchReply(waiter, child.id, handoff.messageID)
       for (const caller of callers) {
