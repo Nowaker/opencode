@@ -1,11 +1,14 @@
-import { Effect, Option, Schema } from "effect"
-import { and, eq, sql } from "drizzle-orm"
+import { Effect, Fiber, Option, Schema } from "effect"
+import { and, desc, eq, sql } from "drizzle-orm"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { DatabaseTransaction } from "@opencode-ai/core/database/transaction"
 import { PartTable } from "@opencode-ai/core/session/sql"
 import type { Database } from "@opencode-ai/core/database/database"
+import { ToolBackground } from "@/tool/background"
+import type { SessionPrompt } from "./prompt"
 import type { Session } from "./session"
 import type { MessageID, SessionID } from "./schema"
+import type { SessionStatus } from "./status"
 
 /*
  * A subagent its parent launched in the background, stored in `session.metadata.backgroundTask` of the child. The
@@ -78,6 +81,91 @@ export const delivered = (db: Database.Interface["db"], parentID: SessionID, mes
       Effect.map((row) => row !== undefined),
       Effect.orDie,
     )
+
+interface Services {
+  readonly sessions: Session.Interface
+  readonly status: SessionStatus.Interface
+  readonly db: Database.Interface["db"]
+}
+
+// The newest call decides: a child launched in the background can be continued by a call that waits for it.
+const backgroundCall = (db: Database.Interface["db"], parentID: SessionID, childID: SessionID) =>
+  db
+    .select()
+    .from(PartTable)
+    .where(
+      and(
+        eq(PartTable.session_id, parentID),
+        sql`json_valid(${PartTable.data}) and json_extract(${PartTable.data}, '$.state.metadata.sessionId') = ${childID}`,
+      ),
+    )
+    .orderBy(desc(PartTable.time_created), desc(PartTable.id))
+    .get()
+    .pipe(
+      Effect.map((row) => {
+        if (!row) return undefined
+        const part = { ...row.data, id: row.id, sessionID: row.session_id, messageID: row.message_id } as SessionV1.Part
+        return fromToolPart(childID, part)
+      }),
+      Effect.orDie,
+    )
+
+/**
+ * The subagents that work for the session in the background, oldest first, each under the ID its launch gave the model. A
+ * stop of the session ends the engine's own; those a plugin launched go on.
+ */
+export const running = Effect.fn("BackgroundTask.running")(function* (services: Services, parentID: SessionID) {
+  const statuses = yield* services.status.list()
+  const working = (yield* services.sessions.children(parentID)).filter(
+    (child) => (statuses.get(child.id)?.type ?? "idle") !== "idle",
+  )
+  const tasks = yield* Effect.forEach(
+    working.toSorted((a, b) => a.time.created - b.time.created),
+    Effect.fnUntraced(function* (child) {
+      const launch = yield* backgroundCall(services.db, parentID, child.id)
+      if (!launch) return []
+      return [
+        {
+          id: launch.jobID ?? child.id,
+          tool: "task",
+          command: child.title,
+          leftByStop: false,
+          childSessionID: child.id,
+        } satisfies ToolBackground.Running,
+      ]
+    }),
+  )
+  return tasks.flat()
+})
+
+/** Stops those of the session's background subagents that `only` names, with the ones they launched themselves. */
+export const stop = Effect.fn("BackgroundTask.stop")(function* (
+  services: Services & { readonly cancel: SessionPrompt.Interface["cancel"] },
+  parentID: SessionID,
+  only: ReadonlySet<string>,
+) {
+  const wait = yield* ToolBackground.StopWait
+  // Read before the stop: a subagent that ends first would hide what it launched.
+  const under = (sessionID: SessionID): Effect.Effect<SessionID[]> =>
+    running(services, sessionID).pipe(
+      Effect.flatMap((tasks) => Effect.forEach(tasks, (task) => under(task.childSessionID))),
+      Effect.map((nested) => [sessionID, ...nested.flat()]),
+    )
+  const named = (yield* running(services, parentID)).filter((task) => only.has(task.id))
+  return yield* Effect.forEach(
+    named,
+    Effect.fnUntraced(function* (task) {
+      const stopping = yield* Effect.forEach(
+        yield* under(task.childSessionID),
+        (sessionID) => services.cancel(sessionID, { requester: "api", endsTurn: true }),
+        { discard: true },
+      ).pipe(Effect.forkDetach({ startImmediately: true }))
+      yield* Fiber.join(stopping).pipe(Effect.timeoutOption(wait))
+      return { ...task, ended: (yield* services.status.get(task.childSessionID)).type === "idle" }
+    }),
+    { concurrency: "unbounded" },
+  )
+})
 
 export function renderOutput(input: {
   sessionID: SessionID

@@ -1243,6 +1243,27 @@ exit 0`,
   )
 
   it.live(
+    "a command put in the background on purpose is stopped only by its name, and has ended once its process is gone",
+    () =>
+      inProject(
+        { bash_background: { timeout: false } },
+        Effect.gen(function* () {
+          const jobs = yield* BackgroundJob.Service
+          const seen = yield* watch()
+          yield* runShell({ command: "sleep 30", run_in_background: true })
+          const { id } = yield* seen.started
+          expect(yield* ToolBackground.stopLeft(jobs, ctx.sessionID)).toEqual([])
+          expect(yield* ToolBackground.stopLeft(jobs, ctx.sessionID, new Set(["bash_other"]))).toEqual([])
+          expect(yield* ToolBackground.stopLeft(jobs, ctx.sessionID, new Set([id]))).toMatchObject([
+            { id, tool: "bash", command: "sleep 30", leftByStop: false, ended: true },
+          ])
+          expect(yield* seen.exited).toMatchObject({ id, status: "cancelled" })
+        }),
+      ),
+    30_000,
+  )
+
+  it.live(
     "publishes an unmarked cancellation for the legacy stop request",
     () =>
       inProject(
