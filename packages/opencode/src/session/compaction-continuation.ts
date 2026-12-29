@@ -301,10 +301,10 @@ export const settleContinuation = Effect.fnUntraced(function* (input: Input) {
       if (tailStart) yield* session.updatePart({ ...tailStart.part, tail_start_id: tailStart.id })
       const copies = new Map<string, MessageID>()
       let continuation: SessionV1.TextPart | undefined
-      if (replay) yield* copyPrompt(replay, replacement, true)
+      if (replay) yield* copyPrompt(replay, { kind: "replay", profile: replacement })
       for (const msg of requeue) {
         if (carry && msg.info.id === explicit?.info.id) continuation = yield* writeContinuation(input, profile, asked, waiting)
-        const movedID = yield* copyPrompt(msg)
+        const movedID = yield* copyPrompt(msg, { kind: "move" })
         copies.set(msg.info.id, movedID)
         yield* session.removeMessage({ sessionID, messageID: msg.info.id })
       }
@@ -347,12 +347,17 @@ export const settleContinuation = Effect.fnUntraced(function* (input: Input) {
   return (yield* write(output.enabled)) === "written"
 })
 
-const copyPrompt = Effect.fnUntraced(function* (msg: UserMessage, profile?: Profile, stripMedia = false) {
+const copyPrompt = Effect.fnUntraced(function* (
+  msg: UserMessage,
+  copy: { readonly kind: "move" } | { readonly kind: "replay"; readonly profile?: Profile },
+) {
   const session = yield* Session.Service
   const id = MessageID.ascending()
+  const { movedFrom, ...info } = msg.info
   yield* session.updateMessage({
-    ...msg.info,
-    ...(profile && { agent: profile.agent, model: profile.model }),
+    ...info,
+    ...(copy.kind === "move" && { movedFrom: [...(movedFrom ?? []), info.id] }),
+    ...(copy.kind === "replay" && copy.profile && { agent: copy.profile.agent, model: copy.profile.model }),
     id,
     vibeterm: MachineProvenance.copy(msg.info, id),
     promptOrigin: MessageV2.storedPromptOrigin(msg.info),
@@ -362,7 +367,7 @@ const copyPrompt = Effect.fnUntraced(function* (msg: UserMessage, profile?: Prof
   const ids = new Map<string, PartID>(parts.map((item) => [item.part.id, item.id]))
   for (const item of parts) {
     const part = item.part
-    const replay = stripMedia && part.type === "file" && MessageV2.isMedia(part.mime)
+    const replay = copy.kind === "replay" && part.type === "file" && MessageV2.isMedia(part.mime)
       ? { type: "text" as const, text: `[Attached ${part.mime}: ${part.filename ?? "file"}]` }
       : rebindReceipt(part, ids)
     yield* session.updatePart({ ...replay, id: item.id, messageID: id, sessionID: msg.info.sessionID })

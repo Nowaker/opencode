@@ -510,15 +510,15 @@ const layer = Layer.effect(
       const newer = (replay ? MessageV2.withoutFailedCompactions(input.messages).filter((msg) => !deferred.has(msg.info.id)) : visible)
         .filter(behind)
       // `cut` checked the message; a revert or removal since then leaves nothing to cut at, so the usual tail applies.
-      const cursor = visible.find((msg) => msg.info.id === compactionPart?.cut) ??
-        queued.find((msg) => msg.info.id === compactionPart?.cut)
-      const cutIndex = cursor ? visible.findIndex((msg) => !MessageV2.isAfter(cursor.info, msg.info)) : -1
-      const headEnd = cursor && cutIndex === -1 ? visible.length : cutIndex
+      const cursor = older.find((msg) => msg.info.id === compactionPart?.cut) ??
+        queued.find((msg) => msg.info.id === compactionPart?.cut && !behind(msg))
+      const cutIndex = cursor ? older.findIndex((msg) => !MessageV2.isAfter(cursor.info, msg.info)) : -1
+      const headEnd = cursor && cutIndex === -1 ? older.length : cutIndex
       const cut = headEnd > 0 ? cursor : undefined
       // The tail reaches up to the compaction, so with one the prompt would be there twice, once with the media it was
       // refused for.
       const selected = cut
-        ? { head: visible.slice(0, headEnd), tail_start_id: visible[headEnd]?.info.id }
+        ? { head: older.slice(0, headEnd), tail_start_id: older[headEnd]?.info.id }
         : replay ? { head: older, tail_start_id: undefined }
         : yield* select({
             messages: older,
@@ -782,7 +782,7 @@ const layer = Layer.effect(
           metadata: { compaction_note: true },
           text: cutNote({
             at: Date.now(),
-            held: [...visible.slice(headEnd), ...queued.filter((msg) => !MessageV2.isAfter(cut.info, msg.info))],
+            held: [...older.slice(headEnd), ...queued.filter((msg) => !behind(msg) && !MessageV2.isAfter(cut.info, msg.info))],
             failed: [
               ...messages.slice(messages.findIndex((msg) => msg.info.id === cut.info.id)),
               ...(input.settled ?? []).filter((msg) => MessageV2.isAfter(msg.info, cut.info)),

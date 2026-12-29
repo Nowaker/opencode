@@ -519,7 +519,7 @@ const succeedVoid = (deferred: Deferred.Deferred<void>) => {
   Effect.runSync(Deferred.succeed(deferred, void 0).pipe(Effect.ignore))
 }
 
-const user = Effect.fn("test.user")(function* (sessionID: SessionID, text: string) {
+const user = Effect.fn("test.user")(function* (sessionID: SessionID, text: string, admitted = false) {
   const session = yield* Session.Service
   const msg = yield* session.updateMessage({
     id: MessageID.ascending(),
@@ -527,6 +527,7 @@ const user = Effect.fn("test.user")(function* (sessionID: SessionID, text: strin
     sessionID,
     agent: "build",
     model: ref,
+    ...(admitted && { noReply: false }),
     time: { created: Date.now() },
   })
   yield* session.updatePart({
@@ -4789,7 +4790,7 @@ for (const [side, count] of [["after", 1], ["before", 0]] as const) {
   )
 }
 
-it.instance("compacting before an unread prompt keeps the chosen tail after requeue", () =>
+for (const placement of ["before", "after"] as const) it.instance(`compacting before an unread prompt keeps the cut with a note ${placement} the marker`, () =>
   Effect.gen(function* () {
     const { llm } = yield* useServerConfig((url) => ({ ...providerCfg(url), compaction: { tail_turns: 0 } }))
     const sessions = yield* Session.Service
@@ -4798,12 +4799,15 @@ it.instance("compacting before an unread prompt keeps the chosen tail after requ
     const { id: sessionID } = yield* sessions.create({ title: "Pinned" })
     yield* llm.text("the earlier answer")
     yield* prompt.prompt(typedInput(sessionID, "earlier work"))
-    const unread = yield* user(sessionID, "Find the brass key")
-    const tail = yield* prompt.prompt(typedInput(sessionID, "", {
+    const unread = yield* user(sessionID, "Find the brass key", true)
+    const note = prompt.prompt(typedInput(sessionID, "", {
       noReply: true,
       parts: [{ type: "text", text: "The cabinet is unlocked", synthetic: true }],
     }))
-    yield* compaction.cut({ sessionID, messageID: unread.id, side: "before", agent: "build", model: ref })
+    const cut = compaction.cut({ sessionID, messageID: unread.id, side: "before", agent: "build", model: ref })
+    const tail = placement === "before"
+      ? yield* note.pipe(Effect.tap(() => cut))
+      : yield* cut.pipe(Effect.flatMap(() => note))
     yield* llm.text("the summary")
     yield* llm.text("the key is in the drawer")
     yield* llm.text("unexpected extra response")
@@ -4815,9 +4819,105 @@ it.instance("compacting before an unread prompt keeps the chosen tail after requ
       .toEqual([[0, 0], [1, 1]])
     const messages = yield* sessions.messages({ sessionID })
     const marker = messages.flatMap((msg) => msg.parts).find((part) => part.type === "compaction")
-    expect(marker).toMatchObject({ tail_start_id: tail.info.id })
+    expect(marker).toMatchObject({ type: "compaction" })
+    expect(marker?.tail_start_id).toBe(placement === "before" ? tail.info.id : undefined)
+    expect(sent[1]).not.toContain("earlier work")
     expect(messages.filter(({ info, parts }) => info.role === "assistant" && !info.error &&
       parts.some((part) => part.type === "text" && part.text === "the key is in the drawer"))).toHaveLength(1)
+  }),
+  30_000,
+)
+
+it.instance("retrying an unread prompt by its original ID after compaction returns its stored answer", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig((url) => ({ ...providerCfg(url), compaction: { tail_turns: 0 } }))
+    const sessions = yield* Session.Service
+    const prompt = yield* SessionPrompt.Service
+    const compaction = yield* SessionCompaction.Service
+    const { id: sessionID } = yield* sessions.create({ title: "Pinned" })
+    yield* llm.text("the earlier answer")
+    yield* prompt.prompt(typedInput(sessionID, "earlier work"))
+    const original = yield* user(sessionID, "Find the brass key", true)
+    yield* compaction.cut({ sessionID, messageID: original.id, side: "before", agent: "build", model: ref })
+    yield* llm.text("the summary")
+    yield* llm.text("the key is in the drawer")
+    yield* llm.text("a duplicate answer")
+    yield* prompt.loop({ sessionID })
+
+    const messages = yield* sessions.messages({ sessionID })
+    const storedAnswer = messages.find(({ info, parts }) => info.role === "assistant" &&
+      parts.some((part) => part.type === "text" && part.text === "the key is in the drawer"))
+    if (!storedAnswer || storedAnswer.info.role !== "assistant") throw new Error("compaction did not answer the prompt")
+    expect(storedAnswer.info.parentID).not.toBe(original.id)
+    expect(messages.some(({ info }) => info.id === original.id)).toBe(false)
+
+    const retried = yield* prompt.prompt(queuedPrompt(sessionID, original.id, "Find the brass key"))
+
+    expect(retried.info.id).toBe(storedAnswer.info.id)
+    expect(yield* llm.calls).toBe(3)
+  }),
+  30_000,
+)
+
+it.instance("retrying either previous ID of a twice-moved unread prompt answers it only once", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig((url) => ({ ...providerCfg(url), compaction: { tail_turns: 0 } }))
+    const sessions = yield* Session.Service
+    const prompt = yield* SessionPrompt.Service
+    const compaction = yield* SessionCompaction.Service
+    const { id: sessionID } = yield* sessions.create({ title: "Pinned" })
+    yield* llm.text("the earlier answer")
+    yield* prompt.prompt(typedInput(sessionID, "earlier work"))
+    const text = "Find the brass key"
+    const original = yield* user(sessionID, text, true)
+    const move = Effect.fnUntraced(function* (messageID: MessageID) {
+      yield* compaction.create({ sessionID, agent: "build", model: ref, auto: false })
+      const messages = yield* sessions.messages({ sessionID })
+      const marker = messages.at(-1)?.parts.find((part) => part.type === "compaction")
+      if (!marker) throw new Error("missing compaction marker")
+      yield* llm.text("the summary")
+      yield* compaction.process({ sessionID, messages, part: marker, profileDeferred: new Set([messageID]) })
+      const history = yield* sessions.messages({ sessionID })
+      const moved = history.find(({ parts }) => parts.some((part) => part.type === "text" && part.text === text))
+      if (!moved) throw new Error("compaction lost the prompt")
+      expect(moved.info.id).not.toBe(messageID)
+      return moved.info.id
+    })
+    const intermediate = yield* move(original.id)
+    const current = yield* move(intermediate)
+    yield* llm.text("the key is in the drawer")
+    yield* llm.text("an unexpected second answer")
+
+    const answer = yield* prompt.prompt(queuedPrompt(sessionID, original.id, text))
+    const retried = yield* prompt.prompt(queuedPrompt(sessionID, intermediate, text))
+
+    expect(answer.info).toMatchObject({ role: "assistant", parentID: current })
+    expect(retried.info.id).toBe(answer.info.id)
+    expect(yield* llm.calls).toBe(4)
+  }),
+  30_000,
+)
+
+it.instance("a fork does not inherit retry IDs from a prompt moved in the source session", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig((url) => ({ ...providerCfg(url), compaction: { tail_turns: 0 } }))
+    const sessions = yield* Session.Service
+    const prompt = yield* SessionPrompt.Service
+    const compaction = yield* SessionCompaction.Service
+    const { id: sessionID } = yield* sessions.create({ title: "Source" })
+    yield* llm.text("the earlier answer")
+    yield* prompt.prompt(typedInput(sessionID, "earlier work"))
+    const original = yield* user(sessionID, "Find the brass key", true)
+    yield* compaction.cut({ sessionID, messageID: original.id, side: "before", agent: "build", model: ref })
+    yield* llm.text("the summary")
+    yield* llm.text("the key is in the drawer")
+    yield* prompt.loop({ sessionID })
+    const fork = yield* sessions.fork({ sessionID })
+
+    const note = yield* prompt.prompt({ ...queuedPrompt(fork.id, original.id, "A different note"), noReply: true })
+
+    expect(note.info).toMatchObject({ role: "user", sessionID: fork.id, id: original.id })
+    expect(yield* llm.calls).toBe(3)
   }),
   30_000,
 )
@@ -8253,7 +8353,7 @@ const typedInput = (sessionID: SessionID, text: string, override: Partial<Sessio
 const omoNotice = (sessionID: SessionID, override: Partial<SessionPrompt.PromptInput> = {}) =>
   typedInput(sessionID, "omo notice\n<!-- OMO_INTERNAL_INITIATOR -->", override)
 
-for (const scenario of ["alone", "after OMO", "after native continuation", "after several directives", "after reload", "with a failed summary", "after an answer", "on a note"] as const) {
+for (const scenario of ["alone", "after OMO", "after native continuation", "after several directives", "after reload", "with a failed summary", "after an answer", "on a note", "on a legacy note"] as const) {
   it.instance(`/compact preserves human input: ${scenario}`, () =>
     Effect.gen(function* () {
       const { llm, dir } = yield* useServerConfig((url) => ({ ...takeoverConfig(url, "next_step"), compaction: { tail_turns: 0 } }))
@@ -8264,12 +8364,13 @@ for (const scenario of ["alone", "after OMO", "after native continuation", "afte
       const question = "Which drawer contains the brass key?"
       const answer = "The narrow drawer contains it."
       const answered = scenario === "after an answer"
-      const note = scenario === "on a note"
+      const legacy = scenario === "on a legacy note"
+      const note = scenario === "on a note" || legacy
       yield* llm.text("first answer")
       yield* prompt.prompt(typedInput(sessionID, "earlier work"))
       const messageID = MessageID.ascending()
-      if (note) yield* prompt.prompt(typedInput(sessionID, question, { messageID, noReply: true }))
-      const originalID = note ? messageID : (yield* user(sessionID, question)).id
+      if (note && !legacy) yield* prompt.prompt(typedInput(sessionID, question, { messageID, noReply: true }))
+      const originalID = note && !legacy ? messageID : (yield* user(sessionID, question, !legacy)).id
       if (answered) {
         yield* llm.text(answer)
         yield* prompt.loop({ sessionID })

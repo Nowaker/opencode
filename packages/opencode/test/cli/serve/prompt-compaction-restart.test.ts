@@ -65,8 +65,8 @@ for (const outcome of ["succeeds", "fails", "finished before settlement"] as con
             const at = time + index
             const id = MessageID.ascending()
             const row = db.run(
-              "INSERT INTO message (id, session_id, time_created, time_updated, data) SELECT ?, session_id, ?, ?, json_set(data, '$.time.created', ?) FROM message WHERE id = ?",
-              [id, at, at, at, earlier.parentID],
+              "INSERT INTO message (id, session_id, time_created, time_updated, data) SELECT ?, session_id, ?, ?, json_patch(data, ?) FROM message WHERE id = ?",
+              [id, at, at, JSON.stringify({ time: { created: at }, noReply: index === 0 ? false : null }), earlier.parentID],
             )
             expect(row.changes).toBe(1)
             db.run("INSERT INTO part (id, message_id, session_id, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?)",

@@ -1027,7 +1027,7 @@ const layer: Layer.Layer<
 
         const parentID = msg.info.role === "assistant" && msg.info.parentID ? idMap.get(msg.info.parentID) : undefined
         // The source session already counted this usage; a copy that kept it would be counted again.
-        const cloned = yield* updateMessage({
+        const copy = {
           ...msg.info,
           ...(msg.info.role === "user" && { promptOrigin: MessageV2.storedPromptOrigin(msg.info) }),
           ...(msg.info.role === "assistant" && { cost: 0, tokens: zeroTokens(msg.info.tokens) }),
@@ -1036,7 +1036,9 @@ const layer: Layer.Layer<
           id: newID,
           vibeterm: MachineProvenance.copy(msg.info, newID),
           ...(parentID && { parentID }),
-        })
+        }
+        if (copy.role === "user") delete copy.movedFrom
+        const cloned = yield* updateMessage(copy)
 
         for (const part of msg.parts) {
           const p: SessionV1.Part = {
