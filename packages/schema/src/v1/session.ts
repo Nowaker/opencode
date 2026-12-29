@@ -49,6 +49,8 @@ export const AbortedError = namedError("MessageAbortedError", {
   cause: optional(AbortCause),
   dispose: optional(AbortDisposal),
   requester: optional(AbortRequester),
+  /** Somebody asked for the turn to end, like `ended: "cancel"` on a step without an error. Absent when that is not known. */
+  endsTurn: optional(Schema.Boolean),
 })
 export const StructuredOutputError = namedError("StructuredOutputError", {
   message: Schema.String,

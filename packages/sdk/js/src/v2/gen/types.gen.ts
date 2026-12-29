@@ -347,6 +347,7 @@ export type MessageAbortedError = {
     cause?: "cancel" | "dispose" | "killed"
     dispose?: "exit" | "reload" | "config" | "api"
     requester?: "tui" | "tui-revert" | "api"
+    endsTurn?: boolean
   }
 }
 
