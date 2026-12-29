@@ -1,12 +1,12 @@
-# Show the provider and model id in message footers
+# Show the provider and model id in message footers, the prompt and the model lists
 
 ## Identity
 
 - Status: active
 - Integration branch: `dev-nowaker`
-- Development branch(es): `tui-model-id` (also the upstream PR head); landing branch `model-id-land`
+- Development branch(es): `tui-model-id` (also the upstream PR head); landing branch `model-id-land`; model lists on `model-list-search` (not landed)
 - First local commit: `66ce641060` (cherry-pick of `8c2d0bde91` on `tui-model-id`)
-- Current local commit(s): `66ce641060`
+- Current local commit(s): `66ce641060`; picker extension `351a2ef80d`, `5e11b4903f`, `82e87d8bcb`
 - Upstream base when introduced: `ecc4916b5a` (upstream `dev`, `tui-model-id`); `dev-nowaker` stays on `907b3bc518`
 - Last checked against upstream: `dfb56f76c7` (upstream `v1`, contains `v1.19.0`)
 - Upstream: issue [#53638](https://github.com/anomalyco/opencode/issues/53638), PR [#53639](https://github.com/anomalyco/opencode/pull/53639)
@@ -19,17 +19,21 @@ Relayed by coordinator `ses_ef8235798ffejGr4sa22eXmVNv`, quoting the user:
 > label, so user can actually see the provider used. i have openai/,
 > openai-meridian/ and openai2/ for example. default: off, here: on.
 
+Extended to the model lists on 2026-12-28, relayed by coordinator [`ses_d63d4bd4cffe1wuhnRs1HsBQAu`](https://portal.vibeterm.mini.ts.nowaker.net/session/ses_d63d4bd4cffe1wuhnRs1HsBQAu):
+
+> second, when i have my prompt and log set to show anthropic-cybersec/claude-opus-5-6 instead of descriptive ones, i want the same in models list. kind of related to what you mentioned.
+
 ## Goals
 
 - `model_label: "id"` in `tui.json` shows `providerID/modelID` in every
   assistant message footer and in the prompt's model indicator.
 - `"name"` (default) keeps upstream's display names.
+- The same setting labels both model lists: `/models`, and the prompt's Ctrl+O **Advanced options** > **Next turn** > **Model**. On `model-list-search`, not landed yet.
 
 ## Non-goals
 
 - No runtime toggle or slash command; the setting is read from `tui.json`.
-- The `/models` picker, `/export` transcript and subagent footer keep display
-  names.
+- The `/export` transcript and subagent footer keep display names.
 
 ## Rationale and constraints
 
@@ -46,6 +50,7 @@ Relayed by coordinator `ses_ef8235798ffejGr4sa22eXmVNv`, quoting the user:
 | Commit | Workday | Change | Stable seam |
 |---|---|---|---|
 | `66ce641060` | 2026-10-06 | `model_label` setting; footer and prompt labels | `ModelLabel` / `Info.model_label` in `packages/tui/src/config/index.tsx`; `label` in `packages/tui/src/util/model.ts`; the `model` memo in `AssistantMessage` in `packages/tui/src/routes/session/index.tsx`; `currentModelID` in `packages/tui/src/component/prompt/index.tsx`; `test/util/model.test.ts` |
+| `351a2ef80d`, `5e11b4903f`, `82e87d8bcb` | 2026-12-28 | both model lists follow `model_label`, search model and provider together and highlight the matches | `searchedModel` and `searchModels` in `packages/tui/src/util/model-search.ts`; `createModelLines` in `packages/tui/src/component/model-line.tsx`; `draw` of `DialogSelectOption` in `packages/tui/src/ui/dialog-select.tsx`; `DialogModel`; `ModelSelect` in `packages/tui/src/component/dialog-next-turn.tsx`; `test/routes/session/model-list.test.tsx` |
 
 ## Verification
 
@@ -64,8 +69,11 @@ Relayed by coordinator `ses_ef8235798ffejGr4sa22eXmVNv`, quoting the user:
   `turn_timing` on: `▣  Build · qa-beta/qa-model · 8:05 PM · 467ms · 507ms
   total`.
 
+- Model lists, 2026-12-28: 170 focused tests and the TUI typecheck passed; see the [session record](../sessions/2026-12-28-model-list-search.md) for real-terminal checks.
+
 ## Timeline
 
+- 2026-12-28 [Model list session record](../sessions/2026-12-28-model-list-search.md) - `5e11b4903f` extends `model_label` to both model lists, with a search across model and provider. Not landed or installed.
 - 2026-10-07
   [`ses_ee68aab01ffei41gwUGJ5ESj6W`](../sessions/2026-10-07-tui-footer-elements.md)
   - `1ca196f2b2`: tui.mdx gains the missing `model_label` entry; the model is the `model` entry of `details()`. Re-verified with `model_label: "id"` captures.
@@ -91,8 +99,8 @@ Relayed by coordinator `ses_ef8235798ffejGr4sa22eXmVNv`, quoting the user:
 - Confirm the `AssistantMessage` footer and the prompt model indicator still
   go through `Model.label` / `currentModelID`, and look for any new place that
   shows a model's display name.
-- Run `test/util/model.test.ts`, `test/config.test.tsx` and `bun typecheck`
-  in `packages/tui`.
+- Confirm `DialogModel` and the Next turn `ModelSelect` still draw their lines through `createModelLines`.
+- Run `test/util/model.test.ts`, `test/util/model-search.test.ts`, `test/component/model-line.test.ts`, `test/routes/session/model-list.test.tsx`, `test/config.test.tsx` and `bun typecheck` in `packages/tui`.
 - Build through `.vibeterm/build.sh`; footers read `provider/model`.
 - Link a new timeline row to the current session record.
 
