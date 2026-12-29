@@ -549,6 +549,7 @@ export interface Interface {
   readonly setArchived: (input: { sessionID: SessionID; time?: number }) => Effect.Effect<void>
   readonly setMetadata: (input: typeof SetMetadataInput.Type) => Effect.Effect<void>
   readonly recordPromptMoves: (sessionID: SessionID, moves: ReadonlyMap<string, MessageID>) => Effect.Effect<void>
+  readonly retirePromptMoves: (sessionID: SessionID, targets: ReadonlySet<string>) => Effect.Effect<void>
   readonly setCybersecPreservation: (input: {
     readonly sessionID: SessionID
     readonly preference: CybersecPreservation.Preference
@@ -1202,6 +1203,15 @@ const layer: Layer.Layer<
         })
       }))
 
+    const publishPromptRetirement = Effect.fnUntraced(function* (sessionID: SessionID, targets: ReadonlySet<string>) {
+      const current = yield* get(sessionID)
+      const metadata = MovedPromptAliases.retire(current.metadata, targets)
+      if (metadata) yield* events.publish(SessionV1.Event.Updated, { sessionID, info: { ...current, metadata } })
+    })
+
+    const retirePromptMoves: Interface["retirePromptMoves"] = (sessionID, targets) =>
+      writeSession(sessionID, publishPromptRetirement(sessionID, targets))
+
     const setCybersecPreservation: Interface["setCybersecPreservation"] = (input) =>
       live.guard(
         input.sessionID,
@@ -1393,11 +1403,11 @@ const layer: Layer.Layer<
       sessionID: SessionID
       messageID: MessageID
     }) {
-      yield* events.publish(SessionV1.Event.MessageRemoved, {
-        sessionID: input.sessionID,
-        messageID: input.messageID,
-      })
-      yield* DatabaseTransaction.afterCommit(Effect.sync(() => MessageV2.forgetMessageParts(input.messageID)))
+      yield* DatabaseTransaction.batch(db, Effect.gen(function* () {
+        yield* events.publish(SessionV1.Event.MessageRemoved, input)
+        yield* publishPromptRetirement(input.sessionID, new Set([input.messageID]))
+        yield* DatabaseTransaction.afterCommit(Effect.sync(() => MessageV2.forgetMessageParts(input.messageID)))
+      })).pipe(Effect.orDie)
       return input.messageID
     })
 
@@ -1455,6 +1465,7 @@ const layer: Layer.Layer<
       setArchived,
       setMetadata,
       recordPromptMoves,
+      retirePromptMoves,
       setCybersecPreservation,
       updateAutoSwitch,
       updateNextTurn,

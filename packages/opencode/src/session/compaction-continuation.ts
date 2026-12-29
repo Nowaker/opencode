@@ -306,9 +306,9 @@ export const settleContinuation = Effect.fnUntraced(function* (input: Input) {
         if (carry && msg.info.id === explicit?.info.id) continuation = yield* writeContinuation(input, profile, asked, waiting)
         const movedID = yield* copyPrompt(msg)
         copies.set(msg.info.id, movedID)
-        yield* session.removeMessage({ sessionID, messageID: msg.info.id })
       }
       if (copies.size) yield* session.recordPromptMoves(sessionID, copies)
+      for (const msg of requeue) yield* session.removeMessage({ sessionID, messageID: msg.info.id })
       if (carry && !explicit) continuation = yield* writeContinuation(input, profile, asked, waiting)
       if (continuation) {
         const tail = requeue.findLast((msg) => isExplicitInput(msg) && !sameProfile(msg.info, profile))

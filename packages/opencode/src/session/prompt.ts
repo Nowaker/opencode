@@ -1925,7 +1925,7 @@ const layer = Layer.effect(
         Effect.gen(function* () {
           // A move can commit while parts are being prepared; recheck in the admission transaction.
           const moved = retryID && (yield* movedPromptID(input.sessionID, retryID))
-          if (moved) return { moved } as const
+          if (moved && !(yield* sessions.requireExecutionHome(input.sessionID)).revert) return { moved } as const
           yield* rejectReceiptOverwrite(info.id, parts.map((part) => part.id))
           const current = yield* SessionArchive.admit(sessions, input)
           yield* MessageHistoryState.assertWritable(current)
@@ -1959,6 +1959,12 @@ const layer = Layer.effect(
             return yield* new AdmissionRejected({ message: "The session's next-turn override changed before admission" })
           }
           yield* revert.cleanup(current)
+          if (moved) {
+            const survivor = yield* db.select({ data: MessageTable.data }).from(MessageTable)
+              .where(and(eq(MessageTable.id, moved), eq(MessageTable.session_id, input.sessionID))).get()
+              .pipe(Effect.orDie)
+            if (survivor?.data.role === "user") return { moved } as const
+          }
           const cleared = input.noReply === true ? undefined : yield* clearPromptPause(input, admittedInfo)
           const pauseNotice =
             input.noReply === true &&
@@ -3283,7 +3289,10 @@ const layer = Layer.effect(
         }
         if (input.messageID) {
           const moved = MovedPromptAliases.find(session.metadata, messageID)
-          if (moved) return yield* retryMoved(input, moved, accepted)
+          if (moved && !session.revert) {
+            const retried = yield* retryMoved(input, moved, accepted)
+            if (retried) return retried
+          }
         }
         yield* SessionArchive.check(session, input)
         return yield* admit({ input, messageID, admission: accepted, expectedPause })
@@ -3350,6 +3359,7 @@ const layer = Layer.effect(
     ) {
       const session = yield* sessions.requireExecutionHome(input.sessionID)
       yield* MessageHistoryState.assertWritable(session)
+      if (session.revert) return undefined
       for (let current = messageID; ; ) {
         yield* rejectReceiptOverwrite(current)
         const message = yield* MessageV2.get({ sessionID: input.sessionID, messageID: current }).pipe(
@@ -3383,6 +3393,7 @@ const layer = Layer.effect(
         const prepared = yield* live.guard(input.sessionID, DatabaseTransaction.boundedBatch(db, Effect.gen(function* () {
           const owner = yield* sessions.requireExecutionHome(input.sessionID)
           yield* MessageHistoryState.assertWritable(owner)
+          if (owner.revert) return { reverted: true } as const
           const present = yield* db.select({ id: MessageTable.id }).from(MessageTable)
             .where(and(eq(MessageTable.id, info.id), eq(MessageTable.session_id, input.sessionID))).get()
             .pipe(Effect.orDie)
@@ -3400,6 +3411,7 @@ const layer = Layer.effect(
           current = moved
           continue
         }
+        if (prepared.reverted) return undefined
         if (prepared.held) {
           yield* Deferred.succeed(admission, undefined)
           return message
@@ -3429,16 +3441,22 @@ const layer = Layer.effect(
       readonly admission: Deferred.Deferred<void, AdmissionError>
       readonly expectedPause?: PauseIdentity
     }) {
-      const result = yield* createUserMessage({ ...input, messageID }, expectedPause, input.messageID).pipe(
-        Busy.track("prompt.admit", { session: input.sessionID, root: true }),
-      )
-      if (result.moved !== undefined) return yield* retryMoved(input, result.moved, admission)
-      const { message, held, cleared } = result
-      if (input.noReply === true || held) {
-        yield* Deferred.succeed(admission, undefined)
-        return message
+      while (true) {
+        const result = yield* createUserMessage({ ...input, messageID }, expectedPause, input.messageID).pipe(
+          Busy.track("prompt.admit", { session: input.sessionID, root: true }),
+        )
+        if (result.moved !== undefined) {
+          const retried = yield* retryMoved(input, result.moved, admission)
+          if (retried) return retried
+          continue
+        }
+        const { message, held, cleared } = result
+        if (input.noReply === true || held) {
+          yield* Deferred.succeed(admission, undefined)
+          return message
+        }
+        return yield* runAdmitted(input.sessionID, message.info.id, { admission, cleared })
       }
-      return yield* runAdmitted(input.sessionID, message.info.id, { admission, cleared })
     })
 
     const runAdmitted = Effect.fnUntraced(function* (
@@ -4355,16 +4373,28 @@ const layer = Layer.effect(
               })
               if (handle.dispatchBlocked) return "blocked" as const
 
+              const retireReadPrompts = () => {
+                const previousEnd = requestMessages.findLastIndex((message) =>
+                  message.info.role === "assistant" && !message.info.summary &&
+                  !message.info.error && !hasOutstandingTurn(message))
+                return sessions.retirePromptMoves(sessionID, new Set(requestMessages.slice(previousEnd + 1).flatMap(
+                  (message) => message.info.role === "user" && !MessageV2.isNotice(message) ? [message.info.id] : [],
+                )))
+              }
+
               // The answer is complete, whatever became of the stream after it.
               if (structured !== undefined) {
                 handle.message.structured = structured
                 handle.message.finish = handle.message.finish ?? "stop"
                 yield* sessions.updateMessage(handle.message)
+                yield* retireReadPrompts()
                 return "break" as const
               }
               if (handle.refusal) return "park" as const
 
               const finished = handle.message.finish && !["tool-calls", "unknown"].includes(handle.message.finish)
+              if (finished && !handle.retry && !handle.toolCalled && handle.message.time.completed && !handle.message.error)
+                yield* retireReadPrompts()
               if (finished && !handle.message.error) {
                 // Surface any content-filter finish (e.g. Anthropic stop_reason:
                 // refusal) as an error. These turns may have produced no visible

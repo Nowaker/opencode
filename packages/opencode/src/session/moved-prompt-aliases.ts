@@ -35,4 +35,14 @@ export function advance(metadata: Readonly<Record<string, unknown>> | undefined,
   return Object.fromEntries([...entries].slice(-limit))
 }
 
+export function retire(metadata: Readonly<Record<string, unknown>> | undefined, targets: ReadonlySet<string>) {
+  const aliases = metadata?.movedPromptAliases
+  if (!metadata || !isRecord(aliases)) return undefined
+  const entries = Object.entries(aliases)
+  const pending = entries.filter(([, target]) => typeof target !== "string" || !targets.has(target))
+  if (entries.length === pending.length) return undefined
+  const { movedPromptAliases, ...rest } = metadata
+  return pending.length ? { ...rest, movedPromptAliases: Object.fromEntries(pending) } : rest
+}
+
 export * as MovedPromptAliases from "./moved-prompt-aliases"

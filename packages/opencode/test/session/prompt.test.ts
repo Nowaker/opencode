@@ -4828,7 +4828,7 @@ for (const placement of ["before", "after"] as const) it.instance(`compacting be
   30_000,
 )
 
-it.instance("retrying an unread prompt by its original ID after compaction returns its stored answer", () =>
+it.instance("answering a moved prompt expires its original retry ID", () =>
   Effect.gen(function* () {
     const { llm } = yield* useServerConfig((url) => ({ ...providerCfg(url), compaction: { tail_turns: 0 } }))
     const sessions = yield* Session.Service
@@ -4851,15 +4851,16 @@ it.instance("retrying an unread prompt by its original ID after compaction retur
     expect(storedAnswer.info.parentID).not.toBe(original.id)
     expect(messages.some(({ info }) => info.id === original.id)).toBe(false)
 
-    const retried = yield* prompt.prompt(queuedPrompt(sessionID, original.id, "Find the brass key"))
+    expect((yield* sessions.get(sessionID)).metadata?.movedPromptAliases).toBeUndefined()
+    const retried = yield* prompt.prompt({ ...queuedPrompt(sessionID, original.id, "Find the brass key"), noReply: true })
 
-    expect(retried.info.id).toBe(storedAnswer.info.id)
+    expect(retried.info).toMatchObject({ role: "user", id: original.id })
     expect(yield* llm.calls).toBe(3)
   }),
   30_000,
 )
 
-it.instance("retrying either previous ID of a twice-moved unread prompt answers it only once", () =>
+it.instance("a twice-moved unread prompt keeps both aliases until its answer", () =>
   Effect.gen(function* () {
     const { llm } = yield* useServerConfig((url) => ({ ...providerCfg(url), compaction: { tail_turns: 0 } }))
     const sessions = yield* Session.Service
@@ -4895,19 +4896,66 @@ it.instance("retrying either previous ID of a twice-moved unread prompt answers 
     })
     yield* sessions.setMetadata({ sessionID, metadata: { label: "updated", movedPromptAliases: { [original.id]: intermediate } } })
     yield* llm.text("the key is in the drawer")
-    yield* llm.text("an unexpected second answer")
 
     const answer = yield* prompt.prompt(queuedPrompt(sessionID, original.id, text))
-    const retried = yield* prompt.prompt(queuedPrompt(sessionID, intermediate, text))
 
     expect(answer.info).toMatchObject({ role: "assistant", parentID: current })
-    expect(retried.info.id).toBe(answer.info.id)
+    expect((yield* sessions.get(sessionID)).metadata?.movedPromptAliases).toBeUndefined()
     expect(yield* llm.calls).toBe(4)
   }),
   30_000,
 )
 
-it.instance("retrying the first of two moved prompts never returns an unrelated later answer", () =>
+it.instance("retrying a reverted moved prompt unpauses and sends only the newly admitted prompt", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig((url) => ({ ...providerCfg(url), compaction: { tail_turns: 0 } }))
+    const sessions = yield* Session.Service
+    const prompt = yield* SessionPrompt.Service
+    const compaction = yield* SessionCompaction.Service
+    const pauses = yield* SessionPause.Service
+    const revert = yield* SessionRevert.Service
+    const { id: sessionID } = yield* sessions.create({ title: "Pinned" })
+    yield* llm.text("the earlier answer")
+    yield* prompt.prompt(typedInput(sessionID, "earlier work"))
+    yield* compaction.create({ sessionID, agent: "build", model: ref, auto: false })
+    const text = "Find the brass key"
+    const revertedText = "Find the silver key"
+    const first = yield* user(sessionID, text, true)
+    const second = yield* user(sessionID, revertedText, true)
+    const before = yield* sessions.messages({ sessionID })
+    const marker = before.flatMap(({ parts }) => parts).find((part) => part.type === "compaction")
+    if (!marker) throw new Error("missing compaction marker")
+    yield* llm.text("the summary")
+    yield* compaction.process({ sessionID, messages: before, part: marker, profileDeferred: new Set([first.id, second.id]) })
+    const moved = yield* sessions.messages({ sessionID })
+    const firstCopy = moved.find(({ parts }) => parts.some((part) => part.type === "text" && part.text === text))
+    const secondCopy = moved.find(({ parts }) => parts.some((part) => part.type === "text" && part.text === revertedText))
+    if (!firstCopy || !secondCopy) throw new Error("compaction lost the waiting prompts")
+    expect(firstCopy.info.id).not.toBe(first.id)
+    expect(secondCopy.info.id).not.toBe(second.id)
+    yield* prompt.pause({ sessionID })
+    const reverted = yield* revert.revert({ sessionID, messageID: firstCopy.info.id, files: false })
+    expect(reverted.revert?.messageID).toBe(firstCopy.info.id)
+    expect(reverted.metadata?.movedPromptAliases?.[first.id]).toBe(firstCopy.info.id)
+    expect(yield* llm.calls).toBe(2)
+    yield* llm.text("the brass key is in the drawer")
+
+    const answer = yield* prompt.prompt({ ...queuedPrompt(sessionID, first.id, text), unpause: true })
+
+    expect(yield* llm.calls).toBe(3)
+    const sent = JSON.stringify((yield* llm.inputs).at(-1) ?? null)
+    expect(occurrences(sent, text)).toBe(1)
+    expect(sent).not.toContain(revertedText)
+    expect(answer.info).toMatchObject({ role: "assistant", parentID: first.id })
+    expect(yield* pauses.get(sessionID)).toBeUndefined()
+    expect((yield* sessions.get(sessionID)).revert).toBeUndefined()
+    expect((yield* sessions.messages({ sessionID })).some(({ info }) =>
+      info.id === firstCopy.info.id || info.id === secondCopy.info.id)).toBe(false)
+  }),
+  30_000,
+)
+
+it.instance("one answer expires both moved prompts in its request", () =>
   Effect.gen(function* () {
     const { llm } = yield* useServerConfig((url) => ({ ...providerCfg(url), compaction: { tail_turns: 0 } }))
     const sessions = yield* Session.Service
@@ -4932,14 +4980,8 @@ it.instance("retrying the first of two moved prompts never returns an unrelated 
     const sharedRequest = JSON.stringify((yield* llm.inputs)[2])
     expect(sharedRequest).toContain("Find the brass key")
     expect(sharedRequest).toContain("Find the silver key")
-    yield* llm.text("an unrelated answer")
-    const later = yield* prompt.prompt(typedInput(sessionID, "What time is it?"))
-
-    const retried = yield* prompt.prompt(queuedPrompt(sessionID, first.id, "Find the brass key"))
-
-    expect(retried.info.id).not.toBe(later.info.id)
-    expect(retried.info.id).toBe(movedFirst.info.id)
-    expect(yield* llm.calls).toBe(4)
+    expect((yield* sessions.get(sessionID)).metadata?.movedPromptAliases).toBeUndefined()
+    expect(yield* llm.calls).toBe(3)
   }),
   30_000,
 )
@@ -4999,7 +5041,7 @@ it.instance("a fresh explicit prompt ID ignores old message-row aliases when the
   30_000,
 )
 
-it.instance("the session keeps only the 50 newest moved prompt IDs", () =>
+it.instance("the session keeps only the 50 newest moved prompt IDs, until their targets are removed", () =>
   Effect.gen(function* () {
     const { llm } = yield* useServerConfig((url) => ({ ...providerCfg(url), compaction: { tail_turns: 0 } }))
     const sessions = yield* Session.Service
@@ -5020,6 +5062,12 @@ it.instance("the session keeps only the 50 newest moved prompt IDs", () =>
 
     const aliases = (yield* sessions.get(sessionID)).metadata?.movedPromptAliases
     expect(Object.keys(aliases ?? {})).toEqual(pending.slice(1).map(({ id }) => id))
+    const targets = Object.values(aliases ?? {}).flatMap((target) => typeof target === "string" ? [MessageID.make(target)] : [])
+    yield* sessions.removeMessage({ sessionID, messageID: targets[0] })
+    expect((yield* sessions.get(sessionID)).metadata?.movedPromptAliases?.[pending[1].id]).toBeUndefined()
+    expect(Object.keys((yield* sessions.get(sessionID)).metadata?.movedPromptAliases ?? {})).toHaveLength(49)
+    for (const messageID of targets.slice(1)) yield* sessions.removeMessage({ sessionID, messageID })
+    expect((yield* sessions.get(sessionID)).metadata?.movedPromptAliases).toBeUndefined()
   }),
   30_000,
 )
