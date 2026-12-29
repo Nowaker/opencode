@@ -381,6 +381,19 @@ test("owner health says that a switched turn can go on after its own tool calls"
   expect(await (await server.health()).json()).toMatchObject({ "session.auto-switch.continues-after-tool-call.v1": true })
 }, 60_000)
 
+test("owner health advertises timed pause storage and the pause route keeps the first deadline", async () => {
+  await using server = await fixture()
+  expect(await (await server.health()).json()).toMatchObject({ "session.pause.until.v1": true })
+  const until = Date.now() + 60_000
+  const paused = await server.request("/pause", { until })
+  expect(paused.status).toBe(200)
+  expect(await paused.json()).toMatchObject({ changed: true, pause: { until } })
+  const repeated = await server.request("/pause", { until: until + 60_000 })
+  expect(repeated.status).toBe(200)
+  expect(await repeated.json()).toMatchObject({ changed: false, pause: { until } })
+  expect(await (await server.request("")).json()).toMatchObject({ metadata: { pause: { until } } })
+}, 60_000)
+
 test("owner health advertises only the admission-time archived unpause capability", async () => {
   await using server = await fixture()
   const response = await server.health()
