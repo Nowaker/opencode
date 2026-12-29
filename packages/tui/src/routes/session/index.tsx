@@ -1,6 +1,5 @@
 import {
   batch,
-  children,
   createContext,
   createComputed,
   createEffect,
@@ -207,7 +206,17 @@ import { DialogModel } from "../../component/dialog-model"
 import { TranscriptFilter } from "./transcript-filter"
 import { toolOutputRowID, TranscriptDisclosure } from "./transcript-disclosure"
 import { COLLAPSE_HINT, markCollapsed, markPart, markTranscript } from "../../ui/collapsed-copy"
-import { deliveryBadge, inboxWake, promptDeliveries, overruledProfile, transcriptOrder, type PromptDelivery } from "./prompt-delivery"
+import {
+  deliveryBadge,
+  inboxWake,
+  overruledProfile,
+  promptDeliveries,
+  queueWait,
+  transcriptOrder,
+  turnWork,
+  type PromptDelivery,
+  type TurnWork,
+} from "./prompt-delivery"
 import { DialogTranscriptFilter } from "./dialog-transcript-filter"
 import { ChatVisibilitySaveControls } from "./chat-visibility-save"
 import { ChatVisibilityStrip } from "./chat-visibility-strip"
@@ -477,6 +486,13 @@ export function Session(props: {
       inbox: (messageID) => inboxWake(sync.data.part[messageID] ?? []),
     })
   })
+
+  // Looked up only while a prompt is queued, which is the only place that names it.
+  const queuedBehind = createMemo(() =>
+    [...deliveries().values()].some((delivery) => delivery.state === "queued")
+      ? turnWork(messagesBeforeRevert(), (messageID) => sync.data.part[messageID] ?? [])
+      : [],
+  )
 
   // The messages as drawn: a prompt stays at the bottom until a step reads it, then sits just before that step. What a
   // revert took keeps its stored order at the end, so an index from the revert on is the same in `messages()`.
@@ -2343,6 +2359,7 @@ export function Session(props: {
                             message={message as UserMessage}
                             parts={sync.data.part[message.id] ?? []}
                             delivery={deliveries().get(message.id)}
+                            queuedBehind={queuedBehind()}
                           />
                         </Match>
                         <Match when={message.role === "assistant"}>
@@ -2613,6 +2630,7 @@ function UserMessage(props: {
   onMouseUp: (event: MouseEvent) => void
   index: number
   delivery?: PromptDelivery
+  queuedBehind?: readonly TurnWork[]
 }) {
   const ctx = use()
   const local = useLocal()
@@ -2678,6 +2696,15 @@ function UserMessage(props: {
     ].flatMap((detail) => (detail ? [detail] : []))
   })
   const footerText = createMemo(() => details().length > 0 || overruled() !== undefined)
+  // Kept out of `footerText`, so its appearing beside the badge moves nothing.
+  const waits = createMemo(() => {
+    if (!prompt() || props.delivery?.state !== "queued" || !props.queuedBehind?.length) return
+    return queueWait(props.queuedBehind, {
+      created: props.message.time.created,
+      now: secondTicker.watch(),
+      name: (call) => (call.tool === "task" ? `${taskAgent(local, call)} Task` : call.tool),
+    })
+  })
   const metadataVisible = createMemo(() => badge() || footerText())
   // The continuation belongs to the compaction it follows, which has no menu of its own.
   const actions = () => kind() !== "compaction" && TuiConfig.promptActionsButton(ctx.tui.message_actions)
@@ -2857,8 +2884,8 @@ function UserMessage(props: {
                           )}
                         </Show>
                         <span style={{ fg: theme.textMuted }}>
-                          {badge() && details().length ? " " : ""}
-                          {details().join(" · ")}
+                          {badge() && (details().length || waits()) ? " " : ""}
+                          {[...details(), ...(waits() ? [waits()] : [])].join(" · ")}
                         </span>
                       </text>
                       <Show when={actions()}>
@@ -4043,7 +4070,7 @@ function hasUnindexedToolText(part: ToolPart) {
   const display = toolDisplay(part.tool)
   const metadata = state.metadata
   if (display !== "generic" && state.status === "error" && state.error &&
-      !["QuestionRejectedError", "rejected permission", "specified a rule", "user dismissed"].some((label) => state.error.includes(label))) return true
+      !refusedCall(state.error)) return true
   if (display === "execute") return executeCalls(metadata?.toolCalls).length > 0 ||
     (state.status === "completed" && metadata?.error === true && !!state.output.trim())
   if (display === "apply_patch") return parseApplyPatchFiles(metadata?.files).length > 0
@@ -4063,6 +4090,10 @@ function GenericTool(props: ToolProps) {
   const call = useContext(toolCallScope)
   // Never red: in the transcript red means a failed tool call.
   const colors = createMemo(() => toolInputColors(theme))
+  const asksPermission = useAsksPermission(() => props.part)
+  const spins = createMemo(
+    () => (props.part.state.status === "pending" || props.part.state.status === "running") && !asksPermission(),
+  )
   const output = createMemo(() => props.output?.trim() ?? "")
   const [inputExpanded, setInputExpanded] = createSignal(false)
   const [outputExpanded, setOutputExpanded] = createSignal(false)
@@ -4249,6 +4280,7 @@ function GenericTool(props: ToolProps) {
               icon="⚙"
               pending="Writing command…"
               complete={true}
+              spinner={spins() && "icon"}
               part={props.part}
               footerBelow={input(props.input).includes("\n")}
               onClick={expandableOutput() ? toggleCall : undefined}
@@ -4273,6 +4305,7 @@ function GenericTool(props: ToolProps) {
           {(block) => (
             <BlockTool
               title={`# ${props.tool}`}
+              spinner={spins()}
               part={props.part}
               hint={expandHint(
                 block().overflow || heldOutput(),
@@ -4592,6 +4625,23 @@ export function StyledOutput(props: {
   )
 }
 
+// `true` draws the spinner before the row with its times on a line below; "icon" puts it in the icon's place, so
+// the row looks the same once the call has finished, but for its icon.
+type InlineSpinner = boolean | "icon"
+
+// Whether the call waits for permission, also while another request of the session is answered first. The engine marks a
+// call as running before it asks.
+function useAsksPermission(part: () => ToolPart) {
+  const ctx = use()
+  const sync = useSync()
+  return createMemo(() => (sync.data.permission[ctx.sessionID] ?? []).some((request) => request.tool?.callID === part().callID))
+}
+
+// A call that never ran because it was refused, by the person or by a rule.
+function refusedCall(error: string | undefined) {
+  return ["QuestionRejectedError", "rejected permission", "specified a rule", "user dismissed"].some((label) => error?.includes(label))
+}
+
 function InlineTool(props: {
   icon: string
   iconColor?: RGBA
@@ -4599,7 +4649,7 @@ function InlineTool(props: {
   complete: unknown
   pending: string
   failure?: string
-  spinner?: boolean
+  spinner?: InlineSpinner
   separate?: boolean
   footerBelow?: boolean
   children: JSX.Element
@@ -4624,13 +4674,7 @@ function InlineTool(props: {
 
   const error = createMemo(() => (props.part.state.status === "error" ? props.part.state.error : undefined))
 
-  const denied = createMemo(
-    () =>
-      error()?.includes("QuestionRejectedError") ||
-      error()?.includes("rejected permission") ||
-      error()?.includes("specified a rule") ||
-      error()?.includes("user dismissed"),
-  )
+  const denied = createMemo(() => refusedCall(error()))
 
   const failed = createMemo(() => Boolean(error() && !denied()))
   const errorKey = findBodyKey(props.part.messageID, { key: `${props.part.id}:error` }, "root")
@@ -4722,7 +4766,7 @@ export function InlineToolRow(props: {
   complete: unknown
   pending: string
   failure?: string
-  spinner?: boolean
+  spinner?: InlineSpinner
   separate?: boolean
   footerBelow?: boolean
   timestamp?: string
@@ -4765,7 +4809,7 @@ export function InlineToolRow(props: {
       }}
     >
       <Switch>
-        <Match when={props.spinner}>
+        <Match when={props.spinner === true}>
           <Spinner color={props.color} children={props.children} textRef={props.findRef} />
           <Show when={props.timestamp}>
             <box paddingLeft={INLINE_TOOL_ICON_WIDTH}>
@@ -4789,13 +4833,22 @@ export function InlineToolRow(props: {
             when={props.complete || props.failed}
           >
             <box flexDirection="row">
-              <text
-                width={INLINE_TOOL_ICON_WIDTH}
-                fg={props.failed ? props.errorColor : (props.iconColor ?? props.color)}
-                attributes={props.denied ? TextAttributes.STRIKETHROUGH : undefined}
+              <Show
+                when={props.spinner === "icon"}
+                fallback={
+                  <text
+                    width={INLINE_TOOL_ICON_WIDTH}
+                    fg={props.failed ? props.errorColor : (props.iconColor ?? props.color)}
+                    attributes={props.denied ? TextAttributes.STRIKETHROUGH : undefined}
+                  >
+                    {props.icon}
+                  </text>
+                }
               >
-                {props.icon}
-              </text>
+                <box width={INLINE_TOOL_ICON_WIDTH} flexShrink={0}>
+                  <Spinner color={props.color} />
+                </box>
+              </Show>
               <text
                 ref={(el: TextRenderable) => { markOwnIds(el); props.findRef?.(el) }}
                 flexGrow={1}
@@ -4922,7 +4975,9 @@ function BlockTool(props: {
               </box>
             }
           >
-            <Spinner color={theme.textMuted}>{title().replace(/^# /, "")}</Spinner>
+            <box paddingLeft={3}>
+              <Spinner color={theme.textMuted}>{title().replace(/^# /, "")}</Spinner>
+            </box>
           </Show>
         )}
       </Show>
@@ -4967,6 +5022,7 @@ function Shell(props: ToolProps) {
   const ctx = use()
   const call = useContext(toolCallScope)
   const isRunning = createMemo(() => props.part.state.status === "running")
+  const asksPermission = useAsksPermission(() => props.part)
   // Only a running command has the button, and with it a check with the owner and a command in the palette.
   const background = createMemo(() => {
     if (!isRunning()) return
@@ -4989,6 +5045,14 @@ function Shell(props: ToolProps) {
     return id ? { id, sessionID: props.part.sessionID, ended: told()?.() ?? backgroundCommand(props.part)?.ended } : undefined
   })
   const output = createMemo(() => stripAnsi(stringValue(props.metadata.output)?.trim() ?? ""))
+  // From the start of a run, before its first output, and for good: a call that fails there keeps its rows. One that
+  // waits for permission or was refused shows its whole command as text.
+  const boxed = createMemo(() => {
+    if (stringValue(props.metadata.output) !== undefined) return true
+    if (!stringValue(props.input.command)) return false
+    const state = props.part.state
+    return state.status === "running" ? !asksPermission() : state.status === "error" && !refusedCall(state.error)
+  })
   const [commandExpanded, setCommandExpanded] = createSignal(false)
   const [outputExpanded, setOutputExpanded] = createSignal(false)
   const searchOutput = () => ctx.find.revealed() === toolOutputRowID(props.part.id)
@@ -5045,10 +5109,10 @@ function Shell(props: ToolProps) {
     <ToolBoxProvider part={props.part} output={Boolean(output())} hint={collapsed().overflow} background={background()} sent={sent()}>
       <ToolCallDisclosure
         part={props.part}
-        copyText={() => [summary.text(), `$ ${command()}`, stringValue(props.metadata.output) === undefined ? "" : toolErrorText(props.part), !drawnBelow() && sent() ? backgroundCommandText(sent()!) : ""].filter(Boolean).join("\n\n")}
+        copyText={() => [summary.text(), `$ ${command()}`, boxed() ? toolErrorText(props.part) : "", !drawnBelow() && sent() ? backgroundCommandText(sent()!) : ""].filter(Boolean).join("\n\n")}
       >
         <Show
-          when={stringValue(props.metadata.output) !== undefined}
+          when={boxed()}
           fallback={
             <InlineTool icon="$" pending="Writing command…" complete={stringValue(props.input.command)} part={props.part} findRef={inlineRef}>
               {stringValue(props.input.command)}
@@ -5065,16 +5129,21 @@ function Shell(props: ToolProps) {
             onClick={commandOverflow() || expandableOutput() ? toggleCall : undefined}
           >
             <ClippedRows limit={commandLimit()} expanded={commandExpanded() || searchCommand()} onClip={setCommandClipped}>
-              <Show
-                when={ctx.tui.syntax?.bash !== false}
-                fallback={
-                  <Show when={isRunning()} fallback={<text fg={theme.text} ref={shellRef}>$ {command()}</text>}>
-                    <RunningCommand textRef={inlineRef}>{command()}</RunningCommand>
-                  </Show>
-                }
-              >
-                <ShellCommand command={command()} running={isRunning()} findRef={shellRef} runningRef={inlineRef} />
-              </Show>
+              <box flexShrink={0}>
+                <Show
+                  when={ctx.tui.syntax?.bash !== false}
+                  fallback={<text fg={theme.text} ref={shellRef}>$ {command()}</text>}
+                >
+                  <ShellCommand command={command()} findRef={shellRef} />
+                </Show>
+                {/* Over the "$" rather than in a row with the command: the command keeps its rows when the call ends, and a
+                    row in ClippedRows is measured no higher than the limit, so a cut command would offer no "Click to expand". */}
+                <Show when={isRunning()}>
+                  <box position="absolute" left={0} top={0}>
+                    <Spinner color={theme.text} />
+                  </box>
+                </Show>
+              </box>
             </ClippedRows>
             <ToolBoxSent />
           </BlockTool>
@@ -5102,7 +5171,7 @@ function Shell(props: ToolProps) {
 // exactly as before, with each token a colored span. It draws plain at once and takes its colors
 // when the parser worker answers, which the shared cache makes immediate for a command already
 // seen. Colors come from toolSyntax, which never uses red: in the transcript red means failure.
-export function ShellCommand(props: { command: string; running: boolean; findRef?: (target: TextRenderable) => void; runningRef?: (target: TextRenderable) => void }) {
+export function ShellCommand(props: { command: string; findRef?: (target: TextRenderable) => void }) {
   const { theme, toolSyntax } = useTheme()
   const ctx = use()
   const [highlighted, setHighlighted] = createSignal<{ command: string; highlights: SimpleHighlight[] }>()
@@ -5117,27 +5186,10 @@ export function ShellCommand(props: { command: string; running: boolean; findRef
     if (result?.command !== props.command) return [{ text: props.command, fg: theme.text }]
     return treeSitterToTextChunks(result.command, result.highlights, toolSyntax(), { enabled: false })
   })
-  const spans = children(() => <CommandSpans segments={segments()} />)
   return (
-    <Show when={props.running} fallback={<text fg={theme.text} ref={props.findRef}>$ {spans()}</text>}>
-      <RunningCommand textRef={props.runningRef}>{spans()}</RunningCommand>
-    </Show>
-  )
-}
-
-// The spinner stands beside the command without sharing a row box with it: in ClippedRows a row box is measured no
-// higher than the limit, so a cut command would report nothing hidden and offer no "Click to expand".
-function RunningCommand(props: { textRef?: (target: TextRenderable) => void; children: JSX.Element }) {
-  const { theme } = useTheme()
-  return (
-    <box paddingLeft={2} flexShrink={0}>
-      <box position="absolute" left={0} top={0}>
-        <Spinner color={theme.text} />
-      </box>
-      <text flexShrink={0} fg={theme.text} ref={(target: TextRenderable) => props.textRef?.(target)}>
-        {props.children}
-      </text>
-    </box>
+    <text fg={theme.text} ref={props.findRef}>
+      $ <CommandSpans segments={segments()} />
+    </text>
   )
 }
 
