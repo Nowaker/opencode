@@ -967,7 +967,7 @@ const attempt = <A>(run: () => Promise<A>) =>
 
 const gone = (error: Error) => "code" in error && (error.code === "ENOENT" || error.code === "ENOTDIR")
 
-const kind = Effect.fnUntraced(function* (file: string) {
+export const kind = Effect.fnUntraced(function* (file: string) {
   const stat = yield* attempt(() => fs.lstat(file))
   if (stat instanceof Error) return gone(stat) ? "missing" : "unreadable"
   if (stat.isSymbolicLink()) return "symlink"

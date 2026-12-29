@@ -13,8 +13,8 @@ import { Config } from "@/config/config"
 import { Global } from "@opencode-ai/core/global"
 import { Info } from "@opencode-ai/schema/file-diff"
 import { makeSnapshotStore, type CohortStats } from "./cohort"
-import { expireRemoved, keepRemoved, type Item, type Undo } from "./removed"
-import { restoreFiles, revertFiles, type Earlier, type Kept, type Unfinished } from "./revert"
+import { expireRemoved, keepRemoved, parents, type Item, type Undo } from "./removed"
+import { kind as kindOf, restoreFiles, revertFiles, type Earlier, type Kept, type Unfinished } from "./revert"
 import { snapshotWriters } from "./writers"
 
 export const Patch = Schema.Struct({
@@ -403,6 +403,30 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
             .pipe(Effect.catch((error) => Effect.logWarning("failed to record files too large for a snapshot", { error })))
         })
 
+        const unlist = Effect.fnUntraced(function* (stdin: Uint8Array) {
+          const dropped = yield* git([...cfg, ...args(["update-index", "--force-remove", "-z", "--stdin"])], {
+            cwd: state.worktree,
+            stdin,
+          })
+          if (dropped.code === 0) return true
+          yield* Effect.logWarning("failed to remove stale snapshot entries", {
+            exitCode: dropped.code,
+            stderr: dropped.stderr,
+          })
+          return false
+        })
+
+        /** Those of the files that have a link in place of a folder above them. */
+        const behindLinks = Effect.fnUntraced(function* (files: string[]) {
+          const above = new Map(files.map((file) => [file, parents(file)] as const))
+          const folders = Array.from(new Set(Array.from(above.values()).flat()))
+          const states = yield* Effect.forEach(folders, (folder) => kindOf(path.join(state.worktree, folder)), {
+            concurrency: 8,
+          })
+          const links = new Set(folders.filter((_, index) => states[index] === "symlink"))
+          return links.size ? files.filter((file) => above.get(file)!.some((folder) => links.has(folder))) : []
+        })
+
         const add = Effect.fnUntraced(function* () {
           const root = { cwd: state.worktree }
           const [excludePath, excludeFile] = yield* Effect.all(
@@ -469,19 +493,10 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
             { concurrency: 8 },
           )).filter((file) => file !== undefined)
           if (ignored.stdout.length || replaced.length) {
-            const dropped = yield* git([...cfg, ...args(["update-index", "--force-remove", "-z", "--stdin"])], {
-              ...root,
-              stdin: replaced.length
-                ? Buffer.concat([ignored.stdout, Buffer.from(encodeNulTerminatedPaths(replaced))])
-                : ignored.stdout,
-            })
-            if (dropped.code !== 0) {
-              yield* Effect.logWarning("failed to remove stale snapshot entries", {
-                exitCode: dropped.code,
-                stderr: dropped.stderr,
-              })
-              return
-            }
+            const stale = replaced.length
+              ? Buffer.concat([ignored.stdout, Buffer.from(encodeNulTerminatedPaths(replaced))])
+              : ignored.stdout
+            if (!(yield* unlist(stale))) return
             let count = 0
             for (const byte of ignored.stdout) if (byte === 0) count++
             yield* Effect.logInfo("removed stale snapshot entries", { ignored: count, replacedGitlinks: replaced.length })
@@ -513,7 +528,11 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
             return
           }
 
-          const tracked = diff.text.split("\0").filter(Boolean)
+          const changed = diff.text.split("\0").filter(Boolean)
+          // git refuses to add a path behind a link, and with it all others. The link itself is among the untracked files.
+          const behind = new Set(yield* behindLinks(changed))
+          if (behind.size && !(yield* unlist(Buffer.from(encodeNulTerminatedPaths(Array.from(behind)))))) return
+          const tracked = changed.filter((file) => !behind.has(file))
           const untracked = other.text.split("\0").filter(Boolean)
           const candidates = Array.from(new Set([...tracked, ...untracked]))
           const ignoredRemovals = ignored.text.split("\0").filter(Boolean)

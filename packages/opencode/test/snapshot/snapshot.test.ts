@@ -980,6 +980,36 @@ it.instance(
 )
 
 it.instance(
+  "steps still get a snapshot while a link stands in place of a folder, and undo brings the folder back",
+  Effect.gen(function* () {
+    const tmp = yield* bootstrap()
+    yield* write(`${tmp.path}/dir/deep/tracked.txt`, "TRACKED")
+    yield* write(`${tmp.path}/a.txt`, "FIRST")
+    const snapshot = yield* Snapshot.Service
+    const before = yield* snapshot.track()
+    const outside = yield* scopedTmpdir()
+    yield* write(`${outside}/deep/tracked.txt`, "OUTSIDE")
+    yield* rm(`${tmp.path}/dir`)
+    yield* Effect.promise(() => fs.symlink(outside, `${tmp.path}/dir`, "dir"))
+
+    const linked = yield* snapshot.track()
+    yield* write(`${tmp.path}/a.txt`, "SECOND")
+    const later = yield* snapshot.track()
+    expect([before, linked, later].map(Boolean)).toEqual([true, true, true])
+    expect((yield* snapshot.patch(linked!)).files).toEqual([fwd(tmp.path, "a.txt")])
+    const all = yield* snapshot.patch(before!)
+    expect(all.files.toSorted()).toEqual(["a.txt", "dir", "dir/deep/tracked.txt"].map((file) => fwd(tmp.path, file)))
+
+    expect((yield* snapshot.revert([all])).kept).toEqual([])
+    expect(yield* readText(`${tmp.path}/a.txt`)).toBe("FIRST")
+    expect(yield* readText(`${tmp.path}/dir/deep/tracked.txt`)).toBe("TRACKED")
+    expect(yield* readText(`${outside}/deep/tracked.txt`)).toBe("OUTSIDE")
+    expect(yield* snapshot.track()).toBe(before)
+  }),
+  { git: true },
+)
+
+it.instance(
   "revert never reaches through a folder that became a symlink",
   Effect.gen(function* () {
     const tmp = yield* bootstrap()
