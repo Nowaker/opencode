@@ -142,7 +142,8 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
   let restoringCursor = props.initialCursor !== undefined
   let selectionGone = false
   let cursorOwned = props.initialCursor !== undefined || !!props.initialFilter
-  let followed = props.current
+  // The current value whose row the cursor was last put on.
+  let followed: T | undefined
 
   createEffect(
     on(
@@ -364,7 +365,9 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
       // A restored cursor wins its first pass over the first match and over `current`.
       const restored = restoringCursor ? find(props.initialCursor) : -1
       restoringCursor = false
-      select(restored >= 0 ? restored : filter.length > 0 ? 0 : Math.max(find(current), 0))
+      const listed = find(current)
+      if (listed >= 0) followed = current
+      select(restored >= 0 ? restored : filter.length > 0 ? 0 : Math.max(listed, 0))
       // The cursor is where it belongs, and a key can move it before the rows are drawn, so this only scrolls to it.
       const timer = setTimeout(() => scrollToSelection(true), 0)
       onCleanup(() => clearTimeout(timer))

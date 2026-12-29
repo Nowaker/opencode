@@ -352,6 +352,27 @@ test("Next turn: model: a cursor nobody moved follows what another client sets, 
   })
 })
 
+test("Next turn: model: a model already set but not listed yet when the picker opens gets the cursor once it is", async () => {
+  const fake = owner()
+  const catalog = [...providers]
+  const model = { providerID: "aaa", modelID: "claude-opus-6" }
+  fake.change({ model })
+  await withApp({ width: 120, height: 60, providers: catalog, nextTurn: fake.source, config: byID }, async (rig) => {
+    await rig.ready("second answer")
+    await rig.press(CTRL_O)
+    await rig.until("the Next turn row", () => rig.frame().includes("until used"))
+    await rig.click("Next turn", "until used")
+    await rig.until("the override's own screen", () => rig.frame().includes("Use the session's choice"))
+    await rig.click("Model ", "aaa/claude-opus-6")
+    await rig.until(NEXT, () => rig.frame().includes(NEXT) && rig.filterFocused() && cursorOn(rig, "Session's model"))
+    relist(rig, catalog, [added, ...providers])
+    await rig.until("the cursor on the model now listed", () => marked(rig, "aaa/claude-opus-6") && cursorOn(rig, "aaa/claude-opus-6"))
+    await rig.press(ENTER)
+    await rig.until("the way back to the override's screen", () => !rig.frame().includes(NEXT))
+    expect(fake.writes).toEqual([{ model }])
+  })
+})
+
 test.each([
   ["moved", DOWN, "test/model"],
   ["moved and moved back", `${DOWN}\x10`, "Session's model"],
