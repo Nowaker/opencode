@@ -697,7 +697,7 @@ export const ShellTool = Tool.define(
                 ? "cancelled"
                 : "failed"
           const finalLines = observed?.finish()
-          // A notice of a command that was taken back would end the undo: every stored message makes it permanent.
+          // The message with a command that was taken back is gone, so a notice of its end would speak of nothing.
           const told = status === "cancelled" && ((yield* takenBack) || job.cancelReportedBy === "background_cancel")
           yield* events.publish(ShellBackgroundEvent.Exited, {
             sessionID: ctx.sessionID,
