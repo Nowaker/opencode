@@ -29,6 +29,7 @@ A live test of the automatic switch on 2026-12-29 parked the session that had us
 - `cannotCross` refuses a picture or PDF only when the model takes none. The provider's own tool search stays behind, as it only loaded definitions there; other hosted tools still block. A provider's own steps go back to it unchecked.
 - The size check counts a picture as 4,096 tokens, also inside a tool result, and a PDF by its bytes. It recognizes a picture by its media type, not by its key. A deferred tool counts by name and description. What large pictures really cost is not measured.
 - Away, `task` is offered when both agents and the session may start one outright, the rule every other tool has. A subtask gets its power from its own agent, at home too, so nothing more is possible away. `execute` and `plan_exit` stay out.
+- Meridian `07a14fc4` proves `managed_pool_blocked` for ChatGPT as well: no account is out of capacity for certain, but its routing keeps all of them out. It moves a session as the other two reasons do. Every proof from ChatGPT needs the response marker.
 - A subtask keeps its agent and may switch although its model is not the one its agent registers: the model was its caller's choice. OMO's categories nearly always give Sisyphus-Junior another one. For a main agent the rule stays.
 - A finished answer from the other side turns a move that failed at first into a good one. Before, such a session never came home.
 
@@ -40,7 +41,8 @@ A live test of the automatic switch on 2026-12-29 parked the session that had us
 | `0f19453e0a` | 2026-12-29 | Pictures, deferred tools, leftovers of a killed engine | `cannotCross`, `checkBudget`, `withoutForeignReasoning` in `auto-switch-transcript.ts`; `auto-switch-image.ts` is gone |
 | `de8f935de6` | 2026-12-29 | A move that failed at first can come home | end of the run in `prompt.ts` |
 | `f6ec388322` | 2026-12-29 | A busy provider at the first request away | `attempt.outcome === "unavailable"` in `prompt.ts` |
-| `fix/task-while-switched` | 2026-12-29 | Subtasks away; the system text counted once; subtasks on a model of their caller's choice | `exposed` in `packages/opencode/src/session/tools.ts`; `checkBudget`; `authorizeAgent` in `auto-switch.ts` |
+| `c87864463b`, `d6fefddd05`, `f21fffa605` | 2026-12-29 | Subtasks away; the system text counted once; subtasks on a model of their caller's choice | `exposed` in `packages/opencode/src/session/tools.ts`; `checkBudget`; `authorizeAgent` in `auto-switch.ts` |
+| the commit after them | 2026-12-29 | ChatGPT's pool can be kept out by its routing too, as Claude's | `reason` in `packages/opencode/src/provider/meridian-refusal.ts` |
 
 ## Verification
 

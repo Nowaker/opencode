@@ -301,6 +301,16 @@ it.instance("backs up a marked Claude managed pool refusal with one GPT attempt 
   expect((yield* ctx.sessions.get(ctx.sessionID)).model).toMatchObject({ providerID: claude.providerID, id: claude.modelID, variant: claude.variant })
 }))
 
+it.instance("backs up a marked GPT managed pool refusal with one Claude attempt", () => Effect.gen(function* () {
+  const ctx = yield* setup()
+  ctx.fixture.enqueue("openai", { refusal: "managed_pool_blocked" })
+  ctx.fixture.enqueue("anthropic", "Claude backup")
+  const input = submission(ctx.sessionID, gpt, "Use backup if the pool is unavailable.")
+
+  expectAnswer(yield* ctx.submit(input), claude, input.messageID, "Claude backup")
+  expectPosts(ctx.fixture, ["/v1/responses", "/v1/messages"])
+}))
+
 it.instance("accepts legacy Claude quota proof without a response marker", () => Effect.gen(function* () {
   const ctx = yield* setup()
   ctx.fixture.enqueue("anthropic", refusal)
@@ -311,13 +321,13 @@ it.instance("accepts legacy Claude quota proof without a response marker", () =>
   expectPosts(ctx.fixture, ["/v1/messages", "/v1/responses"])
 }))
 
-for (const source of ["unmarked Claude", "marked restricted Claude", "marked GPT", "Claude without proof", "Claude with a different request receipt"] as const) {
+for (const source of ["unmarked Claude", "marked restricted Claude", "unmarked GPT", "Claude without proof", "Claude with a different request receipt"] as const) {
   it.instance(`does not switch for a managed pool refusal from ${source}`, () => Effect.gen(function* () {
     const ctx = yield* setup({ restrictedClaude: source === "marked restricted Claude" })
-    const wire = source === "marked GPT" ? "openai" : "anthropic"
+    const wire = source === "unmarked GPT" ? "openai" : "anthropic"
     const untrusted = {
       refusal: "managed_pool_blocked",
-      omitResponseMarker: source === "unmarked Claude" || source === "Claude without proof",
+      omitResponseMarker: source.startsWith("unmarked") || source === "Claude without proof",
       claudeFailure: source === "Claude without proof" ? "missing-proof" :
         source === "Claude with a different request receipt" ? "wrong-request" : undefined,
     } as const
