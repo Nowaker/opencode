@@ -98,6 +98,22 @@ test("counts text under a picture's key as text, and a PDF by its bytes", async 
   }
 })
 
+test("counts the system text once, wherever the prepared request holds it", async () => {
+  const text = "A".repeat(12_000)
+  const model = { ...request.model, limit: { context: 10_000, output: 4_096 } }
+  const shapes = [
+    {},
+    { messages: [{ role: "system" as const, content: text }, ...request.messages] },
+    { options: { instructions: text } },
+  ]
+  for (const shape of shapes) {
+    expect(await AutoSwitchTranscript.checkBudget({ ...request, ...shape, model, system: [text] })).toEqual({ kind: "fits" })
+    expect(await AutoSwitchTranscript.checkBudget({
+      ...request, ...shape, model: { ...model, limit: { context: 5_000, output: 4_096 } }, system: [text],
+    })).toEqual({ kind: "blocked", reason: "context-budget" })
+  }
+})
+
 test("counts the name and description of a deferred tool, not its schema", async () => {
   const read = tool({ inputSchema: jsonSchema({ type: "object", description: "A".repeat(40_000) }) })
   expect(await AutoSwitchTranscript.checkBudget({ ...request, tools: { read } })).toEqual({ kind: "blocked", reason: "context-budget" })

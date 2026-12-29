@@ -214,7 +214,9 @@ export async function checkBudget(input: BudgetInput): Promise<Blocked | { reado
       })
       return Buffer.byteLength(text) / density + pictures * PICTURE_TOKENS
     }
-    let remaining = capacity - 1024 - tokens(input.system) - tokens(options ?? {})
+    // The prepared messages or instructions already hold the system text.
+    const placed = options?.instructions != null || input.messages.some((message) => message.role === "system")
+    let remaining = capacity - 1024 - (placed ? 0 : tokens(input.system)) - tokens(options ?? {})
     for (const message of input.messages) {
       const parts = typeof message.content === "string" ? [message.content] : message.content
       for (const part of parts) {
