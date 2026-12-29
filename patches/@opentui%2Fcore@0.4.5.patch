@@ -12,7 +12,7 @@ index 0b2014b451c41c846533fae4d957ef4a2529335e..fbd064916e1769e32af3fffdfd273342
      set onMouse(handler: ((event: MouseEvent) => void) | undefined);
      set onMouseDown(handler: ((event: MouseEvent) => void) | undefined);
 diff --git a/chunk-bun-t2myhmwd.js b/chunk-bun-t2myhmwd.js
-index 701d70dea2174e98ab56f4d614e678e868561479..008834746a1c5982cbad08ae268fe9f7efc7f1aa 100644
+index 701d70dea2174e98ab56f4d614e678e868561479..55beab812aaef643cc1c97e9bee98852e6aa4262 100644
 --- a/chunk-bun-t2myhmwd.js
 +++ b/chunk-bun-t2myhmwd.js
 @@ -6006,8 +6006,17 @@ class Selection {
@@ -34,7 +34,7 @@ index 701d70dea2174e98ab56f4d614e678e868561479..008834746a1c5982cbad08ae268fe9f7
      const selectedRenderables = this._selectedRenderables.sort((a, b) => {
        const aY = a.y;
        const bY = b.y;
-@@ -6016,22 +6025,222 @@ class Selection {
+@@ -6016,23 +6025,223 @@ class Selection {
        }
        return a.x - b.x;
      }).filter((renderable) => !renderable.isDestroyed);
@@ -104,9 +104,9 @@ index 701d70dea2174e98ab56f4d614e678e868561479..008834746a1c5982cbad08ae268fe9f7
 +      }
 +    }
 +    return output.join(`
-+`);
-+  }
-+}
+ `);
+   }
+ }
 +// The screen rows and columns a renderable can show. A scroll box's viewport cuts nothing: what is scrolled out of it
 +// can be scrolled to, and a wheel turn during a drag selects it.
 +function shownBounds(renderable) {
@@ -157,8 +157,8 @@ index 701d70dea2174e98ab56f4d614e678e868561479..008834746a1c5982cbad08ae268fe9f7
 +    const row = selectionRow(info, start);
 +    text = text.split(`
 +`).map((line, index) => cut(line, index === 0 ? start - info.lineStartCols[row] : 0, info.lineWidthCols[row + index])).join(`
- `);
-   }
++`);
++  }
 +  const sources = info.lineSources;
 +  let hiddenLines = 0;
 +  if (first > 0 && selection.start <= from)
@@ -258,9 +258,10 @@ index 701d70dea2174e98ab56f4d614e678e868561479..008834746a1c5982cbad08ae268fe9f7
 +    end = segment.end;
 +  }
 +  return text;
- }
++}
  function convertGlobalToLocalSelection(globalSelection, localX, localY) {
    if (!globalSelection?.isActive) {
+     return null;
 @@ -9647,11 +9856,11 @@ class ExtmarksController {
          return;
        }
@@ -293,7 +294,30 @@ index 701d70dea2174e98ab56f4d614e678e868561479..008834746a1c5982cbad08ae268fe9f7
    findVirtualExtmarkContaining(offset) {
      for (const extmark of this.extmarks.values()) {
        if (extmark.virtual && offset >= extmark.start && offset < extmark.end) {
-@@ -10812,6 +11029,8 @@ class TextBuffer {
+@@ -10697,11 +10914,20 @@ class OptimizedBuffer {
+   }
+   drawTextBuffer(textBufferView, x, y) {
+     this.guard();
+-    this.lib.bufferDrawTextBufferView(this.bufferPtr, textBufferView.ptr, x, y);
++    this.clipLeftEdge(x, () => this.lib.bufferDrawTextBufferView(this.bufferPtr, textBufferView.ptr, x, y));
+   }
+   drawEditorView(editorView, x, y) {
+     this.guard();
+-    this.lib.bufferDrawEditorView(this.bufferPtr, editorView.ptr, x, y);
++    this.clipLeftEdge(x, () => this.lib.bufferDrawEditorView(this.bufferPtr, editorView.ptr, x, y));
++  }
++  // The native draw writes a glyph in column -1 to an unchecked index and never returns, unless a scissor rejects it
++  // first. Fixed natively in anomalyco/opentui#1361.
++  clipLeftEdge(x, draw) {
++    if (x >= 0)
++      return draw();
++    this.pushScissorRect(0, 0, this.width, this.height);
++    draw();
++    this.popScissorRect();
+   }
+   drawSuperSampleBuffer(x, y, pixelDataPtr, pixelDataLength, format, alignedBytesPerRow) {
+     this.guard();
+@@ -10812,6 +11038,8 @@ class TextBuffer {
    }
    setText(text) {
      this.guard();
@@ -302,7 +326,7 @@ index 701d70dea2174e98ab56f4d614e678e868561479..008834746a1c5982cbad08ae268fe9f7
      this._textBytes = this.lib.encoder.encode(text);
      if (this._memId === undefined) {
        this._memId = this.lib.textBufferRegisterMemBuffer(this.bufferPtr, this._textBytes, false);
-@@ -10846,11 +11065,23 @@ class TextBuffer {
+@@ -10846,11 +11074,23 @@ class TextBuffer {
    }
    setStyledText(text) {
      this.guard();
@@ -1186,7 +1210,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..61a7033b1a88c3491b290b46a962819d
      let current = renderable;
      while (current) {
 diff --git a/chunk-node-q0cwyvm9.js b/chunk-node-q0cwyvm9.js
-index be7df0e11bc6eac9ac8aacacdf2a4686670f09e1..d04e9bb625f3fec767fb9898311bbf0d1a716807 100644
+index be7df0e11bc6eac9ac8aacacdf2a4686670f09e1..811203306b0f3c2434a677d9010642a2d270ec04 100644
 --- a/chunk-node-q0cwyvm9.js
 +++ b/chunk-node-q0cwyvm9.js
 @@ -6037,8 +6037,17 @@ class Selection {
@@ -1468,6 +1492,29 @@ index be7df0e11bc6eac9ac8aacacdf2a4686670f09e1..d04e9bb625f3fec767fb9898311bbf0d
    findVirtualExtmarkContaining(offset) {
      for (const extmark of this.extmarks.values()) {
        if (extmark.virtual && offset >= extmark.start && offset < extmark.end) {
+@@ -10676,11 +10893,20 @@ class OptimizedBuffer {
+   }
+   drawTextBuffer(textBufferView, x, y) {
+     this.guard();
+-    this.lib.bufferDrawTextBufferView(this.bufferPtr, textBufferView.ptr, x, y);
++    this.clipLeftEdge(x, () => this.lib.bufferDrawTextBufferView(this.bufferPtr, textBufferView.ptr, x, y));
+   }
+   drawEditorView(editorView, x, y) {
+     this.guard();
+-    this.lib.bufferDrawEditorView(this.bufferPtr, editorView.ptr, x, y);
++    this.clipLeftEdge(x, () => this.lib.bufferDrawEditorView(this.bufferPtr, editorView.ptr, x, y));
++  }
++  // The native draw writes a glyph in column -1 to an unchecked index and never returns, unless a scissor rejects it
++  // first. Fixed natively in anomalyco/opentui#1361.
++  clipLeftEdge(x, draw) {
++    if (x >= 0)
++      return draw();
++    this.pushScissorRect(0, 0, this.width, this.height);
++    draw();
++    this.popScissorRect();
+   }
+   drawSuperSampleBuffer(x, y, pixelDataPtr, pixelDataLength, format, alignedBytesPerRow) {
+     this.guard();
 diff --git a/index.bun.js b/index.bun.js
 index 815856bd386617571e24bda7b45da694c731cd04..6aa07f086bd0469497b20304f0433d6d5256cb86 100644
 --- a/index.bun.js
