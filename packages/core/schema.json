@@ -1,8 +1,8 @@
 {
   "version": "7",
   "dialect": "sqlite",
-  "id": "f14a9b18-8207-487e-a3d3-227e629ba9ad",
-  "prevIds": ["169a0f0f-d58f-479f-b024-fa1c7b9a09db"],
+  "id": "00a2f69d-2e13-4785-89d2-bd278038567f",
+  "prevIds": ["f14a9b18-8207-487e-a3d3-227e629ba9ad"],
   "ddl": [
     {
       "name": "workspace",
@@ -1837,6 +1837,20 @@
       "where": null,
       "origin": "manual",
       "name": "message_session_time_created_id_idx",
+      "entityType": "indexes",
+      "table": "message"
+    },
+    {
+      "columns": [
+        {
+          "value": "session_id",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": "json_type(\"message\".\"data\", '$.movedFrom') = 'array'",
+      "origin": "manual",
+      "name": "message_moved_prompt_session_idx",
       "entityType": "indexes",
       "table": "message"
     },
