@@ -11594,6 +11594,67 @@ describe.skipIf(process.platform === "win32")("tool_background", () => {
     30_000,
   )
 
+  it.instance(
+    "a plugin's background subagent is listed once the turn was stopped, and ends with its own when it is named",
+    () =>
+      Effect.gen(function* () {
+        const held = yield* heldTools({ after_message: false, after: false })
+        const { db } = yield* Database.Service
+        const status = yield* SessionStatus.Service
+        const services = { sessions: yield* Session.Service, status, db }
+        // What oh-my-openagent's task tool leaves on its call.
+        const launched = (sessionId: string, run_in_background: boolean) => ({
+          output: "launched",
+          metadata: { sessionId, run_in_background, ...(run_in_background && { backgroundTaskId: `bg_${sessionId}` }) },
+        })
+        const start = Effect.fnUntraced(function* (name: string, tool: string, parentID?: SessionID) {
+          yield* held.llm.push(reply().tool(tool, { name }))
+          const run = yield* work(parentID)
+          const call = yield* held.call(name)
+          call.context.abort.addEventListener("abort", () => call.fail(new Error("stopped")))
+          return { ...run, call }
+        })
+        const parent = yield* start("launch", "held_change")
+        const child = yield* start("child", "held_change", parent.sessionID)
+        const nested = yield* start("nested", "held_look", child.sessionID)
+        const waited = yield* start("waited", "held_look", parent.sessionID)
+        expect(yield* BackgroundTask.running(services, parent.sessionID)).toEqual([])
+
+        const answer = yield* Deferred.make<void>()
+        const waiting = () => reply().wait(deferredAsPromise(answer)).text("no").stop()
+        yield* held.llm.push(waiting())
+        parent.call.finish(launched(child.sessionID, true) as ToolResult)
+        yield* held.llm.wait(5)
+        yield* held.llm.push(waiting())
+        child.call.finish(launched(nested.sessionID, true) as ToolResult)
+        yield* held.llm.wait(6)
+        yield* parent.prompt.cancel(parent.sessionID, { requester: "tui", endsTurn: true })
+        yield* parent.turn
+
+        const entry = { id: child.sessionID, tool: "task", command: "Pinned", leftByStop: false }
+        // Nothing says that the other child works in the background, so it is left out.
+        expect(yield* BackgroundTask.running(services, parent.sessionID)).toEqual([entry])
+        const stopping = { ...services, cancel: parent.prompt.cancel }
+        expect(yield* BackgroundTask.stop(stopping, parent.sessionID, new Set(["job_earlier", waited.sessionID]))).toEqual([])
+        expect((yield* status.get(child.sessionID)).type).toBe("busy")
+
+        expect(yield* BackgroundTask.stop(stopping, parent.sessionID, new Set([child.sessionID]))).toEqual([
+          { ...entry, ended: true },
+        ])
+        yield* child.turn
+        yield* nested.turn
+        expect(nested.call.context.abort.aborted).toBe(true)
+        expect(waited.call.context.abort.aborted).toBe(false)
+        expect(yield* BackgroundTask.running(services, parent.sessionID)).toEqual([])
+        yield* held.llm.push(reply().text("done").stop())
+        waited.call.finish("found")
+        yield* waited.turn
+        yield* Deferred.succeed(answer, undefined)
+      }),
+    { git: true },
+    30_000,
+  )
+
   // A turn whose command moved by itself and keeps writing a file, and what an undo of that turn shows.
   const keepsWriting = Effect.fn("test.keepsWriting")(function* (first = "") {
     const { dir, llm } = yield* useServerConfig((url) => ({ ...twoModelCfg(url), tool_background: { after: 200 } }))

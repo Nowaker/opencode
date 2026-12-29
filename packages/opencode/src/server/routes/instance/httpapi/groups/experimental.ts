@@ -95,9 +95,12 @@ export const SessionListQuery = Schema.Struct({
 })
 
 export const RunningCall = Schema.Struct({
-  id: Schema.String.annotate({ description: "The job, which `experimental.background.cancel` takes" }),
+  id: Schema.String.annotate({
+    description:
+      "The job, which `experimental.background.cancel` takes. For a subagent (`tool` is `task`), the ID of its session",
+  }),
   tool: Schema.String,
-  command: Schema.String.annotate({ description: "The command, or what another tool was asked, on one line" }),
+  command: Schema.String.annotate({ description: "The command, what another tool was asked, or the title of a subagent, on one line" }),
   leftByStop: Schema.Boolean.annotate({
     description: "It moved by itself during the turn a person then stopped, so its end starts no turn",
   }),
@@ -106,12 +109,13 @@ export const StoppedCall = Schema.Struct({
   ...RunningCall.fields,
   ended: Schema.Boolean.annotate({
     description:
-      "True for a command whose process is gone and for a call that had ended by itself. Otherwise the call was only told to stop: a command had not ended after 10 seconds, and another tool can ignore it",
+      "True for a command whose process is gone, for a call that had ended by itself and for a subagent whose turn is over. Otherwise it was only told to stop: a command or a subagent had not ended after 10 seconds, and another tool can ignore it",
   }),
 }).annotate({ identifier: "BackgroundCallStopped" })
 export const StopLeftPayload = Schema.Struct({
   calls: Schema.optional(Schema.Array(Schema.String)).annotate({
-    description: "Stop only these of them, by ID. A stop that comes late then cannot end the calls of a later turn",
+    description:
+      "Stop only these, by ID. A stop that comes late then cannot end the calls of a later turn. A background subagent is stopped only when it is named here",
   }),
 })
 
@@ -286,7 +290,7 @@ export const ExperimentalApi = HttpApi.make("experimental")
             identifier: "experimental.session.running",
             summary: "List background work",
             description:
-              "The bash commands and other tool calls a session runs in the background, oldest first. Ask after an abort what still runs.",
+              "The bash commands and other tool calls a session runs in the background, oldest first, then the subagents that work for it in the background. Ask after an abort what still runs.",
           }),
         ),
         HttpApiEndpoint.post("sessionStopLeft", ExperimentalPaths.sessionStopLeft, {
@@ -300,7 +304,7 @@ export const ExperimentalApi = HttpApi.make("experimental")
             identifier: "experimental.session.stopLeft",
             summary: "Stop what a stopped turn left running",
             description:
-              "Stop the calls that moved to the background by themselves during the turn a person then stopped (`leftByStop`). Work somebody put in the background on purpose goes on, and once another turn has begun nothing is stopped.",
+              "Stop the calls that moved to the background by themselves during the turn a person then stopped (`leftByStop`). Commands and calls somebody put in the background on purpose go on, and once another turn has begun none is stopped. A background subagent is stopped when `calls` names it, together with those it launched.",
           }),
         ),
         HttpApiEndpoint.post("backgroundCancel", ExperimentalPaths.backgroundCancel, {
