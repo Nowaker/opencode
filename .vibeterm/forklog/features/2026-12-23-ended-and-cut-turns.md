@@ -27,6 +27,7 @@ TBD - no request of the user names this. It came out of the reviews of [the matc
 - A finished step of tool calls without an error is what a running turn, a rejected one, a canceled one and a killed one all leave behind. So each fact is stored where it happens, and a missing field means "not known" and changes nothing: sessions stored before this behave as before.
 - `ended` on the assistant message: "reject" from the processor and from a deferred call rejected after an unpause, "cancel" from the end of a canceled run whose last step has no error. On the message it survives forks and compactions.
 - `ended: "cancel"` needs proof that somebody wanted the turn to end. A shutdown, a tab restart that ends the process and a moved session have the cause `dispose`; a pause interrupts nothing. The interrupts of the TUI, `opencode run` and an ACP client count, and the TUI's revert. An API abort counts only with `endsTurn=true`, as a forced restart and the stuck-session recovery use the same route to go on with the turn. The exact-abort route refuses unknown fields on older engines, so it never marks. An ESC that Vibeterm types into a pane cannot be told from a person's; a wrong mark there costs only the automatic "Continue".
+- A cancel during a step leaves an error in place of `ended`. Since 2026-12-29 `error.data.endsTurn` says there that somebody asked for the turn to end, for an interrupt in the TUI and for an API abort with `endsTurn=true` alike. Before, an API stop in the middle of a step looked like the abort of a restart. Readers check both fields. The engine itself goes on as before: for it an error at the last step is enough.
 - The marks of a canceled run are written before it waits for its snapshots, and only from what was stored when the cancel came: the session is free for a new turn from then on.
 - A shutdown fails an open permission or question with the same error as a rejection. With the abort cause `dispose` nothing is written.
 - `cutTurn` on the pause: `stoppedAt` is also set by a run that only found the pause, as `/compact` on a paused idle session does.
@@ -42,9 +43,11 @@ TBD - no request of the user names this. It came out of the reviews of [the matc
 | `4718fa03c9` | 2026-12-23 | A cancel marks only its own turn, before the snapshot wait; rejected work stays away after a canceled compaction | `tracked` in `prompt.ts`; `owedContinuation` in `compaction-continuation.ts` |
 | `ecb22fd9d4` | 2026-12-23 | A prompt waiting for a killed automatic compaction, or held at the very end of a turn, is answered | `unreadAfter`, `unpause` in `prompt.ts` |
 | `70dfbfce59` | 2026-12-23 | OpenAPI snapshot | `packages/sdk/openapi.json` |
+| the commit that adds this row | 2026-12-29 | An abort error says that the turn was to end | `markCanceled` in `packages/opencode/src/session/abort.ts`; `AbortedError` in `packages/schema/src/v1/session.ts` |
 
 ## Verification
 
+- `endsTurn` on the error: `packages/opencode/test/server/session-abort.test.ts`, action "stop". On GitHub on 2026-12-29 (`fork-ci/d63b-two-1`): that file, `run-state` 6, `httpapi-exact-abort` 7 and `prompt` 454 pass, type check and generated client clean. No file is red there that isn't red without the change.
 - On m4max, on `ecb22fd9d4`: `prompt.test.ts` 249 pass; compaction and message-v2 127; pause and approved-action 99; pause-refusal and async-snapshot 14; processor-effect and live-events-processor 23; run-state and exact-owner-fence 47; ACP service-session and event 59; `run` queue and transport 46; httpapi-session and httpapi-exact-abort 84. `bun typecheck` clean in `packages/opencode`.
 - Seven rules of `b55280164c`, and seven changes of the two fixes after it, were taken out one at a time; each made a test for it fail. No test covers the `dispose` guard or that `opencode run` and ACP send `endsTurn`.
 - Older readers, run: the installed `1.19.6-vt-1066` opened a database with both fields, listed the messages, kept the session paused, held a prompt and answered it after the unpause. Vibeterm's `_lib/session-pause/record.ts` reads such a pause as paused.
@@ -52,7 +55,7 @@ TBD - no request of the user names this. It came out of the reviews of [the matc
 
 ## Timeline
 
-- 2026-12-23 [`ses_d63b75b4fffe55RYk6tGVpL6ds`](https://portal.vibeterm.m4max.ts.nowaker.net/session/ses_d63b75b4fffe55RYk6tGVpL6ds) - built, one review.
+- 2026-12-23 [`ses_d63b75b4fffe55RYk6tGVpL6ds`](https://portal.vibeterm.m4max.ts.nowaker.net/session/ses_d63b75b4fffe55RYk6tGVpL6ds) - built, one review; on 2026-12-29 `endsTurn` on the error, asked for by the Portal coordinator (`ses_d899fd6f5ffesJHXGcHPvgrW4G`).
 
 ## Current maintenance notes
 
