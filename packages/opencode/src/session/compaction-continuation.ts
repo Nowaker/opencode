@@ -266,6 +266,8 @@ type Input = {
   readonly onContinuation?: (part: SessionV1.TextPart) => void
   /** Told once the boundary is stored: the new ID of each input it stored again behind itself. */
   readonly onMoved?: (moves: ReadonlyMap<string, MessageID>) => void
+  /** Told once the boundary is stored: the new ID of the prompt it asks again. */
+  readonly onReplayed?: (from: MessageID, to: MessageID) => void
   readonly onCommit?: () => void
   /** The continuation of a linked turn: it stays on that turn's route, and no prompt waiting behind it takes it over. */
   readonly linked?: boolean
@@ -351,7 +353,11 @@ export const settleContinuation = Effect.fnUntraced(function* (input: Input) {
       const copies = new Map<string, MessageID>()
       const created = yield* MessageV2.nextTime(sessionID)
       let continuation: SessionV1.TextPart | undefined
-      if (replay) yield* copyPrompt(replay, created, { profile: replacement })
+      if (replay) {
+        const to = yield* copyPrompt(replay, created, { profile: replacement })
+        const replayed = input.onReplayed
+        if (replayed) yield* DatabaseTransaction.afterCommit(Effect.sync(() => replayed(replay.info.id, to)))
+      }
       // A linked turn goes on before anything that waited, a delivery that chose its own model included.
       const next = input.linked ? requeue[0] : explicit
       for (const msg of requeue) {

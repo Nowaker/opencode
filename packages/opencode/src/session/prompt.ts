@@ -615,6 +615,17 @@ function hasCompactionCohort(msgs: SessionV1.WithParts[], answered: SessionV1.In
   return !!tail && compareMessageTime(tail.info, answered) > 0
 }
 
+/** Why the prompt a step answered stays unanswered once compacting cannot make the conversation fit. */
+function tooLarge(msgs: SessionV1.WithParts[], prompt: MessageID, reason: string) {
+  const toolsRan = msgs.some((msg) => msg.info.role === "assistant" && msg.info.parentID === prompt && msg.parts.some(MessageV2.mayHaveRun))
+  return new SessionV1.ContextOverflowError({
+    message:
+      `This prompt was not answered: the conversation no longer fits the model, and ${reason}. ` +
+      (toolsRan ? "What its tools did is kept in the conversation. " : "") +
+      "Compact before an earlier message or switch to a model with a larger context, then send it again.",
+  }).toObject()
+}
+
 /** The prompt a step answered. */
 function userOf(msgs: SessionV1.WithParts[], step: SessionV1.Assistant) {
   const info = msgs.find((msg) => msg.info.id === step.parentID)?.info
@@ -4248,6 +4259,16 @@ const layer = Layer.effect(
       })).pipe(Effect.catchTag("PauseChangedError", () => Effect.void), Effect.orDie)
     })
 
+    // A compaction asked for during a turn's last step runs behind it, so the summary is the newest message. What the
+    // turn came to is that step, unless it had more to do or input came in that it had not read.
+    const turnResult = Effect.fnUntraced(function* (sessionID: SessionID, last: SessionV1.WithParts) {
+      if (last.info.role !== "assistant" || !last.info.summary) return last
+      const before = Option.getOrUndefined(yield* sessions.findMessage(sessionID, (msg) =>
+        !(msg.info.role === "assistant" ? msg.info.summary : isLoopTask(msg) || MessageV2.isNotice(msg))).pipe(Effect.orDie))
+      return before?.info.role === "assistant" && !before.info.error && before.info.ended !== "cancel" && !hasOutstandingTurn(before)
+        ? before : last
+    })
+
     // The step is over and stored by now, so an interrupt, a pause or a killed engine finds the turn between two steps.
     const waitForRetry = (sessionID: SessionID, { attempt, message, action, wait }: SessionRetry.Retry) =>
       status.set(sessionID, { type: "retry", attempt, message, action, next: Date.now() + wait }).pipe(
@@ -4270,6 +4291,18 @@ const layer = Layer.effect(
         // how many in all, which do not use up the agent's steps.
         let failures = 0
         let brokenSteps = 0
+        // How often the provider refused a step as too large since the last one it answered, for each prompt by its newest
+        // ID, and the prompt it refused last. Two prompts can take turns: a compaction asks the refused one again and puts
+        // the other behind it.
+        const overflows = new Map<string, number>()
+        let refusedLast: string | undefined
+        const onReplayed = (from: string, to: MessageID) => {
+          const times = overflows.get(from)
+          if (times === undefined) return
+          overflows.delete(from)
+          overflows.set(to, times)
+          if (refusedLast === from) refusedLast = to
+        }
         let nextInput: MessageID | undefined
         // The step already sent once more to have its refusal proven.
         let askedForProof = 0
@@ -4295,7 +4328,12 @@ const layer = Layer.effect(
         })
         const behind = new Set<MessageID>()
         const moved = new Map<string, MessageID>()
-        const onMoved = (moves: ReadonlyMap<string, MessageID>) => { for (const [from, to] of moves) moved.set(from, to) }
+        const onMoved = (moves: ReadonlyMap<string, MessageID>) => {
+          for (const [from, to] of moves) {
+            moved.set(from, to)
+            onReplayed(from, to)
+          }
+        }
         const wasRead = (id: MessageID): boolean => {
           const copy = moved.get(id)
           return copy ? wasRead(copy) : run.withdrawn.has(id) || (run.seen.has(id) && !behind.has(id))
@@ -4993,13 +5031,14 @@ const layer = Layer.effect(
               claimQueued: claimQueued(run),
               onContinuation: (part) => { run.continuation = part },
               onMoved,
+              onReplayed,
               part: linkedTask,
               sessionID,
               deferQueued: inflight || takesUp !== undefined,
               // What the work ran on: a summary since then may have run on another model, and a pause or a restart
               // leaves it to a new run.
               turn: inflight || task.auto || resume ? unreadContinuation ?? interrupted : undefined,
-              asked: unreadContinuation ?? (last && !stopped && history.some((msg) => msg.info.id === last.id && hasOutstandingTurn(msg))
+              asked: unreadContinuation ?? (last && !last.error && !stopped && history.some((msg) => msg.info.id === last.id && hasOutstandingTurn(msg))
                 ? userOf(history, last) : undefined),
               resume: resume || meanwhile !== undefined,
               needed: task.overflow === true || rejected,
@@ -5036,14 +5075,7 @@ const layer = Layer.effect(
                 continue
               }
               if (!refused) break
-              const toolsRan = history.some((msg) => msg.info.role === "assistant" && msg.info.parentID === refused.parentID &&
-                msg.parts.some(MessageV2.mayHaveRun))
-              const error = new SessionV1.ContextOverflowError({
-                message:
-                  "This prompt was not answered: the conversation no longer fits the model, and compacting it failed. " +
-                  (toolsRan ? "What its tools did is kept in the conversation. " : "") +
-                  "Compact before an earlier message or switch to a model with a larger context, then send it again.",
-              }).toObject()
+              const error = tooLarge(history, refused.parentID, "compacting it failed")
               yield* events.publish(Session.Event.Error, { sessionID, error })
               yield* endWithError(refused.parentID, error)
             } else compactAgain = undefined
@@ -5453,6 +5485,7 @@ const layer = Layer.effect(
               }
               if (handle.refusal) return "park" as const
 
+              if (handle.message.finish && !handle.message.error) overflows.clear()
               const finished = handle.message.finish && !["tool-calls", "unknown"].includes(handle.message.finish)
               if (finished && !handle.message.error) {
                 // Surface any content-filter finish (e.g. Anthropic stop_reason:
@@ -5525,6 +5558,23 @@ const layer = Layer.effect(
                   if (!(yield* settleHandoff(sessionID, handoff, run)))
                     return yield* Effect.die(new AdmissionRejected({ message: "Parked child handoff changed while its step ran" }))
                   childHandoff = undefined
+                }
+                if (!handle.message.finish) {
+                  // Work that goes on after a compaction does so under a continuation, which counts on from its prompt.
+                  const prompt = handle.message.parentID
+                  const continued = refusedLast !== undefined &&
+                    history.some((msg) => msg.info.id === prompt && !!continuationPart(msg)) ? overflows.get(refusedLast) : undefined
+                  const times = (overflows.get(prompt) ?? continued ?? 0) + 1
+                  overflows.set(prompt, times)
+                  refusedLast = prompt
+                  if (times > 2) {
+                    overflows.clear()
+                    handle.message.error = tooLarge(history, prompt, "compacting it twice did not help")
+                    handle.message.finish = "error"
+                    yield* sessions.updateMessage(handle.message)
+                    yield* events.publish(Session.Event.Error, { sessionID, error: handle.message.error })
+                    return "continue" as const
+                  }
                 }
                 yield* compactionDebug({
                   event: "assistant_result_compact",
@@ -6018,7 +6068,7 @@ const layer = Layer.effect(
             AutoSwitch.noteCleanEnd(sessionID)
           }
         }
-        return result
+        return yield* turnResult(sessionID, result)
       },
     )
 
