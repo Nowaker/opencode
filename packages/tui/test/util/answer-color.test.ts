@@ -35,9 +35,13 @@ test("names take the theme's shades, and hex colors their own unless they could 
   expect(answerColor("color:#111111", opencode, true)).toBeNull()
 })
 
-test("what is not a color draws a plain word, and an ordinary link stays one", () => {
-  for (const address of ["color:", "color:nice", "color:#12", "color:red;x", "color:toString"])
-    expect(answerColor(address, opencode, true)).toBeNull()
-  expect(answerColor("color:red", opencode, false)).toBeNull()
-  expect(answerColor("https://example.com/color:red", opencode, true)).toBeUndefined()
+test("an address that is not a color stays a link, with colors on or off", () => {
+  const links = ["color:", "color:nice", "color:#12", "color:red;x", "color:red/page", "color:toString"]
+  for (const address of [...links, "https://example.com/color:red"])
+    for (const enabled of [true, false]) expect(answerColor(address, opencode, enabled)).toBeUndefined()
+})
+
+test("with colors off a color hides its address and draws nothing", () => {
+  for (const address of ["color:red", "color:Grey", "color:#ff8800", "color:#111111"])
+    expect(answerColor(address, opencode, false)).toBeNull()
 })
