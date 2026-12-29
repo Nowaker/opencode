@@ -69,7 +69,7 @@ Status: signed feature branch for outside review; not deployed.
 - Integration branch: `dev-nowaker`
 - Development branch(es): `compact-keeps-unread-prompt`, cut from `next-build`
 - Base: `3220680687242166401755059eed23e70aebc204`
-- Source result commit: `ee49305228e43797e9f9a7598c9c7307d9f45129`
+- Source result commits: `ee49305228e43797e9f9a7598c9c7307d9f45129`, `af864896d780bd88aac63f70af1441dfdccd8fd7`
 - Forklog commit: this file's introducing commit
 
 ## User requests
@@ -94,14 +94,16 @@ The loop kept unread prompts out of the summary only for a compaction inside a r
 - Notes alone start no turn.
 - An explicit cut still uses the selected message's position even when the unread message moves; the stored tail starts at the first original row retained, not at the removed prompt.
 - A successful summary becomes final in the same transaction as the queue move and tail update. Until then its stored row has no finish, does not hide unread input and is not sent as history on retry.
+- A moved prompt keeps its previous IDs in the same user row. A retry by one of those IDs finds the current row and returns its stored answer, or drives that row if it is still waiting. Forks and overflow replays do not carry the move aliases. The lookup is session-scoped and skipped for server-generated IDs.
+- Explicit cuts choose their retained tail only from rows before the compaction request; a note after the request remains live input without reopening compacted history.
 
 ## Why `noReply` is stored
 
 A note sent with `noReply` asks for no answer. Until now that wish ended with the call: the stored note and a prompt still waiting for its answer were the same kind of row. The history could not tell which one needed a turn after the summary.
 
-A user message admitted with `noReply` now keeps `noReply: true`. It is an optional field in the JSON of the existing message row, so there is no new table or column and no migration. The SDK's `UserMessage` type has it too.
+A newly admitted user message keeps `noReply: true` for a note or `noReply: false` for a prompt that asks for a turn. It is an optional field in the JSON of the existing message row, so there is no new table or column and no migration. The SDK's `UserMessage` type exposes the same distinction.
 
-Notes stored before this change have no mark and cannot be told from prompts. One that no step has read counts as a waiting prompt, so a `/compact` at rest can start one turn for it. The other choice was to lose real prompts.
+Rows stored before this distinction was recorded may have neither value. An unmarked row behind a finished turn does not by itself start work during an idle `/compact`: it may be an old note. This preserves older behavior even though a genuinely unread legacy prompt can still be summarized without an answer.
 
 ## Constraints and non-goals
 
@@ -133,7 +135,8 @@ All commands ran in `packages/opencode` on nas unless noted.
 - Explicit-cut regression: before the follow-up, the summary included material after the chosen cut and the work request omitted it. Afterward the summary omits it, the work request retains it and the unread prompt gets one answer.
 - A third real-process case forces SQLite to roll back the move after a successful provider summary. Before the atomic fix, reopen returned 409 from `/send-now`; afterward the summary is unfinished, reopen retries it without the draft or unread prompt in its input, and the worker answers the unread prompt once.
 - `./packages/sdk/js/script/build.ts` from the repository root and `bun run generate` from `packages/client`: both exit 0. `bun typecheck`: clean.
-- Final selected runs: 333 passed, 1 skipped, 0 failed (196 service tests, 134 prompt integration cases, 3 real-process restarts). Package typecheck and native Linux build/`--version` smoke passed. An earlier, broader run before the atomic and explicit-cut changes passed 450 tests, with 2 skipped.
+- Initial selected runs: 333 passed, 1 skipped, 0 failed (196 service tests, 134 prompt integration cases, 3 real-process restarts). Package typecheck and native Linux build/`--version` smoke passed. An earlier, broader run before the atomic and explicit-cut changes passed 450 tests, with 2 skipped.
+- Review follow-up: 157 focused tests passed with no failures, including the three process-restart cases, the old unmarked note, the post-marker note, and repeated sends by original and intermediate IDs. Package typecheck and both SDK generators passed. A warm SQLite fixture with 33,973 messages measured approximately 27–33 ms per alias lookup; ordinary server-generated IDs skip this lookup.
 - Real surface: the process-restart cases use actual `opencode serve` processes and `/send-now` against an isolated local provider and SQLite database. No production traffic.
 
 ### Merge checks
@@ -156,9 +159,9 @@ The coordinator asked for a `git merge-tree` check against four changes for late
 
 ## Known limits
 
-- The restart tests cover before compaction, after a rolled-back summary settlement, and after a durable answer. They do not kill the engine while a model is answering or establish exactly one provider call when an answer has not committed yet.
+- The restart tests cover before compaction, after a rolled-back summary settlement, and after a durable answer. They do not establish exactly-once execution across arbitrary crashes: a crash after an assistant row is created but before the provider is asked can still leave an unanswered prompt, as on the base. That window was not changed here.
 - No new test covers a `/compact` before the session's first step: every case in the matrix has an answered prompt before it.
-- Old notes without the mark count as prompts, see [Why `noReply` is stored](#why-noreply-is-stored).
+- An unmarked legacy row does not trigger the new idle compaction behavior by itself. A fresh prompt behind a stopped step retains the base behavior in this branch.
 - P3, not fixed: OMO's legacy model fallback continues a turn on another model with a directive that names it. A later step of that turn, or a compaction during it, can lose that model and go on with the session's own. [`ses_d402a1dc1ffe4YxuGO122ra2q6`](https://portal.vibeterm.nas.ts.nowaker.net/session/ses_d402a1dc1ffe4YxuGO122ra2q6) found it by reading the code while reviewing `automatic-input-source`. The compaction case is already in that branch's base.
 
 ## Build and install
