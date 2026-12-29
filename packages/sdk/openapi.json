@@ -26771,6 +26771,10 @@
           "title": {
             "type": "string"
           },
+          "childSessionID": {
+            "type": "string",
+            "pattern": "^ses"
+          },
           "startedAt": {
             "type": "integer",
             "minimum": 0

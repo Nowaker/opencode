@@ -2582,6 +2582,7 @@ export type BackgroundItem = {
   id: string
   tool: string
   title: string
+  childSessionID?: string
   startedAt: number
   endedAt?: number
   status: "running" | "paused" | "completed" | "failed" | "cancelled"
