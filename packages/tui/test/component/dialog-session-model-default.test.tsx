@@ -9,7 +9,7 @@ setDefaultTimeout(30_000)
 
 const catalog = {
   key: "session.spawnModel",
-  resolved: { profile: null, label: "test/model", source: { kind: "rule", label: "from a rule" } },
+  resolved: { profile: null, label: "test/model", source: { kind: "rule", label: "rule the-name-of-a-rule-for-one-session" } },
   agents: [
     { id: "build", label: "Build" },
     { id: "plan", label: "Plan" },
@@ -50,7 +50,8 @@ test("shows the saved profile and what is in effect, and never offers a saved ch
   await using app = await mount({ agent: "gone", model: "test/retired", variant: "high" })
   const rig = app.rig
   await rig.until("the editor", () => rig.frame().includes("Spawn model"))
-  expect(rig.frame()).toContain("In effect: test/model · from a rule")
+  // On one line, for which the editor needs the wide dialog.
+  expect(rig.frame()).toContain("In effect: test/model · rule the-name-of-a-rule-for-one-session")
   expect(rig.line("Agent")).toContain("gone (unavailable)")
   expect(rig.line("Model")).toContain("test/retired (unavailable)")
   expect(rig.line("Variant")).toContain("high (unavailable)")
