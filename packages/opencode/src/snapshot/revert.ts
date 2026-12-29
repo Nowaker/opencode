@@ -474,7 +474,11 @@ const snapshotGone = Effect.fnUntraced(function* (input: Pick<Input, "git">, sna
  * the undone ones, say undo wrote itself is simply overwritten. Anything else was edited since and is saved before.
  */
 export const restoreFiles = Effect.fnUntraced(function* (
-  input: Pick<Input, "worktree" | "patches" | "git" | "save" | "refused"> & { readonly snapshot: string },
+  input: Pick<Input, "worktree" | "patches" | "git" | "save" | "refused"> & {
+    readonly snapshot: string
+    /** The files below the session's folder that differ from the store's index. Its snapshots cover only that folder. */
+    readonly different: () => Effect.Effect<Result>
+  },
 ) {
   const kept: Kept[] = []
   const used = new Set<Item>()
@@ -498,7 +502,7 @@ export const restoreFiles = Effect.fnUntraced(function* (
   if (read.code !== 0) return yield* failed("read-tree", read)
   const different = Effect.fnUntraced(function* () {
     yield* input.git([], ["update-index", "-q", "--refresh"])
-    return yield* input.git([], ["diff-files", "--name-only", "-z", "--ignore-submodules=all"])
+    return yield* input.different()
   })
   const listed = yield* different()
   if (listed.code !== 0) return yield* failed("diff-files", listed)
