@@ -99,8 +99,8 @@ function canceledStamp(msg: SessionV1.WithParts) {
 
 /*
  * A compaction's request is open until what follows its summary is stored: the continuation and the queued prompts the
- * summary left out. The summary itself is finished a moment earlier, and an engine that died in between left a session
- * that never answered those prompts, as the summary hid them.
+ * summary left out. The summary is finished in that same transaction, so an engine that dies before it leaves an unfinished
+ * summary and a request that still waits. The mark tells another engine whether the one that made it may still be at it.
  */
 export function openPart(input: { sessionID: SessionID; messageID: MessageID }): SessionV1.TextPart {
   return {
@@ -252,7 +252,8 @@ type Boundary =
     }
   | {
       readonly kind: "summarized"
-      readonly after: MessageID
+      readonly summary: SessionV1.Assistant
+      readonly notes: readonly SessionV1.TextPart[]
       readonly queued: readonly SessionV1.WithParts[]
       readonly resume: boolean
       /** What the turn it cut into ran on. */
@@ -311,7 +312,7 @@ export const settleContinuation = Effect.fnUntraced(function* (input: Input) {
   // Admission and publication take this same fence. Read the late queue (not the full transcript) and commit the
   // continuation, copies, and removals together so neither pause nor cancel can see a half-replayed boundary.
   const write = (enabled?: boolean) => live.guard(sessionID, Effect.gen(function* () {
-    const after = boundary.kind === "canceled" ? boundary.owed.after.id : boundary.after
+    const after = boundary.kind === "canceled" ? boundary.owed.after.id : boundary.summary.id
     const late = yield* promptsAfter(sessionID, after)
     const initial = boundary.kind === "summarized"
       ? yield* Effect.forEach(boundary.queued, ({ info }) =>
@@ -348,34 +349,33 @@ export const settleContinuation = Effect.fnUntraced(function* (input: Input) {
     const carry = boundary.kind === "canceled" || (resumed && waiting) || (continues && enabled !== false)
     const requeue = boundary.kind === "summarized" && !boundary.resume && boundary.queued.length === 0 ? [] : queue
     const tailStart = boundary.kind === "summarized" ? boundary.tailStart : undefined
-    const close = input.open ? session.updatePart(closedPart(input.open)) : Effect.void
-    if (!carry && !replay && !requeue.length && !tailStart) {
-      yield* close
-      input.onCommit?.()
-      return "idle" as const
-    }
-    input.claim?.(queue, true)
+    if (carry || replay || requeue.length || tailStart) input.claim?.(queue, true)
 
     yield* DatabaseTransaction.batch(database.db, Effect.gen(function* () {
       yield* session.requireExecutionHome(sessionID)
       const committed = input.onCommit
       if (committed) yield* DatabaseTransaction.afterCommit(Effect.sync(committed))
-      yield* close
+      if (boundary.kind === "summarized") {
+        for (const note of boundary.notes) yield* session.updatePart(note)
+        yield* session.updateMessage(boundary.summary)
+      }
+      if (input.open) yield* session.updatePart(closedPart(input.open))
       if (tailStart) yield* session.updatePart({ ...tailStart.part, tail_start_id: tailStart.id })
       const copies = new Map<string, MessageID>()
       const created = yield* MessageV2.nextTime(sessionID)
       let continuation: SessionV1.TextPart | undefined
-      if (replay) yield* copyPrompt(replay, created, replacement, true)
+      if (replay) yield* copyPrompt(replay, created, { profile: replacement })
       // A linked turn goes on before anything that waited, a delivery that chose its own model included.
       const next = input.linked ? requeue[0] : explicit
       for (const msg of requeue) {
         if (carry && msg.info.id === next?.info.id) continuation = yield* writeContinuation(input, profile, asked, waiting, created)
         const movedID = yield* copyPrompt(msg, created)
         copies.set(msg.info.id, movedID)
-        yield* session.removeMessage({ sessionID, messageID: msg.info.id })
       }
       const moved = input.onMoved
       if (moved && copies.size) yield* DatabaseTransaction.afterCommit(Effect.sync(() => moved(copies)))
+      if (copies.size) yield* session.recordPromptMoves(sessionID, copies)
+      for (const msg of requeue) yield* session.removeMessage({ sessionID, messageID: msg.info.id })
       if (carry && !next) continuation = yield* writeContinuation(input, profile, asked, waiting, created)
       if (continuation) {
         const tail = requeue.findLast((msg) => isExplicitInput(msg) && !sameProfile(msg.info, profile))
@@ -421,16 +421,21 @@ export const settleContinuation = Effect.fnUntraced(function* (input: Input) {
   return (yield* write(output.enabled)) === "written"
 })
 
-const copyPrompt = Effect.fnUntraced(function* (msg: UserMessage, created: number, profile?: Profile, replayed = false) {
+const copyPrompt = Effect.fnUntraced(function* (
+  msg: UserMessage,
+  created: number,
+  replay?: { readonly profile?: Profile },
+) {
   const session = yield* Session.Service
-  // A replay is the interrupted work itself, which has to run: how its prompt was admitted no longer applies.
+  // A replay is the interrupted work itself, which has to run: how its prompt was admitted no longer applies, and one that
+  // came in as a note asks for a turn now.
   const { noReply, profileChosen, ...info } = msg.info
   const id = MessageID.ascending()
   yield* session.updateMessage({
     ...info,
-    ...(!replayed && noReply && { noReply }),
-    ...(!replayed && profileChosen && { profileChosen }),
-    ...(profile && { agent: profile.agent, model: profile.model }),
+    ...(noReply !== undefined && { noReply: noReply && !replay }),
+    ...(!replay && profileChosen && { profileChosen }),
+    ...(replay?.profile && { agent: replay.profile.agent, model: replay.profile.model }),
     id,
     vibeterm: MachineProvenance.copy(msg.info, id),
     promptOrigin: MessageV2.storedPromptOrigin(msg.info),
@@ -440,10 +445,10 @@ const copyPrompt = Effect.fnUntraced(function* (msg: UserMessage, created: numbe
   const ids = new Map<string, PartID>(parts.map((item) => [item.part.id, item.id]))
   for (const item of parts) {
     const part = item.part
-    const replay = replayed && part.type === "file" && MessageV2.isMedia(part.mime)
+    const copied = replay && part.type === "file" && MessageV2.isMedia(part.mime)
       ? { type: "text" as const, text: `[Attached ${part.mime}: ${part.filename ?? "file"}]` }
       : rebindReceipt(part, ids)
-    yield* session.updatePart({ ...replay, id: item.id, messageID: id, sessionID: msg.info.sessionID })
+    yield* session.updatePart({ ...copied, id: item.id, messageID: id, sessionID: msg.info.sessionID })
   }
   return id
 })

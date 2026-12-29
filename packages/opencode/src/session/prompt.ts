@@ -1,4 +1,4 @@
-import { isDerivedInput } from "@opencode-ai/core/v1/derived-input"
+import { isDerivedInput, SHELL_INPUT_TEXT } from "@opencode-ai/core/v1/derived-input"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { PermissionV1 } from "@opencode-ai/core/v1/permission"
 import { Global } from "@opencode-ai/core/global"
@@ -94,11 +94,12 @@ import { Image } from "@/image/image"
 import { decodeDataUrl } from "@/util/data-url"
 import { isTextAttachment } from "@/util/media"
 import { Process } from "@/util/process"
-import { Cause, Clock, Deferred, Effect, Exit, Latch, Layer, Option, Scope, Semaphore, Context, Schema, Types } from "effect"
+import { Cause, Clock, Deferred, Effect, Exit, Fiber, Latch, Layer, Option, Scope, Semaphore, Context, Schema, Types } from "effect"
 import { InstanceState } from "@/effect/instance-state"
 import { TaskTool, type TaskPromptOps } from "@/tool/task"
 import { SessionRunState } from "./run-state"
 import { SessionAbort } from "./abort"
+import { LeftSelection } from "./left-selection"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { EventV2 } from "@opencode-ai/core/event"
@@ -109,6 +110,7 @@ import { ModelV2 } from "@opencode-ai/core/model"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { NonNegativeInt } from "@opencode-ai/core/schema"
 import { and, count, desc, eq, inArray, max, ne, or, sql } from "drizzle-orm"
+import { MovedPromptAliases } from "./moved-prompt-aliases"
 import { MessageTable, PartTable, SessionTable } from "@opencode-ai/core/session/sql"
 import { SessionReminders } from "./reminders"
 import { NotFoundError } from "@/storage/storage"
@@ -545,10 +547,10 @@ function leftUnfinished(msgs: SessionV1.WithParts[]) {
 }
 
 /** The input that came in after what `step` answered. */
-function unreadAfter(msgs: SessionV1.WithParts[], step: SessionV1.Assistant) {
-  const answered = msgs.find((msg) => msg.info.id === step.parentID)?.info ?? step
+function unreadAfter(msgs: SessionV1.WithParts[], step: SessionV1.Assistant | undefined) {
+  const answered = step && (msgs.find((msg) => msg.info.id === step.parentID)?.info ?? step)
   return msgs.filter((msg) => msg.info.role === "user" && !MessageV2.isNotice(msg) && !isLoopTask(msg) &&
-    compareMessageTime(msg.info, answered) > 0)
+    (!answered || compareMessageTime(msg.info, answered) > 0))
 }
 
 // A command's step reads no prompt, so one stored before it can still wait. A command that step answered does not, nor does a
@@ -761,6 +763,12 @@ type Reopened = { readonly sessionID: SessionID; readonly waiterID: string; read
 const Reopenings = Context.Reference<Set<Reopened> | undefined>("opencode/Reopenings", { defaultValue: () => undefined })
 const RecoverChildWait = Context.Reference<boolean>("opencode/RecoverChildWait", { defaultValue: () => false })
 
+function isPromptRefusal(error: unknown): error is { promptRefusal: true; message: string } {
+  return typeof error === "object" && error !== null && Object.hasOwn(error, "promptRefusal") &&
+    "promptRefusal" in error && error.promptRefusal === true &&
+    "message" in error && typeof error.message === "string" && error.message !== ""
+}
+
 type FencedRunError = MessageHistoryState.Error | MachineProvenance.ExecutionError
 
 export type AdmissionError = AdmissionRejected | SessionArchive.Error | FencedRunError
@@ -876,6 +884,9 @@ const layer = Layer.effect(
       // The input a lifted pause was to go on with. Left here, it would hide the next prompt from its own run, which can
       // start as soon as the session is free and so before the canceled run has ended.
       releasedInput.delete(sessionID)
+      // Nor does a selection outlive a Stop, which can come before the run it was handed to has read what it is for.
+      LeftSelection.drop(sessionID)
+      if (run) run.resume = undefined
       yield* state.cancel(sessionID, options)
       yield* dropTakingUp(sessionID, pause)
       // A run stores what the cancel ended as it stops. Before one began, nobody else does.
@@ -1297,8 +1308,9 @@ const layer = Layer.effect(
                 id: PartID.ascending(),
                 messageID: userMsg.id,
                 sessionID: input.sessionID,
-                text: "The following tool was executed by the user",
+                text: SHELL_INPUT_TEXT,
                 synthetic: true,
+                metadata: { shell_command: true },
               }
               yield* sessions.updatePart(userPart)
 
@@ -1511,6 +1523,7 @@ const layer = Layer.effect(
     const createUserMessage = Effect.fn("SessionPrompt.createUserMessage")(function* (
       input: PromptInput,
       expectedPause?: PauseIdentity,
+      retryID?: MessageID,
     ) {
       const promptOrigin = Option.getOrUndefined(decodePromptOrigin(input.promptOrigin))
       const nextTurn = yield* takeNextTurn(input)
@@ -1544,7 +1557,9 @@ const layer = Layer.effect(
       const keepsInputModel = input.model
         ? model.providerID === input.model.providerID && model.modelID === input.model.modelID
         : once?.model === undefined && ownAgent
-      const requestedVariant = once?.variant ?? (keepsInputModel ? input.variant : undefined)
+      // The sender's "default" is for its own agent: a one-turn agent on the same model keeps the variant it is pinned to.
+      const requestedVariant = once?.variant ??
+        (keepsInputModel && (ownAgent || input.variant !== "default") ? input.variant : undefined)
       if (once && MessageV2.isOneTurn({ role: "user", promptOptions: once })) {
         yield* Effect.logInfo("applying one-turn prompt profile", {
           "session.id": input.sessionID,
@@ -1908,6 +1923,12 @@ const layer = Layer.effect(
           variant: once?.variant ?? input.variant,
         },
         { message: info, parts: resolvedParts },
+      ).pipe(
+        // A hook refuses this one prompt by throwing an error with its own `promptRefusal: true`; its message is
+        // what the sender is shown. Anything else a hook throws stays a defect.
+        Effect.catchDefect((error) =>
+          isPromptRefusal(error) ? new AdmissionRejected({ message: error.message }) : Effect.die(error),
+        ),
       )
 
       // A chat.message hook can replace the requested profile (for example, a typed Vibeterm delivery).
@@ -1927,9 +1948,8 @@ const layer = Layer.effect(
       const admittedInfo = { ...info }
       delete admittedInfo.promptOrigin
       // Only the admission itself marks a note or a chosen profile: a chat.message hook that sees this message cannot.
-      delete admittedInfo.noReply
       delete admittedInfo.profileChosen
-      if (input.noReply === true) admittedInfo.noReply = true
+      admittedInfo.noReply = input.noReply === true
       const message = { info: admittedInfo, parts }
       const routeGuard = AutoSwitchAdmission.takeRouteGuard(message)
       if (promptOrigin && !MessageV2.isNotice(message)) admittedInfo.promptOrigin = promptOrigin
@@ -1963,6 +1983,9 @@ const layer = Layer.effect(
       return yield* live.guard(
         input.sessionID,
         Effect.gen(function* () {
+          // A move can commit while parts are being prepared; recheck in the admission transaction.
+          const moved = retryID && (yield* movedPromptID(input.sessionID, retryID))
+          if (moved && !(yield* sessions.requireExecutionHome(input.sessionID)).revert) return { moved } as const
           yield* rejectReceiptOverwrite(info.id, parts.map((part) => part.id))
           const current = yield* SessionArchive.admit(sessions, input)
           yield* MessageHistoryState.assertWritable(current)
@@ -1996,18 +2019,13 @@ const layer = Layer.effect(
             return yield* new AdmissionRejected({ message: "The session's next-turn override changed before admission" })
           }
           yield* revert.cleanup(current)
-          const pause = input.noReply === true ? undefined : yield* pauses.get(input.sessionID)
-          // Nothing lifts a final recovery pause, so a prompt held there would never run and its sender never hear.
-          if (pause && ParkedChildRecovery.isFinal(pause))
-            return yield* new AdmissionRejected({ message: pause.reason ?? "Relaunch the subagent." })
-          const releaseInput = { sessionID: input.sessionID, source: { kind: "api", client: "prompt" } } as const
-          const escape = pause && liftedByRoute(current, pause, admittedInfo)
-          const cleared = pause && (!heldWhilePaused(input) || escape)
-            ? yield* clearPause(releaseInput, escape ? { kind: "escape", messageID: admittedInfo.id } : undefined)
-                .pipe(Effect.catchTag("PauseChangedError", () => Effect.fail(new AdmissionRejected({
-                  message: (ParkedChildRecovery.isRecovery(pause) && pause.reason) || "This session's pause cannot be lifted by a prompt",
-                }))))
-            : undefined
+          if (moved) {
+            const survivor = yield* db.select({ data: MessageTable.data }).from(MessageTable)
+              .where(and(eq(MessageTable.id, moved), eq(MessageTable.session_id, input.sessionID))).get()
+              .pipe(Effect.orDie)
+            if (survivor?.data.role === "user") return { moved } as const
+          }
+          const cleared = input.noReply === true ? undefined : yield* clearPromptPause(input, current, admittedInfo)
           const pauseNotice =
             input.noReply === true &&
             MessageV2.isNotice(message) &&
@@ -2064,12 +2082,12 @@ const layer = Layer.effect(
           }
           const held = input.noReply !== true && heldWhilePaused(input) && (yield* hold(input.sessionID, message))
           // Written here rather than after the commit, where a wait for the writer left an accepted prompt with no run
-          // to show or stop. A new profile, a cleared pause or a held prompt has already updated the session's time.
+          // to show or stop. A new profile, a pause action or a held prompt has already updated the session's time.
           const permission = Object.entries(input.tools ?? {}).map(
             ([permission, enabled]): PermissionV1.Rule => ({ permission, action: enabled ? "allow" : "deny", pattern: "*" }),
           )
           if (permission.length > 0) yield* sessions.setPermission({ sessionID: input.sessionID, permission })
-          else if (!profiled && !cleared && !held) yield* sessions.touch(input.sessionID)
+          else if (!profiled && !cleared && !held && !pauseNotice) yield* sessions.touch(input.sessionID)
           return { message, held, cleared }
         }).pipe((write) =>
           expectedPause
@@ -2359,7 +2377,8 @@ const layer = Layer.effect(
           const selected = input.selection.model
           const model = Option.getOrUndefined(yield* provider.getModel(selected.providerID, selected.modelID).pipe(Effect.option))
           const route = model && MeridianRouting.routeProvider(model.providerID)
-          if (!model || !route || !MeridianRouting.supports({ provider: route, model, variant: selected.variant ?? null })) return undefined
+          if (!model || !route || !MeridianRouting.supports({ provider: route, model,
+            variant: selected.variant === "default" ? null : selected.variant ?? null })) return undefined
           const item = yield* provider.getProvider(model.providerID)
           const endpoints = routeURLs(yield* MeridianRouting.resolvedTrust(), route, { model, configuredBase: item.options.baseURL })
           if (item.options.fetch == null && endpoints?.inference && endpoints.availability &&
@@ -2430,6 +2449,8 @@ const layer = Layer.effect(
         yield* fork(run.pipe(Effect.ensuring(handOver(held))))
         if (held) (yield* Reopenings)?.delete(held)
       }))
+    // Subagents let go on by themselves, with the pause above them that no longer holds them.
+    const exempt = new Map<SessionID, PauseIdentity>()
 
     const notice = Effect.fnUntraced(function* (
       sessionID: SessionID,
@@ -2546,6 +2567,61 @@ const layer = Layer.effect(
       return yield* MessageV2.filterCompactedEffect(sessionID).pipe(Effect.provideService(Database.Service, database))
     })
 
+    // Whether a pause has something to stop here: a turn, held calls, or a prompt that waits. No run of this engine does
+    // not mean none, as another one may run it.
+    const atWork = Effect.fnUntraced(function* (sessionID: SessionID) {
+      const run = runs.get(sessionID)
+      if (run && !run.drained) return true
+      // Asked of every subagent of a long session, so only a few messages are read, and more only behind a row of notices.
+      return yield* Effect.gen(function* () {
+        const recent = yield* sessions.messages({ sessionID, limit: 4 })
+        const newest = recent.findLast((msg) => !MessageV2.isNotice(msg)) ?? (recent.length
+          ? Option.getOrUndefined(yield* sessions.findMessage(sessionID, (msg) => !MessageV2.isNotice(msg)))
+          : undefined)
+        return !!newest && (newest.info.role === "user" || (!newest.info.error && hasOutstandingTurn(newest)) ||
+          newest.parts.some(isDeferredToolPart))
+      }).pipe(
+        // Deleted since it was listed. The ones after it still have to be asked.
+        Effect.catchIf(NotFoundError.isInstance, () => Effect.succeed(false)),
+        Effect.orDie,
+      )
+    })
+
+    // The pause above a subagent that holds it without a record of its own. One mirrored from the machine where its
+    // session lives does not: that machine cannot lift what is taken over here.
+    const coveringHere = Effect.fnUntraced(function* (sessionID: SessionID) {
+      const above = yield* pauses.covering(sessionID)
+      return above && (yield* canInheritPauseChange(above.root)) ? above : undefined
+    })
+
+    // A subagent let go on by itself is not held again by the pause above it, whether it had a record of it or not.
+    const letGoOn = Effect.fnUntraced(function* (sessionID: SessionID) {
+      const above = yield* coveringHere(sessionID)
+      if (above) exempt.set(sessionID, above)
+    })
+
+    /*
+     * A subagent that starts to run under a pause recorded only on those at work takes it over from the session above.
+     * Asked once per run: a pause that comes later finds the run and is written to it.
+     */
+    const inheritPause = Effect.fnUntraced(function* (session: Session.Info) {
+      if (!session.parentID) return
+      const above = yield* coveringHere(session.id)
+      const freed = exempt.get(session.id)
+      if (freed && !(above && SessionPause.samePause(freed, above))) exempt.delete(session.id)
+      else if (freed) return
+      if (!above) return
+      yield* pauses.mutate({ sessionID: session.id }, (current) =>
+        Effect.gen(function* () {
+          // Read again under the write lock: a release that came first has already freed those it found holding the pause.
+          const still = current ? undefined : yield* coveringHere(session.id)
+          if (!still || !(yield* canInheritPauseChange(session.id))) return
+          const { held: _held, stoppedAt: _stoppedAt, cutTurn: _cutTurn, waiter: _waiter, replaced: _replaced, ...shared } = still
+          yield* pauses.write(session.id, { ...shared, state: pauseState(session.id) })
+        }),
+      ).pipe(Effect.catchTag("PauseChangedError", Effect.die))
+    })
+
     // A run marks a pending pause as paused when it stops; one past its last look at the pause no longer does.
     const pauseState = (sessionID: SessionID) => {
       const run = runs.get(sessionID)
@@ -2587,7 +2663,8 @@ const layer = Layer.effect(
           return pauses.write(input.sessionID, pause).pipe(Effect.as({ pause, changed: true, announce: { next, replaced: current } }))
         })
         .pipe(Effect.catchTag("PauseChangedError", Effect.die))
-      if (announce) yield* announcePause(input, announce.next, { error, preserved, replaced: announce.replaced })
+      if (announce) yield* announcePause(input, announce.next, { error, preserved, replaced: announce.replaced,
+        quiet: SessionPause.stoppedNothing(result.pause) })
       return { sessionID: input.sessionID, ...result }
     })
 
@@ -2599,13 +2676,16 @@ const layer = Layer.effect(
       state: pauseState(input.sessionID),
       source: sourceOf(input.source),
       ...(input.reason !== undefined && { reason: input.reason }),
+      ...(input.until !== undefined && { until: input.until }),
       ...(error && { error }),
     })
 
     // Hands a pause just written down to the live subagents and leaves its notice in the transcript.
-    const announcePause = Effect.fnUntraced(function* (input: PauseInput, next: SessionPause.Info, { error, preserved, replaced }: {
+    const announcePause = Effect.fnUntraced(function* (input: PauseInput, next: SessionPause.Info, { error, preserved, replaced, quiet }: {
       readonly error?: SessionPause.Refusal
       readonly preserved?: boolean
+      /** The pause stopped nothing, so the transcript says nothing of it. */
+      readonly quiet?: boolean
       /** The pause this one took over. */
       readonly replaced?: SessionPause.Info
     }) {
@@ -2618,6 +2698,7 @@ const layer = Layer.effect(
           // through idle children: a grandchild can own a live loop even after its parent finishes.
           const run = runs.get(id)
           if (error && (!run || run.drained)) continue
+          if (SessionPause.onlyAtWork(source) && !(yield* atWork(id))) continue
           yield* live.guard(
             id,
             pauses.mutate(expected, () =>
@@ -2639,6 +2720,7 @@ const layer = Layer.effect(
             ),
           )
         }
+        if (quiet) return
         yield* notice(
           input.sessionID,
           input.notice ??
@@ -2675,6 +2757,31 @@ const layer = Layer.effect(
         return
       yield* sessions.setAgentModel({ sessionID: user.sessionID, agent: selection.agent, model, time: Date.now() })
     })
+
+    // A compaction, and canceled work taken up again, store what waits behind them under new IDs.
+    const storedNow = (session: Session.Info, ids: ReadonlySet<MessageID>): ReadonlySet<MessageID> =>
+      new Set([...ids].map((id) => MovedPromptAliases.resolve(session.metadata, id) ?? id))
+
+    // A newer choice ends what an older one left for the next run, also when it finds no prompt to rewrite itself.
+    const supersedeLeft = (sessionID: SessionID) =>
+      DatabaseTransaction.afterCommit(Effect.sync(() => LeftSelection.drop(sessionID)))
+
+    const expectingRun = <A, E, R>(sessionID: SessionID, work: Effect.Effect<A, E, R>) =>
+      Effect.acquireUseRelease(
+        Effect.sync(() => LeftSelection.expectRun(sessionID)),
+        () => work,
+        (done) => Effect.sync(done),
+      )
+    // Counts from before the fork until the fiber has ended, also one that never got a turn. A sealed owner refuses the
+    // fork, and then nothing is left to wait for.
+    const expectingFork = <A, E, E2, R>(sessionID: SessionID, forked: Effect.Effect<Fiber.Fiber<A, E>, E2, R>) =>
+      Effect.suspend(() => {
+        const done = LeftSelection.expectRun(sessionID)
+        return forked.pipe(
+          Effect.tap((fiber) => Effect.sync(() => void fiber.addObserver(done))),
+          Effect.onError(() => Effect.sync(done)),
+        )
+      })
 
     const hasPauseExpectation = (input: SessionPause.Expected) =>
       input.expectedPauseAt !== undefined || input.expectedPauseSource !== undefined
@@ -2730,12 +2837,14 @@ const layer = Layer.effect(
             return yield* new SessionPause.ChangedError({ sessionID: input.sessionID })
           // A reopened recovery sends its input on the receipt's own route; the TUI's current choice must not retarget it.
           const selection = ParkedChildRecovery.reopensReceipt(session, current) ? undefined : input.selection
+          if (selection) yield* supersedeLeft(input.sessionID)
           let exact = resume?.kind === "escape" ? resume.messageID : current.error?.retryMessageID
           if (selection && resume?.kind === "selection") {
             const run = runs.get(input.sessionID)
-            if (run && !run.drained && current.state === "pending") {
+            if (run && !run.drained && (current.state === "pending" || !needsResume(current, 0))) {
               // The streaming step may finish or require another step. Let its next history read decide, but
-              // never retarget an input admitted after this transaction clears the pause.
+              // never retarget an input admitted after this transaction clears the pause. A run that has just begun
+              // decides too when the pause names no work itself: a prompt an earlier pause held is known only from history.
               const ids = yield* db
                 .select({ id: MessageTable.id })
                 .from(MessageTable)
@@ -2783,6 +2892,25 @@ const layer = Layer.effect(
           return current
         }),
       )
+    })
+
+    // Nothing lifts a final recovery pause, so a prompt held there would never run and its sender never hear.
+    const refuseFinal = (pause: SessionPause.Info | undefined) => pause && ParkedChildRecovery.isFinal(pause)
+      ? Effect.fail(new AdmissionRejected({ message: pause.reason ?? "Relaunch the subagent." }))
+      : Effect.void
+
+    const clearPromptPause = Effect.fnUntraced(function* (input: PromptInput, session: Session.Info, message: SessionV1.User) {
+      const pause = yield* pauses.get(input.sessionID)
+      if (!pause) return undefined
+      yield* refuseFinal(pause)
+      const escape = liftedByRoute(session, pause, message)
+      if (heldWhilePaused(input) && !escape) return undefined
+      return yield* clearPause(
+        { sessionID: input.sessionID, source: { kind: "api", client: "prompt" } },
+        escape ? { kind: "escape", messageID: message.id } : undefined,
+      ).pipe(Effect.catchTag("PauseChangedError", () => Effect.fail(new AdmissionRejected({
+        message: (ParkedChildRecovery.isRecovery(pause) && pause.reason) || "This session's pause cannot be lifted by a prompt",
+      }))))
     })
 
     /*
@@ -2879,6 +3007,19 @@ const layer = Layer.effect(
       return { released, skipped: skipped.length }
     })
 
+    /*
+     * Whether a prompt a lifted pause held has to go on waiting for a resubmitted input. The receipt of an engine that is
+     * gone is settled first, as before any run. One still open belongs to an engine that may live, which reads the prompt
+     * itself, and a recovery pause that came of it is the parent's to end: a run started here would die on either.
+     */
+    const awaitsReceipt = (sessionID: SessionID) => Effect.gen(function* () {
+      yield* reconcileChild(sessionID)
+      const session = yield* sessions.get(sessionID)
+      return SessionPause.read(session.metadata) !== undefined ||
+        ParkedChildResubmission.receipts(session)?.some(({ state }) => state !== "settled") !== false
+    }).pipe(Effect.catchCause((cause) =>
+      Effect.logWarning("held prompt not started", { "session.id": sessionID, cause: Cause.pretty(cause) }).pipe(Effect.as(true))))
+
     // Wake readers only after the transaction committed, outside its inherited connection context.
     const finishRelease = Effect.fnUntraced(function* (input: UnpauseInput, root: SessionPause.Info | undefined) {
       const { released, skipped } = yield* releaseInherited(input.sessionID, root, hasPauseExpectation(input))
@@ -2893,11 +3034,23 @@ const layer = Layer.effect(
           orphans.push(sessionID)
           continue
         }
-        // Another process runs it, or nothing does. The session itself is the caller's to run.
-        else if (sessionID !== input.sessionID) yield* dropTakingUp(sessionID, pause)
+        else if (sessionID !== input.sessionID) {
+          // An idle one whose prompt the pause held answers it now. Its sender got the prompt back and does not wait.
+          // Any other is run by another process, or by nothing. The session itself is the caller's to run.
+          const run = runs.get(sessionID)
+          if (pause.held?.length && pause.state === "paused" && pause.stoppedAt === undefined && (!run || run.drained) &&
+              !reopening.has(sessionID) && !(yield* awaitsReceipt(sessionID)))
+            yield* drive(sessionID, undefined, () => true, hasPauseExpectation(input)).pipe(
+              Effect.ignore,
+              Effect.ensuring(dropTakingUp(sessionID, pause)),
+              (work) => OwnerQuiescence.fork(work, scope),
+              OwnerQuiescence.subject(sessionID),
+            )
+          else yield* dropTakingUp(sessionID, pause)
+        }
         if (signal || sessionID !== input.sessionID || reopening.get(sessionID)?.waited) yield* handOver(reopening.get(sessionID))
       }
-      if (root) {
+      if (root && (skipped || !SessionPause.stoppedNothing(root))) {
         const at = Date.now()
         const source = sourceOf(input.source)
         const text = input.notice === undefined
@@ -3036,7 +3189,7 @@ const layer = Layer.effect(
       const history = yield* MessageV2.filterCompactedEffect(sessionID).pipe(Effect.provideService(Database.Service, database))
       const deferred = history.reduce((count, message) => count + message.parts.filter(isDeferredToolPart).length, 0)
       const resume = yield* Effect.gen(function* () {
-        if (!selection || observed?.state !== "pending") return
+        if (!selection || !observed || (observed.state !== "pending" && needsResume(observed, deferred))) return
         const ids = yield* db.select({ id: MessageTable.id }).from(MessageTable)
           .where(eq(MessageTable.session_id, sessionID)).all().pipe(Effect.orDie)
         const withdrawn = withdrawals.get(sessionID)
@@ -3072,6 +3225,8 @@ const layer = Layer.effect(
             !(yield* reopenRecovered(session, current)))
             return yield* new SessionPause.ChangedError({ sessionID })
 
+          // Before the handoff below is told that it is committed: what that one leaves must stay.
+          if (selection) yield* supersedeLeft(sessionID)
           const exact = !handoff && !rule.turnEnd && user?.role === "user" ? user.id : retry
           if (exact) yield* DatabaseTransaction.afterCommit(Effect.sync(() => releasedInput.set(sessionID, exact)))
           if (handoff && resume) {
@@ -3079,8 +3234,10 @@ const layer = Layer.effect(
             handoff.resume = resume
             yield* DatabaseTransaction.afterCommit(Deferred.succeed(resume.committed, true).pipe(Effect.asVoid))
           } else if (selection && user?.role === "user") yield* applyResumeSelection(user, selection, true)
-          const recorded = yield* sessions.recordExecution(sessionID, (row) => Effect.succeed(row.time.archived === undefined))
-          if (!recorded) return yield* new SessionPause.ChangedError({ sessionID })
+          // Nothing runs after a pause that stopped nothing, so there is no execution to record.
+          if ((deferred > 0 || !SessionPause.stoppedNothing(current)) &&
+            !(yield* sessions.recordExecution(sessionID, (row) => Effect.succeed(row.time.archived === undefined))))
+            return yield* new SessionPause.ChangedError({ sessionID })
           yield* endPause(sessionID, current)
           return { pause: current, deferred }
         }),
@@ -3095,6 +3252,7 @@ const layer = Layer.effect(
       const current = guarded ? guarded.pause : yield* release(input)
       const reopened = reopening.has(input.sessionID)
       const { orphans, ...result } = yield* finishRelease(input, current).pipe(
+        Effect.tap(() => letGoOn(input.sessionID)),
         Effect.onError(() => dropTakingUp(input.sessionID, current)),
       )
       if (!current) {
@@ -3127,13 +3285,16 @@ const layer = Layer.effect(
             Effect.ignore,
             Effect.ensuring(dropTakingUp(input.sessionID, current)),
           ),
-          (run) => OwnerQuiescence.fork(run, scope),
+          (run) => {
+            const forked = OwnerQuiescence.fork(run, scope)
+            return input.selection ? expectingFork(input.sessionID, forked) : forked
+          },
         )
       else if (!orphans.includes(input.sessionID)) yield* dropTakingUp(input.sessionID, current)
       yield* resumeOrphans(orphans, guarded !== undefined)
       return { sessionID: input.sessionID, deferred, ...result }
       // A caller that goes away halfway, as Portal on a phone does, would leave subagents paused and their work idle.
-    }, handingOver, Effect.uninterruptible)
+    }, handingOver, (work, input) => input.selection ? expectingRun(input.sessionID, work) : work, Effect.uninterruptible)
 
     const neverRun = Effect.fnUntraced(function* (parts: DeferredToolPart[], reason: string, at: number) {
       for (const part of parts)
@@ -3676,7 +3837,7 @@ const layer = Layer.effect(
       const done = Latch.makeUnsafe(false)
       const accepted = admission ?? (yield* Deferred.make<void, AdmissionError>())
       admitting.set(key, { done, admission: accepted })
-      return yield* Effect.gen(function* () {
+      return yield* handingOver(Effect.gen(function* () {
         // A stored exact-ID reply does not authorize execution, or bypass protected history.
         const session = yield* sessions.requireExecutionHome(input.sessionID)
         yield* MessageHistoryState.assertWritable(session)
@@ -3691,9 +3852,16 @@ const layer = Layer.effect(
           yield* Deferred.succeed(accepted, undefined)
           return replied.value
         }
+        if (input.messageID) {
+          const moved = MovedPromptAliases.find(session.metadata, messageID)
+          if (moved && !session.revert) {
+            const retried = yield* retryMoved(input, moved, accepted)
+            if (retried) return retried
+          }
+        }
         yield* SessionArchive.check(session, input)
-        return yield* admit({ ...input, messageID }, accepted, expectedPause)
-      }).pipe(
+        return yield* admit({ input, messageID, admission: accepted, expectedPause })
+      })).pipe(
         Effect.onExit((exit) =>
           Effect.gen(function* () {
             if (yield* Deferred.isDone(accepted)) return
@@ -3707,17 +3875,17 @@ const layer = Layer.effect(
               return
             }
             // Event projection can commit before publication/readback fails. Only a confirmed absence is rejection.
-            const stored = yield* db
-              .select({ data: MessageTable.data })
-              .from(MessageTable)
-              .where(and(eq(MessageTable.id, messageID), eq(MessageTable.session_id, input.sessionID)))
-              .get()
-              .pipe(Effect.exit)
+            const stored = yield* Effect.gen(function* () {
+              const row = yield* db.select({ data: MessageTable.data }).from(MessageTable)
+                .where(and(eq(MessageTable.id, messageID), eq(MessageTable.session_id, input.sessionID))).get()
+              return row?.data.role === "user" ||
+                (input.messageID !== undefined && (yield* movedPromptID(input.sessionID, messageID)) !== undefined)
+            }).pipe(Effect.exit)
             if (Exit.isFailure(stored)) {
               yield* Deferred.failCause(accepted, Cause.die(Cause.squash(stored.cause)))
               return
             }
-            if (stored.value?.data.role === "user") {
+            if (stored.value) {
               yield* Deferred.succeed(accepted, undefined)
               return
             }
@@ -3743,65 +3911,167 @@ const layer = Layer.effect(
       )
     }, (work, input) => OwnerQuiescence.activity(work).pipe(OwnerQuiescence.subject(input.sessionID)))
 
+    const movedPromptID = Effect.fnUntraced(function* (sessionID: SessionID, messageID: MessageID) {
+      const row = yield* db.select({ metadata: SessionTable.metadata }).from(SessionTable)
+        .where(eq(SessionTable.id, sessionID)).get().pipe(Effect.orDie)
+      return MovedPromptAliases.find(row?.metadata ?? undefined, messageID)
+    })
+
+    const retryMoved = Effect.fnUntraced(function* (
+      input: PromptInput,
+      messageID: MessageID,
+      admission: Deferred.Deferred<void, AdmissionError>,
+    ) {
+      const session = yield* sessions.requireExecutionHome(input.sessionID)
+      yield* MessageHistoryState.assertWritable(session)
+      if (session.revert) return undefined
+      for (let current = messageID; ; ) {
+        yield* rejectReceiptOverwrite(current)
+        const message = yield* MessageV2.get({ sessionID: input.sessionID, messageID: current }).pipe(
+          Effect.provideService(Database.Service, database),
+          Effect.catchTag("NotFoundError", () => Effect.void),
+        )
+        if (!message || message.info.role !== "user") {
+          const moved = yield* movedPromptID(input.sessionID, current)
+          if (!moved || moved === current) return yield* new AdmissionRejected({ message: "The moved prompt no longer exists" })
+          current = moved
+          continue
+        }
+        const answered = yield* answerTo(input.sessionID, current)
+        if (Option.isSome(answered)) {
+          yield* Deferred.succeed(admission, undefined)
+          return answered.value
+        }
+        if (input.noReply || message.info.noReply) {
+          yield* Deferred.succeed(admission, undefined)
+          return message
+        }
+        // A step for a later prompt can have read this one in the same request, but its parent alone does not prove it.
+        const history = yield* sessions.messages({ sessionID: input.sessionID }).pipe(Effect.orDie)
+        const laterInputs = new Set(history.filter((msg) => isQueuedInput(msg) &&
+          compareMessageTime(msg.info, message.info) > 0).map((msg) => msg.info.id))
+        if (history.some(({ info }) => info.role === "assistant" && !info.summary && laterInputs.has(info.parentID))) {
+          yield* Deferred.succeed(admission, undefined)
+          return message
+        }
+        const info = message.info
+        // As before any admission: a pause whose input an old home may have sent becomes the relaunch pause first.
+        yield* retireUnsendable(input.sessionID)
+        const prepared = yield* live.guard(input.sessionID, DatabaseTransaction.boundedBatch(db, Effect.gen(function* () {
+          const owner = yield* sessions.requireExecutionHome(input.sessionID)
+          yield* MessageHistoryState.assertWritable(owner)
+          if (owner.revert) return { reverted: true } as const
+          const present = yield* db.select({ id: MessageTable.id }).from(MessageTable)
+            .where(and(eq(MessageTable.id, info.id), eq(MessageTable.session_id, input.sessionID))).get()
+            .pipe(Effect.orDie)
+          if (!present) return undefined
+          yield* rejectReceiptOverwrite(info.id)
+          const pause = yield* pauses.get(input.sessionID)
+          yield* refuseFinal(pause)
+          if (pause && heldWhilePaused(input) && !liftedByRoute(owner, pause, info)) return { held: true } as const
+          yield* SessionArchive.admit(sessions, input)
+          const cleared = yield* clearPromptPause(input, owner, info)
+          return { held: false, cleared } as const
+        })).pipe(Effect.catchTag("SqlError", Effect.die)))
+        if (!prepared) {
+          const moved = yield* movedPromptID(input.sessionID, current)
+          if (!moved || moved === current) return yield* new AdmissionRejected({ message: "The moved prompt no longer exists" })
+          current = moved
+          continue
+        }
+        if (prepared.reverted) return undefined
+        if (prepared.held) {
+          yield* Deferred.succeed(admission, undefined)
+          return message
+        }
+        const driven = yield* runAdmitted(input.sessionID, info, { admission, cleared: prepared.cleared })
+        if (driven.info.role === "assistant" && driven.info.parentID === info.id) return driven
+        return Option.getOrElse(yield* answerTo(input.sessionID, info.id), () => message)
+      }
+    })
+
+    const answerTo = (sessionID: SessionID, messageID: MessageID) => sessions
+      .findMessage(sessionID, (msg) => msg.info.role === "assistant" && msg.info.parentID === messageID)
+      .pipe(Effect.orDie)
+
     const reply = Effect.fnUntraced(function* (sessionID: SessionID, messageID: MessageID) {
       const stored = yield* MessageV2.get({ sessionID, messageID }).pipe(
         Effect.provideService(Database.Service, database),
         Effect.option,
       )
       if (Option.isNone(stored)) return Option.none<SessionV1.WithParts>()
-      return yield* sessions
-        .findMessage(sessionID, (msg) => msg.info.role === "assistant" && msg.info.parentID === messageID)
-        .pipe(Effect.orDie)
+      return yield* answerTo(sessionID, messageID)
     })
 
-    const admit = Effect.fnUntraced(function* (
-      input: PromptInput,
-      admission: Deferred.Deferred<void, AdmissionError>,
-      expectedPause?: PauseIdentity,
-    ) {
-      const { message, held, cleared } = yield* createUserMessage(input, expectedPause).pipe(
-        Busy.track("prompt.admit", { session: input.sessionID, root: true }),
-      )
-      if (input.noReply === true || held) {
-        yield* Deferred.succeed(admission, undefined)
-        return message
+    const admit = Effect.fnUntraced(function* ({ input, messageID, admission, expectedPause }: {
+      readonly input: PromptInput
+      readonly messageID: MessageID
+      readonly admission: Deferred.Deferred<void, AdmissionError>
+      readonly expectedPause?: PauseIdentity
+    }) {
+      while (true) {
+        const result = yield* createUserMessage({ ...input, messageID }, expectedPause, input.messageID).pipe(
+          Busy.track("prompt.admit", { session: input.sessionID, root: true }),
+        )
+        if (input.unpause === true) yield* letGoOn(input.sessionID)
+        if (result.moved !== undefined) {
+          const retried = yield* retryMoved(input, result.moved, admission)
+          if (retried) return retried
+          continue
+        }
+        const { message, held, cleared } = result
+        if (input.noReply === true || held) {
+          yield* Deferred.succeed(admission, undefined)
+          return message
+        }
+        return yield* runAdmitted(input.sessionID, message.info, { admission, cleared })
       }
-      const start = { sessionID: input.sessionID, stopped: false, idles: cleared !== undefined }
+    })
+
+    const runAdmitted = Effect.fnUntraced(function* (
+      sessionID: SessionID,
+      info: SessionV1.User,
+      { admission, cleared }: {
+        readonly admission: Deferred.Deferred<void, AdmissionError>
+        readonly cleared: SessionPause.Info | undefined
+      },
+    ) {
+      const start = { sessionID, stopped: false, idles: cleared !== undefined }
       starting.add(start)
       yield* Deferred.succeed(admission, undefined)
       let driven = false
       // A caller that went away leaves its run going, which takes the entry itself.
       const dropUnlessLeft = <A, E>(exit: Exit.Exit<A, E>) =>
-        Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause) ? Effect.void : dropTakingUp(input.sessionID, cleared)
+        Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause) ? Effect.void : dropTakingUp(sessionID, cleared)
       return yield* Effect.gen(function* () {
-        if (cleared) yield* releaseAdmitted(input.sessionID, cleared)
+        if (cleared) yield* releaseAdmitted(sessionID, cleared)
         driven = true
         // A linked turn this prompt unpaused, or found at rest behind a cancelled compaction, goes first; the prompt's caller
         // waits for its own answer. A Stop marks every start of the session, so it stops both. The linked drive has a start
         // of its own because a run that begins already stopped takes its mark off: with one start for both, a Stop before
         // the linked run was recorded would be used up there, and this prompt's run would start after all.
-        const linkedStart = { sessionID: input.sessionID, stopped: start.stopped, idles: false }
+        const linkedStart = { sessionID: sessionID, stopped: start.stopped, idles: false }
         starting.add(linkedStart)
         const linked = yield* Effect.gen(function* () {
-          if (linkedStart.stopped || !(cleared || !runs.has(input.sessionID)) || !(yield* storedLinkedTurn(input.sessionID))) return
-          return yield* drive(input.sessionID, undefined, undefined, false, linkedStart).pipe(Effect.onExit(dropUnlessLeft), Effect.exit)
+          if (linkedStart.stopped || !(cleared || !runs.has(sessionID)) || !(yield* storedLinkedTurn(sessionID))) return
+          return yield* drive(sessionID, undefined, undefined, false, linkedStart).pipe(Effect.onExit(dropUnlessLeft), Effect.exit)
         }).pipe(Effect.ensuring(Effect.sync(() => starting.delete(linkedStart))))
         // An ESC that stopped it stopped this prompt too.
         if (linked && Exit.isSuccess(linked) && linked.value.info.role === "assistant" &&
           (MessageV2.isCanceled(linked.value.info) || linked.value.info.ended === "cancel") &&
-          compareMessageTime(linked.value.info, message.info) > 0) return linked.value
-        return yield* drive(input.sessionID, message.info.id, undefined, false, start)
+          compareMessageTime(linked.value.info, info) > 0) return linked.value
+        return yield* drive(sessionID, info.id, undefined, false, start)
       }).pipe(
         Effect.mapError(MachineProvenance.afterAdmission),
-        Effect.onExit((exit) => driven ? dropUnlessLeft(exit) : dropTakingUp(input.sessionID, cleared)),
+        Effect.onExit((exit) => driven ? dropUnlessLeft(exit) : dropTakingUp(sessionID, cleared)),
         Effect.ensuring(Effect.sync(() => starting.delete(start))),
         // The release showed the session as busy for a run to come. One that never came leaves nobody else to end that.
-        Effect.ensuring(Effect.suspend(() => (start.idles ? idleWithoutRun(input.sessionID) : Effect.void))),
+        Effect.ensuring(Effect.suspend(() => (start.idles ? idleWithoutRun(sessionID) : Effect.void))),
         // The sender has its answer. Giving up on a write from here on would leave the prompt stored and never run,
         // unless a Stop came: then what is left shares a minute, as the closing writes of a run do.
         Effect.provideService(DatabaseTransaction.Deadline, SessionRunState.runDeadline(() => start.stopped)),
       )
-    }, handingOver)
+    })
 
     // What an admitted prompt still writes for the pause it cleared, shown as busy although no run exists yet.
     const releaseAdmitted = Effect.fnUntraced(function* (sessionID: SessionID, cleared: SessionPause.Info) {
@@ -3971,6 +4241,10 @@ const layer = Layer.effect(
         let failures = 0
         let brokenSteps = 0
         let nextInput: MessageID | undefined
+        // The step already sent once more to have its refusal proven.
+        let askedForProof = 0
+        // The prompt whose turn this run last took a step of.
+        let answering: MessageID | undefined
         let activeRelease: MessageID | undefined
         let childHandoff: ParkedChildResubmission.Receipt | undefined
         let handoffSent = false
@@ -3997,8 +4271,21 @@ const layer = Layer.effect(
           return copy ? wasRead(copy) : run.withdrawn.has(id) || (run.seen.has(id) && !behind.has(id))
         }
         const session = yield* sessions.requireExecutionHome(sessionID)
+        yield* inheritPause(session)
         const previousIdle = AutoSwitch.begin(sessionID)
         let declinedReturn = false
+        // Once the other side cannot go on, a session that left its own early is back on it for the rest of the turn.
+        let declinedEarly = false
+        // At most one switch each way in a run, early ones and those a refusal forced counted together: once it left or
+        // came home it does not leave early again, and a refusal at home does not send it back to the side it was on
+        // early, on whatever route and whether or not anything was sent there, nor to one that could not take an early
+        // move. Only a return the policy asked for and a departure it withdrew leave that way open. A later run may still switch when its own side turns out to be spent.
+        let mayLeaveEarly = true
+        let earlySide: ReturnType<typeof MeridianRouting.routeProvider>
+        const wasThereEarly = ({ target }: AutoSwitchSchema.Episode) => {
+          mayLeaveEarly = false
+          earlySide = MeridianRouting.routeProvider(target.providerID)
+        }
         // After a compaction failed, how full the conversation must be for another one on the same model. Another model
         // has its own limit. The first step of a run takes it from what an earlier run stored: without that, a session
         // whose compaction always fails would send all its requests again at every wake. An unpause does try again.
@@ -4015,6 +4302,58 @@ const layer = Layer.effect(
           !compactAgain || !sameRoute(compactAgain.model, route) || tokenCount(tokens) >= compactAgain.at
         const turnSpan = yield* Busy.Current
         let stepSpan: Busy.Span | undefined
+        // Puts the input this run answers next on the selection of an unpause. The session's own profile follows only
+        // while no input newer than those the selection was meant for has come in.
+        const takeSelection = Effect.fnUntraced(function* (
+          messageID: MessageID,
+          selection: ResumeSelection,
+          inputs: ReadonlySet<MessageID>,
+          current: () => boolean = () => true,
+        ) {
+          yield* input?.advance(true) ?? Effect.void
+          yield* live
+            .guard(
+              sessionID,
+              DatabaseTransaction.batch(
+                db,
+                Effect.gen(function* () {
+                  if (!current()) return
+                  const target = yield* MessageV2.get({ sessionID, messageID }).pipe(
+                    Effect.provideService(Database.Service, database),
+                    Effect.option,
+                  )
+                  if (Option.isNone(target) || target.value.info.role !== "user") return
+                  const newest = yield* sessions
+                    .findMessage(sessionID, (msg) => msg.info.role === "user" && !MessageV2.isNotice(msg))
+                    .pipe(Effect.orDie)
+                  yield* applyResumeSelection(
+                    target.value.info,
+                    selection,
+                    Option.isSome(newest) && inputs.has(newest.value.info.id),
+                  )
+                }),
+              ),
+            )
+            .pipe(Effect.orDie)
+        })
+        // A failed step ends the run before it reads what waits behind it. The next run gets the selection for exactly
+        // those inputs, and for nothing when none is left. While another pause is in force, whoever lifts that one decides.
+        const leaveSelection = Effect.fnUntraced(function* () {
+          const { resume } = run
+          if (!resume || !(yield* Deferred.await(resume.committed))) return
+          const history = yield* MessageV2.filterCompactedEffect(sessionID).pipe(
+            Effect.provideService(Database.Service, database),
+          )
+          const inputs = new Set(history.flatMap((msg) =>
+            msg.info.role === "user" && !MessageV2.isNotice(msg) && !isLoopTask(msg) && resume.eligible.has(msg.info.id) &&
+              !run.seen.has(msg.info.id) && !run.withdrawn.has(msg.info.id) ? [msg.info.id] : []))
+          if (inputs.size === 0 || (yield* pauses.get(sessionID))) return
+          // Read last and without yielding: a Stop takes the selection off this run, and another run may own the session.
+          if (run.resume !== resume || runs.get(sessionID) !== run) return
+          run.resume = undefined
+          LeftSelection.leave(sessionID, { selection: resume.selection, inputs })
+        })
+        let failed = false
 
         turnLoop: while (true) {
           stepSpan = Busy.swap(stepSpan, "session.step", { parent: turnSpan, session: sessionID, detail: `${step + 1}` })
@@ -4023,7 +4362,7 @@ const layer = Layer.effect(
           const stepSession = yield* sessions.requireExecutionHome(sessionID)
           const chosen = chosenProfile(stepSession)
           // Read from the session itself: what it sends must not depend on whether this engine may switch it.
-          const hasSwitched = !!AutoSwitch.stored(stepSession).episode
+          let hasSwitched = !!AutoSwitch.stored(stepSession).episode
           yield* status.set(sessionID, { type: "busy" })
           yield* Effect.logInfo("loop", { "session.id": sessionID, step })
 
@@ -4241,35 +4580,23 @@ const layer = Layer.effect(
             const committed = yield* Deferred.await(resume.committed)
             if (run.resume !== resume) continue
             run.resume = undefined
-            if (committed && resume.eligible.has(lastUser.id)) {
-              yield* input?.advance(true) ?? Effect.void
-              yield* live
-                .guard(
-                  sessionID,
-                  DatabaseTransaction.batch(
-                    db,
-                    Effect.gen(function* () {
-                      const target = yield* MessageV2.get({ sessionID, messageID: lastUser.id }).pipe(
-                        Effect.provideService(Database.Service, database),
-                        Effect.option,
-                      )
-                      if (Option.isNone(target) || target.value.info.role !== "user") return
-                      const newest = yield* sessions
-                        .findMessage(sessionID, (msg) => msg.info.role === "user" && !MessageV2.isNotice(msg))
-                        .pipe(Effect.orDie)
-                      yield* applyResumeSelection(
-                        target.value.info,
-                        resume.selection,
-                        Option.isSome(newest) && resume.eligible.has(newest.value.info.id),
-                      )
-                    }),
-                  ),
-                )
-                .pipe(Effect.orDie)
+            const eligible = storedNow(stepSession, resume.eligible)
+            if (committed && eligible.has(lastUser.id)) {
+              yield* takeSelection(lastUser.id, resume.selection, eligible)
               if (!rule.turnEnd) nextInput = lastUser.id
             }
             continue
           }
+          const left = LeftSelection.get(sessionID)
+          const inputs = left && storedNow(stepSession, left.inputs)
+          if (left && inputs?.has(lastUser.id)) {
+            // A newer choice can be committed while this waits for the writer.
+            yield* takeSelection(lastUser.id, left.selection, inputs, () => LeftSelection.get(sessionID) === left)
+            LeftSelection.drop(sessionID)
+            if (!rule.turnEnd) nextInput = lastUser.id
+            continue
+          }
+          LeftSelection.drop(sessionID)
           const resumed = released !== undefined && released !== activeRelease
           activeRelease = released
           const deferred = lastAssistantMsg?.parts.filter(isDeferredToolPart) ?? []
@@ -4307,6 +4634,7 @@ const layer = Layer.effect(
           }
 
           input?.select(lastUser.id, resumed)
+          answering = lastUser.id
           step++
           if (step === 1)
             yield* title({
@@ -4319,7 +4647,7 @@ const layer = Layer.effect(
           const preferredRoute = {
             ...lastUser.model,
             agent: handoff ? lastUser.agent : yield* effectivePrimaryAgent(lastUser),
-            variant: lastUser.model.variant ?? null,
+            variant: lastUser.model.variant === "default" ? null : lastUser.model.variant ?? null,
           }
           const withoutForeignReasoning = (messages: SessionV1.WithParts[], model: Provider.Model) =>
             hasSwitched ? AutoSwitchTranscript.withoutForeignReasoning(messages, model) : messages
@@ -4333,6 +4661,7 @@ const layer = Layer.effect(
             switchState?.policy?.enabled &&
             settledAlternate &&
             !settledAlternate.returnPending &&
+            !(settledAlternate.early && declinedEarly) &&
             AutoSwitch.same(settledAlternate.source, preferredRoute) &&
             AutoSwitch.same(switchState.source, preferredRoute) &&
             switchState.policy.alternates.some((route) => AutoSwitch.sameCandidate(route, settledAlternate.target))
@@ -4341,22 +4670,28 @@ const layer = Layer.effect(
           // A one-turn profile on another route than the session's runs on its own: the standing alternate is the
           // session's, so that turn neither takes it nor ends it.
           const detached = MessageV2.isOneTurn(lastUser) && !AutoSwitch.same(switchState?.source ?? null, preferredRoute)
-          if (
-            switchState &&
-            settledAlternate &&
-            !sticky &&
-            !detached &&
-            !(yield* AutoSwitch.save(sessions, switchState, {
-              episode: { ...settledAlternate, state: "returned", returnPending: false },
-            }))
-          )
-            continue
+          if (switchState && settledAlternate && !sticky && !detached) {
+            if (settledAlternate.early) wasThereEarly(settledAlternate)
+            if (!(yield* AutoSwitch.save(sessions, switchState, { episode: AutoSwitch.returned(settledAlternate) }))) continue
+          }
+          // What says that no cache holds the history: a summary that was made, or that no request was ever sent. A
+          // compaction that failed left the history as it was.
+          const summarized = lastCounted?.summary === true && !lastCounted.error && lastCounted.finish !== "error"
+          let facts: AutoSwitch.EarlyFacts | undefined
+          const earlyFacts = () => {
+            if (facts) return facts
+            const lastRequestAt = unwithdrawn.reduce<number | undefined>(
+              (latest, { info }) => info.role === "assistant" ? Math.max(latest ?? 0, info.time.created) : latest, undefined)
+            return facts = { compacted: summarized || lastRequestAt === undefined, ...(lastRequestAt !== undefined && { lastRequestAt }) }
+          }
           const admitted = previousIdle !== undefined ? msgs.find((msg) => msg.info.id === lastUser.id) : undefined
           const acceptedAt = admitted ? AutoSwitchAdmission.acceptedAt(admitted) : undefined
           const newSubmission = previousIdle !== undefined && acceptedAt !== undefined && acceptedAt > previousIdle
-          const returnRoute = sticky && !sticky.returnCooldown && switchState && !declinedReturn && step === 1 && newSubmission &&
+          const mayReturn = sticky && !sticky.returnCooldown && switchState && !declinedReturn && step === 1 && newSubmission &&
             lastAssistant?.parentID !== lastUser.id && tasks.every((task) => task.type === "compaction") &&
-            AutoSwitch.returnEnabled(switchState) ? sticky : undefined
+            AutoSwitch.returnEnabled(switchState)
+          const earlyReturn = switchState && mayReturn && sticky?.early ? yield* AutoSwitch.earlyMove(switchState, "return", earlyFacts()) : undefined
+          const returnRoute = mayReturn && (!sticky?.early || earlyReturn) ? sticky : undefined
           const returnModel = returnRoute ? yield* provider.getModel(lastUser.model.providerID, lastUser.model.modelID).pipe(Effect.option) : undefined
           const preferredProvider = MeridianRouting.routeProvider(preferredRoute.providerID)
           const returnPreservation = returnRoute && switchState && CybersecPreservation.stored(switchState.session)
@@ -4373,14 +4708,16 @@ const layer = Layer.effect(
           const returning = returnFreshUntil !== undefined && returnRoute && switchState && returnPreservation ?
             { episode: returnRoute, revision: switchState.revision, policyRevision: switchState.policy?.policyRevision,
               preservationRevision: preferredRoute.providerID === "anthropic" ? returnPreservation.revision : undefined,
-              validUntil: returnFreshUntil } : undefined
+              validUntil: Math.min(returnFreshUntil, earlyReturn?.validUntil ?? Infinity) } : undefined
           const latestInputIsCurrent = Effect.fnUntraced(function* () {
             if (runs.get(sessionID) !== run || run?.resume || (yield* pauses.get(sessionID))) return false
             if ((yield* permission.list()).some((request) => request.sessionID === sessionID)) return false
             const newest = yield* sessions
               .findMessage(sessionID, (message) => message.info.role === "user" && !MessageV2.isNotice(message))
               .pipe(Effect.orDie)
-            return newest._tag === "Some" && newest.value.info.id === lastUser.id && !run?.resume
+            // A prompt waiting behind this one for the same model takes nothing back; one that names another does.
+            return newest._tag === "Some" && newest.value.info.role === "user" && !run?.resume &&
+              (newest.value.info.id === lastUser.id || sameRoute(newest.value.info.model, lastUser.model))
           })
           const recordReturn = Effect.fnUntraced(function* () {
             if (!returning || !(yield* latestInputIsCurrent())) return false
@@ -4390,13 +4727,102 @@ const layer = Layer.effect(
               (returning.preservationRevision !== undefined &&
                 CybersecPreservation.stored(fresh.session).revision !== returning.preservationRevision) ||
               !AutoSwitch.same(fresh.source, preferredRoute)) return false
+            const early = returning.episode.early ? yield* AutoSwitch.earlyMove(fresh, "return", earlyFacts()) : undefined
+            if (returning.episode.early && !early) return false
+            const validUntil = Math.min(returning.validUntil, early?.validUntil ?? Infinity)
+            mayLeaveEarly = false
             return yield* AutoSwitch.save(sessions, fresh, {
-              episode: { ...returning.episode, state: "returned", returnPending: false, autoReturnedTurnID: lastUser.id },
-              valid: () => latestInputIsCurrent().pipe(Effect.map((valid) => valid && Date.now() <= returning.validUntil)),
+              episode: { ...AutoSwitch.returned(returning.episode), autoReturnedTurnID: lastUser.id },
+              valid: () => latestInputIsCurrent().pipe(Effect.map((valid) => valid && Date.now() <= validUntil)),
             })
+          })
+          const alternateFor = Effect.fnUntraced(function* (candidate: AutoSwitchSchema.Route, sourceAgent: Agent.Info) {
+            if (!AutoSwitch.eligiblePair(preferredRoute, candidate)) return undefined
+            const targetProvider = MeridianRouting.routeProvider(candidate.providerID)
+            const target = yield* provider
+              .getModel(ProviderV2.ID.make(candidate.providerID), ModelV2.ID.make(candidate.modelID))
+              .pipe(Effect.option)
+            const candidates = candidate.agent === sourceAgent.name ? [sourceAgent] :
+              (yield* agents.list()).filter((item) => !item.hidden && item.mode === "primary" &&
+                AutoSwitch.sameCandidate(candidate, { ...candidate, agent: item.name }))
+            const targetAgent = candidates.length === 1 ? candidates[0] : undefined
+            if (!targetAgent || target._tag === "None" || !targetProvider) return undefined
+            const route = { ...candidate, agent: targetAgent.name }
+            if (target.value.api.id !== route.modelID ||
+              !MeridianRouting.supports({ provider: targetProvider, model: target.value, variant: route.variant }) ||
+              (route.agent !== preferredRoute.agent && lastUser.system) ||
+              !(yield* AutoSwitch.authorizeAgent({
+                sessionID, source: preferredRoute, target: route, sourceAgent, targetAgent, plugin,
+              }))) return undefined
+            return { route, targetAgent, target: target.value, targetProvider }
+          })
+          // An account pin holds the session on its provider. It is a header, which the model, the provider or a plugin sets.
+          const homePinned = Effect.fnUntraced(function* () {
+            const found = yield* provider.getModel(lastUser.model.providerID, lastUser.model.modelID).pipe(Effect.option)
+            // Without the model nothing says that it is free of a pin.
+            if (found._tag === "None") return true
+            const model = found.value
+            const info = yield* provider.getProvider(model.providerID)
+            const { headers } = yield* plugin.trigger(
+              "chat.headers",
+              { sessionID, agent: preferredRoute.agent, model, provider: info, message: lastUser },
+              { headers: {} },
+            )
+            return [info.options.headers, model.headers, headers].some((set) =>
+              Object.entries(set ?? {}).some(([name, value]) => !!value && name.toLowerCase() === "x-meridian-profile"))
+          })
+          // Between turns, or right behind a compaction, a session may leave a side that is only low. It is recorded only
+          // as its first request there goes out, so whoever takes over a run that stopped before asks again. A linked turn
+          // stays on the route its parent chose.
+          let leaving: { readonly episode: AutoSwitchSchema.Episode; readonly validUntil: number } | undefined
+          if (switchState?.policy?.enabled && switchState.policy.when === "low" && plannedAlternate && !sticky && !detached && !linked && mayLeaveEarly &&
+            (step === 1 || summarized) && tasks.length === 0 && lastAssistant?.parentID !== lastUser.id &&
+            (!episode || episode.turnID < lastUser.id)) {
+            const early = yield* AutoSwitch.earlyMove(switchState, "leave", earlyFacts())
+            const homeAgent = early && !(yield* homePinned()) && (yield* agents.get(preferredRoute.agent))
+            if (early && homeAgent) for (const candidate of switchState.policy.alternates) {
+              const alternate = yield* alternateFor(candidate, homeAgent)
+              if (!alternate) continue
+              const freshUntil = yield* MeridianRouting.probeAgain({
+                provider: alternate.targetProvider,
+                model: alternate.target,
+                configuredBase: (yield* provider.getProvider(alternate.target.providerID)).options.baseURL,
+                variant: alternate.route.variant,
+                cybersecPreservation: CybersecPreservation.stored(switchState.session).preference,
+              })
+              if (freshUntil === undefined) continue
+              leaving = {
+                episode: { sessionId: sessionID, source: preferredRoute, target: alternate.route, turnID: lastUser.id, step,
+                  state: "active", returnPending: false, at: Date.now(), early: true },
+                validUntil: Math.min(freshUntil, early.validUntil),
+              }
+              sticky = leaving.episode
+              hasSwitched = true
+              yield* Effect.logInfo("auto-switch leaves early", { sessionID, cause: early.cause, target: alternate.route })
+              break
+            }
+          }
+          // The side it left still takes work, so whatever keeps the other one from going on sends the session home
+          // instead of parking it or ending its turn.
+          // A departure withdrawn before its first request says nothing against that side; one it could not take does.
+          let withdrawn = false
+          const goHome = (ran = false) => {
+            declinedEarly = true
+            mayLeaveEarly = false
+            if (sticky?.early && !withdrawn) wasThereEarly(sticky)
+            if (!ran) step--
+          }
+          // The history is only compacted at home, so the session has to be back before that starts.
+          const returnFirst = Effect.gen(function* () {
+            if (!(yield* recordReturn())) declinedReturn = true
+            step--
           })
           const effectiveRoute = (returning ? preferredRoute : sticky?.target) ?? preferredRoute
           if (sticky && !returning && effectiveRoute.agent !== preferredRoute.agent && lastUser.system) {
+            if (sticky.early) {
+              goHome()
+              continue
+            }
             if (switchState) AutoSwitch.noteBlocked(sessionID, switchState.revision, "unsafe-step")
             yield* pause({ sessionID, source: { kind: "api", client: "auto-switch" }, reason: SessionPause.switchParkReason("the other provider cannot keep the original system instructions") })
             break
@@ -4421,6 +4847,10 @@ const layer = Layer.effect(
           if (Exit.isFailure(resolved)) {
             const err = Cause.squash(resolved.cause)
             if (!Provider.ModelNotFoundError.isInstance(err)) return yield* Effect.die(err)
+            if (sticky?.early && !returning) {
+              goHome()
+              continue
+            }
             const error = modelNotFound(err)
             yield* events.publish(Session.Event.Error, { sessionID, error })
             yield* endWithError(lastUser.id, error)
@@ -4438,9 +4868,11 @@ const layer = Layer.effect(
 
           if (task?.type === "compaction") {
             if (sticky && returning) {
-              // The history is compacted at home, so the session has to be back before that starts.
-              if (!(yield* recordReturn())) declinedReturn = true
-              step--
+              yield* returnFirst
+              continue
+            }
+            if (sticky?.early) {
+              goHome()
               continue
             }
             if (sticky) {
@@ -4498,7 +4930,7 @@ const layer = Layer.effect(
               .sort((left, right) => compareMessageTime(left.info, right.info))
               .find((msg) => !sameProfile(msg.info, interrupted)) : undefined
             // What no step has read is answered behind the summary, also in a run that finds the request of a killed one.
-            const unread = last ? unreadAfter(history, last) : []
+            const unread = last || (!inflight && !task.auto) ? unreadAfter(history, last) : []
             // Once a person ended the turn, that goes without a continuation, which would take the ended work up again.
             // Input that cannot move behind the summary still needs one to be answered.
             const ended = stopped && !owed?.resume && !unreadContinuation && unread.every(isRequeueable)
@@ -4513,6 +4945,13 @@ const layer = Layer.effect(
             for (const msg of meanwhile ?? []) if (isQueuedInput(msg)) profileDeferred.add(msg.info.id)
             if (inflight || task.auto) for (const msg of unread) {
               if (ended || isQueuedInput(msg)) profileDeferred.add(msg.info.id)
+            }
+            if (!inflight && !task.auto && !stopped && !(last && MessageV2.isCanceled(last))) {
+              // An unread prompt still needs a turn after the summary. A note alone never asked for one.
+              const waiting = unread.findIndex((msg) => isQueuedInput(msg) && msg.info.noReply === false)
+              if (waiting >= 0) for (const msg of unread.slice(waiting)) {
+                if (isQueuedInput(msg)) profileDeferred.add(msg.info.id)
+              }
             }
             // Nor is a prompt behind a continuation nothing has read history yet, also when a killed engine left both.
             if (unreadContinuation) for (const msg of history) {
@@ -4663,6 +5102,14 @@ const layer = Layer.effect(
                 providerID: lastUser.model.providerID,
               },
             })
+            if (sticky?.early && !returning) {
+              goHome()
+              continue
+            }
+            if (sticky && returning) {
+              yield* returnFirst
+              continue
+            }
             if (sticky) {
               yield* pause({
                 sessionID,
@@ -4683,6 +5130,10 @@ const layer = Layer.effect(
           }
 
           const selectedAgent = yield* agents.get(effectiveRoute.agent)
+          if (!selectedAgent && sticky?.early && !returning) {
+            goHome()
+            continue
+          }
           if (!selectedAgent) {
             const available = (yield* agents.list()).filter((a) => !a.hidden).map((a) => a.name)
             const hint = available.length ? ` Available agents: ${available.join(", ")}` : ""
@@ -4725,6 +5176,7 @@ const layer = Layer.effect(
             readonly beforeDispatch?: () => Effect.Effect<boolean>
             readonly replacement?: boolean
             readonly preferredReturn?: boolean
+            readonly elsewhere?: boolean
           }) {
             const model = input.model
             const sourceAgent = originalAgent ?? selectedAgent
@@ -4811,7 +5263,8 @@ const layer = Layer.effect(
                 messages: msgs,
                 promptOps,
                 autoSwitch: routeContext,
-                sourcePermission: agent.name !== sourceAgent.name ? sourceAgent.permission : undefined,
+                // Whether the agent changes too or only its model: away, the session does what its own agent may do outright.
+                sourcePermission: switched ? sourceAgent.permission : undefined,
               }).pipe(
                 Effect.provideService(Plugin.Service, plugin),
                 Effect.provideService(Permission.Service, permission),
@@ -4861,7 +5314,16 @@ const layer = Layer.effect(
               // Engine-owned and after the comparison above, so that guard still sees only plugin edits, and the
               // preferred and alternate attempts get the same request.
               const recovered = RecoveryPointerProjection.project(attemptMessages)
-              const requestMessages = input.projectHistory ? recovered : withoutForeignReasoning(recovered, model)
+              projectionReason = input.projectHistory
+                ? AutoSwitchTranscript.cannotCross({ messages: recovered, model })
+                : undefined
+              if (projectionReason) {
+                yield* Effect.logInfo("auto-switch history blocked", { sessionID, reason: projectionReason })
+                return "blocked" as const
+              }
+              const requestMessages = input.projectHistory
+                ? AutoSwitchTranscript.withoutForeignReasoning(recovered, model)
+                : withoutForeignReasoning(recovered, model)
 
               // An interrupted/aborted assistant turn (no finish reason, or an
               // error) can survive as the trailing history message and get
@@ -4882,27 +5344,16 @@ const layer = Layer.effect(
                 return converted.slice(0, Math.max(before.length, end))
               })
 
-              const projected = input.projectHistory
-                ? AutoSwitchTranscript.project({ messages: requestMessages, model })
-                : undefined
-              if (projected?.kind === "blocked") {
-                projectionReason = projected.reason
-                yield* Effect.logInfo("auto-switch history blocked", { sessionID, reason: projected.reason })
-                return "blocked" as const
-              }
-
               const [skills, env, instructions, mcpInstructions, modelMsgs] = yield* Effect.all([
                 sys.skills(agent).pipe(Busy.track("prompt.system", { detail: "skills" })),
                 sys.environment(model).pipe(Busy.track("prompt.system", { detail: "environment" })),
                 instruction.system().pipe(Effect.orDie, Busy.track("prompt.system", { detail: "instructions" })),
                 sys.mcp(agent, session.permission).pipe(Busy.track("prompt.system", { detail: "mcp" })),
-                projected
-                  ? Effect.succeed(projected.messages)
-                  : convert.pipe(
-                      Busy.track("prompt.messages", {
-                        detail: `${requestMessages.length} messages · ${requestMessages.reduce((sum, msg) => sum + msg.parts.length, 0)} parts`,
-                      }),
-                    ),
+                convert.pipe(
+                  Busy.track("prompt.messages", {
+                    detail: `${requestMessages.length} messages · ${requestMessages.reduce((sum, msg) => sum + msg.parts.length, 0)} parts`,
+                  }),
+                ),
               ]).pipe(Busy.track("prompt.build"))
               const system = [
                 ...env,
@@ -4936,7 +5387,8 @@ const layer = Layer.effect(
                 beforeDispatch: input.beforeDispatch,
                 autoSwitch: routeContext,
                 preferredReturn: input.preferredReturn ? true : undefined,
-                withoutManualThinking: hasSwitched && AutoSwitchTranscript.continuesForeignCalls(requestMessages, model),
+                replayHistory: AutoSwitchTranscript.claudeMissesStep(requestMessages, model),
+                withoutManualThinking: (hasSwitched || input.projectHistory) && AutoSwitchTranscript.continuesForeignCalls(requestMessages, model),
                 retries: input.replacement || input.preferredReturn || (handoff && !handoffSent) ? 0 : undefined,
                 validateRequest: input.projectHistory
                   ? (request) =>
@@ -4948,15 +5400,30 @@ const layer = Layer.effect(
                         return false
                       })
                   : undefined,
+              }, {
+                elsewhere: input.elsewhere || input.replacement,
+                away: input.projectHistory,
                 // The linked input was sent with this step. Its tool ran, so the turn goes on from there.
-              }, { goesOnAfterTool: !!handoff })
+                goesOnAfterTool: !!handoff,
+              })
               if (handle.dispatchBlocked) return "blocked" as const
+              if (handle.unavailable) return "unavailable" as const
+
+              const finishReadPrompts = () => {
+                const previousEnd = requestMessages.findLastIndex((message) =>
+                  message.info.role === "assistant" && !message.info.summary &&
+                  !message.info.error && !hasOutstandingTurn(message))
+                return sessions.finishPromptMoves(sessionID, new Set(requestMessages.slice(previousEnd + 1).flatMap(
+                  (message) => message.info.role === "user" && !MessageV2.isNotice(message) ? [message.info.id] : [],
+                )))
+              }
 
               // The answer is complete, whatever became of the stream after it.
               if (structured !== undefined) {
                 handle.message.structured = structured
                 handle.message.finish = handle.message.finish ?? "stop"
                 yield* sessions.updateMessage(handle.message)
+                yield* finishReadPrompts()
                 return "break" as const
               }
               if (handle.refusal) return "park" as const
@@ -4972,6 +5439,7 @@ const layer = Layer.effect(
                     message: "The response was blocked by the provider's content filter",
                   }).toObject()
                   yield* sessions.updateMessage(handle.message)
+                  yield* finishReadPrompts()
                   if (!input.replacement)
                     yield* events.publish(Session.Event.Error, { sessionID, error: handle.message.error })
                   return "break" as const
@@ -4982,9 +5450,12 @@ const layer = Layer.effect(
                     retries: 0,
                   }).toObject()
                   yield* sessions.updateMessage(handle.message)
+                  yield* finishReadPrompts()
                   return "break" as const
                 }
               }
+              if (finished && !handle.retry && !handle.toolCalled && handle.message.time.completed && !handle.message.error)
+                yield* finishReadPrompts()
 
               if (result === "stop") {
                 // The rejection ended the turn, so what a pause held back of the same step has nothing to go on with.
@@ -4998,7 +5469,17 @@ const layer = Layer.effect(
                 return "break" as const
               }
               if (result === "compact") {
-                if (input.projectHistory) return "break" as const
+                if (input.elsewhere) return "full" as const
+                if (input.projectHistory) {
+                  // Whether the turn can go on from a finished step is checked before the next one.
+                  if (handle.message.finish) return "continue" as const
+                  yield* pause({
+                    sessionID,
+                    source: { kind: "api", client: "auto-switch" },
+                    reason: SessionPause.switchParkReason("the history is too large for it, and it is only compacted on the session's own provider"),
+                  })
+                  return "break" as const
+                }
                 if (handle.message.finish && !mayCompact(handle.message.tokens, handle.message)) return "continue" as const
                 // A linked input the provider rejected as too large before any of its steps finished fails here,
                 // handoff or not: the overflow replay after a summary would resend it with no parts of its own. Once
@@ -5052,6 +5533,9 @@ const layer = Layer.effect(
           if (switchState) AutoSwitch.clearBlocked(sessionID)
           const stickyAtDispatch = sticky
           let sourceChangedAtClaim = false
+          // A retry of the same request finds the revision the recorded early move left behind.
+          let expectedRevision = switchState?.revision
+          const releasedPrompt = released ?? nextInput
           nextInput = undefined
           if (released && releasedInput.get(sessionID) === released) {
             releasedInput.delete(sessionID)
@@ -5064,6 +5548,7 @@ const layer = Layer.effect(
             // Back on its own route, the session is an ordinary one again.
             projectHistory: !!sticky && !returning,
             preferredReturn: !!returning,
+            elsewhere: !!sticky?.early && !returning,
             beforeDispatch: handoff && !handoffSent ? () => ParkedChildResubmission.transition({
               sessions, sessionID, receipt: handoff, to: "claimed",
               current: () => runs.get(sessionID) === run && childHandoff === handoff && !handoffSent && input?.selected(handoff.messageID) === true,
@@ -5093,13 +5578,25 @@ const layer = Layer.effect(
                       return false
                     const fresh = yield* inspectSwitch()
                     if (
-                      fresh?.revision !== switchState?.revision ||
+                      fresh?.revision !== expectedRevision ||
                       fresh?.policy?.policyRevision !== switchState?.policy?.policyRevision
                     )
                       return false
+                    if (leaving && !earlySide) {
+                      // Asked once more right before the first request there: a figure, a pick or a rule may have changed.
+                      const early = fresh && (yield* AutoSwitch.earlyMove(fresh, "leave", earlyFacts()))
+                      if (!fresh || !early) return false
+                      const validUntil = Math.min(leaving.validUntil, early.validUntil)
+                      if (!(yield* AutoSwitch.save(sessions, fresh, {
+                        episode: leaving.episode,
+                        valid: () => latestInputIsCurrent().pipe(Effect.map((valid) => valid && Date.now() <= validUntil)),
+                      }))) return false
+                      expectedRevision = fresh.revision + 1
+                    }
+                    if (stickyAtDispatch.early) wasThereEarly(stickyAtDispatch)
                     AutoSwitch.markServing(stickyAtDispatch)
                     return true
-                  })
+                  }).pipe(Effect.tap((goes) => Effect.sync(() => { withdrawn = !goes })))
               : undefined,
           }).pipe(Effect.ensuring(Effect.sync(() => AutoSwitch.stopServing(sessionID))))
           if (returning && outcome === "blocked") {
@@ -5108,11 +5605,11 @@ const layer = Layer.effect(
             step--
             continue
           }
-          if (returning) {
+          if (returning || leaving) {
             switchState = yield* inspectSwitch()
             episode = switchState?.episode
-            sticky = undefined
           }
+          if (returning) sticky = undefined
           if (sticky) yield* AutoSwitch.finishBoundary(sessions, sticky, lastUser.promptOptions)
           if (handoff && outcome === "blocked") {
             if (sourceChangedAtClaim) {
@@ -5126,6 +5623,10 @@ const layer = Layer.effect(
           if (outcome === "blocked") {
             if (switchState) AutoSwitch.noteBlocked(sessionID, switchState.revision, "route-ineligible")
             yield* sessions.removeMessage({ sessionID, messageID: handle.message.id })
+            if (sticky?.early) {
+              goHome()
+              continue
+            }
             if (sticky && (yield* latestInputIsCurrent())) {
               const current = yield* inspectSwitch()
               if (
@@ -5143,7 +5644,22 @@ const layer = Layer.effect(
             }
             break
           }
-          if (outcome === "break") {
+          if (outcome === "unavailable") {
+            yield* sessions.removeMessage({ sessionID, messageID: handle.message.id })
+            goHome()
+            continue
+          }
+          if (outcome === "full" || outcome === "break") {
+            // The history does not fit there, or no longer. A step that ran is kept, and its turn goes on at home, which
+            // can compact; one that was refused goes again there, unless it already did something.
+            const refusedForSize = SessionV1.ContextOverflowError.isInstance(handle.message.error)
+            const ran = !!handle.message.finish && !refusedForSize
+            if (sticky?.early && (outcome === "full" || refusedForSize) && (ran || !(handle.hasEffects || handle.toolCalled))) {
+              if (!ran) yield* sessions.removeMessage({ sessionID, messageID: handle.message.id })
+              goHome(ran)
+              continue
+            }
+            failed = handle.message.error !== undefined
             if (handoff) {
               if (handle.message.time.completed) yield* settleHandoff(sessionID, handoff, run)
               handoffResult = yield* MessageV2.get({ sessionID, messageID: handle.message.id }).pipe(
@@ -5189,20 +5705,43 @@ const layer = Layer.effect(
               nextInput = lastUser.id
               continue
             }
+            if (sticky?.early && !handle.hasEffects && !handle.toolCalled && !sourceRequestChanged && (yield* latestInputIsCurrent())) {
+              yield* sessions.removeMessage({ sessionID, messageID: handle.message.id })
+              goHome()
+              continue
+            }
+            const backThere = earlySide !== undefined && earlySide !== preferredProvider
+            // The request that used up the last account is refused without proof, because an account did take it. Sent
+            // again, it is refused before any account sees it, which proves enough to switch. A pin gets no proof.
+            if (
+              plannedAlternate && !sticky && !backThere && askedForProof !== step &&
+              !handle.routeRefusal && !handle.tierRefusedBeforeInference &&
+              !handle.hasEffects && !handle.toolCalled && !sourceRequestChanged &&
+              (!episode || episode.turnID < lastUser.id) &&
+              (yield* latestInputIsCurrent()) && !(yield* homePinned())
+            ) {
+              askedForProof = step
+              yield* Effect.logInfo("auto-switch asks again for a proven refusal", { sessionID, step, incident: handle.refusal.incident_id })
+              yield* sessions.removeMessage({ sessionID, messageID: handle.message.id })
+              nextInput = releasedPrompt
+              step--
+              continue
+            }
             let blockedReason: AutoSwitch.BlockedReason = handle.hasEffects || sourceRequestChanged
               ? "unsafe-step"
-              : !handle.routeRefusal && !handle.tierRefusedBeforeInference ? "stale-evidence" : episode?.turnID === lastUser.id || sticky ? "attempted" : "route-ineligible"
+              : !handle.routeRefusal && !handle.tierRefusedBeforeInference ? "stale-evidence" : episode?.turnID === lastUser.id || sticky || backThere ? "attempted" : "route-ineligible"
             let alternateProjectionReason: AutoSwitchTranscript.BlockReason | undefined
             let fencePredicate: AutoSwitch.FencePredicate | undefined
-            const sourceEffort = preferredProvider && MeridianRouting.wireEffort({ provider: preferredProvider, model, variant: preferredRoute.variant })
+            const sourceEffort = preferredProvider && MeridianRouting.requestEffort({ provider: preferredProvider, model, variant: preferredRoute.variant })
             const exactSource = model.id === model.api.id && sourceEffort !== undefined && (
               handle.tierRefusedBeforeInference && AutoSwitch.same(preferredRoute, effectiveRoute) ||
               handle.routeRefusal?.type === preferredProvider && handle.routeRefusal?.wireModel === model.api.id &&
-                handle.routeRefusal?.variant === sourceEffort
+                handle.routeRefusal?.variant === sourceEffort.effort
             )
             let gate = !exactSource ? "source-wire" : !plannedAlternate ? "policy-candidate" : "source-admission"
             if (
               !sticky &&
+              !backThere &&
               !sourceRequestChanged &&
               exactSource &&
               switchState?.policy?.enabled &&
@@ -5212,47 +5751,20 @@ const layer = Layer.effect(
             ) {
               gate = "target-catalog-or-agent"
               for (const candidate of switchState.policy.alternates) {
-              if (!AutoSwitch.eligiblePair(preferredRoute, candidate)) continue
-              const targetProvider = MeridianRouting.routeProvider(candidate.providerID)
-              const target =
-                candidate &&
-                (yield* provider
-                  .getModel(ProviderV2.ID.make(candidate.providerID), ModelV2.ID.make(candidate.modelID))
-                  .pipe(Effect.option))
-              const candidates = candidate.agent === selectedAgent.name ? [selectedAgent] :
-                (yield* agents.list()).filter((item) => !item.hidden && item.mode === "primary" &&
-                  AutoSwitch.sameCandidate(candidate, { ...candidate, agent: item.name }))
-              const targetAgent = candidates.length === 1 ? candidates[0] : undefined
-              const route = candidate && targetAgent ? { ...candidate, agent: targetAgent.name } : undefined
-              if (
-                route &&
-                targetAgent &&
-                target &&
-                target._tag === "Some" &&
-                targetProvider &&
-                target.value.api.id === route.modelID &&
-                MeridianRouting.supports({ provider: targetProvider, model: target.value, variant: route.variant }) &&
-                (route.agent === preferredRoute.agent || !lastUser.system) &&
-                (yield* AutoSwitch.authorizeAgent({
-                  sessionID,
-                  source: preferredRoute,
-                  target: route,
-                  sourceAgent: selectedAgent,
-                  targetAgent,
-                  plugin,
-                }))
-              ) {
+              const alternate = yield* alternateFor(candidate, selectedAgent)
+              if (alternate) {
+                const { route, targetAgent, target, targetProvider } = alternate
                 gate = "target-availability"
-                const plainClaude = target.value.providerID === "anthropic"
+                const plainClaude = target.providerID === "anthropic"
                 const probeSession = plainClaude
                   ? Option.getOrUndefined(yield* sessions.get(sessionID).pipe(Effect.option))
                   : switchState.session
                 if (!probeSession) break
                 const preservation = CybersecPreservation.stored(probeSession)
-                const freshUntil = yield* MeridianRouting.probe({
+                const freshUntil = yield* MeridianRouting.probeAgain({
                   provider: targetProvider,
-                  model: target.value,
-                  configuredBase: (yield* provider.getProvider(target.value.providerID)).options.baseURL,
+                  model: target,
+                  configuredBase: (yield* provider.getProvider(target.providerID)).options.baseURL,
                   variant: route.variant,
                   cybersecPreservation: preservation.preference,
                 })
@@ -5277,7 +5789,7 @@ const layer = Layer.effect(
                   }
                   const attempt = yield* runAttempt({
                     agent: targetAgent,
-                    model: target.value,
+                    model: target,
                     route,
                     projectHistory: true,
                     replacement: true,
@@ -5315,6 +5827,7 @@ const layer = Layer.effect(
                         })
                         if (saved) {
                           claimed = true
+                          mayLeaveEarly = false
                           AutoSwitch.markServing(claim)
                         } else {
                           fencePredicate ??= "claim-state-or-revision"
@@ -5328,12 +5841,29 @@ const layer = Layer.effect(
                     fencePredicate ??= alternateProjectionReason ? "history-or-request-projection" : "dispatch-guard"
                     yield* sessions.removeMessage({ sessionID, messageID: attempt.handle.message.id })
                     break
+                  } else if (
+                    SessionV1.ContextOverflowError.isInstance(attempt.handle.message.error) && !attempt.handle.hasEffects
+                  ) {
+                    // Nothing was done away, so the session waits at home for its account, as if it had not switched.
+                    alternateProjectionReason = "context-budget"
+                    blockedReason = "route-ineligible"
+                    yield* sessions.removeMessage({ sessionID, messageID: attempt.handle.message.id })
+                    yield* AutoSwitch.settle(sessions, claim, "returned", lastUser.promptOptions)
+                    break
+                  } else if (attempt.outcome === "unavailable") {
+                    // The first request there is sent only once. The step goes on there as any other, with its retries.
+                    yield* sessions.removeMessage({ sessionID, messageID: attempt.handle.message.id })
+                    yield* sessions.removeMessage({ sessionID, messageID: handle.message.id })
+                    yield* AutoSwitch.settle(sessions, claim, "active", lastUser.promptOptions)
+                    nextInput = releasedPrompt
+                    step--
+                    continue turnLoop
                   } else {
                     yield* sessions.removeMessage({ sessionID, messageID: handle.message.id })
                     yield* AutoSwitch.settle(
                       sessions,
                       claim,
-                      !!attempt.handle.refusal || !!attempt.handle.message.error,
+                      attempt.handle.refusal || attempt.handle.message.error ? "failed" : "active",
                       lastUser.promptOptions,
                     )
                     if (attempt.handle.refusal) {
@@ -5354,7 +5884,10 @@ const layer = Layer.effect(
                       }
                       if (session.parentID) nextInput = lastUser.id
                     }
-                    if (attempt.outcome === "break") break turnLoop
+                    if (attempt.outcome === "break") {
+                      failed = attempt.handle.message.error !== undefined
+                      break turnLoop
+                    }
                     continue turnLoop
                   }
                 }
@@ -5409,6 +5942,7 @@ const layer = Layer.effect(
         Busy.exit(stepSpan)
 
         yield* input?.advance() ?? Effect.void
+        if (failed) yield* leaveSelection()
         run.drained = true
         // A turn that ended on its own while a pause was pending leaves the session paused, with nothing cut. The
         // pause is read after the snapshots settle, so one taken while they ran is marked too.
@@ -5417,6 +5951,14 @@ const layer = Layer.effect(
         run.pauseRead = true
         const pending = yield* pauses.get(sessionID)
         if (pending?.state === "pending") yield* markPaused(sessionID, pending)
+        // The other provider cannot go on, so the next prompt may take the session home, as after a finished turn.
+        if (pending?.source?.kind === "api" && pending.source.client === "auto-switch") {
+          AutoSwitch.noteCleanEnd(sessionID)
+          // The delay after a return that failed is over with the next turn, also when that one paused.
+          const current = answering ? yield* AutoSwitch.inspect(sessions, sessionID) : undefined
+          if (current?.episode?.returnCooldown && current.episode.turnID !== answering)
+            yield* AutoSwitch.save(sessions, current, { episode: { ...current.episode, returnCooldown: false } })
+        }
         yield* processor.settle(sessionID)
         yield* compaction.prune({ sessionID }).pipe(Effect.ignore, (work) => OwnerQuiescence.fork(work, scope))
         const result = handoffResult ?? (yield* lastAssistant(sessionID))
@@ -5441,10 +5983,12 @@ const layer = Layer.effect(
           )
           const info = Option.getOrUndefined(parent)?.info
           const finished = yield* AutoSwitch.inspect(sessions, sessionID, info?.role === "user" ? info.promptOptions : undefined)
-          if (finished?.episode?.state === "active") {
-            if (finished.episode.returnCooldown && finished.episode.turnID !== result.info.parentID &&
+          if (finished?.episode?.state === "active" || finished?.episode?.state === "failed") {
+            // A clean answer from there also says that a first one that failed no longer counts.
+            const failed = finished.episode.state === "failed"
+            if ((finished.episode.returnCooldown || failed) && finished.episode.turnID !== result.info.parentID &&
               finished.episode.target.providerID === result.info.providerID && finished.episode.target.modelID === result.info.modelID) {
-              yield* AutoSwitch.save(sessions, finished, { episode: { ...finished.episode, returnCooldown: false } })
+              yield* AutoSwitch.save(sessions, finished, { episode: { ...finished.episode, state: "active", returnCooldown: false } })
             }
             AutoSwitch.noteCleanEnd(sessionID)
           }
@@ -5678,6 +6222,11 @@ const layer = Layer.effect(
         throw error
       }
 
+      // The sender's "default" is for its own agent and model; the ones a command names bring their own variant.
+      const ownRoute = agent.name === (input.agent ?? agent.name) &&
+        (!input.model || input.model === `${taskModel.providerID}/${taskModel.modelID}`)
+      const variant = input.variant === "default" && !ownRoute ? undefined : input.variant
+
       /**
        * A command that names a TOOL runs it and stops.
        *
@@ -5782,7 +6331,7 @@ const layer = Layer.effect(
               ...(parsed.ok && parsed.hidden ? { ignored: true } : {}),
             },
           ],
-          variant: input.variant,
+          variant,
           noReply: true,
           unarchive: input.unarchive,
         }).pipe(Effect.mapError((error) => (executed || shellMatches.length > 0) && MachineProvenance.isExecutionError(error)
@@ -5846,7 +6395,7 @@ const layer = Layer.effect(
         model: userModel,
         agent: userAgent,
         parts,
-        variant: input.variant,
+        variant: isSubtask ? input.variant : variant,
         // A native command is done once its parts are persisted, which is
         // exactly where prompt() stops when noReply is set.
         noReply: cmd.native,
@@ -5937,6 +6486,7 @@ export const PauseInput = Schema.Struct({
   sessionID: SessionID,
   source: Schema.optional(SessionPause.Source),
   reason: Schema.optional(Schema.String),
+  until: SessionPause.Info.fields.until,
   notice: Schema.optional(
     Schema.String.annotate({
       description: "Text of the user-only notice, used as given. opencode writes one when omitted.",

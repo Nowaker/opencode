@@ -1,6 +1,9 @@
+import type { SessionPause } from "@opencode-ai/sdk/v2"
 import { expect, setDefaultTimeout, test } from "bun:test"
 import { directory, json } from "../fixture/tui-sdk"
 import { wait, withPrompt, type PromptRig } from "../fixture/prompt-app"
+import { localizeText } from "../../src/ui/in-text-time"
+import { setViewerTimeZone } from "../../src/util/viewer-time-zone"
 
 setDefaultTimeout(30_000)
 
@@ -109,6 +112,47 @@ test("only the /unpause button unpauses, once", async () => {
   )
 })
 
+/*
+ * 2026-12-28, NAS: 145 sessions copied from a machine that spells the repository's remote in another case carried another
+ * project ID than their folder. The status lists the pauses of the folder's project, so their tabs opened without a footer.
+ */
+test("the open session's own pause shows when the status list does not name it, until it is unpaused", async () => {
+  const pause: SessionPause = { at: 1, mode: "soft", state: "paused", source: { kind: "api" }, reason }
+  await withPrompt(
+    async (rig) => {
+      expect(footer(await rig.settle())).toContain(reason)
+      expect(rig.api.state.session.status(sessionID)).toEqual({ type: "idle", paused: pause })
+      rig.emit({
+        directory,
+        payload: { id: "evt_idle", type: "session.status", properties: { sessionID, status: { type: "idle" } } },
+      })
+      await wait(() => {
+        void rig.settle()
+        return !rig.frame().includes(button)
+      })
+    },
+    {
+      width: 240,
+      session: { metadata: { pause } },
+      fetch: async (url) => (url.pathname === "/session/status" ? json({}) : undefined),
+    },
+  )
+})
+
+test("a stored pause that is cleared or malformed shows nothing", async () => {
+  for (const pause of [null, { at: "yesterday", state: "paused" }])
+    await withPrompt(
+      async (rig) => {
+        expect(await rig.settle()).not.toContain(button)
+      },
+      {
+        width: 240,
+        session: { metadata: { pause } },
+        fetch: async (url) => (url.pathname === "/session/status" ? json({}) : undefined),
+      },
+    )
+})
+
 test("a cut-off reason opens whole in a dialog that copies it", async () => {
   const copied: string[] = []
   await whilePaused(
@@ -132,6 +176,32 @@ test("a cut-off reason opens whole in a dialog that copies it", async () => {
     },
     { width: 100, copied },
   )
+})
+
+test("a time in the reason is on the viewer's clock, in the row and the dialog, and copies as written", async () => {
+  const copied: string[] = []
+  const timed = "Meant to stay closed until 2999-01-02T03:04Z, but nothing starts it then: someone has to unpause it."
+  setViewerTimeZone("Asia/Kathmandu")
+  try {
+    const local = localizeText(timed).text
+    expect(local).not.toContain("03:04Z")
+    await whilePaused(
+      async (rig) => {
+        const line = footer(await rig.settle())
+        expect(line).toContain(local.slice(0, 50))
+        expect(line).toContain("…")
+        await clickOn(rig, "Meant")
+        expect((await rig.settle()).replace(/\s+/g, " ")).toContain(local)
+        await rig.press("\r")
+        expect(copied).toEqual([timed])
+        rig.renderer.resize(240, 24)
+        expect(footer(await rig.settle())).toContain(local)
+      },
+      { width: 120, reason: timed, copied },
+    )
+  } finally {
+    setViewerTimeZone(undefined)
+  }
 })
 
 test("an open reason stays whole when the session is unpaused elsewhere", async () => {

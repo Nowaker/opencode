@@ -1,11 +1,14 @@
 import type { TuiPlugin, TuiPluginApi } from "@opencode-ai/plugin/tui"
 import type { BuiltinTuiPlugin } from "../builtins"
 import { createMemo, Match, Show, Switch } from "solid-js"
-import { abbreviateHome } from "../../runtime"
+import { displayPath } from "../../runtime"
 import { useTuiPaths } from "../../context/runtime"
+import { useTuiConfig } from "../../config"
 import { useHomeSessionDestination } from "../../routes/home/session-destination"
 import { TuiLayout } from "../../layout"
 import { copyText, onClick } from "../../ui/click"
+import { branchClick } from "../../ui/branch-click"
+import type { MouseEvent } from "@opentui/core"
 import { useClipboard } from "../../context/clipboard"
 import { useDirectoryClick } from "../../ui/directory-click"
 
@@ -15,6 +18,7 @@ function Directory(props: { api: TuiPluginApi }) {
   const theme = () => props.api.theme.current
   const destination = useHomeSessionDestination()
   const paths = useTuiPaths()
+  const tuiConfig = useTuiConfig()
   const clipboard = useClipboard()
   const clicks = useDirectoryClick()
   const directory = createMemo(() => {
@@ -25,10 +29,10 @@ function Directory(props: { api: TuiPluginApi }) {
   const dir = createMemo(() => {
     const value = directory()
     if (!value) return
-    const out = abbreviateHome(value, paths.home)
-    const branch = value === (props.api.state.path.directory || paths.cwd) ? props.api.state.vcs?.branch : undefined
-    if (branch) return out + ":" + branch
-    return out
+    return {
+      directory: displayPath(value, paths.home, tuiConfig.path_display?.roots),
+      branch: value === (props.api.state.path.directory || paths.cwd) ? props.api.state.vcs?.branch : undefined,
+    }
   })
 
   return (
@@ -36,14 +40,15 @@ function Directory(props: { api: TuiPluginApi }) {
       {(value) => (
         <text
           fg={theme().textMuted}
-          {...onClick(() => {
+          {...onClick((event: MouseEvent) => {
+            if (branchClick(props.api, tuiConfig, event, value())) return
             const path = directory()!
             // A plugin may do something else with it, such as start the session in another project.
             if (clicks?.run({ directory: path, location: "home_footer" })) return
             copyText(clipboard, props.api.ui.toast, path)
           })}
         >
-          {value()}
+          {value().directory + (value().branch ? ":" + value().branch : "")}
         </text>
       )}
     </Show>

@@ -5,6 +5,8 @@ import { pathToFileURL } from "node:url"
 import { tmpdir } from "../fixture/fixture"
 import { MessageID, PartID } from "../../src/session/schema"
 
+const REFUSAL = "prompt not sent: ENOSPC writing continuation claim"
+
 // Boot the production routes with a real plugin and private HOME/database.
 // The optional binary runs the same proof against the installed artifact.
 async function fixture(guardedAnswerID?: MessageID) {
@@ -26,6 +28,8 @@ async function fixture(guardedAnswerID?: MessageID) {
       }
       if (output.parts.some(part => part.text === "reject"))
         throw new Error("Admission fixture rejected the selected profile")
+      if (output.parts.some(part => part.text === "refuse"))
+        throw Object.assign(new Error(${JSON.stringify(REFUSAL)}), { promptRefusal: true })
       if (output.parts.some(part => part.text === "reject-once") && attempts++ === 0) {
         await Bun.write(${JSON.stringify(path.join(tmp.path, "ready"))}, "")
         while (!(await Bun.file(${JSON.stringify(path.join(tmp.path, "release"))}).exists())) await Bun.sleep(10)
@@ -123,9 +127,28 @@ async function fixture(guardedAnswerID?: MessageID) {
       databasePath,
       directory: tmp.path,
       request: (suffix: string, body?: unknown) => request(`/session/${session.id}${suffix}`, body),
-      events: () => request("/event"),
       health: () => request("/global/health"),
       quiescence: () => request("/global/quiescence"),
+      events: async () => {
+        const reader = (await request("/event")).body!.pipeThrough(new TextDecoderStream()).getReader()
+        const seen: { type: string; properties: Record<string, any> }[] = []
+        const buffer = { text: "" }
+        const until = async (match: (event: (typeof seen)[number]) => boolean) => {
+          while (true) {
+            const found = seen.find(match)
+            if (found) return found
+            const next = await reader.read()
+            if (next.done) throw new Error("event stream ended")
+            buffer.text += next.value
+            const frames = buffer.text.split("\n\n")
+            buffer.text = frames.pop() ?? ""
+            seen.push(...frames.flatMap((frame) => frame.split("\n").filter((line) => line.startsWith("data: "))
+              .map((line) => JSON.parse(line.slice(6)))))
+          }
+        }
+        await until((event) => event.type === "server.connected")
+        return { seen, until, close: () => reader.cancel() }
+      },
       async [Symbol.asyncDispose]() {
         await Bun.write(path.join(tmp.path, "release"), "")
         child.kill("SIGTERM")
@@ -154,6 +177,86 @@ test("async prompt rejects a throwing chat.message hook before durable admission
     name: "PromptAdmissionError",
     data: { message: "Admission fixture rejected the selected profile", possiblyAccepted: false },
   })
+  expect(await (await server.request("/message")).json()).toEqual([])
+}, 60_000)
+
+test("a chat.message promptRefusal refuses only that prompt with its own message and no session error", async () => {
+  await using server = await fixture()
+  const events = await server.events()
+  const response = await server.request("/prompt_async", {
+    messageID: MessageID.ascending(),
+    parts: [{ type: "text", text: "refuse" }],
+    noReply: true,
+  })
+  expect(response.status).toBe(400)
+  expect(await response.json()).toEqual({
+    name: "PromptAdmissionError",
+    data: { message: REFUSAL, possiblyAccepted: false },
+  })
+  expect(await (await server.request("/message")).json()).toEqual([])
+  const deadline = Date.now() + 20_000
+  while ((await (await server.quiescence()).json()).active !== 0) {
+    if (Date.now() > deadline) throw new Error("refused admission never settled")
+    await Bun.sleep(10)
+  }
+
+  // The session is not marked: the next prompt is admitted, and the refusal published no session.error before it.
+  const messageID = MessageID.ascending()
+  const accepted = await server.request("/prompt_async", {
+    messageID,
+    parts: [{ type: "text", text: "after refusal" }],
+    noReply: true,
+  })
+  expect(accepted.status, await accepted.clone().text()).toBe(204)
+  await events.until((event) => event.type === "message.updated" && event.properties.info?.id === messageID)
+  await events.close()
+  expect(events.seen.filter((event) => event.type === "session.error")).toEqual([])
+  expect(await (await server.request("/message")).json()).toMatchObject([
+    { info: { id: messageID, role: "user" }, parts: [{ text: "after refusal" }] },
+  ])
+}, 60_000)
+
+test("the synchronous prompt route returns a promptRefusal as PromptAdmissionError", async () => {
+  await using server = await fixture()
+  const response = await server.request("/message", {
+    messageID: MessageID.ascending(),
+    parts: [{ type: "text", text: "refuse" }],
+    noReply: true,
+  })
+  expect(response.status).toBe(400)
+  expect(await response.json()).toEqual({
+    name: "PromptAdmissionError",
+    data: { message: REFUSAL, possiblyAccepted: false },
+  })
+  expect(await (await server.request("/message")).json()).toEqual([])
+}, 60_000)
+
+test("an image that cannot be read is refused with its reason, and nothing is stored", async () => {
+  await using server = await fixture()
+  const response = await server.request("/message", {
+    messageID: MessageID.ascending(),
+    parts: [
+      { type: "text", text: "look" },
+      { type: "file", mime: "image/png", filename: "broken.png", url: "data:image/png;base64,bm90IGFuIGltYWdl" },
+    ],
+    noReply: true,
+  })
+  expect(response.status).toBe(400)
+  expect(await response.json()).toEqual({
+    name: "PromptAdmissionError",
+    data: { message: "Image could not be decoded", possiblyAccepted: false },
+  })
+  expect(await (await server.request("/message")).json()).toEqual([])
+}, 60_000)
+
+test("a chat.message hook throwing a plain Error is not a typed refusal on the synchronous route", async () => {
+  await using server = await fixture()
+  const response = await server.request("/message", {
+    messageID: MessageID.ascending(),
+    parts: [{ type: "text", text: "reject" }],
+    noReply: true,
+  })
+  expect(response.status).toBe(500)
   expect(await (await server.request("/message")).json()).toEqual([])
 }, 60_000)
 
@@ -243,28 +346,44 @@ test("an async prompt whose run is refused after it was accepted reports the ref
     server.sessionID,
   ])
   const events = await server.events()
-  const reader = events.body?.getReader()
-  if (!reader) throw new Error("event stream has no body")
-  const decoder = new TextDecoder()
   const response = await server.request("/prompt_async", { parts: [{ type: "text", text: "accepted, then refused" }] })
   expect(response.status).toBe(204)
-  let buffer = ""
-  const deadline = Date.now() + 20_000
-  const error = await (async () => {
-    while (Date.now() < deadline) {
-      const next = await reader.read()
-      if (next.done) throw new Error("event stream ended")
-      buffer += decoder.decode(next.value)
-      for (const line of buffer.split("\n")) {
-        if (!line.startsWith("data: ")) continue
-        const event = JSON.parse(line.slice(6))
-        if (event.type === "session.error" && event.properties?.sessionID === server.sessionID) return event.properties.error
-      }
-    }
-    throw new Error("no session error was published")
-  })()
-  await reader.cancel()
-  expect(error).toMatchObject({ name: "UnknownError", data: { message: "Parked child handoff delivery is unconfirmed" } })
+  const { properties } = await events.until((event) =>
+    event.type === "session.error" && event.properties.sessionID === server.sessionID)
+  await events.close()
+  expect(properties.error).toMatchObject({ name: "UnknownError", data: { message: "Parked child handoff delivery is unconfirmed" } })
+}, 60_000)
+
+test("pause and unpause each update the session metadata once", async () => {
+  await using server = await fixture()
+  using db = new Database(server.databasePath)
+  const claim = { sessionID: server.sessionID, token: "fixture-claim" }
+  db.run("UPDATE session SET metadata = json_set(coalesce(metadata, '{}'), '$.vibeterm.approvedCallbackClaim', json(?)) WHERE id = ?", [
+    JSON.stringify(claim), server.sessionID,
+  ])
+  db.exec(`
+    CREATE TABLE pause_metadata_writes (session_id TEXT NOT NULL);
+    CREATE TRIGGER count_pause_metadata_write AFTER UPDATE OF metadata ON session
+    BEGIN
+      INSERT INTO pause_metadata_writes VALUES (NEW.id);
+    END;
+  `)
+  const count = db.query<{ count: number }, [string]>("SELECT count(*) AS count FROM pause_metadata_writes WHERE session_id = ?")
+  const storedClaim = db.query<{ claim: string }, [string]>("SELECT json_extract(metadata, '$.vibeterm.approvedCallbackClaim') AS claim FROM session WHERE id = ?")
+
+  const paused = await server.request("/pause", { reason: "Hold at the boundary" })
+  expect(paused.status).toBe(200)
+  expect(await paused.json()).toMatchObject({ changed: true, pause: { reason: "Hold at the boundary" } })
+  const pauseWrites = count.get(server.sessionID)?.count
+  expect(storedClaim.get(server.sessionID)?.claim).toBe(JSON.stringify(claim))
+
+  const unpaused = await server.request("/unpause", {})
+  expect(unpaused.status).toBe(200)
+  expect(await unpaused.json()).toMatchObject({ changed: true })
+  const totalWrites = count.get(server.sessionID)?.count
+
+  expect([pauseWrites, totalWrites]).toEqual([1, 2])
+  expect(storedClaim.get(server.sessionID)?.claim).toBe(JSON.stringify(claim))
 }, 60_000)
 
 test("owner health advertises the atomic unpaused admission capability", async () => {
@@ -272,6 +391,24 @@ test("owner health advertises the atomic unpaused admission capability", async (
   const response = await server.health()
   expect(response.status).toBe(200)
   expect(await response.json()).toMatchObject({ healthy: true, "inbox.admission.unpaused-guard.v1": true })
+}, 60_000)
+
+test("owner health says that a switched turn can go on after its own tool calls", async () => {
+  await using server = await fixture()
+  expect(await (await server.health()).json()).toMatchObject({ "session.auto-switch.continues-after-tool-call.v1": true })
+}, 60_000)
+
+test("owner health advertises timed pause storage and the pause route keeps the first deadline", async () => {
+  await using server = await fixture()
+  expect(await (await server.health()).json()).toMatchObject({ "session.pause.until.v1": true })
+  const until = Date.now() + 60_000
+  const paused = await server.request("/pause", { until })
+  expect(paused.status).toBe(200)
+  expect(await paused.json()).toMatchObject({ changed: true, pause: { until } })
+  const repeated = await server.request("/pause", { until: until + 60_000 })
+  expect(repeated.status).toBe(200)
+  expect(await repeated.json()).toMatchObject({ changed: false, pause: { until } })
+  expect(await (await server.request("")).json()).toMatchObject({ metadata: { pause: { until } } })
 }, 60_000)
 
 test("owner health advertises only the admission-time archived unpause capability", async () => {

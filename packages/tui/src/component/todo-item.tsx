@@ -7,6 +7,11 @@ export interface TodoItemProps {
   textRef?: (target: TextRenderable) => void
 }
 
+/** The mark before a todo, such as "[✓]". */
+export function todoMark(status: string) {
+  return `[${status === "completed" ? "✓" : status === "in_progress" ? "•" : " "}]`
+}
+
 export function TodoItem(props: TodoItemProps) {
   const { theme } = useTheme()
 
@@ -18,7 +23,7 @@ export function TodoItem(props: TodoItemProps) {
           fg: props.status === "in_progress" ? theme.warning : theme.textMuted,
         }}
       >
-        [{props.status === "completed" ? "✓" : props.status === "in_progress" ? "•" : " "}]{" "}
+        {todoMark(props.status)}{" "}
       </text>
       <text
         flexGrow={1}

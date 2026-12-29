@@ -1,11 +1,33 @@
 import { z } from "zod"
 import type { AutoSwitchContext } from "./index.js"
 
+/** The subtasks a model is picked for: those of a category, or those of an agent called by name. */
+export type TaskModelTarget = { kind: "category" | "agent"; name: string }
+/** `model` is "provider/model". A null `variant` is the model's own default, not a variant the agent is pinned to. */
+export type TaskModelPick = { model: string; variant: string | null }
+/** One target and what it runs on without a pick. A null `model` is opencode's default model. */
+export type TaskModelRow = TaskModelTarget & {
+  model: string | null
+  variant: string | null
+  /** Why no task can start on this target right now. */
+  unavailable?: string
+}
+export type TaskModelRows = {
+  rows: readonly TaskModelRow[]
+  /** Why picks do not count in this session at all. */
+  notApplied?: string
+}
+
 export type ToolContext = {
   sessionID: string
   messageID: string
   agent: string
   readonly autoSwitch?: AutoSwitchContext
+  /** Present for a tool that opted in with `taskModelDefault`. Rejects when the session's picks could not be read. */
+  readonly taskModelDefault?: {
+    version: 2
+    resolve(target: TaskModelTarget): Promise<TaskModelPick | undefined>
+  }
   /**
    * Current project directory for this session.
    * Prefer this over process.cwd() when resolving relative paths.
@@ -55,6 +77,10 @@ export function tool<Args extends z.ZodRawShape>(input: {
    * either.
    */
   timeout?: number | false
+  /** A server plugin's tool that starts subtasks opts in to the session's saved picks for them. */
+  taskModelDefault?: 2
+  /** On the `task` tool: every target a task can start on, with its own setting. It ignores picks and changes nothing. */
+  taskModelRows?(input: { sessionID: string }): Promise<TaskModelRows>
   execute(args: z.infer<z.ZodObject<Args>>, context: ToolContext): Promise<ToolResult>
 }) {
   return input

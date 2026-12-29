@@ -377,8 +377,11 @@ export const User = Schema.Struct({
   promptOrigin: Schema.optional(PromptOrigin),
   promptOptions: Schema.optionalKey(PromptOptions),
   resubmittedFrom: Schema.optional(MessageID),
-  /** Admitted with `noReply`: a note that asked for no turn of its own, not a prompt still waiting for one. */
-  noReply: Schema.optionalKey(Schema.Literal(true)),
+  /**
+   * True for a note admitted with `noReply`, which asked for no turn of its own. False for a prompt that asked for one.
+   * Absent on a row from before the mark, of which that is not known.
+   */
+  noReply: Schema.optionalKey(Schema.Boolean),
   /** Its sender named an agent, model or variant other than the session's own at that moment, so its turn runs on it. */
   profileChosen: Schema.optionalKey(Schema.Literal(true)),
   time: Schema.Struct({

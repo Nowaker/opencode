@@ -52,7 +52,8 @@ test("keeps reasoning title, body, speech and turn error in render order without
     ["visible:title", [3, 0], "Title"],
     ["visible:body", [3, 1], "Body"],
     ["speech:body", [4, 0], "Spoken"],
-    ["message:error", [5, 0], " exact error "],
+    ["message:error", [5, 0], "exact error"],
+    ["message:error.details", [5, 1], ` exact error \n\n${JSON.stringify({ name: "UnknownError" }, null, 2)}`],
   ])
   expect(assistantBodySources({ ...message, error: { name: "MessageAbortedError", data: { message: "hidden" } } }, [])).toEqual([])
 })
@@ -63,5 +64,29 @@ test("switches speech to literal strictly above the trimmed Markdown limit", () 
   expect(assistantBodySources(message, [text("at", written), text("over", `${atLimit}x`)])).toMatchObject([
     { mode: "markdown", text: atLimit, written },
     { mode: "literal", text: `${atLimit}x` },
+  ])
+})
+
+test("the size of a turn error's details is told without building them", () => {
+  const error = { name: "UnknownError" as const, data: { message: "x".repeat(1000) } }
+  const [title, details] = assistantBodySources({ ...message, error }, [], {
+    title: "Down",
+    details: () => {
+      throw new Error("built")
+    },
+  })
+  expect([title.text, title.size]).toEqual(["Down", undefined])
+  expect(details.size).toBeGreaterThan(1000)
+})
+
+test("indexes a question list line by line, without its numbering", () => {
+  const list = "<!-- vibeterm-questions:begin -->\n- qst_a Port\n- qst_b\n  - Q2 Scope\n<!-- vibeterm-questions:end -->"
+  expect(assistantBodySources(message, [text("answer", `Done.\n\n${list}`)]).map((body) => [
+    body.key, body.ordinal, "leaf" in body ? body.leaf : undefined, body.text,
+  ])).toEqual([
+    ["answer:body", [0, 0], undefined, "Done."],
+    ["answer:questions.0", [0, 1], 0, "qst_a Port"],
+    ["answer:questions.1", [0, 1], 1, "qst_b"],
+    ["answer:questions.2", [0, 1], 2, "Q2 Scope"],
   ])
 })

@@ -1,3 +1,4 @@
+import { Option, Schema } from "effect"
 import { isRecord } from "./record"
 
 type ConfigIssue = { message: string; path: string[] }
@@ -153,6 +154,38 @@ export function errorMessage(error: unknown): string {
   const formatted = errorFormat(error)
   if (formatted) return formatted
   return "unknown error"
+}
+
+const TITLE_LIMIT = 160
+// A provider can put a whole page into a message; what it says first stands at its start.
+const TITLE_REACH = 20_000
+
+/** What an error says first: its message, taken out of a JSON envelope, up to the end of the first sentence. */
+export function errorTitle(error: unknown) {
+  const line = envelopedMessage(errorMessage(error).slice(0, TITLE_REACH)).trim().split("\n", 1)[0].trim()
+  const sentence = (/^.+?[.!?](?=\s+["'`(]?[A-Z])/.exec(line)?.[0] ?? line).replace(/\.$/, "")
+  return sentence.length > TITLE_LIMIT ? sentence.slice(0, TITLE_LIMIT - 1).trimEnd() + "…" : sentence
+}
+
+function envelopedMessage(text: string) {
+  const body = Option.getOrUndefined(Schema.decodeUnknownOption(Schema.UnknownFromJsonString)(text))
+  const inner = isRecord(body) && isRecord(body.error) ? body.error : body
+  return isRecord(inner) && typeof inner.message === "string" && inner.message.trim() ? inner.message : text
+}
+
+/** An error's message as it came, then everything else stored with it. */
+export function errorDetails(error: unknown) {
+  if (!isRecord(error) || !isRecord(error.data)) return errorFormat(error)
+  const { message: _, ...rest } = error.data
+  return `${errorMessage(error)}\n\n${JSON.stringify({ name: error.name, ...rest }, null, 2)}`
+}
+
+/** Roughly how long an error's details are, told without putting them together. */
+export function errorSize(error: unknown): number {
+  if (typeof error === "string") return error.length
+  if (Array.isArray(error)) return error.reduce((size: number, item) => size + errorSize(item), 0)
+  if (!isRecord(error)) return 0
+  return Object.entries(error).reduce((size, [key, item]) => size + key.length + errorSize(item), 0)
 }
 
 export function errorData(error: unknown) {

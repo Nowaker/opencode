@@ -43,9 +43,15 @@ function positions(text: string, needle: string) {
 }
 
 // How a time reads on the viewer's clock. Reads the viewer zone and day, so a computation using it
-// re-runs at the viewer's midnight or when the viewer moves.
+// re-runs at the viewer's midnight or when the viewer moves. A time written without a date gets none: `until 04:00Z`,
+// written in the evening, is the next day's.
 export function label(time: InTextTime, format?: DateTimeFormat) {
+  if (time.inferredDate) return clock(time, format)
   return Locale.inTextTime(time.instant, format, writtenDigits(time))
+}
+
+function clock(time: InTextTime, format?: DateTimeFormat) {
+  return `${Locale.writtenTime(time.instant, format, writtenDigits(time))} ${Locale.zoneName(time.instant)}`
 }
 
 // How many fraction digits a time was written with, or undefined when it has no seconds.
@@ -213,18 +219,19 @@ export function timeUnder(event: { x: number; y: number; target: Renderable | nu
   return entry.spans.find((span) => index >= span.start && index < span.end)?.time
 }
 
-// What a clicked time was: as written, in UTC, on the viewer's clock and how long ago.
+// What a clicked time was: as written, in UTC, on the viewer's clock and how long ago. Without a written date only the
+// clock time is known.
 export function describe(time: InTextTime, now = Date.now(), format?: DateTimeFormat) {
   const zone = viewerTimeZone() ?? Intl.DateTimeFormat().resolvedOptions().timeZone
-  const local = `${Locale.date(time.instant, format)} ${Locale.writtenTime(time.instant, format, writtenDigits(time))} ${Locale.zoneName(time.instant)}`
-  const lines = [
+  if (time.inferredDate)
+    return [`Written: ${time.original}`, `Your time: ${clock(time, format)} (${zone})`, "Date: not written"].join("\n")
+  const local = `${Locale.date(time.instant, format)} ${clock(time, format)}`
+  return [
     `Written: ${time.original}`,
     `UTC: ${new Date(time.instant).toISOString()}`,
     `Your time: ${local} (${zone})`,
     `Relative: ${relative(time.instant - now)}`,
-  ]
-  if (time.inferredDate) lines.push("Date: not written; taken from the message's UTC date")
-  return lines.join("\n")
+  ].join("\n")
 }
 
 const relativeFormat = new Intl.RelativeTimeFormat(undefined, { numeric: "auto" })

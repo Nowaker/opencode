@@ -31,7 +31,7 @@ const it = testEffect(AppNodeBuilder.build(
 ))
 const model = { providerID: ProviderV2.ID.make("openai"), modelID: ModelV2.ID.make("gpt-6.2-sol") }
 
-it.instance("marks only input admitted with noReply, in the row, the event and a fork", () => Effect.gen(function* () {
+it.instance("tells a note admitted with noReply from a prompt, in the row, the event and a fork", () => Effect.gen(function* () {
   const fixture = yield* Effect.acquireRelease(Effect.sync(() => createProviderFixture(model.modelID)),
     (server) => Effect.promise(() => server.close()))
   const config = { snapshot: false, enabled_providers: [model.providerID], provider: { [model.providerID]: { npm: "@ai-sdk/openai",
@@ -67,13 +67,13 @@ it.instance("marks only input admitted with noReply, in the row, the event and a
     const marks = (infos: readonly object[]) => infos.map((info) => "noReply" in info ? info.noReply : "absent")
     const row = (id: MessageID) => db.select({ data: MessageTable.data }).from(MessageTable).where(eq(MessageTable.id, id)).get()
     const ids = [ordinary, declined, held]
-    expect(marks((yield* Effect.forEach(ids, row)).map((stored) => stored?.data ?? {}))).toEqual(["absent", true, "absent"])
+    expect(marks((yield* Effect.forEach(ids, row)).map((stored) => stored?.data ?? {}))).toEqual([false, true, false])
     // The events are published before their prompt returns. One that is missing is another fault than one without its mark.
     expect(ids.filter((id) => !published.has(id))).toEqual([])
-    expect(marks(ids.map((id) => published.get(id) ?? {}))).toEqual(["absent", true, "absent"])
+    expect(marks(ids.map((id) => published.get(id) ?? {}))).toEqual([false, true, false])
     const forked = yield* sessions.messages({ sessionID: (yield* sessions.fork({ sessionID: session.id })).id })
     const copy = (text: string) => forked.find(({ parts }) => parts.some((part) => part.type === "text" && part.text === text))?.info ?? {}
-    expect(marks([copy("An ordinary prompt"), copy("A note"), copy("A held prompt")])).toEqual(["absent", true, "absent"])
+    expect(marks([copy("An ordinary prompt"), copy("A note"), copy("A held prompt")])).toEqual([false, true, false])
   }).pipe(Effect.provideService(FixtureConfig, config))
 }))
 

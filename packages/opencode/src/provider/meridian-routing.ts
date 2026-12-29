@@ -13,6 +13,8 @@ export type TrustConfig = {
   readonly availabilityAPIKey?: string
   /** How long a route may take to say whether it is available before it counts as unavailable. */
   readonly availabilityTimeoutMs?: number
+  /** How long to wait before a route that said no is asked once more. */
+  readonly availabilityRereadMs?: number
   readonly dataProxy?: typeof dataProxy.Type
   readonly claudeBaseURL?: string
   readonly chatgptBaseURL?: string
@@ -45,6 +47,7 @@ const dataProxy = Schema.Struct({
 })
 const AVAILABILITY_MAX_AGE_MS = 30_000
 const AVAILABILITY_TIMEOUT_MS = 1_500
+const AVAILABILITY_REREAD_MS = 2_000
 
 const managedTrust = Effect.runSync(Effect.cached(Effect.gen(function* () {
   if (!policyModule || !path.isAbsolute(policyModule)) return startup
@@ -86,6 +89,21 @@ export function wireEffort(input: Target): string | undefined {
   return typeof effort === "string" && effort.length > 0 ? effort : undefined
 }
 
+/** What Claude counts for the switch when a session names no effort, which is the default of its current models. */
+export const CLAUDE_DEFAULT_EFFORT = "medium"
+
+const namesNoEffort = (input: Target) =>
+  input.provider === "claude" && matchesProvider(input.provider, input.model) && (!input.variant || input.variant === "default")
+
+/**
+ * What the request of a route states as its effort, or undefined for a route that can't be checked. Claude's may state
+ * none. ChatGPT's must, as Meridian proves a refusal only for a stated one.
+ */
+export function requestEffort(input: Target): { readonly effort: string | undefined } | undefined {
+  const effort = wireEffort(input)
+  return effort !== undefined || namesNoEffort(input) ? { effort } : undefined
+}
+
 export function supports(input: Target) {
   return wireEffort(input) !== undefined
 }
@@ -106,7 +124,8 @@ export const probe = Effect.fn("MeridianRouting.probe")(function* (input: Omit<T
   readonly configuredBase?: unknown
 }) {
   const provider = input.provider ?? "chatgpt"
-  const variant = wireEffort({ ...input, provider })
+  const variant = wireEffort({ ...input, provider }) ??
+    (namesNoEffort({ ...input, provider }) ? wireEffort({ ...input, provider, variant: CLAUDE_DEFAULT_EFFORT }) : undefined)
   if (variant === undefined) return undefined
   const trust = yield* resolvedTrust()
   if (loanerTier(input.model.providerID)) {
@@ -165,9 +184,20 @@ export const probe = Effect.fn("MeridianRouting.probe")(function* (input: Omit<T
   return validUntil
 })
 
+/**
+ * Asks a route that said no once more. Meridian also says no when its reading is only old, as on an instance that had
+ * nothing to do, and being asked is what makes it read again.
+ */
+export const probeAgain = Effect.fn("MeridianRouting.probeAgain")(function* (input: Parameters<typeof probe>[0]) {
+  const freshUntil = yield* probe(input)
+  if (freshUntil !== undefined) return freshUntil
+  yield* Effect.sleep((yield* resolvedTrust()).availabilityRereadMs ?? AVAILABILITY_REREAD_MS)
+  return yield* probe(input)
+})
+
 type Fetch = (input: string | URL | Request, init?: RequestInit) => Promise<Response>
 type Fence = {
-  readonly effort: string
+  readonly effort: string | undefined
   readonly singleDispatch: boolean
   readonly dispatch: (send: () => Promise<Response>) => Promise<Response>
 }

@@ -28,8 +28,8 @@ const question = {
 const format = { date: "YYYY-MM-DD", time: "HH:mm" }
 
 // What a written instant shows as on a viewer's clock with the fixture's datetime_format: the time
-// and zone on the viewer's day, otherwise the date and time.
-function shown(instant: number, zone: string, now = Date.now()) {
+// and zone on the viewer's day or when it was written without a date, otherwise the date and time.
+function shown(instant: number, zone: string, dated = true) {
   const parts = (at: number) =>
     Object.fromEntries(
       new Intl.DateTimeFormat("en-US", {
@@ -46,13 +46,14 @@ function shown(instant: number, zone: string, now = Date.now()) {
         .map((part) => [part.type, part.value]),
     )
   const at = parts(instant)
-  const today = parts(now)
+  const today = parts(Date.now())
   const clock = `${at.hour}:${at.minute}`
-  if (at.year === today.year && at.month === today.month && at.day === today.day) return `${clock} ${at.timeZoneName}`
+  if (!dated || (at.year === today.year && at.month === today.month && at.day === today.day))
+    return `${clock} ${at.timeZoneName}`
   return `${at.year}-${at.month}-${at.day} ${clock}`
 }
 
-// The short form takes its date from the message's UTC date.
+// The zone's offset for the short form is that of the message's UTC date.
 const shortInstant = (createdAt: number) => Date.parse(`${new Date(createdAt).toISOString().slice(0, 10)}T05:57:00Z`)
 
 const viewerWire = Effect.fnUntraced(function* (socketPath: string) {
@@ -210,7 +211,7 @@ if (process.platform !== "win32") {
         expect(wire.subscriptions()[0]).toEqual({ consumer: "viewer-time-zone", version: 1, pane: tui.pane, expectedPid: tui.pid })
 
         const created = Date.now()
-        const chicagoShort = shown(shortInstant(created), "America/Chicago")
+        const chicagoShort = shown(shortInstant(created), "America/Chicago", false)
         // A markdown block first draws its unstyled source; times are converted once highlighting settles.
         const screen = yield* tui.until(
           (text) =>
@@ -232,17 +233,18 @@ if (process.platform !== "win32") {
 
         // A new zone on the wire redraws the same rows.
         wire.setZone("Asia/Tokyo")
-        yield* tui.until((text) => (text.includes(`Prose full ${shown(fullInstant, "Asia/Tokyo")};`) ? text : undefined), "the Tokyo redraw")
+        const tokyo = `Prose full ${shown(fullInstant, "Asia/Tokyo")}; prose short ${shown(shortInstant(created), "Asia/Tokyo", false)}.`
+        yield* tui.until((text) => (text.includes(tokyo) ? text : undefined), "the Tokyo redraw")
         wire.setZone("America/Chicago")
         const back = yield* tui.until((text) => (text.includes(`Prose full ${shown(fullInstant, "America/Chicago")};`) ? text : undefined), "the Chicago redraw")
 
-        // Click detail on the short time: what was written, UTC, viewer clock and the date assumption.
+        // Click detail on the short time: what was written and the viewer's clock, with no date and no UTC instant.
         const shortAt = find(back, `prose short ${chicagoShort}`)!
         tui.click(shortAt[0] + "prose short ".length, shortAt[1])
         const detail = yield* tui.until((text) => (text.includes(`Written: ${short}`) ? text : undefined), "the time detail")
-        expect(detail).toContain(`UTC: ${new Date(shortInstant(created)).toISOString()}`)
-        expect(detail).toContain("(America/Chicago)")
-        expect(detail).toContain("Date: not written; taken from the message's UTC date")
+        expect(detail).toContain(`Your time: ${chicagoShort} (America/Chicago)`)
+        expect(detail).toMatch(/Date: not written\s/)
+        expect(detail).not.toContain("UTC: ")
         tui.key("Escape")
 
         // Copy-on-select of the localized row puts the written source on the (tmux) clipboard.

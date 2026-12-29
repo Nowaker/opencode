@@ -173,7 +173,7 @@ test("Chat visibility keeps a Bash output at the viewport edge through full, com
       const full = state()
 
       expect({ compact, full }).toEqual({
-        compact: { outputRow: 0, markerRow: -1, edge: "▸ Tool output" },
+        compact: { outputRow: 0, markerRow: -1, edge: "┃  ▸ Tool output" },
         full: before,
       })
       const uniqueOutput = { id: outputID, directRows: 1, nested: false }

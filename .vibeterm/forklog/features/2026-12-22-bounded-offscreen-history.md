@@ -40,6 +40,7 @@ TBD - no surviving prompt of the user's found. Coordinator `ses_daccd90c8ffezFfu
 | `1215c942fb`, `0bbcf7404e`, `f231bd3601` | 2026-12-22 | release, and holds by routes, dialogs and pending prompts | `packages/tui/src/context/history-residency.ts`; `sync.session.hold` (`sync.tsx`) |
 | `95dfb127fd`, `4c18c88850` | 2026-12-22 | sessions that ran live are released; one reread per burst of invalidations | `releasable`, `resyncHeld` (`sync.tsx`) |
 | `77ea658fea`, `3f7ebdc866` | 2026-12-22 | live writes survive a reread; finished parts of a hidden message do not keep a session | `touchPart`, `releasable` (`sync.tsx`) |
+| `be7a161c9b` | 2026-12-26 | a text part whose `time` is null no longer makes the check throw, which kept the chat in memory (about 460 times a day on mini and m4max) | `settledPart` (`history-residency.ts`) |
 
 ## Verification
 

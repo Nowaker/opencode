@@ -19,7 +19,7 @@ import type {
 } from "@opencode-ai/sdk/v2"
 
 import type { BunShell } from "./shell.js"
-import { type ToolDefinition } from "./tool.js"
+import type { TaskModelPick, TaskModelRows, TaskModelTarget, ToolDefinition } from "./tool.js"
 import type { LiveEvents } from "./live-events.js"
 import type { MessageHistory } from "./message-history.js"
 import type { ApprovedAction } from "./approved-action.js"
@@ -101,6 +101,15 @@ type OwnerQuiescenceAcquire =
 
 export type PluginInput = {
   readonly promptOrigin?: 1
+  /** The v1 compacting hook can project stored prompts through the message transform chain. */
+  readonly transformHistoricalPrompts?: 1
+  /** Whether and for what this instance's `task` tool uses a session's saved model picks. */
+  readonly taskModelDefaults?: {
+    readonly version: 2
+    readonly supported: (directory: string) => Promise<boolean>
+    /** The `task` tool's own rows; undefined where `supported` is false. */
+    readonly rows: (input: { readonly directory: string; readonly sessionID: string }) => Promise<TaskModelRows | undefined>
+  }
   readonly liveEvents?: LiveEvents
   readonly messageHistory?: MessageHistory
   readonly approvedAction?: ApprovedAction
@@ -109,7 +118,11 @@ export type PluginInput = {
     readonly linkedResubmissionRecovery?: 1
     readonly status: () => Readonly<OwnerQuiescenceStatus> & { readonly omoIdle?: OmoIdleProof }
     readonly acquire: () => OwnerQuiescenceAcquire
-    readonly acquireOmoIdle?: () => OwnerQuiescenceAcquire | { readonly status: "unknown" }
+    /** `reason` says in words what the counts are, or what keeps them from being known. */
+    readonly acquireOmoIdle?: () =>
+      | OwnerQuiescenceAcquire
+      | { readonly status: "busy"; readonly active: number; readonly reason: string }
+      | { readonly status: "unknown"; readonly reason: string }
     readonly omoIdleV1?: OmoIdleParticipant
     readonly release: (capability: Readonly<OwnerQuiescenceCapability>) => boolean
     readonly commit: (capability: Readonly<OwnerQuiescenceCapability>) => boolean
@@ -303,6 +316,18 @@ export type AutoSwitchContext = {
 }
 
 export interface Hooks {
+  /** Supplies the model picked for a subtask, asked from inside a tool that opted in with `taskModelDefault`. */
+  "experimental.task.modelPick.resolve"?: (
+    input: {
+      readonly version: 2
+      readonly sessionID: string
+      readonly messageID: string
+      readonly callID: string
+      readonly agent: string
+      readonly target: TaskModelTarget
+    },
+    output: { pick?: TaskModelPick },
+  ) => Promise<void>
   "experimental.chat.autoSwitch.prepare"?: (
     input: {
       readonly version: 1
@@ -393,7 +418,7 @@ export interface Hooks {
     },
   ) => Promise<void>
   "experimental.chat.messages.transform"?: (
-    input: { autoSwitch?: AutoSwitchContext },
+    input: { autoSwitch?: AutoSwitchContext; compactionID?: string },
     output: {
       messages: {
         info: Message
@@ -434,6 +459,11 @@ export interface Hooks {
       model?: CompactionModel
       conversationModel?: CompactionModel
       retainedMessages?: { id: string; role: "user" | "assistant"; text: string; rawText?: string }[]
+      /** Available during this hook. Missing rows are unavailable; empty parts are authoritative. */
+      transformHistoricalPrompts?: (messageIDs: readonly string[]) => Promise<readonly {
+        id: string
+        parts: readonly { id: string; type: "text"; text: string; synthetic?: boolean; ignored?: boolean }[]
+      }[]>
     },
     output: { context: string[]; prompt?: string; previousSummary?: string; stopSequences?: string[] },
   ) => Promise<void>

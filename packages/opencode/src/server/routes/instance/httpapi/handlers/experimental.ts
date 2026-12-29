@@ -16,6 +16,7 @@ import { Effect, Option } from "effect"
 import * as HttpServerResponse from "effect/unstable/http/HttpServerResponse"
 import { HttpApiBuilder, HttpApiError } from "effect/unstable/httpapi"
 import { InstanceHttpApi } from "../api"
+import { ConflictError } from "../errors"
 import {
   BackgroundCancelQuery,
   ConsoleSwitchPayload,
@@ -182,15 +183,22 @@ export const experimentalHandlers = HttpApiBuilder.group(InstanceHttpApi, "exper
       params: { jobID: string }
       query: typeof BackgroundCancelQuery.Type
     }) {
-      const sessionID = ctx.query.toolResultForSessionID
+      const { toolResultForSessionID, requestedBySessionID } = ctx.query
+      const sessionID = toolResultForSessionID ?? requestedBySessionID
+      const backgroundBash = (job: BackgroundJob.Info) => job.type === ShellID.ToolID && job.metadata?.background === true
+      if (toolResultForSessionID === undefined && requestedBySessionID !== undefined) {
+        // A fork copies the call with the ID of its command, which stays with the session that ran it.
+        const job = yield* background.get(ctx.params.jobID)
+        if (job?.status === "running" && backgroundBash(job) && job.metadata?.parentSessionId !== requestedBySessionID)
+          return yield* new ConflictError({ message: "The command belongs to another session" })
+      }
       const stopped = yield* background.cancel(
         ctx.params.jobID,
         sessionID === undefined
           ? undefined
           : {
-              source: "background_cancel",
-              matches: (job) =>
-                job.type === ShellID.ToolID && job.metadata?.background === true && job.metadata.parentSessionId === sessionID,
+              ...(toolResultForSessionID === undefined ? {} : { source: "background_cancel" }),
+              matches: (job) => backgroundBash(job) && job.metadata?.parentSessionId === sessionID,
             },
       )
       return stopped !== undefined

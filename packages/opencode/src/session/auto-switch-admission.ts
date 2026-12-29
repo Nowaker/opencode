@@ -2,6 +2,7 @@ import { Schema } from "effect"
 import type { SessionV1 } from "@opencode-ai/core/v1/session"
 import { isDeepStrictEqual } from "node:util"
 import { SessionPause } from "./pause"
+import { isOmoNotice } from "@opencode-ai/core/v1/derived-input"
 import { MessageID, SessionID } from "./schema"
 import type { Session } from "./session"
 
@@ -36,7 +37,9 @@ export function acceptedAt(message: SessionV1.WithParts) {
   const text = message.parts.filter((part): part is SessionV1.TextPart => part.type === "text")
   const receipts = text.filter((part) => part.metadata?.vibetermInboxReceipt !== undefined)
   if (!receipts.length) {
-    if (text.some((part) => part.metadata?.vibeterm?.provenance || part.text.includes("[vibeterm_metadata]"))) return undefined
+    if (text.some((part) => part.metadata?.vibeterm?.provenance ||
+      // OMO opens its own notices with such a block and sends them past the inbox.
+      (!isOmoNotice(part) && part.text.includes("[vibeterm_metadata]")))) return undefined
     return message.info.time.created
   }
   const receipt = inboxReceipt(receipts)

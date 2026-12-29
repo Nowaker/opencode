@@ -97,16 +97,32 @@ export function byPerson(source: Source) {
 }
 
 /**
+ * Whether a pause is recorded only on the subagents it finds at work. A Meridian restart pauses long sessions whose
+ * subagents have nearly all finished: a record on each, and its removal, were hundreds of writes that stopped nothing
+ * (mini, 2026-12-29). A subagent that starts to work later finds the pause with `covering`.
+ */
+export function onlyAtWork(source: Source) {
+  return source.kind === "tool" && source.tool === "vibeterm_schedule_meridian_restart"
+}
+
+/** Whether such a pause found the session idle and nothing has come up since: neither it nor its end is news. */
+export function stoppedNothing(pause: Info) {
+  return onlyAtWork(pause.source) && pause.state === "paused" && pause.stoppedAt === undefined &&
+    !pause.waiter && !pause.error && !pause.held?.length
+}
+
+/**
  * `pause` handed to whoever set `by`: all that the stopped turn needs to go on stays, the refused step of a park and
  * the held prompts included. Only the refused route goes, as a prompt on another one must not lift this pause.
  */
-export function handOver(pause: Info, by: Pick<Info, "at" | "source" | "reason" | "root">): Info {
-  const { reason: _reason, root: _root, replaced: _replaced, error, ...rest } = pause
+export function handOver(pause: Info, by: Pick<Info, "at" | "source" | "reason" | "root" | "until">): Info {
+  const { reason: _reason, root: _root, replaced: _replaced, until: _until, error, ...rest } = pause
   return {
     ...rest,
     at: by.at,
     source: by.source,
     ...(by.reason !== undefined && { reason: by.reason }),
+    ...(by.until !== undefined && { until: by.until }),
     ...(by.root !== undefined && { root: by.root }),
     ...(error && { error: withoutRoute(error) }),
   }
@@ -178,7 +194,8 @@ export function parkReason(message: string, code: Refusal["code"] = REFUSAL_CODE
 }
 
 /** An automatic switch to another provider stopped the step for `cause`. */
-export function switchParkReason(cause: string) {
+export function switchParkReason(reason: string) {
+  const cause = reason === "context-budget" ? "the conversation is too large for it" : reason
   return `opencode paused this session because the automatic switch to another provider could not carry its step over: ${cause}. Send a new prompt to try again, or choose another model.`
 }
 
@@ -321,6 +338,8 @@ export interface Interface {
    * `pause` or the pause it replaced. One indexed query.
    */
   readonly inherited: (sessionID: SessionID, pause?: Info) => Effect.Effect<SessionID[]>
+  /** The pause of the nearest session above this one that holds it without a record of its own. One query up the tree. */
+  readonly covering: (sessionID: SessionID) => Effect.Effect<(Info & { readonly root: SessionID }) | undefined>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/SessionPause") {}
@@ -340,10 +359,18 @@ const layer = Layer.effect(
     })
 
     const write = Effect.fn("SessionPause.write")(function* (sessionID: SessionID, pause: Info | undefined) {
-      const current = (yield* sessions.get(sessionID).pipe(Effect.orDie)).metadata ?? {}
       // A cleared pause stays as `null`, never a deleted key: Vibeterm's session sync adds every key the local row
       // lacks from the other machine's copy, so a deleted key came back from a peer still holding the old pause.
-      yield* sessions.setMetadata({ sessionID, metadata: { ...current, pause: pause ?? null } })
+      const metadata = pause && !stoppedNothing(pause) ? undefined : (yield* sessions.get(sessionID).pipe(Effect.orDie)).metadata
+      const of = pause ?? read(metadata)
+      // Vibeterm's continuation journal takes a metadata write that leaves the time alone for one by a stranger, and
+      // then never applies what waits there. A session with such a claim gets a new time as ever.
+      const claimed = isRecord(metadata?.vibeterm) && metadata.vibeterm.continuationAuthority != null
+      yield* sessions.setPauseMetadata(
+        sessionID,
+        pause ?? null,
+        of && stoppedNothing(of) && !claimed ? { touch: false } : undefined,
+      )
       const publicPause = pause?.error?.retryMessageID ? Option.getOrUndefined(decode(pause)) : pause
       yield* DatabaseTransaction.afterCommit(status.setPaused(sessionID, publicPause))
       yield* events.publish(Event.Updated, { sessionID, pause: publicPause ?? null })
@@ -437,7 +464,26 @@ const layer = Layer.effect(
       return rows.map((row) => SessionID.make(row.id))
     })
 
-    return Service.of({ get, write, mutate, list, inherited })
+    const covering = Effect.fn("SessionPause.covering")(function* (sessionID: SessionID) {
+      const rows = yield* db
+        .all<PausedRow>(sql`with recursive above(id, depth) as (
+            select parent_id, 1 from ${SessionTable} where id = ${sessionID}
+            union all select row.parent_id, above.depth + 1 from ${SessionTable} as row join above on row.id = above.id
+              where above.depth < 100
+          )
+          select row.id as id, json_extract(row.metadata, '$.pause') as pause
+          from above join ${SessionTable} as row on row.id = above.id
+          where json_valid(row.metadata) and json_type(row.metadata, '$.pause') = 'object'
+          order by above.depth`)
+        .pipe(Effect.orDie)
+      return rows.flatMap((row) => {
+        const pause = read({ pause: Option.getOrUndefined(decodeJson(row.pause)) })
+        // One that a session above inherited is not looked at: the pause it came from may be gone.
+        return pause && !pause.root && !pause.error && onlyAtWork(pause.source) ? [{ ...pause, root: SessionID.make(row.id) }] : []
+      })[0]
+    })
+
+    return Service.of({ get, write, mutate, list, inherited, covering })
   }),
 )
 

@@ -1,5 +1,6 @@
 export * as SessionProjector from "./projector"
 
+import { isDeepStrictEqual } from "node:util"
 import { and, desc, eq, gt, or, sql } from "drizzle-orm"
 import { DateTime, Effect, Layer, Schema } from "effect"
 import { Database } from "../database/database"
@@ -249,16 +250,17 @@ const layer = Layer.effectDiscard(
           .where(eq(SessionTable.id, event.data.sessionID))
           .get()
           .pipe(Effect.orDie)
+        const metadata = MachineProvenance.mergeMetadata(
+          event.data.sessionID,
+          event.data.info.metadata,
+          current?.metadata ?? undefined,
+        )
+        // Metadata that stays as it is isn't written. Most updates change something else and keep the time, and
+        // Vibeterm's continuation journal takes a metadata write under an unchanged time for one by a stranger.
+        const same = metadata !== undefined && isDeepStrictEqual(current?.metadata, JSON.parse(JSON.stringify(metadata)))
         yield* db
           .update(SessionTable)
-          .set(sessionRow({
-            ...event.data.info,
-            metadata: MachineProvenance.mergeMetadata(
-              event.data.sessionID,
-              event.data.info.metadata,
-              current?.metadata ?? undefined,
-            ),
-          }))
+          .set(sessionRow({ ...event.data.info, metadata: same ? undefined : metadata }))
           .where(eq(SessionTable.id, event.data.sessionID))
           .run()
           .pipe(Effect.orDie)

@@ -79,6 +79,9 @@ export const globalHandlers = HttpApiBuilder.group(RootHttpApi, "global", (handl
         mcpTools: 1,
         "inbox.admission.unpaused-guard.v1": true,
         "session.unpause.archived-guard.v2": true,
+        // Vibeterm also looks for this name in the compiled binary, so it must not appear in a build that can't do it.
+        "session.auto-switch.continues-after-tool-call.v1": true,
+        "session.pause.until.v1": true,
       } as const
     })
 

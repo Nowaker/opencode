@@ -1115,7 +1115,8 @@ export const ShellTool = Tool.define(
       return {
         title: input.command,
         metadata: {
-          output: snapshot.preview || preview(output),
+          // What a screen shows. With nothing printed yet, the text for the model would stand there as if it were output.
+          output: snapshot.preview || (movedTo ? "" : preview(output)),
           exit: movedTo ? null : exited.code,
           truncated,
           ...((expired || outputLost) && { timedOut: true }),

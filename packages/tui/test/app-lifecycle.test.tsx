@@ -61,7 +61,8 @@ test("SIGHUP clears title and disposes scoped resources once", async () => {
   }
 })
 
-test("app.exit prints the session epilogue after scoped cleanup", async () => {
+// A closed tab's terminal is gone by the time the session epilogue is printed.
+for (const terminal of ["open", "closed"]) test(`app.exit prints the session epilogue after scoped cleanup, terminal ${terminal}`, async () => {
   const setup = await createTestRenderer({ width: 80, height: 24, useThread: false })
   const core = await import("@opentui/core")
   mock.module("@opentui/core", () => ({ ...core, createCliRenderer: async () => setup.renderer }))
@@ -90,6 +91,8 @@ test("app.exit prints the session epilogue after scoped cleanup", async () => {
 
   process.stdout.write = ((chunk: string | Uint8Array) => {
     stdout += String(chunk)
+    if (terminal === "closed" && String(chunk).includes("opencode -s dummy"))
+      process.stdout.emit("error", Object.assign(new Error("EIO: i/o error, write"), { code: "EIO" }))
     return true
   }) as typeof process.stdout.write
 

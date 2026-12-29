@@ -36,6 +36,7 @@ import { ProjectTable } from "@opencode-ai/core/project/sql"
 import { MessageV2 } from "./message-v2"
 import { MachineProvenance } from "./machine-provenance"
 import { hasApprovedCallbackClaim, mergeMetadata } from "@opencode-ai/schema/machine-provenance"
+import { MovedPromptAliases } from "./moved-prompt-aliases"
 import { ApprovedCallbackClaim } from "./approved-callback-claim"
 import { AutoSwitchSchema } from "./auto-switch-schema"
 import { CybersecPreservation } from "./cybersec-preservation"
@@ -57,6 +58,7 @@ import { RuntimeFlags } from "@/effect/runtime-flags"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
 import { SessionMessage } from "@opencode-ai/schema/session-message"
+import type { SessionPauseEvent } from "@opencode-ai/schema/session-pause-event"
 
 const parentTitlePrefix = "New session - "
 const childTitlePrefix = "Child session - "
@@ -202,14 +204,16 @@ function settlePart(part: SessionV1.Part, end: number): SessionV1.Part {
 }
 
 export function withoutRoutingJournals(metadata: Info["metadata"]) {
-  const incoming: unknown = metadata?.vibeterm
-  if (!isRecord(incoming)) return metadata
+  if (!metadata) return undefined
+  const { movedPromptAliases, answeredMovedPrompts, ...rest } = metadata
+  const incoming: unknown = rest.vibeterm
+  if (!isRecord(incoming)) return rest
   if (!("autoSwitch" in incoming || "autoSwitchEpisode" in incoming || "cybersecPreservation" in incoming ||
     "nextTurn" in incoming || hasApprovedCallbackClaim(metadata))) {
-    return metadata
+    return rest
   }
   const { autoSwitch, autoSwitchEpisode, cybersecPreservation, nextTurn, approvedCallbackClaim, ...vibeterm } = incoming
-  return { ...metadata, vibeterm }
+  return { ...rest, vibeterm }
 }
 
 function forkMetadata(metadata: Info["metadata"], sessionId: SessionID, forkedFrom: SessionID) {
@@ -546,6 +550,9 @@ export interface Interface {
   }) => Effect.Effect<void>
   readonly setArchived: (input: { sessionID: SessionID; time?: number }) => Effect.Effect<void>
   readonly setMetadata: (input: typeof SetMetadataInput.Type) => Effect.Effect<void>
+  readonly recordPromptMoves: (sessionID: SessionID, moves: ReadonlyMap<string, MessageID>) => Effect.Effect<void>
+  readonly finishPromptMoves: (sessionID: SessionID, targets: ReadonlySet<MessageID>) => Effect.Effect<void>
+  readonly setPauseMetadata: (sessionID: SessionID, pause: SessionPauseEvent.Info | null, options?: { readonly touch?: false }) => Effect.Effect<void>
   readonly setCybersecPreservation: (input: {
     readonly sessionID: SessionID
     readonly preference: CybersecPreservation.Preference
@@ -1088,11 +1095,12 @@ const layer: Layer.Layer<
       batch = DatabaseTransaction.batch,
     ) => live.guard(sessionID, batch(db, work)).pipe(Effect.orDie)
 
-    const publishPatch = (sessionID: SessionID, info: Patch, when?: (current: Info) => boolean) =>
+    const publishPatch = (sessionID: SessionID, update: Patch | ((current: Info) => Patch), when?: (current: Info) => boolean) =>
       Effect.gen(function* () {
         // The full-row projector must use a snapshot read under the same write lock.
         const current = yield* get(sessionID)
         if (when && !when(current)) return false
+        const info = typeof update === "function" ? update(current) : update
         const next: Info = {
           ...current,
           ...info,
@@ -1167,7 +1175,7 @@ const layer: Layer.Layer<
         Effect.gen(function* () {
           // Generic metadata writers cannot replace the owner journals or roll back their revisions.
           const current = yield* get(input.sessionID)
-          const { messageHistory: ignoredHistory, ...incoming } = input.metadata
+          const { messageHistory: ignoredHistory, movedPromptAliases: ignoredAliases, answeredMovedPrompts: ignoredAnswered, ...incoming } = input.metadata
           const previous = current.metadata?.vibeterm
           const { autoSwitch, autoSwitchEpisode, cybersecPreservation, nextTurn, lastExecution, transferHome, transferPending, transferReplica } = previous ?? {}
           const {
@@ -1186,6 +1194,12 @@ const layer: Layer.Layer<
             ...incoming,
             ...(current.metadata && Object.hasOwn(current.metadata, "messageHistory") && {
               messageHistory: current.metadata.messageHistory,
+            }),
+            ...(current.metadata && Object.hasOwn(current.metadata, "movedPromptAliases") && {
+              movedPromptAliases: current.metadata.movedPromptAliases,
+            }),
+            ...(current.metadata && Object.hasOwn(current.metadata, "answeredMovedPrompts") && {
+              answeredMovedPrompts: current.metadata.answeredMovedPrompts,
             }),
             ...((previous || incoming.vibeterm) && {
               vibeterm: {
@@ -1206,6 +1220,39 @@ const layer: Layer.Layer<
         }),
       )
     })
+
+    // Always with a new time: Vibeterm's continuation journal takes a metadata write that leaves the time alone for one
+    // by a stranger, and then never applies the claim that waits there.
+    const publishPromptMoves = (current: Info, metadata: Info["metadata"]) =>
+      events.publish(SessionV1.Event.Updated, {
+        sessionID: current.id,
+        info: { ...current, metadata, time: { ...current.time, updated: Date.now() } },
+      })
+
+    const recordPromptMoves: Interface["recordPromptMoves"] = (sessionID, moves) =>
+      writeSession(sessionID, Effect.gen(function* () {
+        const current = yield* get(sessionID)
+        yield* publishPromptMoves(current, MovedPromptAliases.advance(current.metadata, moves))
+      }))
+
+    const publishPromptRetirement = Effect.fnUntraced(function* (sessionID: SessionID, targets: ReadonlySet<string>) {
+      const current = yield* get(sessionID)
+      const metadata = MovedPromptAliases.retire(current.metadata, targets)
+      if (metadata) yield* publishPromptMoves(current, metadata)
+    })
+
+    const finishPromptMoves: Interface["finishPromptMoves"] = (sessionID, targets) =>
+      writeSession(sessionID, Effect.gen(function* () {
+        const current = yield* get(sessionID)
+        const metadata = MovedPromptAliases.finish(current.metadata, targets)
+        if (metadata) yield* publishPromptMoves(current, metadata)
+      }))
+
+    const setPauseMetadata: Interface["setPauseMetadata"] = (sessionID, pause, options) =>
+      writeSession(sessionID, publishPatch(sessionID, (current) => ({
+        metadata: { ...current.metadata, pause },
+        ...(options?.touch !== false && { time: { updated: Date.now() } }),
+      }))).pipe(Effect.asVoid)
 
     const setCybersecPreservation: Interface["setCybersecPreservation"] = (input) =>
       live.guard(
@@ -1398,11 +1445,11 @@ const layer: Layer.Layer<
       sessionID: SessionID
       messageID: MessageID
     }) {
-      yield* events.publish(SessionV1.Event.MessageRemoved, {
-        sessionID: input.sessionID,
-        messageID: input.messageID,
-      })
-      yield* DatabaseTransaction.afterCommit(Effect.sync(() => MessageV2.forgetMessageParts(input.messageID)))
+      yield* DatabaseTransaction.batch(db, Effect.gen(function* () {
+        yield* events.publish(SessionV1.Event.MessageRemoved, input)
+        yield* publishPromptRetirement(input.sessionID, new Set([input.messageID]))
+        yield* DatabaseTransaction.afterCommit(Effect.sync(() => MessageV2.forgetMessageParts(input.messageID)))
+      })).pipe(Effect.orDie)
       return input.messageID
     })
 
@@ -1459,6 +1506,9 @@ const layer: Layer.Layer<
       setTitle,
       setArchived,
       setMetadata,
+      recordPromptMoves,
+      finishPromptMoves,
+      setPauseMetadata,
       setCybersecPreservation,
       updateAutoSwitch,
       updateNextTurn,

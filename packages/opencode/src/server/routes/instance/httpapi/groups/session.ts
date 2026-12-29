@@ -14,6 +14,7 @@ import { SessionRevert } from "@/session/revert"
 import { SessionStatus } from "@/session/status"
 import { SessionSummary } from "@/session/summary"
 import { Todo } from "@/session/todo"
+import { SessionRuntime } from "@/session/runtime"
 import { MessageID, PartID, SessionID } from "@/session/schema"
 import { Snapshot } from "@/snapshot"
 import { Schema, Struct } from "effect"
@@ -192,6 +193,7 @@ export const SessionPaths = {
   nextTurn: `${root}/:sessionID/next-turn`,
   children: `${root}/:sessionID/children`,
   todo: `${root}/:sessionID/todo`,
+  runtime: `${root}/:sessionID/runtime`,
   diff: `${root}/:sessionID/diff`,
   messages: `${root}/:sessionID/message`,
   message: `${root}/:sessionID/message/:messageID`,
@@ -359,6 +361,19 @@ export const SessionApi = HttpApi.make("session")
             description: "Retrieve the todo list associated with a specific session, showing tasks and action items.",
           }),
         ),
+        HttpApiEndpoint.get("runtime", SessionPaths.runtime, {
+          params: { sessionID: SessionID },
+          query: WorkspaceRoutingQuery,
+          success: described(SessionRuntime.Info, "Session runtime"),
+          error: [HttpApiError.BadRequest, ApiNotFoundError],
+        }).annotateMerge(
+          OpenApi.annotations({
+            identifier: "session.runtime",
+            summary: "Get session runtime",
+            description:
+              "How long the session has worked over every turn, from each prompt to its last step's end, counting a running turn up to now.",
+          }),
+        ),
         HttpApiEndpoint.get("diff", SessionPaths.diff, {
           params: { sessionID: SessionID },
           query: DiffQuery,
@@ -522,6 +537,7 @@ export const SessionApi = HttpApi.make("session")
           success: described(Schema.Boolean, "200"),
           error: [
             HttpApiError.BadRequest,
+            PromptAdmissionError,
             HttpApiError.InternalServerError,
             ApiNotFoundError,
             OwnerSealedError,
@@ -591,6 +607,7 @@ export const SessionApi = HttpApi.make("session")
           success: described(SessionV1.WithParts, "Created message"),
           error: [
             HttpApiError.BadRequest,
+            PromptAdmissionError,
             HttpApiError.InternalServerError,
             ApiNotFoundError,
             OwnerSealedError,
@@ -635,6 +652,7 @@ export const SessionApi = HttpApi.make("session")
           success: described(SessionV1.WithParts, "Created message"),
           error: [
             HttpApiError.BadRequest,
+            PromptAdmissionError,
             HttpApiError.InternalServerError,
             ApiNotFoundError,
             OwnerSealedError,

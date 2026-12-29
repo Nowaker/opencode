@@ -76,6 +76,11 @@ type SnapshotSkip = {
 
 export interface ProcessOptions {
   readonly draft?: boolean
+  /** The caller goes on with the step itself when this provider fails for good before the step did anything. */
+  readonly elsewhere?: boolean
+  /** The step runs away from the session's own provider, where the same input is sent again only while nothing came of it. */
+  readonly away?: boolean
+  readonly deferCompletion?: boolean
   readonly dropped?: Effect.Effect<boolean>
   /**
    * For a step that is sent only once (`beforeDispatch` without retries): when its stream breaks after a tool ran, a new step
@@ -96,6 +101,8 @@ export interface Handle {
   readonly tierRefusedBeforeInference: boolean
   readonly hasEffects: boolean
   readonly dispatchBlocked: boolean
+  /** With `elsewhere`: the provider could not be reached, or failed, until its retries, if any, ran out, and nothing came of the step. */
+  readonly unavailable?: boolean
   /** Whether a tool was called. `hasEffects` says so too, but also of text and reasoning. */
   readonly toolCalled: boolean
   /**
@@ -308,9 +315,18 @@ const layer = Layer.effect(
       let acceptedNarrative = false
       let completingText = false
       let draft = false
+      let deferCompletion = false
+      const storedMessage = () => {
+        const message = ctx.assistantMessage
+        if (!deferCompletion || message.error) return message
+        return { ...message, finish: undefined, time: { created: message.time.created } }
+      }
       let overflow: string | undefined
       let hasEffects = false
       let dispatchBlocked = false
+      let elsewhere = false
+      let away = false
+      let unavailable = false
       let routeRefusal: MeridianRouting.Refusal | undefined
       let tierRefusedBeforeInference = false
       let attempts = 0
@@ -1295,7 +1311,7 @@ const layer = Layer.effect(
               cost: usage.cost,
             } satisfies SessionV1.StepFinishPart
             yield* session.updatePart(finish)
-            yield* session.updateMessage(ctx.assistantMessage)
+            yield* session.updateMessage(storedMessage())
             const start = ctx.snapshot
             ctx.snapshot = undefined
             const patch = start ? recordPatch(start) : undefined
@@ -1457,7 +1473,7 @@ const layer = Layer.effect(
             DatabaseTransaction.boundedBatch(
               database.db,
               Effect.forEach(closing, session.updatePart, { discard: true }).pipe(
-                Effect.andThen(session.updateMessage(ctx.assistantMessage)),
+                Effect.andThen(session.updateMessage(storedMessage())),
               ),
             ),
           ).pipe(Effect.catchTag("SqlError", Effect.die), Effect.withSpan("SessionProcessor.closeStep")),
@@ -1529,6 +1545,11 @@ const layer = Layer.effect(
         }
         if (retry) {
           ctx.retry = retry
+          return
+        }
+        // Only what is worth a retry at all: anything else would fail there too, or is an answer.
+        if (elsewhere && !hasEffects && SessionRetry.next({ attempt: 1, cause: e, provider: input.model.providerID, parse })) {
+          unavailable = true
           return
         }
         ctx.assistantMessage.error = error
@@ -1644,6 +1665,10 @@ const layer = Layer.effect(
           messageID: input.assistantMessage.id,
         })
         draft = options?.draft === true
+        elsewhere = options?.elsewhere === true
+        away = options?.away === true
+        unavailable = false
+        deferCompletion = options?.deferCompletion === true
         overflow = undefined
         ctx.needsCompaction = false
         ctx.refusal = undefined
@@ -1769,6 +1794,7 @@ const layer = Layer.effect(
                 while: (error) =>
                   !singleDispatch &&
                   !toolCalled &&
+                  !(away && hasEffects) &&
                   !(error instanceof MeridianRouting.DispatchBlocked) &&
                   !(error instanceof MeridianRouting.TierEmpty) &&
                   !SessionPause.refusal(parse(error)),
@@ -1819,7 +1845,7 @@ const layer = Layer.effect(
             })),
           )
 
-          if (ctx.refusal || dispatchBlocked) return "stop"
+          if (ctx.refusal || dispatchBlocked || unavailable) return "stop"
           // A rejection ends the turn. A compaction would go on with it afterwards, and the next prompt gets one anyway.
           if (ctx.blocked) return "stop"
           if (ctx.needsCompaction) return "compact"
@@ -1852,6 +1878,9 @@ const layer = Layer.effect(
         },
         get dispatchBlocked() {
           return dispatchBlocked
+        },
+        get unavailable() {
+          return unavailable
         },
         get toolCalled() {
           return toolCalled

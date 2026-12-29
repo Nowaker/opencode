@@ -48,3 +48,16 @@ test("facade publishes and clears presentation state", async () => {
   expect(await runtime.commands().activate("demo")).toBe(false)
   expect(runtime.status()).toEqual([])
 })
+
+test("the newest questions source wins, and disposing it restores the one before", () => {
+  const runtime = createPluginRuntime()
+  const first = { watch: () => () => {} }
+  const second = { watch: () => () => {} }
+  runtime.registerQuestions(first)
+  const dispose = runtime.registerQuestions(second)
+  expect(runtime.questions()?.watch).toBe(second.watch)
+  dispose()
+  expect(runtime.questions()?.watch).toBe(first.watch)
+  runtime.clear()
+  expect(runtime.questions()).toBeUndefined()
+})

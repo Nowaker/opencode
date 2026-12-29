@@ -9,7 +9,7 @@ import {
   type TextRenderable,
 } from "@opentui/core"
 import type { Binding } from "@opentui/keymap"
-import { useTheme, selectedForeground } from "../context/theme"
+import { useTheme, selectedForeground, weakerText } from "../context/theme"
 import { entries, filter, flatMap, groupBy, pipe } from "remeda"
 import { batch, createEffect, createMemo, createSignal, For, Show, type JSX, on, onCleanup } from "solid-js"
 import { createStore } from "solid-js/store"
@@ -17,9 +17,10 @@ import { useTerminalDimensions } from "@opentui/solid"
 import * as fuzzysort from "fuzzysort"
 import { isDeepEqual } from "remeda"
 import { isClick } from "./click"
-import { useDialog, type DialogContext } from "./dialog"
+import { dialogWidth, useDialog, type DialogContext } from "./dialog"
 import { Locale } from "../util/locale"
 import { getScrollAcceleration } from "../util/scroll"
+import { stringWidth } from "../util/tool-input"
 import { useTuiConfig } from "../config"
 import { formatKeyBindings, useBindings, useKeymapSelector } from "../keymap"
 import { DialogAlert } from "./dialog-alert"
@@ -41,6 +42,17 @@ export interface DialogSelectProps<T> {
   renderFilter?: boolean
   locked?: boolean
   preserveSelection?: boolean
+  /**
+   * Puts the cursor on the first match as soon as the filter changes, so an Enter typed right behind it takes that one.
+   * Until someone moves the cursor or types, it follows `current`. When only the options change, it stays on its value;
+   * while that is gone, it is on the first row, and the next Enter takes nothing, as it may have been meant for the
+   * row that was there.
+   */
+  selectFirstMatch?: boolean
+  /** Keeps the row of an option object that is still listed after the filter changed, instead of drawing it anew. */
+  keepRows?: boolean
+  /** Puts the footer's actions below one another where they do not fit side by side, instead of squeezing them. */
+  stackActions?: boolean
   // Filter text and cursor row the dialog opens with, e.g. when returning to it. `current` still marks the
   // active value; the cursor is only where the user had browsed to.
   initialFilter?: string
@@ -72,6 +84,8 @@ export interface DialogSelectOption<T = any> {
   titleView?: JSX.Element
   value: T
   description?: string
+  /** Keeps the description weaker than the title on the highlighted row too: fainter where the theme allows it, and never bold. */
+  dimDescription?: boolean
   details?: string[]
   footer?: JSX.Element | string
   titleWidth?: number
@@ -85,7 +99,18 @@ export interface DialogSelectOption<T = any> {
   bg?: RGBA
   gutter?: () => JSX.Element
   margin?: JSX.Element
+  /** Draws the row's line itself, in place of the title, the description and the footer. */
+  draw?: (row: DialogSelectRow) => JSX.Element
   onSelect?: (ctx: DialogContext) => void
+}
+
+/** The line an option with `draw` draws on; read it reactively, as it changes with the cursor and the terminal. */
+export type DialogSelectRow = {
+  readonly columns: number
+  /** `dimmed` is the cursor's row while an action of the footer has the focus. */
+  readonly state: "plain" | "highlighted" | "dimmed"
+  readonly color: RGBA
+  readonly weakColor: RGBA
 }
 
 export type DialogSelectRef<T> = {
@@ -115,12 +140,16 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
   let resetSelection = false
   let visibilityGeneration = 0
   let restoringCursor = props.initialCursor !== undefined
+  let selectionGone = false
+  let cursorOwned = props.initialCursor !== undefined || !!props.initialFilter
+  // The current value whose row the cursor was last put on.
+  let followed: T | undefined
 
   createEffect(
     on(
       () => props.current,
       (current) => {
-        if (current) {
+        if (current && !props.selectFirstMatch) {
           const currentIndex = flat().findIndex((opt) => isDeepEqual(opt.value, current))
           if (currentIndex >= 0) {
             setStore("selected", currentIndex)
@@ -213,6 +242,20 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
     return result
   })
 
+  // The groups as drawn: a group that is new draws all its rows anew, one kept only the rows that are new in it.
+  const optionsByCategory = createMemo(() => new Map(grouped()))
+  const groups = createMemo<{ category: string; options: () => DialogSelectOption<T>[] }[]>(
+    (previous) =>
+      grouped().map(
+        ([category, options]) =>
+          (props.keepRows ? previous.find((group) => group.category === category) : undefined) ?? {
+            category,
+            options: props.keepRows ? () => optionsByCategory().get(category) ?? [] : () => options,
+          },
+      ),
+    [],
+  )
+
   const flat = createMemo(() => {
     return pipe(
       grouped(),
@@ -229,7 +272,11 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
   })
 
   const dimensions = useTerminalDimensions()
-  const height = createMemo(() => Math.min(rows(), Math.floor(dimensions().height / 2) - 6))
+  // At least the selected row, also in a terminal of 12 lines.
+  const height = createMemo(() => Math.max(1, Math.min(rows(), Math.floor(dimensions().height / 2) - 6)))
+
+  // The list and its rows are padded by 1 and 3 columns a side.
+  const columns = createMemo(() => dialogWidth(dialog.size, dimensions().width) - 8)
 
   const selected = createMemo(() => flat()[store.selected])
 
@@ -291,7 +338,46 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
   })
 
   createEffect(
+    on([() => store.filter, flat, () => props.current], ([filter, options, current], previous) => {
+      if (!props.selectFirstMatch) return
+      const find = (value: T | undefined) =>
+        value === undefined ? -1 : options.findIndex((option) => isDeepEqual(option.value, value))
+      if (previous && filter !== previous[0]) cursorOwned = true
+      if (selection && filter === previous?.[0]) {
+        // A new current value that is not listed yet is followed once it is.
+        const next = cursorOwned || isDeepEqual(current, followed) ? -1 : find(current)
+        if (next >= 0) {
+          followed = current
+          select(next)
+        } else {
+          // The value is remembered while it is gone, so the cursor is back on it as soon as it is.
+          const kept = find(selection.value)
+          selectionGone = kept < 0
+          setStore("selected", Math.max(kept, 0))
+        }
+        const generation = ++visibilityGeneration
+        requestAnimationFrame(() => {
+          requestAnimationFrame(() => {
+            if (generation === visibilityGeneration) scrollToSelection(false)
+          })
+        })
+        return
+      }
+      // A restored cursor wins its first pass over the first match and over `current`.
+      const restored = restoringCursor ? find(props.initialCursor) : -1
+      restoringCursor = false
+      const listed = find(current)
+      if (listed >= 0) followed = current
+      select(restored >= 0 ? restored : filter.length > 0 ? 0 : Math.max(listed, 0))
+      // The cursor is where it belongs, and a key can move it before the rows are drawn, so this only scrolls to it.
+      const timer = setTimeout(() => scrollToSelection(true), 0)
+      onCleanup(() => clearTimeout(timer))
+    }),
+  )
+
+  createEffect(
     on([() => store.filter, () => props.current], ([filter, current]) => {
+      if (props.selectFirstMatch) return
       if (filter.length > 0) resetSelection = true
       // A restored cursor wins its first pass over the first match and over `current`.
       const cursor = restoringCursor ? props.initialCursor : undefined
@@ -300,12 +386,16 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
       // centers it once the rows are drawn.
       const restored = cursor === undefined ? -1 : flat().findIndex((opt) => isDeepEqual(opt.value, cursor))
       if (restored >= 0) moveTo(restored)
+      // So is the first match, or Enter right after typing would take the row that now stands where the old one stood.
+      else if (filter.length > 0) moveTo(0, false, false)
       setTimeout(() => {
         const cursorIndex = cursor === undefined ? -1 : flat().findIndex((opt) => isDeepEqual(opt.value, cursor))
         if (cursorIndex >= 0) return moveTo(cursorIndex, true)
         if (filter.length > 0) return moveTo(0, true, false)
         const currentIndex = current ? flat().findIndex((opt) => isDeepEqual(opt.value, current)) : -1
-        if (currentIndex >= 0) moveTo(currentIndex, true)
+        if (currentIndex >= 0) return moveTo(currentIndex, true)
+        // In a list one line high the heading over the first row would hide it.
+        scrollToSelection(true)
       }, 0)
     }),
   )
@@ -320,6 +410,13 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
   }
 
   function moveTo(next: number, center = false, preserve = true) {
+    cursorOwned = true
+    select(next, preserve)
+    scrollToSelection(center)
+  }
+
+  function select(next: number, preserve = true) {
+    selectionGone = false
     setFocusedAction(undefined)
     setStore("selected", next)
     const option = selected()
@@ -328,11 +425,15 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
       resetSelection = !preserve
     }
     if (option) props.onMove?.(option)
-    scrollToSelection(center)
   }
 
-  function scrollToSelection(center: boolean) {
-    if (!scroll) return
+  function scrollToSelection(center: boolean, drawn = false) {
+    if (!scroll || scroll.isDestroyed) return
+    // Rows have no place before the first layout, which can come after the pass that opens the list.
+    if (scroll.height === 0 && !drawn) {
+      requestAnimationFrame(() => requestAnimationFrame(() => scrollToSelection(center, true)))
+      return
+    }
     let remaining = store.selected
     let index = 0
     // Locate the row by position because a unique renderable ID cannot currently be ensured.
@@ -357,7 +458,8 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
       }
       if (y < 0) {
         scroll.scrollBy(y)
-        if (isDeepEqual(flat()[0].value, selected()?.value)) {
+        // Up to the heading over the first row, where both fit.
+        if (index < scroll.height && isDeepEqual(flat()[0].value, selected()?.value)) {
           scroll.scrollTo(0)
         }
       }
@@ -372,6 +474,11 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
       const item = actionItems()[index]
       if (item) triggerAction(item)
       return
+    }
+    // The first row is the chosen one from here on.
+    if (selectionGone) {
+      cursorOwned = true
+      return select(store.selected)
     }
     const option = selected()
     if (!option) return
@@ -519,6 +626,14 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
   const left = createMemo(() => visibleActions().filter((item) => item.side !== "right"))
   const right = createMemo(() => visibleActions().filter((item) => item.side === "right"))
 
+  // The footer is padded by 6 columns, with 2 between its actions and at least as many between its two sides.
+  const stacked = createMemo(() => {
+    if (!props.stackActions) return false
+    const actions = visibleActions()
+    const needed = actions.reduce((sum, item) => sum + stringWidth(`${item.title} ${item.label}`) + 2, 6 - 2)
+    return needed > dialogWidth(dialog.size, dimensions().width)
+  })
+
   // The one path for an action's key, its footer click, and Enter on a focused action.
   function triggerAction(item: Action) {
     if (props.locked || isActionDisabled(item)) return
@@ -582,7 +697,7 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
               {props.title}
             </text>
           )}
-          <text fg={theme.textMuted} onMouseUp={(event: MouseEvent) => isClick(event) && dialog.clear()}>
+          <text fg={theme.textMuted} onMouseUp={(event: MouseEvent) => isClick(event) && dialog.back()}>
             esc
           </text>
         </box>
@@ -638,24 +753,24 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
             ref={(r: ScrollBoxRenderable) => (scroll = r)}
             maxHeight={height()}
           >
-            <For each={grouped()}>
-              {([category, options], index) => (
+            <For each={groups()}>
+              {({ category, options }, index) => (
                 <>
                   <Show when={category}>
                     <box paddingTop={index() > 0 ? 1 : 0} paddingLeft={3}>
                       <Show
-                        when={options[0]?.categoryView}
+                        when={options()[0]?.categoryView}
                         fallback={
                           <text fg={theme.accent} attributes={TextAttributes.BOLD}>
                             {category}
                           </text>
                         }
                       >
-                        {options[0]?.categoryView}
+                        {options()[0]?.categoryView}
                       </Show>
                     </box>
                   </Show>
-                  <For each={options}>
+                  <For each={options()}>
                     {(option) => {
                       const active = createMemo(() => !props.locked && isDeepEqual(option.value, selected()?.value))
                       const current = createMemo(() => isDeepEqual(option.value, props.current))
@@ -722,10 +837,14 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
                               truncateTitle={option.truncateTitle}
                               localizeTitle={option.localizeTitle}
                               description={option.description !== category ? option.description : undefined}
+                              dimDescription={option.dimDescription}
+                              bg={option.bg}
                               active={active()}
                               current={current()}
                               muted={actionFocused()}
                               gutter={option.gutter}
+                              draw={option.draw}
+                              columns={columns()}
                             />
                           </box>
                           <For each={option.details}>
@@ -748,12 +867,26 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
         </Show>
       </box>
       <Show when={props.footer || visibleActions().length} fallback={<box flexShrink={0} />}>
-        <box paddingRight={2} paddingLeft={4} flexDirection="row" justifyContent="space-between" flexShrink={0}>
-          <box flexDirection="row" gap={2}>
+        <box
+          paddingRight={2}
+          paddingLeft={4}
+          flexDirection={stacked() ? "column" : "row"}
+          justifyContent="space-between"
+          flexShrink={0}
+        >
+          <box
+            flexDirection={stacked() ? "column" : "row"}
+            alignItems={stacked() ? "flex-start" : "stretch"}
+            gap={stacked() ? 0 : 2}
+          >
             {props.footer}
             <For each={left()}>{(item) => <FooterAction item={item} />}</For>
           </box>
-          <box flexDirection="row" gap={2}>
+          <box
+            flexDirection={stacked() ? "column" : "row"}
+            alignItems={stacked() ? "flex-start" : "stretch"}
+            gap={stacked() ? 0 : 2}
+          >
             <For each={right()}>{(item) => <FooterAction item={item} />}</For>
           </box>
         </box>
@@ -766,6 +899,9 @@ function Option(props: {
   title: string
   titleView?: JSX.Element
   description?: string
+  dimDescription?: boolean
+  /** The highlighted row's own background, when it is not the theme's. */
+  bg?: RGBA
   active?: boolean
   current?: boolean
   muted?: boolean
@@ -774,6 +910,9 @@ function Option(props: {
   truncateTitle?: boolean | "left"
   localizeTitle?: boolean
   gutter?: () => JSX.Element
+  draw?: (row: DialogSelectRow) => JSX.Element
+  /** The columns the row's line has. */
+  columns: number
   onMouseOver?: () => void
 }) {
   const { theme } = useTheme()
@@ -807,14 +946,18 @@ function Option(props: {
     if (!title || !target) return
     record(target, title.text + (props.description ? ` ${props.description}` : ""), title.spans)
   })
+  const highlighted = () => props.active && !props.muted
+  const descriptionColor = () => {
+    if (!highlighted()) return theme.textMuted
+    return props.dimDescription ? weakerText(fg, props.bg ?? theme.primary) : fg
+  }
   const text = createMemo(() => {
     if (props.active && !props.muted) return fg
     if (props.muted && (props.active || props.current)) return theme.textMuted
     if (props.current) return theme.primary
     return theme.text
   })
-
-  return (
+  const Marker = () => (
     <>
       <Show when={props.current && !props.gutter}>
         <text flexShrink={0} fg={text()} marginRight={0}>
@@ -826,10 +969,37 @@ function Option(props: {
           {props.gutter?.()}
         </box>
       </Show>
+    </>
+  )
+  if (props.draw)
+    return (
+      <>
+        <Marker />
+        {props.draw({
+          get columns() {
+            return props.columns
+          },
+          get state() {
+            if (!props.active) return "plain"
+            return props.muted ? "dimmed" : "highlighted"
+          },
+          get color() {
+            return text()
+          },
+          get weakColor() {
+            return descriptionColor()
+          },
+        })}
+      </>
+    )
+
+  return (
+    <>
+      <Marker />
       <text
         flexGrow={1}
         fg={text()}
-        attributes={props.active && !props.muted ? TextAttributes.BOLD : undefined}
+        attributes={highlighted() && !props.dimDescription ? TextAttributes.BOLD : undefined}
         overflow="hidden"
         wrapMode="none"
         paddingLeft={3}
@@ -841,10 +1011,12 @@ function Option(props: {
               {(segment) => (segment.time ? <u>{segment.text}</u> : <span>{segment.text}</span>)}
             </For>
           ) : (
-            truncated(props.title)
+            <Show when={highlighted() && props.dimDescription} fallback={truncated(props.title)}>
+              <b>{truncated(props.title)}</b>
+            </Show>
           ))}
         <Show when={props.description}>
-          <span style={{ fg: props.active && !props.muted ? fg : theme.textMuted }}> {props.description}</span>
+          <span style={{ fg: descriptionColor() }}> {props.description}</span>
         </Show>
       </text>
       <Show when={props.footer}>

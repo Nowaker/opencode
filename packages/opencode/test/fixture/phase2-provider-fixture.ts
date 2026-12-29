@@ -13,6 +13,10 @@ export type Reply = string | boolean | {
   readonly tierEmpty?: boolean
   readonly claudeFailure?: "missing-proof" | "wrong-request" | "retryable" | "invalid-request" | "too-large"
   readonly omitResponseMarker?: boolean
+  /** Fail as a provider that is down does, to be tried again at once. */
+  readonly down?: boolean
+  /** Break off after the text, before the answer is complete. */
+  readonly brokenOff?: boolean
   readonly available?: boolean
   readonly routableAllotment?: number
   readonly observedAt?: number
@@ -164,7 +168,7 @@ async function requestBody(request: Request) {
   return value as Record<string, unknown>
 }
 
-export function createProviderFixture(gptModel = "gpt-6.2-sol", port = 0) {
+export function createProviderFixture(gptModel = "gpt-6.2-sol", port = 0, moreGptModels: readonly string[] = []) {
   const captured: Captured[] = []
   const unexpected: string[] = []
   const queues: Record<Wire, Reply[]> = { anthropic: [], openai: [], availability: [] }
@@ -176,7 +180,7 @@ export function createProviderFixture(gptModel = "gpt-6.2-sol", port = 0) {
       const url = new URL(request.url)
       const path = url.pathname.replace(/^\/loaner-tiers\/v1(?=\/)/, "")
       const query = Object.fromEntries(url.searchParams)
-      if (request.method === "GET" && path === "/v1/models") return Response.json({ data: [{ id: gptModel }] })
+      if (request.method === "GET" && path === "/v1/models") return Response.json({ data: [gptModel, ...moreGptModels].map((id) => ({ id })) })
       if (request.method === "GET" && path === "/profiles/route-availability") {
         const capturedRequest: Captured = { wire: "availability", method: request.method, path, query, headers: Object.fromEntries(request.headers), body: {} }
         captured.push(capturedRequest)
@@ -230,6 +234,9 @@ export function createProviderFixture(gptModel = "gpt-6.2-sol", port = 0) {
 
         if (reply.tierEmpty) return Response.json({ error: { code: "loaner_tier_unavailable", reason: "tier_empty", message: "No eligible profile" } },
           { status: 503, headers: { "x-meridian-loaner-tier-refusal": "tier_empty" } })
+        if (reply.down) {
+          return Response.json({ type: "error", error: { type: "api_error", message: "Service unavailable" } }, { status: 503, headers: { "retry-after-ms": "1" } })
+        }
         if (reply.tooLarge) return Response.json({ error: { type: "invalid_request_error", message: "request entity too large" } }, { status: 413 })
         if (reply.refusal) {
           const requestID = request.headers.get("x-request-id")
@@ -262,7 +269,12 @@ export function createProviderFixture(gptModel = "gpt-6.2-sol", port = 0) {
         }
         if (wire === "anthropic" && reply.breakAfterTool) return brokenStream(anthropic(reply, id), reply.breakAfterTool)
         if (wire === "anthropic" && reply.stallsInCall) return stalledStream(anthropic(reply, id))
-        return eventStream(wire === "anthropic" ? anthropic(reply, id) : openai(reply, id))
+        const events = wire === "anthropic" ? anthropic(reply, id) : openai(reply, id)
+        if (!reply.brokenOff) return eventStream(events)
+        const end = events.findIndex(({ type }) => type === "content_block_stop" || type === "response.output_item.done")
+        return eventStream([...events.slice(0, end), {
+          type: "error", sequence_number: end, error: { type: "overloaded_error", code: "server_is_overloaded", message: "Overloaded" },
+        }])
       } catch (error) {
         return Response.json({ error: String(error) }, { status: 400 })
       }

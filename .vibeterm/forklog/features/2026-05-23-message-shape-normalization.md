@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker` (`master-nowaker` until 2026-09-22)
 - Development branch(es): direct work on `master-nowaker`
 - First local commit: `af19b7db7`
-- Current local commit(s): `af19b7db7`; part-cache weight bound `2cff1ec469`.
+- Current local commit(s): `af19b7db7`; part-cache weight bound `2cff1ec469`; absent fields on the wire `473baabfc0`.
 - Upstream base when introduced: `a85d8d23aa` (`v1.18.5`)
 - Last checked against upstream: `dfb56f76c7` (upstream `v1`, contains `v1.19.0`)
 
@@ -41,6 +41,7 @@ TBD - no surviving original prompt found. The recovered session title is:
 |---|---|---|---|
 | `af19b7db7` | 2026-05-23 | Normalize hydrated objects and add bounded caches | `MessageV2.info()`, `MessageV2.part()` |
 | `2cff1ec469` | 2026-12-11 | Bound decoded-part cache by bytes and entry overhead while preserving invalidation | `message-part-cache.ts`, `MessageV2.parts()`, paginated hydration |
+| `473baabfc0` | 2026-12-26 | History answers leave out absent fields; the success schema encoded `undefined` as `null` | `withoutAbsent`, `projectHistory` in `handlers/session.ts` |
 
 ## Verification
 
@@ -93,10 +94,12 @@ TBD - no surviving original prompt found. The recovered session title is:
 - 2026-10-11 [`ses_ed5f9f826ffeno6fI51rL96d5Q`](../sessions/2026-10-11-upstream-v1-19.md) -
   rebased unchanged onto upstream `v1` `dfb56f76c7` (`v1.19.0`).
   Evidence: patch-identical in `git range-diff`; that session's gates.
+- 2026-12-26 `ses_d63b75b4fffe55RYk6tGVpL6ds` - `time: null` made the TUI's check for finished chats throw, only in sessions short enough for one page, because paged answers are plain JSON. Reported by `ses_d4ebc600dffe`. No part stored in the 72 hours before had a null.
 - 2026-12-11 [Worker history-cache session](../sessions/2026-12-11-bound-worker-history-cache.md) - replaced the part row limit and verified UTF-8 byte eviction, unchanged row reuse and same-timestamp write invalidation.
 
 ## Current maintenance notes
 
+- A message or part that leaves through an HTTP success schema needs its `undefined` keys dropped first, or clients get `null`. `/command`, `/shell` and unqueue answers still carry `null`; no client was seen to break on them.
 - Preserve explicit fixed property lists when upstream adds optional fields.
 - Keep `message-v2-shape-stability-perf.test.ts` in the semantic bump gate.
 
