@@ -1,4 +1,5 @@
 import { expect, setDefaultTimeout, test } from "bun:test"
+import { delivered } from "../../fixture/bash-exit"
 import { json } from "../../fixture/tui-sdk"
 import type { NextTurnSource } from "../../../src/component/prompt/next-turn"
 import { ENTER, forkID, forkPath, session, sessionID, withApp, type Rig } from "../../fixture/apply-revert"
@@ -931,6 +932,19 @@ test("a background notice from OMO does not move the pick off the session's row"
     await rig.until("the footer to show the bumped model", () => rig.frame().includes("Build · Other"))
     arrive(rig, "msg_0020", 300, "plan", "model", undefined, false)
     arrivePart(rig, "msg_0020", false, "Background task done\n<!-- OMO_INTERNAL_INITIATOR -->")
+    await rig.until("the notice to sync", () => rig.api.state.part("msg_0020").length === 1)
+    expect(await picked(rig, 1)).toEqual(bumped("max"))
+  })
+})
+
+test("nor does a notice that carries no marker in its text", async () => {
+  await withApp({ width: 100, turns: true, choices: true }, async (rig) => {
+    await rig.ready("second answer")
+    bump(rig, "other", "max")
+    await rig.until("the footer to show the bumped model", () => rig.frame().includes("Build · Other"))
+    arrive(rig, "msg_0020", 300, "plan", "model", undefined, false)
+    const notice = delivered("3 failed", undefined, { status: "failed, exit code 5", id: "bash_1" })
+    arrivePart(rig, "msg_0020", false, notice.text, { metadata: notice.metadata })
     await rig.until("the notice to sync", () => rig.api.state.part("msg_0020").length === 1)
     expect(await picked(rig, 1)).toEqual(bumped("max"))
   })

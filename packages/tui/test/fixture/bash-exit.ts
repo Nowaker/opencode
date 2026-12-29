@@ -18,14 +18,12 @@ export function bashExit(exit: { id: string; status: string; exitCode?: number; 
   ].join("\n")
 }
 
-/** A text Vibeterm delivered, with the record that is bound to it. */
-export function delivered(body: string, call = "vibeterm_bash_exit"): TextPart {
-  const block = `[vibeterm_metadata]\ncall: ${call}\nvibeterm: nas\n[/vibeterm_metadata]`
+/** A text Vibeterm delivered, with the record that is bound to it. `fields` stand in its head right below the call. */
+export function delivered(body: string, call = "vibeterm_bash_exit", fields: Record<string, string> = {}): TextPart {
+  const pairs = Object.entries({ call, ...fields, vibeterm: "nas" })
+  const block = ["[vibeterm_metadata]", ...pairs.map(([key, value]) => `${key}: ${value}`), "[/vibeterm_metadata]"].join("\n")
   const text = `${block}\n\n---\n\n${body}`
-  const entries = [
-    { key: "call", value: { kind: "scalar", value: call } },
-    { key: "vibeterm", value: { kind: "scalar", value: "nas" } },
-  ]
+  const entries = pairs.map(([key, value]) => ({ key, value: { kind: "scalar", value } }))
   return {
     id: "prt_delivered",
     sessionID: "ses_delivered",
