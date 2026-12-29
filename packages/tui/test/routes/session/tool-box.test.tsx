@@ -387,6 +387,7 @@ test("a file preview opened from a read or a search is in one box with its call"
     await turn(rig, parts, "After.")
     const closed = rows(rig).filter((row) => /Read a.txt|Grep|Loaded|match\)/.test(row))
     expect(closed.every((row) => !row.includes("┃"))).toBe(true)
+    const grep = rowOf(rig, "Grep")
     await click(rig, rowOf(rig, "Read a.txt"))
     await rig.until("the file", () => rig.frame().includes("read line"))
     expect(drawn(rig, "Read a.txt", "Click to collapse")).toEqual([
@@ -403,8 +404,9 @@ test("a file preview opened from a read or a search is in one box with its call"
       "",
     ])
     await click(rig, rowOf(rig, "Click to collapse"))
-    await rig.until("the file folded", () => !rig.frame().includes("read line"))
-    await click(rig, rowOf(rig, "Grep"))
+    // The rows below settle one frame after the fold; a click across that frame is released on another row.
+    await rig.until("the file folded", () => !rig.frame().includes("read line") && rowOf(rig, "Grep") === grep)
+    await click(rig, grep)
     await rig.until("the matches", () => rig.frame().includes("Line 1: needle"))
     const box = drawn(rig, "Grep", "Click to collapse")
     expect(box.slice(1, -1).every((row) => row.startsWith("  ┃"))).toBe(true)
