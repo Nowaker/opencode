@@ -614,6 +614,7 @@ const scenarios: Scenario[] = [
     .at((ctx) => ({
       path: route("/experimental/session/{sessionID}/background/stop", { sessionID: ctx.state.id }),
       headers: ctx.headers(),
+      body: { calls: ["job_earlier"] },
     }))
     .json(200, (body) => {
       check(Array.isArray(body) && body.length === 0, "nothing should be stopped without background work")

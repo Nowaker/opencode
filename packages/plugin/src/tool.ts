@@ -64,7 +64,8 @@ export function tool<Args extends z.ZodRawShape>(input: {
   /**
    * `false` keeps the tool's calls out of the background (`tool_background`),
    * however long they take: for one whose result the model must have before it
-   * goes on, or that acts on the session itself.
+   * goes on, or that acts on the session itself. Only a person who stops the
+   * turn lets such a call finish there.
    */
   background?: false
   /**

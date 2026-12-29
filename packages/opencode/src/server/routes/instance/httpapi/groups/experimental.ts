@@ -104,8 +104,16 @@ export const RunningCall = Schema.Struct({
 }).annotate({ identifier: "BackgroundCall" })
 export const StoppedCall = Schema.Struct({
   ...RunningCall.fields,
-  ended: Schema.Boolean.annotate({ description: "False when the call was told to stop and has not ended after 10 seconds" }),
+  ended: Schema.Boolean.annotate({
+    description:
+      "True for a command whose process is gone and for a call that had ended by itself. Otherwise the call was only told to stop: a command had not ended after 10 seconds, and another tool can ignore it",
+  }),
 }).annotate({ identifier: "BackgroundCallStopped" })
+export const StopLeftPayload = Schema.Struct({
+  calls: Schema.optional(Schema.Array(Schema.String)).annotate({
+    description: "Stop only these of them, by ID. A stop that comes late then cannot end the calls of a later turn",
+  }),
+})
 
 export const ExperimentalPaths = {
   capabilities: "/experimental/capabilities",
@@ -284,7 +292,8 @@ export const ExperimentalApi = HttpApi.make("experimental")
         HttpApiEndpoint.post("sessionStopLeft", ExperimentalPaths.sessionStopLeft, {
           params: { sessionID: SessionID },
           query: WorkspaceRoutingQuery,
-          success: described(Schema.Array(StoppedCall), "Every call it was to stop, and whether it has ended"),
+          payload: [HttpApiSchema.NoContent, StopLeftPayload],
+          success: described(Schema.Array(StoppedCall), "Every call it told to stop, and whether it has ended for certain"),
           error: HttpApiError.BadRequest,
         }).annotateMerge(
           OpenApi.annotations({
