@@ -340,6 +340,8 @@ const context = createContext<{
   thinkingMode: () => ThinkingMode
   filter: () => TranscriptFilter.Selection
   toolEligible: (part: ToolPart) => boolean
+  /** Whether a call stored as unfinished can still be running. Only then does it spin or count on. */
+  live: (part: ToolPart) => boolean
   hydrateTaskHistory: (sessionID: string) => void
   footer: (element: TuiConfig.FooterElement, type: TuiConfig.TimestampType, id: string, partID?: string) => boolean
   showGenericToolOutput: (tool?: string) => boolean
@@ -490,6 +492,14 @@ export function Session(props: {
       inbox: (messageID) => inboxWake(sync.data.part[messageID] ?? []),
     })
   })
+
+  // The only step whose calls can still run: the newest one of a session that is not idle. A call that an OpenCode killed
+  // in the middle left as running, never does.
+  const liveStep = createMemo(() =>
+    (sync.data.session_status?.[route.sessionID]?.type ?? "idle") === "idle"
+      ? undefined
+      : messagesBeforeRevert().findLast((message) => message.role === "assistant")?.id,
+  )
 
   // Looked up only while a prompt is queued, which is the only place that names it.
   const queuedBehind = createMemo(() =>
@@ -2124,6 +2134,7 @@ export function Session(props: {
           thinkingMode,
           filter,
           toolEligible: (part) => chat().toolEligible(part),
+          live: (part) => part.messageID === liveStep(),
           hydrateTaskHistory: (id) => { if (!find.olderView()) hydrateTaskHistory(id) },
           footer,
           showGenericToolOutput,
@@ -2876,25 +2887,36 @@ function UserMessage(props: {
                           : 0
                       }
                     >
-                      <text ref={markOwnIds} flexGrow={1} flexShrink={1} fg={theme.textMuted}>
-                        <Show when={badge()}>
-                          <span style={{ bg: color(), fg: badgeFg(), bold: true }}> {badge()} </span>
-                        </Show>
-                        <Show when={overruled()}>
-                          {(profiles) => (
-                            <>
-                              <span style={{ fg: theme.textMuted, strikethrough: true }}>{profiles().asked}</span>
-                              {" → "}
-                              <span style={{ fg: theme.text }}>{profiles().ran}</span>
-                              {details().length ? " · " : ""}
-                            </>
+                      <box flexDirection="row" flexGrow={1} flexShrink={1}>
+                        <text ref={markOwnIds} flexGrow={waits() ? 0 : 1} flexShrink={1} fg={theme.textMuted}>
+                          <Show when={badge()}>
+                            <span style={{ bg: color(), fg: badgeFg(), bold: true }}> {badge()} </span>
+                          </Show>
+                          <Show when={overruled()}>
+                            {(profiles) => (
+                              <>
+                                <span style={{ fg: theme.textMuted, strikethrough: true }}>{profiles().asked}</span>
+                                {" → "}
+                                <span style={{ fg: theme.text }}>{profiles().ran}</span>
+                                {details().length ? " · " : ""}
+                              </>
+                            )}
+                          </Show>
+                          <span style={{ fg: theme.textMuted }}>
+                            {badge() && details().length ? " " : ""}
+                            {details().join(" · ")}
+                          </span>
+                        </text>
+                        {/* In what room is left on the badge's row, cut off rather than wrapped: it comes and goes, and changes
+                            every second. */}
+                        <Show when={waits()}>
+                          {(waits) => (
+                            <text flexGrow={1} flexShrink={1} flexBasis={0} minWidth={0} height={1} overflow="hidden" wrapMode="none" fg={theme.textMuted}>
+                              {`${details().length ? " · " : " "}${waits()}`}
+                            </text>
                           )}
                         </Show>
-                        <span style={{ fg: theme.textMuted }}>
-                          {badge() && (details().length || waits()) ? " " : ""}
-                          {[...details(), ...(waits() ? [waits()] : [])].join(" · ")}
-                        </span>
-                      </text>
+                      </box>
                       <Show when={actions()}>
                         <ActionsButton messageID={props.message.id} />
                       </Show>
@@ -4120,7 +4142,10 @@ function GenericTool(props: ToolProps) {
   const colors = createMemo(() => toolInputColors(theme))
   const asksPermission = useAsksPermission(() => props.part)
   const spins = createMemo(
-    () => (props.part.state.status === "pending" || props.part.state.status === "running") && !asksPermission(),
+    () =>
+      (props.part.state.status === "pending" || props.part.state.status === "running") &&
+      ctx.live(props.part) &&
+      !asksPermission(),
   )
   const output = createMemo(() => props.output?.trim() ?? "")
   const [inputExpanded, setInputExpanded] = createSignal(false)
@@ -4321,7 +4346,9 @@ function GenericTool(props: ToolProps) {
                       </box>
                     )}
                   </Show>
-                  <RunningToolProgress state={props.part.state} indent={INLINE_TOOL_ICON_WIDTH} />
+                  <Show when={ctx.live(props.part)}>
+                    <RunningToolProgress state={props.part.state} indent={INLINE_TOOL_ICON_WIDTH} />
+                  </Show>
                 </>
               }
               findRef={inlineInputRef}
@@ -4345,7 +4372,9 @@ function GenericTool(props: ToolProps) {
               <Show when={block().rows.length > 0}>
                 <ToolInput onWidth={setInputWidth} rows={block().rows} colors={colors()} findRef={collapsedRef(collapsedInput, inputRef)} />
               </Show>
-              <RunningToolProgress state={props.part.state} />
+              <Show when={ctx.live(props.part)}>
+                <RunningToolProgress state={props.part.state} />
+              </Show>
             </BlockTool>
           )}
         </Show>
@@ -4992,21 +5021,18 @@ function BlockTool(props: {
     >
       <Show when={props.title}>
         {(title) => (
-          <Show
-            when={props.spinner}
-            fallback={
-              <box flexDirection="row" gap={2} paddingLeft={3}>
-                <text flexGrow={1} flexShrink={1} fg={theme.textMuted} ref={props.titleRef}>
-                  {title()}
-                </text>
-                <Show when={!joined() && !props.hint && !timestamp()}>{actions()}</Show>
+          <box flexDirection="row" gap={2} paddingLeft={3}>
+            <text flexGrow={1} flexShrink={1} fg={theme.textMuted} ref={props.titleRef}>
+              {title()}
+            </text>
+            <Show when={!joined() && !props.hint && !timestamp()}>{actions()}</Show>
+            {/* Over the title's "#", so the title stays the same text when the call ends. */}
+            <Show when={props.spinner}>
+              <box position="absolute" left={3} top={0}>
+                <Spinner color={theme.textMuted} />
               </box>
-            }
-          >
-            <box paddingLeft={3}>
-              <Spinner color={theme.textMuted}>{title().replace(/^# /, "")}</Spinner>
-            </box>
-          </Show>
+            </Show>
+          </box>
         )}
       </Show>
       {props.children}
@@ -5166,7 +5192,7 @@ function Shell(props: ToolProps) {
                 </Show>
                 {/* Over the "$" rather than in a row with the command: the command keeps its rows when the call ends, and a
                     row in ClippedRows is measured no higher than the limit, so a cut command would offer no "Click to expand". */}
-                <Show when={isRunning()}>
+                <Show when={isRunning() && ctx.live(props.part)}>
                   <box position="absolute" left={0} top={0}>
                     <Spinner color={theme.text} />
                   </box>
@@ -5384,7 +5410,7 @@ function Read(props: ToolProps) {
           icon="→"
           pending="Reading file…"
           complete={stringValue(props.input.filePath)}
-          spinner={isRunning()}
+          spinner={isRunning() && ctx.live(props.part)}
           part={props.part}
           onClick={found.toggle()}
           findRef={summary.ref}
@@ -5637,7 +5663,8 @@ function Task(props: ToolProps) {
       icon={props.part.state.status === "completed" ? "✓" : "│"}
       separate={true}
       color={retry() ? theme.error : undefined}
-      spinner={isRunning()}
+      // One in the background runs on while this session is idle; its own session says so.
+      spinner={isRunning() && (props.part.state.status === "completed" || ctx.live(props.part))}
       complete={stringValue(props.input.description)}
       pending="Delegating…"
       findRef={descriptionRef}
@@ -5671,7 +5698,7 @@ function toolFooterShows(ctx: ReturnType<typeof use>, part: ToolPart) {
 
 function toolFooter(ctx: ReturnType<typeof use>, part: ToolPart) {
   const shows = toolFooterShows(ctx, part)
-  return { ...shows, now: shows.duration && part.state.status === "running" ? secondTicker.watch() : undefined }
+  return { ...shows, now: shows.duration && part.state.status === "running" && ctx.live(part) ? secondTicker.watch() : undefined }
 }
 
 // A tool's text output cut to `limit` lines and that many lines' worth of characters; undefined never cuts.
@@ -5835,7 +5862,7 @@ function Execute(props: ToolProps) {
         <InlineTool
           icon={hasRuntimeError() ? "✗" : props.part.state.status === "completed" ? "✓" : "│"}
           color={hasRuntimeError() ? theme.error : undefined}
-          spinner={isLoading()}
+          spinner={isLoading() && ctx.live(props.part)}
           pending="execute"
           complete={true}
           part={props.part}
