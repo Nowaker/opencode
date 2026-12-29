@@ -13,6 +13,8 @@ export type TrustConfig = {
   readonly availabilityAPIKey?: string
   /** How long a route may take to say whether it is available before it counts as unavailable. */
   readonly availabilityTimeoutMs?: number
+  /** How long to wait before a route that said no is asked once more. */
+  readonly availabilityRereadMs?: number
   readonly dataProxy?: typeof dataProxy.Type
   readonly claudeBaseURL?: string
   readonly chatgptBaseURL?: string
@@ -45,6 +47,7 @@ const dataProxy = Schema.Struct({
 })
 const AVAILABILITY_MAX_AGE_MS = 30_000
 const AVAILABILITY_TIMEOUT_MS = 1_500
+const AVAILABILITY_REREAD_MS = 2_000
 
 const managedTrust = Effect.runSync(Effect.cached(Effect.gen(function* () {
   if (!policyModule || !path.isAbsolute(policyModule)) return startup
@@ -163,6 +166,17 @@ export const probe = Effect.fn("MeridianRouting.probe")(function* (input: Omit<T
   const validUntil = result.observed_at + AVAILABILITY_MAX_AGE_MS
   if (result.routable_allotment <= 0 || result.observed_at > now || validUntil < now) return undefined
   return validUntil
+})
+
+/**
+ * Asks a route that said no once more. Meridian also says no when its reading is only old, as on an instance that had
+ * nothing to do, and being asked is what makes it read again.
+ */
+export const probeAgain = Effect.fn("MeridianRouting.probeAgain")(function* (input: Parameters<typeof probe>[0]) {
+  const freshUntil = yield* probe(input)
+  if (freshUntil !== undefined) return freshUntil
+  yield* Effect.sleep((yield* resolvedTrust()).availabilityRereadMs ?? AVAILABILITY_REREAD_MS)
+  return yield* probe(input)
 })
 
 type Fetch = (input: string | URL | Request, init?: RequestInit) => Promise<Response>

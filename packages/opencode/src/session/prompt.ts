@@ -3423,6 +3423,8 @@ const layer = Layer.effect(
         let failures = 0
         let brokenSteps = 0
         let nextInput: MessageID | undefined
+        // The step already sent once more to have its refusal proven.
+        let askedForProof = 0
         let activeRelease: MessageID | undefined
         const session = yield* sessions.requireExecutionHome(sessionID)
         const previousIdle = AutoSwitch.begin(sessionID)
@@ -3710,7 +3712,9 @@ const layer = Layer.effect(
             const newest = yield* sessions
               .findMessage(sessionID, (message) => message.info.role === "user" && !MessageV2.isNotice(message))
               .pipe(Effect.orDie)
-            return newest._tag === "Some" && newest.value.info.id === lastUser.id && !run?.resume
+            // A prompt waiting behind this one for the same model takes nothing back; one that names another does.
+            return newest._tag === "Some" && newest.value.info.role === "user" && !run?.resume &&
+              (newest.value.info.id === lastUser.id || sameRoute(newest.value.info.model, lastUser.model))
           })
           const recordReturn = Effect.fnUntraced(function* () {
             if (!returning || !(yield* latestInputIsCurrent())) return false
@@ -3760,7 +3764,7 @@ const layer = Layer.effect(
             if (early && homeAgent) for (const candidate of switchState.policy.alternates) {
               const alternate = yield* alternateFor(candidate, homeAgent)
               if (!alternate) continue
-              const freshUntil = yield* MeridianRouting.probe({
+              const freshUntil = yield* MeridianRouting.probeAgain({
                 provider: alternate.targetProvider,
                 model: alternate.target,
                 configuredBase: (yield* provider.getProvider(alternate.target.providerID)).options.baseURL,
@@ -4419,6 +4423,7 @@ const layer = Layer.effect(
           const stickyAtDispatch = sticky
           // A retry of the same request finds the revision the recorded early move left behind.
           let expectedRevision = switchState?.revision
+          const answering = released ?? nextInput
           nextInput = undefined
           if (released && releasedInput.get(sessionID) === released) {
             releasedInput.delete(sessionID)
@@ -4566,6 +4571,23 @@ const layer = Layer.effect(
               continue
             }
             const backThere = earlySide !== undefined && earlySide !== preferredProvider
+            // The request that used up the last account is refused without proof, because an account did take it. Sent
+            // again, it is refused before any account sees it, which proves enough to switch. A pin gets no proof.
+            if (
+              plannedAlternate && !sticky && !backThere && askedForProof !== step &&
+              !handle.routeRefusal && !handle.tierRefusedBeforeInference &&
+              !handle.hasEffects && !handle.toolCalled && !sourceRequestChanged &&
+              !model.headers["x-meridian-profile"] &&
+              (!episode || episode.turnID < lastUser.id) &&
+              (yield* latestInputIsCurrent())
+            ) {
+              askedForProof = step
+              yield* Effect.logInfo("auto-switch asks again for a proven refusal", { sessionID, step, incident: handle.refusal.incident_id })
+              yield* sessions.removeMessage({ sessionID, messageID: handle.message.id })
+              nextInput = answering
+              step--
+              continue
+            }
             let blockedReason: AutoSwitch.BlockedReason = handle.hasEffects || sourceRequestChanged
               ? "unsafe-step"
               : !handle.routeRefusal && !handle.tierRefusedBeforeInference ? "stale-evidence" : episode?.turnID === lastUser.id || sticky || backThere ? "attempted" : "route-ineligible"
@@ -4600,7 +4622,7 @@ const layer = Layer.effect(
                   : switchState.session
                 if (!probeSession) break
                 const preservation = CybersecPreservation.stored(probeSession)
-                const freshUntil = yield* MeridianRouting.probe({
+                const freshUntil = yield* MeridianRouting.probeAgain({
                   provider: targetProvider,
                   model: target,
                   configuredBase: (yield* provider.getProvider(target.providerID)).options.baseURL,
