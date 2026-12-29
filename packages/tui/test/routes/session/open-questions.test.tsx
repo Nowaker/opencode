@@ -128,7 +128,7 @@ test("a settled question is marked by itself, live, and an unknown one stays as 
 
     questions.update({ qst_port: { 1: { state: "answered", mark: "✅" } }, qst_two: { 1: { state: "withdrawn", mark: "↩️" }, 2: { state: "open", mark: "❓" } } })
     await rig.until("the marks", () => rig.frame().includes("· withdrawn"))
-    expect(rows(rig)).toEqual(["1. ✅ qst_port Which port · answered", "2. qst_two", "↩ Q1 Name · withdrawn", "❓ Q2 Scope", "3. qst_host Which host"])
+    expect(rows(rig)).toEqual(["1. ✅ qst_port Which port · answered", "2. qst_two", "↩️ Q1 Name · withdrawn", "❓ Q2 Scope", "3. qst_host Which host"])
     const muted = rgb(rig.theme().textMuted)
     expect(rig.fg("qst_port")).toEqual(muted)
     expect(rig.fg("Q1 Name")).toEqual(muted)
@@ -137,7 +137,7 @@ test("a settled question is marked by itself, live, and an unknown one stays as 
     // What an update leaves out keeps its look; "open" takes a mark back.
     questions.update({ qst_port: { 1: { state: "open" } }, qst_two: { 2: { state: "denied" } } })
     await rig.until("the second marks", () => rig.frame().includes("· denied"))
-    expect(rows(rig)).toEqual([written[0], written[1], "↩ Q1 Name · withdrawn", "Q2 Scope · denied", written[4]])
+    expect(rows(rig)).toEqual([written[0], written[1], "↩️ Q1 Name · withdrawn", "Q2 Scope · denied", written[4]])
     questions.update({ qst_host: { 1: { state: "dismissed", mark: "✅".repeat(40) + "\nmore" } } })
     await rig.until("the dismissed one", () => rig.frame().includes("· dismissed"))
     expect(rows(rig).at(-1)).toBe("3. ✅✅✅ qst_host Which host · dismissed")
@@ -177,7 +177,7 @@ test("lists of one session are watched together, once, and a stopped watch chang
   })
 })
 
-test.each([["↩️", "↩"], ["🗑️", "🗑️"], ["☑️", "☑"]])("behind %s an ID is clicked whole, Find lights its own words, and a copy has no mark", async (mark, shown) => {
+test.each(["↩️", "🗑️", "☑️"])("behind %s an ID is clicked whole, Find lights its own words, and a copy has no mark", async (mark) => {
   const id = "qst_29d4b3b2b001G4UCytwGnb5bMQ"
   await withApp({ width: 120 }, async (rig) => {
     await rig.ready("second answer")
@@ -199,7 +199,7 @@ test.each([["↩️", "↩"], ["🗑️", "🗑️"], ["☑️", "☑"]])("behin
     await rig.until("Find to take focus", () => rig.filterFocused() && rig.frame().includes("Find in chat"))
     await rig.press("Which host")
     // Cells, not span texts: the capture cuts a row's text one short behind an emoji with a variation selector.
-    const before = Bun.stringWidth(`     2. ${shown} qst_host `)
+    const before = Bun.stringWidth(`     2. ${mark} qst_host `)
     await rig.until("the match to be lit", () => /1 match/.test(rig.frame()) && rig.backgroundCells("qst_host", rig.theme().secondary).length > 0)
     expect(rig.backgroundCells("qst_host", rig.theme().secondary)).toEqual([[before, "Which host".length]])
   })

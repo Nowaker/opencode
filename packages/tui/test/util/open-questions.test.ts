@@ -83,7 +83,7 @@ test("each line says which question of which request it is", () => {
 })
 
 test("a mark is one short line of plain text, and nothing without one", () => {
-  expect(["✅", "↩️", "🗑️", "☑️", "❓ ✏️"].map(cleanQuestionMark)).toEqual(["✅", "↩", "🗑️", "☑", "❓ ✏"])
+  expect(["✅", "↩️", "🗑️", "☑️", "❓ ✏️"].map(cleanQuestionMark)).toEqual(["✅", "↩️", "🗑️", "☑️", "❓ ✏️"])
   expect(cleanQuestionMark("\x1b[31m✅\x1b[0m\n\u202eno\x07")).toBe("✅ no")
   expect(cleanQuestionMark("✅".repeat(20))).toBe("✅✅✅")
   expect(cleanQuestionMark("12345🗑️")).toBe("12345")
