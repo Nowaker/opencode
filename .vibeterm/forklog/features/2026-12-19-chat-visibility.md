@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `chat-visibility`, rebased for landing as `visibility-integration`
 - First local commit: `698ee821bb`
-- Current local commit(s): `698ee821bb` through `46bbca8503`, all 16 listed under Changes
+- Current local commit(s): `698ee821bb` through `46bbca8503` and `bfd3b95473`, all 17 listed under Changes
 - Upstream base when introduced: `f5019b302d` (upstream `v1`)
 - Last checked against upstream: `f5019b302d`
 - Upstream: none. v1 TUI only. It extends the [transcript filter](./2026-10-16-transcript-filter.md), which has no PR either.
@@ -39,7 +39,7 @@ Damian, 2026-12-20 01:06 local time, to coordinator [`ses_ef8235798ffejGr4sa22eX
 
 - Changing stored messages, what the model receives, or which tools run. This is a view, not redaction.
 - Filtering `/export`, which keeps its own options.
-- Saving on a Vibeterm settings master or companion, and passing a choice from one machine to the others. The request asked for it; it is not built. v2 is not supported either.
+- opencode v2.
 
 ## Rationale and constraints
 
@@ -52,9 +52,13 @@ Damian, 2026-12-20 01:06 local time, to coordinator [`ses_ef8235798ffejGr4sa22eX
 
 Saving:
 
-- The TUI runs `vibeterm-chat-visibility` from opencode-tools, at the absolute path in `VIBETERM_CHAT_VISIBILITY_COMMAND` or else from `PATH`, without a shell and with a fixed list of environment variables. Each call has 2 seconds. Without it, or with another version, saving is unavailable and everything else works.
+- The TUI runs `vibeterm-chat-visibility` from opencode-tools, at the absolute path in `VIBETERM_CHAT_VISIBILITY_COMMAND` or else from `PATH`, without a shell and with a fixed list of environment variables. A read has 2 seconds, a save 15, because it can go to the settings master over ssh. Without it, or with another version, saving is unavailable and everything else works.
 - **Saved to ...** appears only after a reply with the same request ID. A save whose outcome is unknown offers **Retry**, which sends the same request again, so it cannot apply twice.
 - Only changed fields are sent, each with the revision it was read at. If one changed in the meantime, nothing is applied and the edits stay for another try.
+
+- On machines that share their Vibeterm settings, a project, category or global choice is saved on the settings master and reaches every machine; a session's is saved where the session lives, and another machine's refusal names that machine.
+- When the settings master can't be reached, nothing is saved or kept for later: the status names that machine, the picked choices stay and the save rows can be used again at once. An earlier version kept such a save and sent it later. It was dropped before landing, because the races between a waiting save, a newer one and a failover weren't worth it for a display choice.
+- Opening the dialog reads the saved settings again, without clearing the save rows meanwhile.
 
 Behavior that changed for everyone:
 
@@ -82,6 +86,7 @@ Behavior that changed for everyone:
 | `c046f1f9b4` | 2026-12-19 | Calls and results compact separately; a permission or question takes over from the dialog | `ToolCallDisclosure`, `ToolOutputDisclosure` in `routes/session/index.tsx`; `clear({ restoreFocus })` in `ui/dialog.tsx` |
 | `2f969b787d` | 2026-12-19 | Docs: what can be compacted | `tui.mdx` |
 | `46bbca8503` | 2026-12-19 | The same separation for Read, Glob, Grep and WebSearch results, with stable IDs | `toolOutputRowID` in `transcript-disclosure.tsx` |
+| `bfd3b95473` | 2026-12-29 | Saving on machines that share settings: 15 s, refusals that name a machine, a fresh read on opening | `reread`, `reasonText` in `chat-visibility-save.tsx`; `saveTimeoutMs` in `chat-visibility-settings.ts` |
 
 ## Verification
 
@@ -96,9 +101,16 @@ Reviewed for the coordinator: two earlier versions were rejected, the second at 
 
 The tests are in `packages/tui/test/routes/session/`: `transcript-visibility`, `transcript-filter`, `transcript-filter-dialog`, `tool-output-visibility`, `transcript-disclosure` and the five `chat-visibility-*` files. `packages/tui/test/visibility-keymap.test.tsx` covers the prefix.
 
+Saving on machines that share settings (`bfd3b95473`), by [`ses_d6daea124ffeRPqZGT3YjYa2e0`](https://portal.vibeterm.desktop.ts.nowaker.net/session/ses_d6daea124ffeRPqZGT3YjYa2e0) on desktop:
+
+- `tsgo --noEmit` of `packages/tui` clean; 40 pass, 0 fail in `chat-visibility-settings`, `chat-visibility-save`, `chat-visibility-modal` and `chat-visibility-strip`.
+- Manual surface: the TUI from source at 100x46 with scratch settings and the real `vibeterm-chat-visibility`, on 2026-12-28 with the earlier version: Save to Session wrote the session's metadata. The refusal for an unreachable master was checked with the real command of opencode-tools `114d30ea91` and a real ssh that failed, and in the rendered controls of `chat-visibility-save`, not in a running TUI.
+- Not tried: a save over a real ssh connection to another machine.
+
 ## Timeline
 
 - 2026-12-19 [`ses_d6db07eecffe9VLlO6YshCb4kd`](https://portal.vibeterm.mini.ts.nowaker.net/session/ses_d6db07eecffe9VLlO6YshCb4kd) - introduced, landed by the coordinator as `46bbca8503`, installed on mini. The work ran from 01:13 to 03:56 on 2026-12-20.
+- 2026-12-28 [`ses_d6daea124ffeRPqZGT3YjYa2e0`](https://portal.vibeterm.desktop.ts.nowaker.net/session/ses_d6daea124ffeRPqZGT3YjYa2e0) - saving on machines that share settings, with opencode-tools `feat/chat-visibility-fleet-save`. [Session record](../sessions/2026-12-28-chat-visibility-fleet.md).
 
 ## Current maintenance notes
 
