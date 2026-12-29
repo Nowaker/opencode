@@ -94,7 +94,7 @@ export const Syntax = Schema.Struct({
   }),
   answer_colors: Schema.optional(Schema.Boolean).annotate({
     description:
-      "Draw colors in answers, written as a link whose address is a color, such as '[failed](color:red)': red, green, yellow, blue, purple and gray in the theme's own shades, or '#rrggbb'. When off, or for a color that could not be read on the theme's background, the word shows plain (default: false)",
+      "Draw colors in answers, written as a link whose address is a color, such as '[failed](color:red)': red, green, yellow, blue, purple and gray in the theme's own shades, or '#rrggbb'. When off, or for a '#rrggbb' that could not be read on the theme's background, the word shows plain (default: false)",
   }),
   blocks: Schema.optional(
     Schema.Array(

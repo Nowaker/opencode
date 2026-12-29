@@ -19,15 +19,18 @@ const names = {
   purple: { hue: 275, from: ["accent", "syntaxKeyword", "secondary"], dark: "#9d7cd8", light: "#7a3fb5" },
 } as const satisfies Record<string, { hue: number; from: readonly (keyof Theme)[]; dark: string; light: string }>
 
-// What a link's address says about its color: undefined for an ordinary link, null for a color that draws nothing,
-// because colors are off, it is not one, or it could not be read on the theme's background.
+// What a link's address says about its color: undefined for an ordinary link, which an address that only looks like a
+// color is too, null for a color that draws nothing, because colors are off or it could not be read on the theme's
+// background.
 export function answerColor(address: string, theme: Theme, enabled: boolean): RGBA | null | undefined {
   const color = /^color:(.*)$/is.exec(address)?.[1].trim().toLowerCase()
   if (color === undefined) return undefined
+  const gray = color === "gray" || color === "grey"
+  const name = Object.hasOwn(names, color) ? names[color as keyof typeof names] : undefined
+  if (!gray && !name && !/^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/.test(color)) return undefined
   if (!enabled) return null
-  if (color === "gray" || color === "grey") return theme.textMuted
-  if (Object.hasOwn(names, color)) return named(names[color as keyof typeof names], theme)
-  if (!/^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/.test(color)) return null
+  if (gray) return theme.textMuted
+  if (name) return named(name, theme)
   const hex = RGBA.fromHex(color)
   return isReadable(hex, theme) ? hex : null
 }

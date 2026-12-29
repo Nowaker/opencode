@@ -24,7 +24,7 @@
 
 - A markdown link, because everything that does not know it still shows the word: an older opencode as `failed (color:red)`, Portal and other markdown programs as the word. `[failed]{.red}` and HTML show their markup there.
 - `syntax.answer_colors`, off by default. Off, the word is plain and the address stays hidden, so an answer written with colors reads well either way.
-- Names take the theme color nearest to that hue, checked for a contrast of 3:1 with the background, else a fixed shade. A `#rrggbb` below 3:1 is drawn as plain text. An address that starts with `color:` and is no color is a plain word without a click.
+- Names take the theme color nearest to that hue, checked for a contrast of 3:1 with the background, else a fixed shade. A `#rrggbb` below 3:1 is drawn as plain text. An address that starts with `color:` and is no color stays an ordinary link with its address, on or off; Portal draws the plain word there.
 - The model learns the syntax from Vibeterm's system prompt, not from opencode. That line goes in last, after Portal draws the colors, together with another change of the system prompt, since each change rewrites every session's prompt cache.
 - Reasoning, `opencode run` and `--mini` do not draw the colors.
 

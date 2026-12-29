@@ -50,12 +50,14 @@ async function show(colors: boolean, body: (rig: Rig) => Promise<void>) {
 }
 
 const drawn = [
-  "The suite is green, two tests failed badly, one x and odd.",
+  "The suite is green, two tests failed badly, one x and odd (color:nice).",
   "Heading with blue",
   "item purple",
   "Test head",
   "passed",
 ]
+
+const link = "An ordinary page (https://example.com/)"
 
 function color(rig: Rig, line: string, word: string) {
   const lines = rig.frame().split("\n")
@@ -64,7 +66,7 @@ function color(rig: Rig, line: string, word: string) {
   return rig.cellColor(lines[y].indexOf(line) + line.indexOf(word), y).join(",")
 }
 
-test("syntax.answer_colors draws colored words in text, headings, lists and tables, without their address", async () => {
+test("syntax.answer_colors draws colored words in text, headings, lists and tables, and leaves other links alone", async () => {
   await show(true, async (rig) => {
     const theme = rig.api.theme.current
     const shade = (value: { r: number; g: number; b: number }) =>
@@ -74,7 +76,7 @@ test("syntax.answer_colors draws colored words in text, headings, lists and tabl
     expect(color(rig, drawn[0], "failed")).toBe(shade(theme.error))
     expect(color(rig, drawn[0], "badly")).toBe(shade(theme.error))
     expect(color(rig, drawn[0], "x and")).toBe("255,136,0")
-    expect(color(rig, drawn[0], "odd")).toBe(color(rig, drawn[0], "The"))
+    expect(color(rig, drawn[0], "odd")).toBe(color(rig, link, "page"))
     expect(color(rig, drawn[1], "blue")).not.toBe(color(rig, drawn[1], "Heading"))
     expect(color(rig, drawn[2], "purple")).toBe(shade(theme.accent))
     expect(color(rig, drawn[3], "head")).toBe(shade(theme.syntaxType))
@@ -94,6 +96,7 @@ test("without syntax.answer_colors the words are plain and the address stays hid
     for (const line of drawn) expect(rig.frame()).toContain(line)
     expect(color(rig, drawn[0], "green")).toBe(color(rig, drawn[0], "The"))
     expect(color(rig, drawn[4], "passed")).toBe(color(rig, drawn[0], "The"))
+    expect(color(rig, drawn[0], "odd")).toBe(color(rig, link, "page"))
   })
 })
 
