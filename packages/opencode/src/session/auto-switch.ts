@@ -249,11 +249,8 @@ export const authorizeAgent = Effect.fnUntraced(function* (input: {
     input.targetAgent.model.modelID !== input.target.modelID ||
     input.targetAgent.variant !== input.target.variant ||
     input.sourceAgent.model?.providerID !== input.source.providerID ||
-    input.sourceAgent.model.modelID !== input.source.modelID ||
-    // Hephaestus is registered at one variant, but a session runs Sol at another through a variant override, and the
-    // reverse route is offered from medium and high as well (policy 6172ea38d). Sisyphus still lands exactly on its
-    // registered target, and a forward swap still starts from Sisyphus's registered variant.
-    (!toClaude && input.sourceAgent.variant !== input.source.variant)
+    // The effort a session runs at is its own choice, so it may leave from any; it lands exactly on the registered one.
+    input.sourceAgent.model.modelID !== input.source.modelID
   )
     return false
   const hooks = (yield* input.plugin.list()).flatMap((entry) => entry["experimental.chat.autoSwitch.prepare"] ?? [])

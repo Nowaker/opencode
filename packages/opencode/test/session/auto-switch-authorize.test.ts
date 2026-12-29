@@ -53,9 +53,10 @@ test("a reverse swap from another model than Hephaestus registers is refused", a
   expect(await authorize(sol("high"), opus("high"), "gpt-6.2-other")).toBe(false)
 })
 
-test("a forward swap still needs the source at Sisyphus's registered variant", async () => {
-  expect(await authorize(opus("high"), sol("xhigh"))).toBe(true)
-  expect(await authorize(opus("medium"), sol("xhigh"))).toBe(false)
+test.each([null, "low", "medium", "high", "max"])("a forward swap may start from Sisyphus's registered model at effort %s", async (variant) => {
+  expect(await authorize({ ...opus("high"), variant }, sol("xhigh"))).toBe(true)
+  expect(await authorize({ ...opus("high"), variant }, sol("medium"))).toBe(false)
+  expect(await authorize({ ...opus("high"), variant }, sol("xhigh"), "claude-opus-5-6")).toBe(false)
 })
 
 // Whoever starts a subtask picks its model, so it often is another one than its agent registers.

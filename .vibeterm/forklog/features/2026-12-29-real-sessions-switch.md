@@ -34,6 +34,7 @@ A live test of the automatic switch on 2026-12-29 parked the session that had us
 - A session whose account is pinned never leaves early and is not asked again for proof. The pin is the header `x-meridian-profile`, whether the model, the provider or a plugin sets it (`homePinned`). The policy sees only names.
 - Whatever changes sides keeps to what its own agent may do outright, also when only the model changes, as for a subtask. Where a rule says "ask", the tool is missing or the call is denied, and the turn goes on.
 - A subtask keeps its agent and may switch although its model is not the one its agent registers: the model was its caller's choice. OMO's categories nearly always give Sisyphus-Junior another one. For a main agent the rule stays.
+- A main agent may leave from any effort of the model it registers, or from none, and lands on exactly the registered pair of the other side. At home nothing changes: the session comes back to the model and effort it had. OMO's `prepare` hook has the same rule from its branch `fix/auto-switch-any-effort`; until that is installed it still refuses.
 - A finished answer from the other side turns a move that failed at first into a good one. Before, such a session never came home.
 
 ## Changes
@@ -46,13 +47,14 @@ A live test of the automatic switch on 2026-12-29 parked the session that had us
 | `f6ec388322` | 2026-12-29 | A busy provider at the first request away | `attempt.outcome === "unavailable"` in `prompt.ts` |
 | `c87864463b`, `d6fefddd05`, `f21fffa605` | 2026-12-29 | Subtasks away; the system text counted once; subtasks on a model of their caller's choice | `exposed` in `packages/opencode/src/session/tools.ts`; `checkBudget`; `authorizeAgent` in `auto-switch.ts` |
 | `b71f9fb399` | 2026-12-29 | ChatGPT's pool can be kept out by its routing too, as Claude's | `reason` in `packages/opencode/src/provider/meridian-refusal.ts` |
-| the commit after it | 2026-12-29 | What the outside review found: no answer twice, pins, the ceiling for the same agent | `away` in `processor.ts`; `homePinned` and `sourcePermission` in `prompt.ts` |
+| `3f796fec69` | 2026-12-29 | What the outside review found: no answer twice, pins, the ceiling for the same agent | `away` in `processor.ts`; `homePinned` and `sourcePermission` in `prompt.ts` |
+| `fix/auto-switch-any-effort` | 2026-12-29 | Any effort of the registered model may move | `authorizeAgent` in `auto-switch.ts` |
 
 ## Verification
 
 - `auto-switch-v1-matrix.test.ts` 125, `auto-switch-transcript` and `auto-switch-budget` 52, all pass. The new cases run for both providers and fail without their change.
 - The same 120 sessions, by the engine's own check at the start of their newest turn: all 11 coordinators and 58 of 60 other Claude sessions can move with OpenCode's limit for GPT-6.2 Sol (922k input). That limit is the real one: ChatGPT served requests of up to 920,178 input tokens. The 500k window Meridian names comes from Codex's model list.
-- Against the real Claude and ChatGPT through mini's Meridian, in real tabs with Oh My OpenAgent, on copies of a coordinator (with a summary, 361k tokens on Claude), a worker (summary, 6 pictures from tools) and a subtask (26 shortened outputs). Claude's refusal came from a gate in front of it. Away: two and four tool calls in one turn, a tool found by search. Mid-turn: Claude's first call and ChatGPT's next three in one answer. Home: Claude named the numbers ChatGPT had drawn. `/compact` away went home and ran there. A busy answer was injected once. Away, the coordinator started a subtask; Claude refused it, it moved by itself, and its number came back.
+- Against the real Claude and ChatGPT through mini's Meridian, in real tabs with Oh My OpenAgent, on copies of a coordinator (with a summary, 361k tokens on Claude), a worker (summary, 6 pictures from tools) and a subtask (26 shortened outputs). Claude's refusal came from a gate in front of it. Away: two and four tool calls in one turn, a tool found by search. Mid-turn: Claude's first call and ChatGPT's next three in one answer. Home: Claude named the numbers ChatGPT had drawn. `/compact` away went home and ran there. A busy answer was injected once. Away, the coordinator started a subtask; Claude refused it, it moved by itself, and its number came back. Sisyphus without an effort and at medium, and Hephaestus at high, went over and came home to what they had.
 - The refusal of the last account itself: real Meridian with a stand-in for Anthropic, same day.
 
 ## Timeline
