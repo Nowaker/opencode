@@ -230,7 +230,8 @@ export const authorizeAgent = Effect.fnUntraced(function* (input: {
   if (!eligiblePair(input.source, input.target)) return false
   if (input.source.agent === input.target.agent) {
     if (["sisyphus", "hephaestus"].includes(identity(input.source.agent))) return false
-    return !input.sourceAgent.model || (
+    // The model of a subtask is its caller's choice, not its agent's, so it says nothing about what the agent is made for.
+    return input.sourceAgent.mode === "subagent" || !input.sourceAgent.model || (
       input.sourceAgent.model.providerID === input.source.providerID && input.sourceAgent.model.modelID === input.source.modelID &&
       (!input.sourceAgent.variant || input.sourceAgent.variant === input.source.variant)
     )
