@@ -68,6 +68,18 @@ const resolveEntryPoint = (name: string, dir: string): EntryPoint => {
   }
 }
 
+/**
+ * An install catches the signals that end the process, to roll back first, and sends the signal again only once nothing
+ * keeps the process running. A server always has something, so it would live on.
+ */
+const passOnSignal = (cause: unknown) => {
+  const signal = cause instanceof Error && "signal" in cause ? cause.signal : undefined
+  if (typeof signal !== "string") return
+  // `opencode run` answers Ctrl+C itself. The other listener is the one of the lock files.
+  if (signal === "SIGINT" && process.listenerCount("SIGINT") > 1) return
+  process.kill(process.pid, signal)
+}
+
 interface ArboristNode {
   name: string
   path: string
@@ -117,7 +129,10 @@ const layer = Layer.effect(
               add,
               dir: input.dir,
             }),
-        }) as Effect.Effect<ArboristTree, InstallFailedError>
+        }).pipe(Effect.tapError((error) => Effect.sync(() => passOnSignal(error.cause)))) as Effect.Effect<
+          ArboristTree,
+          InstallFailedError
+        >
       }).pipe(
         Effect.withSpan("Npm.reify", {
           attributes: input,
