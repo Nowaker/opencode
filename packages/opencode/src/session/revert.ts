@@ -109,6 +109,18 @@ const layer = Layer.effect(
 
     const revert = Effect.fn("SessionRevert.revert")(function* (input: RevertInput) {
       yield* state.assertNotBusy(input.sessionID)
+      const undone = yield* sessions.get(input.sessionID).pipe(Effect.orDie)
+      const at = undone.revert?.kept?.indexOf(input.messageID) ?? -1
+      if (undone.revert && at >= 0) {
+        // It was stored beside the open undo. Moving the undo up to it would bring the undone turn back, so it and what
+        // was stored after it join the undo instead.
+        yield* sessions.setRevert({
+          sessionID: input.sessionID,
+          revert: { ...undone.revert, kept: at ? undone.revert.kept?.slice(0, at) : undefined },
+          summary: undone.summary,
+        })
+        return yield* sessions.get(input.sessionID).pipe(Effect.orDie)
+      }
       if (input.files === false && !input.partID) {
         // A prompt is its own revert point, so reading it alone avoids loading the whole session.
         const target = yield* MessageV2.get(input).pipe(
@@ -116,9 +128,7 @@ const layer = Layer.effect(
           Effect.option,
         )
         if (Option.isSome(target) && (target.value.info.role === "user" || input.exact))
-          return yield* revertMessages(yield* sessions.get(input.sessionID).pipe(Effect.orDie), {
-            messageID: input.messageID,
-          })
+          return yield* revertMessages(undone, { messageID: input.messageID })
       }
       const all = yield* sessions.messages({ sessionID: input.sessionID }).pipe(Effect.orDie)
       let lastUser: SessionV1.User | undefined
