@@ -2,6 +2,7 @@
 import { expect, setDefaultTimeout, test } from "bun:test"
 import type { TuiSessionModelDefaultProfile, TuiSessionModelDefaultRow } from "@opencode-ai/plugin/tui"
 import { createSignal } from "solid-js"
+import type { DialogContext } from "../../src/ui/dialog"
 import { mountDialog } from "../fixture/dialog"
 
 setDefaultTimeout(30_000)
@@ -25,6 +26,10 @@ async function mount(stored: TuiSessionModelDefaultProfile | null, answer?: (pro
   const [row, setRow] = createSignal<TuiSessionModelDefaultRow | undefined>({ ...catalog, stored })
   const writes: (TuiSessionModelDefaultProfile | null)[] = []
   let backs = 0
+  const back = (dialog: DialogContext) => {
+    backs++
+    dialog.clear()
+  }
   const mounted = await mountDialog((dialog) => () => (
     <DialogSessionModelDefault
       row={row}
@@ -35,12 +40,9 @@ async function mount(stored: TuiSessionModelDefaultProfile | null, answer?: (pro
         if (applied && current) setRow({ ...current, stored: profile })
         return applied
       }}
-      onBack={() => {
-        backs++
-        dialog.clear()
-      }}
+      onBack={() => back(dialog)}
     />
-  ))
+  ), undefined, back)
   return { ...mounted, rig: { ...mounted.rig, writes, backs: () => backs, setRow } }
 }
 

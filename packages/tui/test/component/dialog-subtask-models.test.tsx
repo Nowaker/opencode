@@ -7,6 +7,7 @@ import type {
   TuiSubtaskModelsWrite,
 } from "@opencode-ai/plugin/tui"
 import { createSubtaskModels, readySubtaskModels, subtaskKey } from "../../src/component/prompt/subtask-models"
+import type { DialogContext } from "../../src/ui/dialog"
 import { mountDialog } from "../fixture/dialog"
 
 setDefaultTimeout(30_000)
@@ -75,6 +76,10 @@ async function mount(
   }
   const target = { source }
   let refresh = () => {}
+  const back = (dialog: DialogContext) => {
+    backs++
+    dialog.clear()
+  }
   const mounted = await mountDialog(
     (dialog) => {
       const store = createSubtaskModels({
@@ -91,14 +96,12 @@ async function mount(
             return readySubtaskModels(value && { sessionID, rows: [], extensions: { subtaskModels: value } })
           }}
           write={(choice) => store.write(target, sessionID, choice)}
-          onBack={() => {
-            backs++
-            dialog.clear()
-          }}
+          onBack={() => back(dialog)}
         />
       )
     },
     { width: options.width ?? 100, height: options.height ?? 70 },
+    back,
   )
   const rig = {
     ...mounted.rig,
@@ -190,7 +193,7 @@ test("Clear all drops every pick, also one saved for a name the list no longer h
 })
 
 test("a pick this machine cannot run shows what runs instead, and its own screen names it", async () => {
-  await using app = await mount({
+  const start = {
     rows: listed.rows.map((item) =>
       item.name === "oracle"
         ? {
@@ -203,16 +206,19 @@ test("a pick this machine cannot run shows what runs instead, and its own screen
           ? { ...item, unavailable: "its model is not connected" }
           : item,
     ),
-  })
+  }
+  await using app = await mount(start)
   const rig = app.rig
   expect(rig.line("oracle")).toMatch(/• +oracle +Sol medium/)
   expect(rig.line("quick")).toContain("can't run now")
   await rig.open("oracle", "quick")
   expect(rig.frame()).toContain("your pick: gone/model max, not available here")
   await rig.press("escape")
-  await rig.list("the list")
-  await rig.open("quick", "oracle")
-  expect(rig.frame()).toContain("No subtask can start on OMO's setting now:")
+  await rig.until("the list as it was left, search included", () =>
+    !rig.frame().includes(": oracle") && rig.line("oracle") !== "" && !rig.frame().includes("Categories"))
+  await using other = await mount(start)
+  await other.rig.open("quick", "oracle")
+  expect(other.rig.frame()).toContain("No subtask can start on OMO's setting now:")
 })
 
 test("a session whose picks do not count says so instead of the usual notes", async () => {

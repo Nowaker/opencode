@@ -2,8 +2,8 @@ import type { TuiSubtaskModelPick, TuiSubtaskModelRow, TuiSubtaskModels } from "
 import { useTerminalDimensions } from "@opentui/solid"
 import { createMemo, For, type Accessor } from "solid-js"
 import { useTheme } from "../context/theme"
-import { escapeBack, useDialog } from "../ui/dialog"
-import { DialogSelect } from "../ui/dialog-select"
+import { DialogSelect, type DialogSelectRef } from "../ui/dialog-select"
+import { useSessionDialog } from "../ui/session-dialog"
 import { useToast } from "../ui/toast"
 import { Locale } from "../util/locale"
 import {
@@ -21,6 +21,8 @@ type Props = {
   /** Back to the advanced options, on this row. */
   onBack: () => void
   cursor?: string
+  /** The search this screen opens with, when a step back returns to it. */
+  filter?: string
   visit?: Visit
 }
 
@@ -43,13 +45,14 @@ const plural = (count: number, word: string) => `${count} ${word}${count === 1 ?
 // now. A choice is saved at once: model, then effort, for one row, a table or every row. The rows and their settings
 // come from the owner; a category or agent switched off there is not listed. Escape steps back one screen.
 export function DialogSubtaskModels(props: Props) {
-  const dialog = useDialog()
+  const dialog = useSessionDialog()
   const toast = useToast()
   const { theme } = useTheme()
   const dimensions = useTerminalDimensions()
   dialog.setSize("large")
   const visit = props.visit ?? { busy: false }
-  const reopen = (cursor: string) =>
+  let list: DialogSelectRef<string> | undefined
+  const reopen = (cursor: string, filter = "") =>
     dialog.replace(() => (
       <DialogSubtaskModels
         models={props.models}
@@ -57,8 +60,9 @@ export function DialogSubtaskModels(props: Props) {
         onBack={props.onBack}
         visit={visit}
         cursor={cursor}
+        filter={filter}
       />
-    ))
+    ), undefined, props.onBack)
   // What a dialog `size` columns wide has for its text, and for a row's value beside its title.
   const textRoom = (size: number) => Math.min(size, dimensions().width - 2) - 6
   const valueRoom = (size: number, title: string) => Math.max(8, textRoom(size) - 4 - 3 - title.length - 2)
@@ -84,7 +88,9 @@ export function DialogSubtaskModels(props: Props) {
     })
   }
 
-  function choose(value: string, initialCursor?: string) {
+  function choose(value: string, initialCursor?: string, initialFilter?: string) {
+    const filter = list?.filter
+    let choices: DialogSelectRef<string> | undefined
     const models = props.models()
     const rows = rowsOf(value)
     if (!models || rows.length === 0) return
@@ -105,8 +111,9 @@ export function DialogSubtaskModels(props: Props) {
       <DialogSelect<string>
         title={shortTitle(60, `Subtask models: ${title}`)}
         current={single?.pick?.model}
+        ref={(ref) => (choices = ref)}
         initialCursor={initialCursor}
-        bindings={escapeBack(() => reopen(value))}
+        initialFilter={initialFilter}
         options={[
           ...(rows.some((row) => row.pick !== null)
             ? [
@@ -131,21 +138,21 @@ export function DialogSubtaskModels(props: Props) {
           const variants = models.models.find((model) => model.id === option.value)?.variants ?? []
           if (variants.length === 0) return set({ model: option.value, variant: null })
           const own = single?.pick?.model === option.value ? (single.pick.variant ?? DEFAULT) : undefined
+          const typed = choices?.filter
           dialog.replace(() => (
             <DialogSelect<string>
               title={shortTitle(60, `${title}: ${subtaskModelLabel(models, option.value)}`)}
               current={own}
-              bindings={escapeBack(() => choose(value, option.value))}
               options={[
                 { title: "Model's default", value: DEFAULT },
                 ...variants.map((variant) => ({ title: variant, value: variant })),
               ]}
               onSelect={(variant) => set({ model: option.value, variant: variant.value || null })}
             />
-          ))
+          ), undefined, () => choose(value, option.value, typed))
         }}
       />
-    ))
+    ), undefined, () => reopen(value, filter))
   }
 
   /** What the row's own screen says about it beside the choices. */
@@ -188,8 +195,9 @@ export function DialogSubtaskModels(props: Props) {
   return (
     <DialogSelect<string>
       title="Subtask models"
+      ref={(ref) => (list = ref)}
       initialCursor={props.cursor}
-      bindings={escapeBack(props.onBack)}
+      initialFilter={props.filter}
       options={options()}
       emptyView={
         props.models() ? undefined : (

@@ -732,7 +732,8 @@ export type TuiSessionOptionRow = {
   /** Differs from what the session gets without anyone choosing. */
   changed: boolean
   editable: boolean
-  choices?: { value: string; label: string }[]
+  /** `detail` says what a choice comes to that has no value of its own, such as `inherit`; shown dimmed behind the label. */
+  choices?: { value: string; label: string; detail?: string }[]
   details?: { label: string; value: string }[]
 }
 

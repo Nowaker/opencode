@@ -12,11 +12,12 @@ import { createTuiResolvedConfig } from "./tui-runtime"
 
 /**
  * Opens one dialog over an empty prompt. `setup` runs once, under the providers every dialog has, and returns what
- * the dialog draws.
+ * the dialog draws. `back` is where Escape goes from it; without one Escape closes it.
  */
 export async function mountDialog(
   setup: (dialog: DialogContext) => () => JSX.Element,
   size = { width: 100, height: 40 },
+  back?: (dialog: DialogContext) => void,
 ) {
   const tmp = await tmpdir()
   const state = path.join(tmp.path, "state")
@@ -29,6 +30,7 @@ export async function mountDialog(
     { TuiConfigProvider },
     { Toast, ToastProvider },
     { OpencodeKeymapProvider, registerOpencodeKeymap },
+    { RouteProvider },
   ] = await Promise.all([
     import("../../src/ui/dialog"),
     import("../../src/context/kv"),
@@ -36,6 +38,7 @@ export async function mountDialog(
     import("../../src/config"),
     import("../../src/ui/toast"),
     import("../../src/keymap"),
+    import("../../src/context/route"),
   ])
   let dialogs: DialogContext | undefined
 
@@ -43,7 +46,7 @@ export async function mountDialog(
     const dialog = useDialog()
     dialogs = dialog
     const draw = setup(dialog)
-    onMount(() => dialog.replace(draw))
+    onMount(() => dialog.replace(draw, undefined, back && (() => back(dialog))))
     return (
       <>
         <text>prompt</text>
@@ -64,9 +67,11 @@ export async function mountDialog(
             <KVProvider>
               <ThemeProvider mode="dark">
                 <ToastProvider>
-                  <DialogProvider>
-                    <Open />
-                  </DialogProvider>
+                  <RouteProvider>
+                    <DialogProvider>
+                      <Open />
+                    </DialogProvider>
+                  </RouteProvider>
                 </ToastProvider>
               </ThemeProvider>
             </KVProvider>
