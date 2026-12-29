@@ -44,6 +44,10 @@ export const instanceHandlers = HttpApiBuilder.group(InstanceHttpApi, "instance"
       return { branch, default_branch }
     })
 
+    const getVcsBranchPage = Effect.fn("InstanceHttpApi.vcsBranchPage")(function* () {
+      return yield* vcs.branchPage()
+    })
+
     const getVcsStatus = Effect.fn("InstanceHttpApi.vcsStatus")(function* () {
       return yield* vcs.status()
     })
@@ -97,6 +101,7 @@ export const instanceHandlers = HttpApiBuilder.group(InstanceHttpApi, "instance"
       .handle("dispose", dispose)
       .handle("path", getPath)
       .handle("vcs", getVcs)
+      .handle("vcsBranchPage", getVcsBranchPage)
       .handle("vcsStatus", getVcsStatus)
       .handle("vcsDiff", getVcsDiff)
       .handle("vcsDiffRaw", getVcsDiffRaw)

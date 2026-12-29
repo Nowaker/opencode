@@ -99,7 +99,8 @@ export type WaitResult = {
 
 export type CancelReport = {
   readonly matches: (job: Info) => boolean
-  readonly source: string
+  /** Who reports the stop, so that nobody else has to. Without one the stop is reported like any other end. */
+  readonly source?: string
 }
 
 export interface Interface {
@@ -369,8 +370,9 @@ export const makeWithFork = Effect.fn("BackgroundJob.makeWithFork")(function* (
       Effect.fnUntraced(function* (jobs): Effect.fn.Return<readonly [FinishResult, Map<string, Active>]> {
         const job = jobs.get(id)
         if (job?.info.status !== "running") return [{}, jobs]
-        if (report) {
-          if (!report.matches(snapshot(job)) || !job.canReportCancellation) return [{}, jobs]
+        if (report && !report.matches(snapshot(job))) return [{}, jobs]
+        if (report?.source !== undefined) {
+          if (!job.canReportCancellation) return [{}, jobs]
           if (!(yield* job.canReportCancellation)) return [{}, jobs]
         }
         job.foreground?.close()
@@ -384,7 +386,7 @@ export const makeWithFork = Effect.fn("BackgroundJob.makeWithFork")(function* (
             ...job.info,
             status: "cancelled" as const,
             completed_at,
-            ...(report ? { cancelReportedBy: report.source } : {}),
+            ...(report?.source !== undefined ? { cancelReportedBy: report.source } : {}),
           },
         }
         return [{ info: snapshot(next), done: job.done, scope: job.scope }, new Map(jobs).set(id, next)]

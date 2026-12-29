@@ -86,7 +86,18 @@ export const {
     }
 
     function createAgent() {
-      const agents = createMemo(() => sync.data.agent.filter((agent) => agent.mode !== "subagent" && !agent.hidden))
+      // With subagent.prompt, a subagent's screen also offers the subagent's own agent, so its prompt keeps it.
+      const subagent = createMemo(() => {
+        if (!tuiConfig.subagent?.prompt || route.data.type !== "session") return
+        const sessionID = route.data.sessionID
+        const session = sync.session.get(sessionID)
+        if (!session?.parentID) return
+        const messages = sync.data.message[sessionID] ?? []
+        return messages.findLast((message) => message.role === "user")?.agent ?? session.agent
+      })
+      const agents = createMemo(() =>
+        sync.data.agent.filter((agent) => (agent.mode !== "subagent" || agent.name === subagent()) && !agent.hidden),
+      )
       const visibleAgents = createMemo(() => sync.data.agent.filter((agent) => !agent.hidden))
       const [agentStore, setAgentStore] = createStore({
         current: undefined as string | undefined,

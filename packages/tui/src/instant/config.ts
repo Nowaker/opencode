@@ -25,6 +25,8 @@ export type Settings = {
   homeTips?: boolean
   homePromptPosition?: TuiLayout.PromptPosition
   sidebarSessionId?: boolean
+  // path_display.roots: directories shown by their path below one of these.
+  pathRoots?: string[]
   keybinds: Record<string, unknown>
   // prompt.options_summary: whether the agent/model line ends with Advanced; unset is "changed".
   optionsSummary?: "always" | "changed" | "never"
@@ -104,6 +106,10 @@ export function read(env: NodeJS.ProcessEnv = process.env): Settings {
       home.prompt_position === "top" || home.prompt_position === "bottom" ? home.prompt_position : "middle",
     sidebarSessionId:
       isRecord(raw.sidebar) && typeof raw.sidebar.session_id === "boolean" ? raw.sidebar.session_id : undefined,
+    pathRoots:
+      isRecord(raw.path_display) && Array.isArray(raw.path_display.roots)
+        ? raw.path_display.roots.filter((root): root is string => typeof root === "string")
+        : undefined,
     keybinds: isRecord(raw.keybinds) ? raw.keybinds : {},
     optionsSummary:
       prompt.options_summary === "always" || prompt.options_summary === "never" ? prompt.options_summary : undefined,

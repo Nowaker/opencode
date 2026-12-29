@@ -2621,6 +2621,13 @@ export type VcsInfo = {
   default_branch?: string
 }
 
+export type VcsBranchPage = {
+  branch?: string
+  remote?: string
+  url?: string
+  alias?: string
+}
+
 export type VcsFileStatus = {
   file: string
   additions: number
@@ -3069,6 +3076,13 @@ export type ServiceUnavailableError = {
   service?: string
 }
 
+export type SessionRuntime = {
+  /**
+   * Milliseconds the session has spent working, over every turn
+   */
+  ms: number
+}
+
 export type ExecutionHomeElsewhereError = {
   code: "execution-home-elsewhere"
   sessionId: string
@@ -3133,6 +3147,14 @@ export type ExactAbortPayload = {
           jobId: string
         }
     deadlineMs: number
+  }
+}
+
+export type PromptAdmissionError = {
+  name: "PromptAdmissionError"
+  data: {
+    message: string
+    possiblyAccepted: false
   }
 }
 
@@ -3209,14 +3231,6 @@ export type SubtaskPartInput = {
     modelID: string
   }
   command?: string
-}
-
-export type PromptAdmissionError = {
-  name: "PromptAdmissionError"
-  data: {
-    message: string
-    possiblyAccepted: false
-  }
 }
 
 export type PromptNotQueuedError = {
@@ -8903,6 +8917,7 @@ export type ExperimentalBackgroundCancelData = {
     directory?: string
     workspace?: string
     toolResultForSessionID?: string
+    requestedBySessionID?: string
   }
   url: "/experimental/background/{jobID}/cancel"
 }
@@ -8912,6 +8927,10 @@ export type ExperimentalBackgroundCancelErrors = {
    * BadRequest | InvalidRequestError
    */
   400: EffectHttpApiErrorBadRequest | InvalidRequestError
+  /**
+   * ConflictError
+   */
+  409: ConflictError
 }
 
 export type ExperimentalBackgroundCancelError =
@@ -9233,6 +9252,34 @@ export type VcsGetResponses = {
 }
 
 export type VcsGetResponse = VcsGetResponses[keyof VcsGetResponses]
+
+export type VcsBranchPageData = {
+  body?: never
+  path?: never
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/vcs/branch-page"
+}
+
+export type VcsBranchPageErrors = {
+  /**
+   * Bad request
+   */
+  400: BadRequestError
+}
+
+export type VcsBranchPageError = VcsBranchPageErrors[keyof VcsBranchPageErrors]
+
+export type VcsBranchPageResponses = {
+  /**
+   * VCS branch page
+   */
+  200: VcsBranchPage
+}
+
+export type VcsBranchPageResponse = VcsBranchPageResponses[keyof VcsBranchPageResponses]
 
 export type VcsStatusData = {
   body?: never
@@ -11209,6 +11256,40 @@ export type SessionTodoResponses = {
 
 export type SessionTodoResponse = SessionTodoResponses[keyof SessionTodoResponses]
 
+export type SessionRuntimeData = {
+  body?: never
+  path: {
+    sessionID: string
+  }
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/session/{sessionID}/runtime"
+}
+
+export type SessionRuntimeErrors = {
+  /**
+   * BadRequest | InvalidRequestError
+   */
+  400: EffectHttpApiErrorBadRequest | InvalidRequestError
+  /**
+   * NotFoundError
+   */
+  404: NotFoundError
+}
+
+export type SessionRuntimeError = SessionRuntimeErrors[keyof SessionRuntimeErrors]
+
+export type SessionRuntimeResponses = {
+  /**
+   * Session runtime
+   */
+  200: SessionRuntime
+}
+
+export type SessionRuntimeResponse = SessionRuntimeResponses[keyof SessionRuntimeResponses]
+
 export type SessionDiffData = {
   body?: never
   path: {
@@ -11314,9 +11395,9 @@ export type SessionPromptData = {
 
 export type SessionPromptErrors = {
   /**
-   * BadRequest | InvalidRequestError
+   * BadRequest | PromptAdmissionError | InvalidRequestError
    */
-  400: EffectHttpApiErrorBadRequest | InvalidRequestError
+  400: EffectHttpApiErrorBadRequest | PromptAdmissionError | InvalidRequestError
   /**
    * NotFoundError
    */
@@ -11622,9 +11703,9 @@ export type SessionInitData = {
 
 export type SessionInitErrors = {
   /**
-   * BadRequest | InvalidRequestError
+   * BadRequest | PromptAdmissionError | InvalidRequestError
    */
-  400: EffectHttpApiErrorBadRequest | InvalidRequestError
+  400: EffectHttpApiErrorBadRequest | PromptAdmissionError | InvalidRequestError
   /**
    * NotFoundError
    */
@@ -11881,9 +11962,9 @@ export type SessionCommandData = {
 
 export type SessionCommandErrors = {
   /**
-   * BadRequest | InvalidRequestError
+   * BadRequest | PromptAdmissionError | InvalidRequestError
    */
-  400: EffectHttpApiErrorBadRequest | InvalidRequestError
+  400: EffectHttpApiErrorBadRequest | PromptAdmissionError | InvalidRequestError
   /**
    * NotFoundError
    */

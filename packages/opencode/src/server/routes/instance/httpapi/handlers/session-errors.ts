@@ -8,6 +8,8 @@ import { MessageHistoryState } from "@/session/message-history-state"
 import { SessionCompaction } from "@/session/compaction"
 import { SessionPause } from "@/session/pause"
 import { MachineProvenance } from "@/session/machine-provenance"
+import { SessionPrompt } from "@/session/prompt"
+import { Image } from "@/image/image"
 import type { SessionID } from "@/session/schema"
 import * as ApiError from "../errors"
 
@@ -150,6 +152,17 @@ export function mapPromptRequest<A, E, R>(self: Effect.Effect<A, E, R>) {
         if (error instanceof MachineProvenance.ExecutionHomeChangedAfterAdmission)
           return new HttpApiError.InternalServerError({})
         if (MachineProvenance.isExecutionError(error)) return executionConflict(error)
+        // An image is checked before the prompt that carries it is stored.
+        if (
+          error instanceof SessionPrompt.AdmissionRejected ||
+          error instanceof Image.InvalidDataUrlError ||
+          error instanceof Image.DecodeError ||
+          error instanceof Image.SizeError
+        )
+          return new ApiError.PromptAdmissionError({
+            name: "PromptAdmissionError",
+            data: { message: error.message, possiblyAccepted: false },
+          })
         return new HttpApiError.BadRequest({})
       }),
     )

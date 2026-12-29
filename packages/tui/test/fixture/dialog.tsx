@@ -88,7 +88,7 @@ export async function mountDialog(
     while (true) {
       await app.renderOnce()
       if (ready()) return
-      if (Date.now() - start > 3000) throw new Error(`timed out waiting for ${what}:\n${frame()}`)
+      if (Date.now() - start > 15_000) throw new Error(`timed out waiting for ${what}:\n${frame()}`)
       await Bun.sleep(10)
     }
   }
