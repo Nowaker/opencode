@@ -323,6 +323,8 @@ export type BackgroundItem = {
   tool: string
   /** Its description or command. */
   title: string
+  /** The session it runs in, for a subagent that has one. */
+  childSessionID?: string
   startedAt: number
   endedAt?: number
   status: "running" | "paused" | "completed" | "failed" | "cancelled"
@@ -554,4 +556,11 @@ export interface Hooks {
     input: { sessionID: string; id: string; wake: "turn" | "queue" },
     output: { wake?: "turn" | "queue"; late?: boolean },
   ) => Promise<void>
+  /**
+   * The person stops an item that opencode cannot stop itself. The plugin that
+   * runs it stops it and sets `ended`: true once nothing of it runs, false when
+   * it was only told to stop. Leave `output` alone for an item of someone else,
+   * or one that has ended already.
+   */
+  "background.stop"?: (input: { sessionID: string; id: string }, output: { ended?: boolean }) => Promise<void>
 }

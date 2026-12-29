@@ -148,6 +148,19 @@ it.live("publications remain concurrent while snapshot admission blocks new publ
   }),
 )
 
+it.live("a live view is told that the session's background items changed", () =>
+  Effect.gen(function* () {
+    const live = yield* LiveEvents.Service
+    const attachment = yield* live.open({ sessionID }, read())
+    const reader = attachment.frames.getReader()
+    yield* Effect.promise(() => reader.read())
+    live.capture({ type: "session.background.changed", data: { sessionID } })
+    const next = (yield* Effect.promise(() => reader.read())).value
+    attachment.close()
+    expect(next).toMatchObject({ properties: { event: { type: "session.background.changed", properties: { sessionID } } } })
+  }),
+)
+
 it.live("overflow errors the consumer rather than dropping events", () =>
   Effect.gen(function* () {
     const live = yield* LiveEvents.Service

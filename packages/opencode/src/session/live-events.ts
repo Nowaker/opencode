@@ -63,6 +63,7 @@ const generation = randomUUID()
 const relevant = new Set([
   "message.updated", "message.removed", "message.part.updated", "message.part.removed",
   "message.part.delta", "session.status", "session.error", "session.deleted",
+  "session.background.changed",
 ])
 
 export const layer = Layer.effect(Service, Effect.gen(function* () {
