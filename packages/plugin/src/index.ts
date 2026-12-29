@@ -101,6 +101,8 @@ type OwnerQuiescenceAcquire =
 
 export type PluginInput = {
   readonly promptOrigin?: 1
+  /** The v1 compacting hook can project stored prompts through the message transform chain. */
+  readonly transformHistoricalPrompts?: 1
   readonly liveEvents?: LiveEvents
   readonly messageHistory?: MessageHistory
   readonly approvedAction?: ApprovedAction
@@ -392,7 +394,7 @@ export interface Hooks {
     },
   ) => Promise<void>
   "experimental.chat.messages.transform"?: (
-    input: { autoSwitch?: AutoSwitchContext },
+    input: { autoSwitch?: AutoSwitchContext; compactionID?: string },
     output: {
       messages: {
         info: Message
@@ -433,6 +435,11 @@ export interface Hooks {
       model?: CompactionModel
       conversationModel?: CompactionModel
       retainedMessages?: { id: string; role: "user" | "assistant"; text: string; rawText?: string }[]
+      /** Available during this hook. Missing rows are unavailable; empty parts are authoritative. */
+      transformHistoricalPrompts?: (messageIDs: readonly string[]) => Promise<readonly {
+        id: string
+        parts: readonly { id: string; type: "text"; text: string; synthetic?: boolean; ignored?: boolean }[]
+      }[]>
     },
     output: { context: string[]; prompt?: string; previousSummary?: string; stopSequences?: string[] },
   ) => Promise<void>

@@ -20,6 +20,7 @@ import { NamedError } from "@opencode-ai/core/util/error"
 
 import { Deferred, Effect, Exit, Fiber, Layer, Context, Option, Schema } from "effect"
 import { InstanceState } from "@/effect/instance-state"
+import { EffectBridge } from "@/effect/bridge"
 import { isOverflow as overflow, usable } from "./overflow"
 import { serviceUse } from "@opencode-ai/core/effect/service-use"
 import { RuntimeFlags } from "@/effect/runtime-flags"
@@ -150,6 +151,27 @@ function hookModel(model: Provider.Model) {
     modelID: model.id,
     limit: { context: model.limit.context, input: model.limit.input, output: model.limit.output },
   }
+}
+
+function indexTransformed(messages: SessionV1.WithParts[]) {
+  const index = new Map<MessageID, SessionV1.WithParts | undefined>()
+  for (const msg of messages) index.set(msg.info.id, index.has(msg.info.id) ? undefined : msg)
+  return index
+}
+
+function projectHistoricalPrompt(source: SessionV1.WithParts, msg: SessionV1.WithParts | undefined) {
+  const { id, sessionID } = source.info
+  const original = new Set(source.parts.flatMap((part) =>
+    part.type === "text" && part.sessionID === sessionID && part.messageID === id ? [part.id] : [],
+  ))
+  const parts = msg?.info.sessionID === sessionID && msg.info.role === "user"
+    ? msg.parts.flatMap((part) => {
+        if (part.type !== "text" || typeof part.text !== "string" || part.sessionID !== sessionID || part.messageID !== id ||
+          !original.delete(part.id)) return []
+        return [{ id: part.id, type: part.type, text: part.text, synthetic: part.synthetic, ignored: part.ignored }]
+      })
+    : []
+  return { id, parts }
 }
 
 function preserveRecentBudget(input: { cfg: ConfigV1.Info; model: Provider.Model }) {
@@ -574,6 +596,52 @@ const layer = Layer.effect(
       const conversationModel = yield* provider
         .getModel(continueAs.model.providerID, continueAs.model.modelID)
         .pipe(Effect.catch(() => Effect.succeed(undefined)))
+      const transform = Effect.fnUntraced(function* (messages: SessionV1.WithParts[], context: { compactionID?: string }) {
+        const output = yield* plugin.trigger("experimental.chat.messages.transform", context, { messages: structuredClone(messages) })
+        return output.messages
+      })
+      // The summary (including provider retries) and hook readers share this one transform of the head.
+      const transformedHead = yield* Effect.cached(transform(selected.head, {}))
+      const transformedHeadIndex = yield* Effect.cached(transformedHead.pipe(Effect.map(indexTransformed)))
+      const headByID = new Map(selected.head.map((msg) => [msg.info.id, msg]))
+      const bridge = yield* EffectBridge.make()
+      const projected = new Map<string, ReturnType<typeof projectHistoricalPrompt> | undefined>()
+      const decodeID = Schema.decodeUnknownOption(MessageID)
+      let hookOpen = true
+      let pending = Promise.resolve()
+      const transformHistoricalPrompts = (messageIDs: readonly string[]) => {
+        const requested = [...new Set(messageIDs)]
+        const result = pending.then(() => bridge.promise(Effect.gen(function* () {
+          if (!hookOpen) return []
+          const sources: SessionV1.WithParts[] = []
+          for (const id of requested) {
+            if (projected.has(id)) continue
+            const parsed = decodeID(id)
+            if (Option.isNone(parsed)) continue
+            const source = headByID.get(parsed.value) ?? (yield* MessageV2.getUserText({ sessionID: input.sessionID, messageID: parsed.value }).pipe(
+              Effect.provideService(Database.Service, database),
+            ))
+            if (source?.info.role !== "user" || source.info.id !== id || source.info.sessionID !== input.sessionID) {
+              projected.set(id, undefined)
+              continue
+            }
+            sources.push(source)
+          }
+          const outside = sources.filter((msg) => !headByID.has(msg.info.id))
+          const head = sources.length > outside.length ? yield* transformedHeadIndex : undefined
+          const historical = outside.length
+            ? indexTransformed(yield* transform(outside.sort((a, b) => compareMessageTime(a.info, b.info)), { compactionID: parentID }))
+            : undefined
+          for (const source of sources) {
+            const id = source.info.id
+            const result = headByID.has(id) ? head : historical
+            projected.set(id, projectHistoricalPrompt(source, result?.get(id)))
+          }
+          return structuredClone(requested.flatMap((id) => projected.get(id) ?? []))
+        })))
+        pending = result.then(() => undefined, () => undefined)
+        return result
+      }
       // Allow plugins to inject context, replace the compaction prompt, or project the prior summary.
       const compacting = yield* plugin.trigger<"experimental.session.compacting">(
         "experimental.session.compacting",
@@ -583,11 +651,11 @@ const layer = Layer.effect(
           model: hookModel(model),
           conversationModel: conversationModel && hookModel(conversationModel),
           retainedMessages: retained,
+          transformHistoricalPrompts,
         },
         { context: [], prompt: undefined, previousSummary, stopSequences: [] },
-      )
-      const msgs = structuredClone(selected.head)
-      yield* plugin.trigger("experimental.chat.messages.transform", {}, { messages: msgs })
+      ).pipe(Effect.ensuring(Effect.sync(() => { hookOpen = false })))
+      const msgs = yield* transformedHead
       const ask = (conversation: string, previousSummary: string | undefined, part: number) =>
         (compacting.prompt
           ? [

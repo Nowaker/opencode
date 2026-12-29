@@ -1135,6 +1135,31 @@ export const get = Effect.fn("MessageV2.get")(function* (input: { sessionID: Ses
   }
 })
 
+export const getUserText = Effect.fn("MessageV2.getUserText")(function* (input: { sessionID: SessionID; messageID: MessageID }) {
+  const { db } = yield* Database.Service
+  const row = yield* db
+    .select(projectedMessageColumns)
+    .from(MessageTable)
+    .where(and(eq(MessageTable.id, input.messageID), eq(MessageTable.session_id, input.sessionID)))
+    .get()
+    .pipe(Effect.orDie)
+  if (!row) return
+  const message = info(row, false)
+  if (message.role !== "user") return
+  const rows = yield* db
+    .select(partColumns)
+    .from(PartTable)
+    .where(and(
+      eq(PartTable.message_id, input.messageID),
+      eq(PartTable.session_id, input.sessionID),
+      sql`case when json_valid(${PartTable.data}) then json_extract(${PartTable.data}, '$.type') = 'text' end`,
+    ))
+    .orderBy(PartTable.id)
+    .all()
+    .pipe(Effect.orDie)
+  return { info: message, parts: rows.map((row) => partCache.read(row, "evict")) }
+})
+
 export function ownedCompactionPart(parts: readonly Part[]) {
   return parts.find((part): part is CompactionPart =>
     part.type === "compaction" && part.continuation_message_id !== undefined,
