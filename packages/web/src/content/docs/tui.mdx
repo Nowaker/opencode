@@ -813,7 +813,7 @@ Choose **Save to Session**, **Save to Project**, **Save to Category**, or **Save
 
 Wait for **Saved to …**: the TUI needs the bridge to confirm the save. If a save is not confirmed, **Retry … save** retries the same request rather than making a second change. If any field you tried to save changed at that scope in the meantime, none of that conflicting save was applied; the TUI keeps your edits and rereads settings so you can review and explicitly save again. If the reread fails, choose **Refresh settings** first.
 
-Saving for machines that share settings can take up to 15 seconds, and the dialog stays usable meanwhile. If the settings master can't be reached, nothing is saved: the dialog names that machine and keeps your changes, so you can save again.
+Saving for machines that share settings can take up to about half a minute. The dialog stays usable meanwhile and says **Still saving…** after 5 seconds. If the settings master can't be reached, nothing is saved: the dialog names that machine and keeps your changes, so you can save again.
 
 ### Footer
 

@@ -18,7 +18,8 @@ type Snapshot = {
 }
 type Attempt = { readonly request: ChatVisibilitySave; readonly snapshot: Snapshot }
 type Outcome =
-  | { readonly status: "saving" | "conflict"; readonly scope: ChatVisibilityScope }
+  | { readonly status: "saving"; readonly scope: ChatVisibilityScope; readonly slow?: boolean }
+  | { readonly status: "conflict"; readonly scope: ChatVisibilityScope }
   | { readonly status: "unavailable"; readonly scope: ChatVisibilityScope; readonly reason: string; readonly machine?: string }
   | { readonly status: "uncertain"; readonly attempt: Attempt; readonly reason: string }
   | { readonly status: "saved"; readonly scope: ChatVisibilityScope; readonly snapshot?: Snapshot }
@@ -36,6 +37,7 @@ export function createChatVisibilitySaveController(options: {
   readonly snapshot: () => Snapshot
   readonly refresh: (sessionId: string) => Promise<ChatVisibilityReadResult>
   readonly onConfirmed?: (request: ChatVisibilitySave, submitted: ChatVisibilityChanges) => void
+  readonly slowAfterMs?: number
 }) {
   const [sessions, setSessions] = createSignal<ReadonlyMap<string, State>>(new Map())
   const state = () => sessions().get(options.sessionId())
@@ -58,11 +60,15 @@ export function createChatVisibilitySaveController(options: {
     const id = request.sessionId
     const scope = request.scope
     update(id, { outcome: { status: "saving", scope } })
-    const result: ChatVisibilitySaveResult = await saveChatVisibilitySettings(request).catch(() => ({
+    const slow = setTimeout(() => update(id, { outcome: { status: "saving", scope, slow: true } }), options.slowAfterMs ?? 5_000)
+    const read = options.read()
+    const limitMs = read?.status === "ok" ? read.saveLimitMs : undefined
+    const result: ChatVisibilitySaveResult = await saveChatVisibilitySettings(request, limitMs).catch(() => ({
       status: "uncertain",
       requestId: request.requestId,
       reason: "process_error",
     }))
+    clearTimeout(slow)
     switch (result.status) {
       case "saved": {
         if (result.requestId !== request.requestId) {
@@ -163,6 +169,8 @@ function reasonText(reason: string, machine?: string) {
     case "session_elsewhere": return `This session lives on ${machine ?? "another machine"}. Save it there.`
     case "session_home_unverified": return "This session is being moved. Save again later."
     case "capacity_exhausted": return "There is no room for more saved choices."
+    case "retired-machine": return `This machine was retired. ${machine ?? "The settings master"} refuses it.`
+    case "replaced-machine-unfenced": return `This machine was replaced. ${machine ?? "The settings master"} refuses it.`
     case "scope_changed": return "Its settings changed. Refresh them, then save again."
     case "master_unreachable": return `${machine ?? "The settings master"} can't be reached. Try again.`
     case "command_unavailable": return "Vibeterm Tools capability not installed."
@@ -196,7 +204,7 @@ export function ChatVisibilitySaveControls(props: { readonly controller: ReturnT
     const read = props.controller.read()
     const missing = unavailableScopes(read)
     switch (outcome?.status) {
-      case "saving": return [`Saving to ${labels[outcome.scope]}…`]
+      case "saving": return [`Saving to ${labels[outcome.scope]}…`, outcome.slow ? "Still saving…" : undefined]
       case "saved": return [`Saved to ${labels[outcome.scope]}.`, current?.refresh === "pending" ? "Refreshing settings…"
         : current?.refresh === "failed" ? "Settings not refreshed. Try Refresh settings."
         : props.controller.dirty() ? "Newer view changes are not saved." : missing.slice(0, 2).join("; ")]

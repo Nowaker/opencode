@@ -49,7 +49,13 @@ export type ChatVisibilitySave = {
 }
 type Unavailable = { readonly status: "unavailable"; readonly reason: string; readonly machine?: string }
 export type ChatVisibilityReadResult =
-  | { readonly status: "ok"; readonly fields: Fields; readonly scopes: Readonly<Record<ChatVisibilityScope, Scope>> }
+  | {
+      readonly status: "ok"
+      readonly fields: Fields
+      readonly scopes: Readonly<Record<ChatVisibilityScope, Scope>>
+      /** How long Vibeterm itself takes for a save at most. */
+      readonly saveLimitMs?: number
+    }
   | Unavailable
 export type ChatVisibilitySaveResult =
   | { readonly status: "saved"; readonly requestId: string }
@@ -63,8 +69,10 @@ const booleanFieldSet = new Set<string>(booleanFields)
 const scopeSet = new Set<string>(chatVisibilityScopes)
 const outputLimit = 1024 * 1024
 const timeoutMs = 2000
-// A save can go to another machine over ssh.
-const saveTimeoutMs = 15_000
+// A save can go to another machine over ssh, and Vibeterm ends it at its own limit, which it tells in the read. Waiting a
+// little longer gets its answer instead of cutting it off. The default is for Tools that don't tell.
+const saveLimitDefaultMs = 13_000
+const saveGraceMs = 2_000
 
 function object(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
@@ -230,13 +238,18 @@ export async function readChatVisibilitySettings(sessionId: string): Promise<Cha
   const category = parseScope(reply.scopes.category)
   const global = parseScope(reply.scopes.global)
   if (!session || !project || !category || !global) return unavailable("invalid_response")
-  return { status: "ok", fields: reply.fields, scopes: { session, project, category, global } }
+  return {
+    status: "ok",
+    fields: reply.fields,
+    scopes: { session, project, category, global },
+    ...(typeof reply.saveLimitMs === "number" && reply.saveLimitMs > 0 ? { saveLimitMs: reply.saveLimitMs } : {}),
+  }
 }
 
 // After an uncertain result, retry the same request without changing its ID or leaves.
 export async function saveChatVisibilitySettings(
   request: ChatVisibilitySave,
-  limitMs = saveTimeoutMs,
+  limitMs = saveLimitDefaultMs,
 ): Promise<ChatVisibilitySaveResult> {
   if (
     !sessionIdPattern.test(request.sessionId) ||
@@ -260,7 +273,7 @@ export async function saveChatVisibilitySettings(
       requestId,
       changes: request.changes,
     }),
-    limitMs,
+    limitMs + saveGraceMs,
   )
   const uncertain = (reason: string): ChatVisibilitySaveResult => ({ status: "uncertain", reason, requestId })
   if (result.status === "not-started") return unavailable(result.reason)

@@ -1,5 +1,6 @@
 /** @jsxImportSource @opentui/solid */
 import { expect, test } from "bun:test"
+import { watch } from "node:fs"
 import { writeFile } from "node:fs/promises"
 import path from "node:path"
 import { testRender } from "@opentui/solid"
@@ -52,13 +53,13 @@ ${script}
   }
 }
 
-function rig(refresh?: (id: string) => Promise<ChatVisibilityReadResult>) {
+function rig(refresh?: (id: string) => Promise<ChatVisibilityReadResult>, slowAfterMs?: number) {
   const [sessionId, setSession] = createSignal(first)
   const [read, setRead] = createSignal<ChatVisibilityReadResult>(resolved)
   const [changes, setChanges] = createSignal<ChatVisibilityChanges>({ thinking: null, "tools.only.safe": false })
   const acknowledged: ChatVisibilityChanges[] = []
   const controller = createChatVisibilitySaveController({
-    sessionId, read, changes,
+    sessionId, read, changes, slowAfterMs,
     snapshot: () => {
       const fields = changes()
       return { fields, acknowledge: () => { acknowledged.push(fields) } }
@@ -75,6 +76,17 @@ function rig(refresh?: (id: string) => Promise<ChatVisibilityReadResult>) {
     return selected.run
   }
   return { ...controller, action, acknowledged, setChanges, setRead, setSession }
+}
+
+/** Resolves when the fixture's command creates this file. */
+function once(directory: string, file: string) {
+  return new Promise<void>((resolve) => {
+    const watcher = watch(directory, (_event, name) => {
+      if (name !== file) return
+      watcher.close()
+      resolve()
+    })
+  })
 }
 
 /** What the two status lines under the list show. */
@@ -269,6 +281,41 @@ test("a save the settings master can't be reached for names it, keeps the edits 
     await view.action("Save to Global")()
     expect(view.state()?.outcome?.status).toBe("saved")
     expect(view.acknowledged).toEqual([{ thinking: null, "tools.only.safe": false }])
+  })
+})
+
+test("a save that takes long says so and stays one save, and its end takes the line away", async () => {
+  await fixture(`
+    if (input.op === "read") reply(settings)
+    if (input.op === "save") {
+      const { watch } = await import("node:fs")
+      await new Promise((resolve) => {
+        const watcher = watch(import.meta.dir, (_event, name) => { if (name === "go") { watcher.close(); resolve() } })
+        Bun.write(import.meta.dir + "/waiting", "1")
+      })
+      reply({ status: "saved", requestId: input.requestId })
+    }
+  `, async (directory) => {
+    const view = rig(undefined, 1)
+    const started = once(directory, "waiting")
+    const saving = view.action("Save to Global")()
+    await started
+    const frame = await controls(directory, view)
+    expect(frame).toContain("Saving to Global…")
+    expect(frame).toContain("Still saving…")
+    expect(view.actions()).toEqual([])
+    await Bun.write(path.join(directory, "go"), "1")
+    await saving
+    expect(view.state()?.outcome).toEqual({ status: "saved", scope: "global" })
+    expect(await Bun.file(path.join(directory, "requests.json")).json()).toHaveLength(1)
+  })
+})
+
+test("a machine the settings master no longer takes settings from is told so", async () => {
+  await fixture(`if (input.op === "save") reply({ status: "unavailable", reason: "retired-machine", machine: "m4max" })`, async (directory) => {
+    const view = rig()
+    await view.action("Save to Global")()
+    expect(await controls(directory, view)).toContain("This machine was retired. m4max refuses it.")
   })
 })
 

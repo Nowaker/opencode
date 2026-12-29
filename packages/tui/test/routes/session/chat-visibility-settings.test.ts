@@ -67,6 +67,19 @@ test("an absent PATH capability leaves visibility defaults available to the call
   })
 })
 
+test("a read tells how long a save may take, and a save waits that long and 2 seconds more", async () => {
+  const slow = `
+const input = JSON.parse(await Bun.stdin.text());
+if (input.op === "read") console.log(JSON.stringify({ ...${JSON.stringify(readResponse)}, saveLimitMs: 25_000 }));
+else console.log(JSON.stringify({ version: 1, status: "saved", requestId: input.requestId }));
+`
+  await fixture(slow, async () => {
+    expect(await readChatVisibilitySettings(sessionId)).toMatchObject({ status: "ok", saveLimitMs: 25_000 })
+    // Starting the command alone takes longer than this limit; only the 2 seconds on top let it answer.
+    expect(await saveChatVisibilitySettings(request, 1)).toEqual({ status: "saved", requestId: "save-1" })
+  })
+}, 15_000)
+
 test("a save has longer than a read, and a refusal names the machine that can't be reached", async () => {
   const slow = `
 const input = JSON.parse(await Bun.stdin.text());
