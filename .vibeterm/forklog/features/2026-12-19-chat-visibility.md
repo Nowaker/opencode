@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `chat-visibility`, rebased for landing as `visibility-integration`
 - First local commit: `698ee821bb`
-- Current local commit(s): `698ee821bb` through `46bbca8503`, `bfd3b95473` and `13cc48612b`, all 18 listed under Changes
+- Current local commit(s): `698ee821bb` through `46bbca8503`, `bfd3b95473`, `13cc48612b` and `cd7aefb179`, all 19 listed under Changes
 - Upstream base when introduced: `f5019b302d` (upstream `v1`)
 - Last checked against upstream: `f5019b302d`
 - Upstream: none. v1 TUI only. It extends the [transcript filter](./2026-10-16-transcript-filter.md), which has no PR either.
@@ -88,6 +88,7 @@ Behavior that changed for everyone:
 | `46bbca8503` | 2026-12-19 | The same separation for Read, Glob, Grep and WebSearch results, with stable IDs | `toolOutputRowID` in `transcript-disclosure.tsx` |
 | `bfd3b95473` | 2026-12-29 | Saving on machines that share settings: 15 s, refusals that name a machine, a fresh read on opening | `reread`, `reasonText` in `chat-visibility-save.tsx`; `saveTimeoutMs` in `chat-visibility-settings.ts` |
 | `13cc48612b` | 2026-12-29 | A save waits for Vibeterm's own limit plus 2 s, **Still saving…** after 5 s, refusals for a retired or replaced machine | `send`, `reasonText` in `chat-visibility-save.tsx`; `saveLimitDefaultMs`, `saveGraceMs` in `chat-visibility-settings.ts` |
+| `cd7aefb179` | 2026-12-29 | A retry keeps the limit of its first save | `limitMs` of `Attempt` in `chat-visibility-save.tsx` |
 
 ## Verification
 
@@ -107,6 +108,7 @@ Saving on machines that share settings (`bfd3b95473`), by [`ses_d6daea124ffeRPqZ
 - `tsgo --noEmit` of `packages/tui` clean; 40 pass, 0 fail in `chat-visibility-settings`, `chat-visibility-save`, `chat-visibility-modal` and `chat-visibility-strip`.
 - Manual surface: the TUI from source at 100x46 with scratch settings and the real `vibeterm-chat-visibility`, on 2026-12-28 with the earlier version: Save to Session wrote the session's metadata. The refusal for an unreachable master was checked with the real command of opencode-tools `114d30ea91` and a real ssh that failed, and in the rendered controls of `chat-visibility-save`, not in a running TUI.
 - `13cc48612b`: 43 pass, 0 fail in the same four files, `tsgo --noEmit` clean. The new status line was checked in the rendered controls, not in a running TUI.
+- `cd7aefb179`: 44 pass, 0 fail in the same four files, `tsgo --noEmit` clean.
 - Not tried: a save over a real ssh connection to another machine.
 
 ## Timeline

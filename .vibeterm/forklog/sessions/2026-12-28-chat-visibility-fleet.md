@@ -9,7 +9,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `feat/chat-visibility-fleet-dialog`
 - Upstream base: unchanged
-- Source result commit(s): `bfd3b95473`, `13cc48612b`
+- Source result commit(s): `bfd3b95473`, `13cc48612b`, `cd7aefb179`
 - Forklog commit: this file's introducing commit
 
 ## User requests
