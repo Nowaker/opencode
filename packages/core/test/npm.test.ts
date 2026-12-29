@@ -152,9 +152,14 @@ describe("Npm.install", () => {
     await expect(fs.stat(path.join(tmp.path, "node_modules", "dev-pkg"))).rejects.toThrow()
   })
 
-  for (const during of ["the download of a package", "the read of the package list"])
+  for (const [signal, during] of [
+    ["SIGTERM", "the download of a package"],
+    ["SIGTERM", "the read of the package list"],
+    ["SIGHUP", "the download of a package"],
+    ["SIGINT", "the download of a package"],
+  ] as const)
     test.skipIf(win)(
-      `a process told to stop during ${during} stops, although it has other work`,
+      `a process told to stop with ${signal} during ${during} stops, although it has other work`,
       async () => {
         await using tmp = await tmpdir()
         const requested = Promise.withResolvers<void>()
@@ -204,11 +209,11 @@ describe("Npm.install", () => {
           },
         )
         await requested.promise
-        proc.kill("SIGTERM")
+        proc.kill(signal)
         stopped.resolve()
         const ended = await Promise.race([proc.exited.then(() => true), Bun.sleep(10_000).then(() => false)])
         if (!ended) proc.kill("SIGKILL")
-        expect({ ended, signal: proc.signalCode }).toEqual({ ended: true, signal: "SIGTERM" })
+        expect({ ended, signal: proc.signalCode }).toEqual({ ended: true, signal })
       },
       30_000,
     )
