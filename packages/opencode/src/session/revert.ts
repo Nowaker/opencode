@@ -229,8 +229,10 @@ const layer = Layer.effect(
     })
 
     const report = Effect.fnUntraced(function* (sessionID: SessionID, action: "Undo" | "Redo", result: Snapshot.Undone) {
-      const notice = result.undo && takenAway(action, result.undo)
-      if (!result.kept.length) {
+      const notice = [result.undo && takenAway(action, result.undo), result.unfinished && unfinished[result.unfinished]]
+        .filter(Boolean)
+        .join("\n")
+      if (!result.kept.length && !result.unfinished) {
         if (notice) yield* events.publish(TuiEvent.ToastShow, { message: notice, variant: "info", duration: 10_000 })
         return
       }
@@ -268,6 +270,11 @@ const layer = Layer.effect(
           title: session.title,
         })
         yield* report(input.sessionID, "Redo", result)
+        if (result.unfinished === "open") {
+          // Stored again as it is, so that a client which already shows the undo as gone hears that it is not.
+          yield* sessions.setRevert({ sessionID: input.sessionID, revert: session.revert, summary: session.summary })
+          return yield* sessions.get(input.sessionID).pipe(Effect.orDie)
+        }
       }
       yield* sessions.clearRevert(input.sessionID)
       return yield* sessions.get(input.sessionID).pipe(Effect.orDie)
@@ -333,6 +340,11 @@ const layer = Layer.effect(
 
 const patchesIn = (messages: SessionV1.WithParts[]): Snapshot.Patch[] =>
   messages.flatMap((msg) => msg.parts.filter((part) => part.type === "patch"))
+
+const unfinished = {
+  open: "The redo is not finished, so the undo stays open. Redo again to bring back the rest.",
+  gone: "The files were not brought back, because the snapshot from before the undo is gone. Only the messages came back.",
+}
 
 const count = (files: number) => (files === 1 ? "1 file" : `${files} files`)
 
