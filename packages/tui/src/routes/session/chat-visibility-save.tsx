@@ -16,7 +16,8 @@ type Snapshot = {
   readonly fields: ChatVisibilityChanges
   acknowledge(fields: Read["fields"]): void
 }
-type Attempt = { readonly request: ChatVisibilitySave; readonly snapshot: Snapshot }
+// The limit is the one read with the settings this attempt was made from; a retry keeps it when they can't be read any more.
+type Attempt = { readonly request: ChatVisibilitySave; readonly snapshot: Snapshot; readonly limitMs?: number }
 type Outcome =
   | { readonly status: "saving"; readonly scope: ChatVisibilityScope; readonly slow?: boolean }
   | { readonly status: "conflict"; readonly scope: ChatVisibilityScope }
@@ -61,9 +62,7 @@ export function createChatVisibilitySaveController(options: {
     const scope = request.scope
     update(id, { outcome: { status: "saving", scope } })
     const slow = setTimeout(() => update(id, { outcome: { status: "saving", scope, slow: true } }), options.slowAfterMs ?? 5_000)
-    const read = options.read()
-    const limitMs = read?.status === "ok" ? read.saveLimitMs : undefined
-    const result: ChatVisibilitySaveResult = await saveChatVisibilitySettings(request, limitMs).catch(() => ({
+    const result: ChatVisibilitySaveResult = await saveChatVisibilitySettings(request, attempt.limitMs).catch(() => ({
       status: "uncertain",
       requestId: request.requestId,
       reason: "process_error",
@@ -147,7 +146,7 @@ export function createChatVisibilitySaveController(options: {
           })
           if (entries.length === 0) return
           const request = { sessionId: id, scope, token: selected.token, requestId: crypto.randomUUID(), changes: Object.fromEntries(entries) }
-          await send({ request, snapshot }, false)
+          await send({ request, snapshot, limitMs: latest.saveLimitMs }, false)
         },
       }]
     })

@@ -218,6 +218,23 @@ test.each([
   })
 })
 
+test("a retry waits as long as the first save, also when the settings can't be read any more", async () => {
+  await fixture(`
+    if (previous.length === 0) reply({ status: "unavailable", reason: "unknown_outcome" })
+    else await new Promise((resolve) => setTimeout(resolve, 60_000))
+  `, async () => {
+    const view = rig()
+    // With 2 seconds on top, far shorter than the wait for Tools that name no limit.
+    view.setRead({ ...resolved, saveLimitMs: 1 })
+    await view.action("Save to Session")()
+    view.setRead({ status: "unavailable", reason: "timeout" })
+    const startedAt = performance.now()
+    await view.action("Retry Session save")()
+    expect(view.state()?.outcome).toMatchObject({ status: "uncertain", reason: "timeout" })
+    expect(performance.now() - startedAt).toBeLessThan(10_000)
+  })
+}, 30_000)
+
 test("a definite refusal keeps the draft and permits a fresh save after refreshing", async () => {
   await fixture(`
     if (input.op === "read") reply(settings)
