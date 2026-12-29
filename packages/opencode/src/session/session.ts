@@ -58,6 +58,7 @@ import { RuntimeFlags } from "@/effect/runtime-flags"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
 import { SessionMessage } from "@opencode-ai/schema/session-message"
+import type { SessionPauseEvent } from "@opencode-ai/schema/session-pause-event"
 
 const parentTitlePrefix = "New session - "
 const childTitlePrefix = "Child session - "
@@ -550,6 +551,7 @@ export interface Interface {
   readonly setMetadata: (input: typeof SetMetadataInput.Type) => Effect.Effect<void>
   readonly recordPromptMoves: (sessionID: SessionID, moves: ReadonlyMap<string, MessageID>) => Effect.Effect<void>
   readonly finishPromptMoves: (sessionID: SessionID, targets: ReadonlySet<MessageID>) => Effect.Effect<void>
+  readonly setPauseMetadata: (sessionID: SessionID, pause: SessionPauseEvent.Info | null, options?: { readonly touch?: false }) => Effect.Effect<void>
   readonly setCybersecPreservation: (input: {
     readonly sessionID: SessionID
     readonly preference: CybersecPreservation.Preference
@@ -1071,11 +1073,12 @@ const layer: Layer.Layer<
       batch = DatabaseTransaction.batch,
     ) => live.guard(sessionID, batch(db, work)).pipe(Effect.orDie)
 
-    const publishPatch = (sessionID: SessionID, info: Patch, when?: (current: Info) => boolean) =>
+    const publishPatch = (sessionID: SessionID, update: Patch | ((current: Info) => Patch), when?: (current: Info) => boolean) =>
       Effect.gen(function* () {
         // The full-row projector must use a snapshot read under the same write lock.
         const current = yield* get(sessionID)
         if (when && !when(current)) return false
+        const info = typeof update === "function" ? update(current) : update
         const next: Info = {
           ...current,
           ...info,
@@ -1222,6 +1225,12 @@ const layer: Layer.Layer<
         const metadata = MovedPromptAliases.finish(current.metadata, targets)
         if (metadata) yield* publishPromptMoves(current, metadata)
       }))
+
+    const setPauseMetadata: Interface["setPauseMetadata"] = (sessionID, pause, options) =>
+      writeSession(sessionID, publishPatch(sessionID, (current) => ({
+        metadata: { ...current.metadata, pause },
+        ...(options?.touch !== false && { time: { updated: Date.now() } }),
+      }))).pipe(Effect.asVoid)
 
     const setCybersecPreservation: Interface["setCybersecPreservation"] = (input) =>
       live.guard(
@@ -1477,6 +1486,7 @@ const layer: Layer.Layer<
       setMetadata,
       recordPromptMoves,
       finishPromptMoves,
+      setPauseMetadata,
       setCybersecPreservation,
       updateAutoSwitch,
       updateNextTurn,
