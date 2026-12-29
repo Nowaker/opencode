@@ -598,10 +598,10 @@ const scenarios: Scenario[] = [
       check(body === false, "background route should be a no-op without running subagents")
     }),
   http.protected
-    .get("/experimental/session/{sessionID}/background", "experimental.session.running")
+    .get("/experimental/session/{sessionID}/background/running", "experimental.session.running")
     .seeded((ctx) => ctx.session({ title: "Background list owner" }))
     .at((ctx) => ({
-      path: route("/experimental/session/{sessionID}/background", { sessionID: ctx.state.id }),
+      path: route("/experimental/session/{sessionID}/background/running", { sessionID: ctx.state.id }),
       headers: ctx.headers(),
     }))
     .json(200, (body) => {

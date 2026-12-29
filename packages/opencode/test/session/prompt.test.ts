@@ -11588,7 +11588,75 @@ describe.skipIf(process.platform === "win32")("tool_background", () => {
         expect(ended).toMatchObject({ id: started.id, status: "cancelled", turnStopped: true })
         expect(ended.output).toContain("A tool can ignore that")
         expect((yield* ToolBackground.running(jobs, sessionID)).map((item) => item.id)).toEqual(["bash_on_purpose"])
+        // Nothing tells the end of this made-up command, so it is not claimed.
+        const stopped = yield* ToolBackground.stopLeft(jobs, sessionID, new Set(["bash_on_purpose"])).pipe(
+          Effect.provideService(ToolBackground.StopWait, 100),
+        )
+        expect(stopped).toMatchObject([{ id: "bash_on_purpose", leftByStop: false, ended: false }])
+        expect(yield* ToolBackground.running(jobs, sessionID)).toEqual([])
         expect(yield* held.llm.calls).toBe(2)
+      }),
+    { git: true },
+    30_000,
+  )
+
+  it.instance(
+    "a plugin's background subagent is listed once the turn was stopped, and ends with its own when it is named",
+    () =>
+      Effect.gen(function* () {
+        const held = yield* heldTools({ after_message: false, after: false })
+        const { db } = yield* Database.Service
+        const status = yield* SessionStatus.Service
+        const services = { sessions: yield* Session.Service, status, db }
+        // What oh-my-openagent's task tool leaves on its call.
+        const launched = (sessionId: string, run_in_background: boolean) => ({
+          output: "launched",
+          metadata: { sessionId, run_in_background, ...(run_in_background && { backgroundTaskId: `bg_${sessionId}` }) },
+        })
+        const start = Effect.fnUntraced(function* (name: string, tool: string, parentID?: SessionID) {
+          yield* held.llm.push(reply().tool(tool, { name }))
+          const run = yield* work(parentID)
+          const call = yield* held.call(name)
+          call.context.abort.addEventListener("abort", () => call.fail(new Error("stopped")))
+          return { ...run, call }
+        })
+        const parent = yield* start("launch", "held_change")
+        const child = yield* start("child", "held_change", parent.sessionID)
+        const nested = yield* start("nested", "held_look", child.sessionID)
+        const waited = yield* start("waited", "held_look", parent.sessionID)
+        expect(yield* BackgroundTask.running(services, parent.sessionID)).toEqual([])
+
+        const answer = yield* Deferred.make<void>()
+        const waiting = () => reply().wait(deferredAsPromise(answer)).text("no").stop()
+        yield* held.llm.push(waiting())
+        parent.call.finish(launched(child.sessionID, true) as ToolResult)
+        yield* held.llm.wait(5)
+        yield* held.llm.push(waiting())
+        child.call.finish(launched(nested.sessionID, true) as ToolResult)
+        yield* held.llm.wait(6)
+        yield* parent.prompt.cancel(parent.sessionID, { requester: "tui", endsTurn: true })
+        yield* parent.turn
+
+        const id = `bg_${child.sessionID}`
+        const entry = { id, tool: "task", command: "Pinned", leftByStop: false, childSessionID: child.sessionID }
+        // Nothing says that the other child works in the background, so it is left out.
+        expect(yield* BackgroundTask.running(services, parent.sessionID)).toEqual([entry])
+        const stopping = { ...services, cancel: parent.prompt.cancel }
+        expect(yield* BackgroundTask.stop(stopping, parent.sessionID, new Set(["job_earlier", `bg_${waited.sessionID}`]))).toEqual([])
+        expect((yield* status.get(child.sessionID)).type).toBe("busy")
+
+        expect(yield* BackgroundTask.stop(stopping, parent.sessionID, new Set([id]))).toEqual([
+          { ...entry, ended: true },
+        ])
+        yield* child.turn
+        yield* nested.turn
+        expect(nested.call.context.abort.aborted).toBe(true)
+        expect(waited.call.context.abort.aborted).toBe(false)
+        expect(yield* BackgroundTask.running(services, parent.sessionID)).toEqual([])
+        yield* held.llm.push(reply().text("done").stop())
+        waited.call.finish("found")
+        yield* waited.turn
+        yield* Deferred.succeed(answer, undefined)
       }),
     { git: true },
     30_000,

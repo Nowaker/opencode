@@ -192,6 +192,17 @@ type SelfMoved = {
 }
 const selfMoved = new Map<string, SelfMoved>()
 const turnsBegan = new Map<SessionID, number>()
+/** Who waits for the end of a command that did not move by itself. */
+const awaited = new Map<string, Deferred.Deferred<void>>()
+
+/** Done once the background command is over, which the status of its job says before its process is gone. */
+function over(id: string) {
+  const known = selfMoved.get(id)?.over ?? awaited.get(id)
+  if (known) return known
+  const made = Deferred.makeUnsafe<void>()
+  awaited.set(id, made)
+  return made
+}
 
 const leftByStop = (call: SelfMoved | undefined) =>
   call !== undefined && (call.stopped || (call.thisTurn && call.run?.canceled?.endsTurn === true))
@@ -216,7 +227,9 @@ export function noteEnded(id: string) {
   const call = selfMoved.get(id)
   const stopped = leftByStop(call)
   selfMoved.delete(id)
-  if (call) Deferred.doneUnsafe(call.over, Effect.void)
+  const waiting = call?.over ?? awaited.get(id)
+  awaited.delete(id)
+  if (waiting) Deferred.doneUnsafe(waiting, Effect.void)
   return stopped
 }
 
@@ -247,6 +260,8 @@ export interface Running {
   readonly command: string
   /** It moved by itself during the turn a person then stopped, so another stop ends it. */
   readonly leftByStop: boolean
+  /** The session of a background subagent. */
+  readonly childSessionID?: string
 }
 
 /** The session's commands and calls that run in the background, oldest first. */
@@ -277,8 +292,8 @@ export const StopWait = Context.Reference<number>("@opencode/ToolBackground/Stop
 })
 
 /**
- * Stops what a stopped turn left running, and nothing that somebody put in the background on purpose. With `only`, the
- * calls somebody was shown: a stop that comes late must not hit those of a later turn.
+ * Stops what a stopped turn left running, and nothing that somebody put in the background on purpose. With `only`, exactly
+ * the calls it names, whoever put them there: somebody was shown them and wants them gone.
  */
 export const stopLeft = Effect.fn("ToolBackground.stopLeft")(function* (
   jobs: BackgroundJob.Interface,
@@ -286,14 +301,13 @@ export const stopLeft = Effect.fn("ToolBackground.stopLeft")(function* (
   only?: ReadonlySet<string>,
 ) {
   const wait = yield* StopWait
-  const left = (yield* running(jobs, sessionID)).filter((call) => call.leftByStop && (!only || only.has(call.id)))
+  const left = (yield* running(jobs, sessionID)).filter((call) => (only ? only.has(call.id) : call.leftByStop))
   return yield* Effect.forEach(
     left,
     Effect.fnUntraced(function* (call) {
-      const over = selfMoved.get(call.id)?.over
+      const ending = call.tool === ShellID.ToolID ? over(call.id) : undefined
       const stopping = yield* jobs.cancel(call.id).pipe(Effect.forkDetach({ startImmediately: true }))
-      if (call.tool === ShellID.ToolID)
-        return { ...call, ended: !over || Option.isSome(yield* Deferred.await(over).pipe(Effect.timeoutOption(wait))) }
+      if (ending) return { ...call, ended: Option.isSome(yield* Deferred.await(ending).pipe(Effect.timeoutOption(wait))) }
       // Another tool can ignore its signal, and nothing waits for it any more. Only one that a cancel no longer found
       // running has ended for certain.
       const told = yield* Fiber.join(stopping).pipe(Effect.timeoutOption(wait))

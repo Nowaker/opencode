@@ -135,7 +135,7 @@ function afterStop(body: (rig: PromptRig, end: () => void) => Promise<void>) {
     width: 160,
     fetch: async (url, request) => {
       if (url.pathname === "/session/status") return json({ [sessionID]: { type: "idle" } })
-      if (url.pathname === `/experimental/session/${sessionID}/background`) return json(running)
+      if (url.pathname === `/experimental/session/${sessionID}/background/running`) return json(running)
       if (url.pathname !== `/experimental/session/${sessionID}/background/stop`) return
       // It names the calls the line showed, so that one that comes late cannot end those of the next turn.
       expect(await request.json()).toEqual({ calls: ["bash_moved"] })
