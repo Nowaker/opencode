@@ -11575,10 +11575,18 @@ describe.skipIf(process.platform === "win32")("tool_background", () => {
         yield* turn
         yield* Deferred.succeed(answer, undefined)
 
-        expect(yield* ToolBackground.stopLeft(jobs, sessionID)).toMatchObject([{ id: started.id, ended: true }])
+        // Somebody was shown another call, so this stop is not meant for this one.
+        expect(yield* ToolBackground.stopLeft(jobs, sessionID, new Set(["job_earlier"]))).toEqual([])
+        expect(call.context.abort.aborted).toBe(false)
+        // A tool can ignore its signal, as this one does, so nothing says that it has ended.
+        expect(yield* ToolBackground.stopLeft(jobs, sessionID, new Set([started.id]))).toMatchObject([
+          { id: started.id, ended: false },
+        ])
         expect(yield* ToolBackground.stopLeft(jobs, sessionID)).toEqual([])
         expect(call.context.abort.aborted).toBe(true)
-        expect(yield* held.ended()).toMatchObject([{ id: started.id, status: "cancelled", turnStopped: true }])
+        const [ended] = yield* held.ended()
+        expect(ended).toMatchObject({ id: started.id, status: "cancelled", turnStopped: true })
+        expect(ended.output).toContain("A tool can ignore that")
         expect((yield* ToolBackground.running(jobs, sessionID)).map((item) => item.id)).toEqual(["bash_on_purpose"])
         expect(yield* held.llm.calls).toBe(2)
       }),
@@ -11695,7 +11703,7 @@ describe.skipIf(process.platform === "win32")("tool_background", () => {
         if (part.state.status !== "completed") throw new Error("the call of the moved command has no result")
         const metadata = { ...part.state.metadata, jobId: stuck }
         yield* sessions.updatePart({ ...part, id: PartID.ascending(), callID: stuck, state: { ...part.state, metadata } })
-        ToolBackground.noteMoved(stuck, run.sessionID, undefined, "sleep forever")
+        ToolBackground.noteMoved(stuck, run.sessionID, undefined, { tool: "bash", command: "sleep forever", changes: true })
         yield* Effect.addFinalizer(() => Effect.sync(() => ToolBackground.noteEnded(stuck)))
         const undo = run.revert
           .revert({ sessionID: run.sessionID, messageID: run.asked })
@@ -11725,6 +11733,40 @@ describe.skipIf(process.platform === "win32")("tool_background", () => {
     { git: true },
     60_000,
   )
+
+  for (const { tool, holds } of [
+    { tool: "held_change", holds: true },
+    { tool: "held_look", holds: false },
+  ])
+    it.instance(
+      `undo ${holds ? "changes no file while a call that may change some still runs, and names it" : "does not wait for a lookup"}`,
+      () =>
+        Effect.gen(function* () {
+          const held = yield* heldTools({ after: 0 })
+          yield* held.llm.push(reply().tool(tool, { name: "a" }), reply().text("the answer").stop())
+          const { sessionID, turn } = yield* work()
+          const call = yield* held.call("a")
+          yield* held.moved()
+          yield* turn
+          const sessions = yield* Session.Service
+          const revert = yield* SessionRevert.Service
+          const [asked] = yield* sessions.messages({ sessionID })
+          const undo = revert.revert({ sessionID, messageID: asked.info.id })
+          if (holds) {
+            const error = yield* Effect.flip(undo)
+            expect(error).toBeInstanceOf(SessionRevert.UndoRefused)
+            expect(error.message).toContain("still runs in the background and may change files: held_change a")
+            expect((yield* sessions.get(sessionID)).revert).toBeUndefined()
+            expect(call.context.abort.aborted).toBe(false)
+            call.finish("changed")
+            yield* held.ended()
+          }
+          expect((yield* undo).revert?.messageID).toBe(asked.info.id)
+          if (!holds) call.finish("found")
+        }),
+      { git: true },
+      30_000,
+    )
 
   it.instance(
     "a moved call without a time limit ends at tool_background.timeout with an unknown outcome",

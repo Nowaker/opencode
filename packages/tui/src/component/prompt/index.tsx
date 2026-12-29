@@ -97,7 +97,7 @@ import { OPENCODE_BASE_MODE, useBindings, useCommandShortcut, useCommandSlashes,
 import { useTuiConfig } from "../../config"
 import { AdvancedLine } from "./advanced-line"
 import { StatusButton, StatusMessage } from "./status-message"
-import { createLeftRunning, escapesIn, leftRunningText } from "./left-running"
+import { createLeftRunning, escapesIn, leftRunningText, notEnded } from "./left-running"
 import { usePromptWorkspace } from "./workspace"
 import { usePromptMove } from "./move"
 import { autoSwitchTransport, createAutoSwitch, movedEarly } from "./auto-switch"
@@ -477,10 +477,11 @@ export function Prompt(props: PromptProps) {
     idle: () => status().type === "idle",
     read: (sessionID) =>
       sdk.client.experimental.session.running({ sessionID }, { throwOnError: true }).then((result) => result.data),
-    stop: async (sessionID) => {
-      const { data } = await sdk.client.experimental.session.stopLeft({ sessionID }, { throwOnError: true })
-      const names = data.filter((call) => !call.ended).map((call) => call.command)
-      if (names.length > 0) throw new Error(`Told to stop, but still running after 10 seconds: ${names.join(", ")}`)
+    stop: async (sessionID, calls) => {
+      const { data } = await sdk.client.experimental.session.stopLeft({ sessionID, calls }, { throwOnError: true })
+      const { commands, told } = notEnded(data)
+      if (told) toast.show({ message: `Told to stop, but may still be finishing: ${told}`, variant: "info", duration: 5000 })
+      if (commands) throw new Error(`Told to stop, but still running after 10 seconds: ${commands}`)
     },
     failed: (error) =>
       toast.show({ title: "Failed to stop background work", message: errorMessage(error), variant: "error" }),

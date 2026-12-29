@@ -227,12 +227,12 @@ export const Info = Schema.Struct({
         ),
       ).annotate({
         description:
-          "Times for single tools, by tool ID (built-in, plugin or MCP, e.g. 'bash' or 'myserver_search'). A time left out is the general one; false means calls of that tool never move.",
+          "Times for single tools, by tool ID (built-in, plugin or MCP, e.g. 'bash' or 'myserver_search'). A time left out is the general one; false means calls of that tool never move by themselves; stopping the turn still lets one finish.",
       }),
     }),
   ).annotate({
     description:
-      "Moves tool calls that take long to the background: the model reads that the call still runs and goes on, and shell.background.exited reports how it ended. Off unless set, because something has to deliver that event to the session; {} turns it on with the defaults. Calls that wait for a person, file edits and tools that declare it never move, nor do a subagent's calls.",
+      "Moves tool calls that take long to the background: the model reads that the call still runs and goes on, and shell.background.exited reports how it ended. Off unless set, because something has to deliver that event to the session; {} turns it on with the defaults. Calls that wait for a person, file edits and tools that declare it never move by themselves, nor do a subagent's calls.",
   }),
   compaction: Schema.optional(
     Schema.Struct({

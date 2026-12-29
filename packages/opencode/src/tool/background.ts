@@ -1,5 +1,5 @@
 import path from "path"
-import { Cause, Context, Deferred, Effect, Exit, Latch, Option } from "effect"
+import { Cause, Context, Deferred, Effect, Exit, Fiber, Latch, Option } from "effect"
 import { Identifier } from "@opencode-ai/core/id/id"
 import type { ConfigV1 } from "@opencode-ai/core/v1/config/config"
 import { ShellBackgroundEvent } from "@opencode-ai/schema/shell-background-event"
@@ -166,6 +166,13 @@ export function shellDue(host: Host | undefined, times: Times | undefined) {
     })
 }
 
+type Work = {
+  readonly tool: string
+  readonly command: string
+  /** It may change files, which an undo is about to put back. Everything but a lookup. */
+  readonly changes: boolean
+}
+
 /*
  * The calls that moved to the background by themselves and still run, by job. Once a person stopped the turn a call moved
  * in, its end must not start another one, a second stop ends the call too, and an undo of a bash command ends it. The
@@ -175,8 +182,7 @@ type SelfMoved = {
   readonly sessionID: SessionID
   /** The run it moved in. A stop marks that itself, also after the call moved. */
   readonly run: SessionAbort.State | undefined
-  /** Set for a command, whose writes an undo has to end. */
-  readonly command: string | undefined
+  readonly work: Work | undefined
   /** Done once the call is over. The status of its job says so before a cancelled command's process is gone. */
   readonly over: Deferred.Deferred<void>
   thisTurn: boolean
@@ -191,13 +197,13 @@ const leftByStop = (call: SelfMoved | undefined) =>
   call !== undefined && (call.stopped || (call.thisTurn && call.run?.canceled?.endsTurn === true))
 
 /** Notes a call as it moves. */
-export function noteMoved(id: string, sessionID: SessionID, run: SessionAbort.State | undefined, command?: string) {
+export function noteMoved(id: string, sessionID: SessionID, run: SessionAbort.State | undefined, work?: Work) {
   // A stopped run can still be ending while the session's next turn has begun, which waits for the call.
   const late = run?.canceled !== undefined && run.canceled.at <= (turnsBegan.get(sessionID) ?? 0)
   selfMoved.set(id, {
     sessionID,
     run,
-    command,
+    work,
     over: Deferred.makeUnsafe(),
     thisTurn: !late,
     stopped: false,
@@ -270,21 +276,42 @@ export const StopWait = Context.Reference<number>("@opencode/ToolBackground/Stop
   defaultValue: () => STOP_WAIT_MS,
 })
 
-/** Stops what a stopped turn left running, and nothing that somebody put in the background on purpose. */
-export const stopLeft = Effect.fn("ToolBackground.stopLeft")(function* (jobs: BackgroundJob.Interface, sessionID: SessionID) {
+/**
+ * Stops what a stopped turn left running, and nothing that somebody put in the background on purpose. With `only`, the
+ * calls somebody was shown: a stop that comes late must not hit those of a later turn.
+ */
+export const stopLeft = Effect.fn("ToolBackground.stopLeft")(function* (
+  jobs: BackgroundJob.Interface,
+  sessionID: SessionID,
+  only?: ReadonlySet<string>,
+) {
   const wait = yield* StopWait
-  const left = (yield* running(jobs, sessionID)).filter((call) => call.leftByStop)
+  const left = (yield* running(jobs, sessionID)).filter((call) => call.leftByStop && (!only || only.has(call.id)))
   return yield* Effect.forEach(
     left,
     Effect.fnUntraced(function* (call) {
-      // A call that had just ended by itself has ended all the same.
       const over = selfMoved.get(call.id)?.over
-      yield* jobs.cancel(call.id).pipe(Effect.forkDetach({ startImmediately: true }))
-      return { ...call, ended: !over || Option.isSome(yield* Deferred.await(over).pipe(Effect.timeoutOption(wait))) }
+      const stopping = yield* jobs.cancel(call.id).pipe(Effect.forkDetach({ startImmediately: true }))
+      if (call.tool === ShellID.ToolID)
+        return { ...call, ended: !over || Option.isSome(yield* Deferred.await(over).pipe(Effect.timeoutOption(wait))) }
+      // Another tool can ignore its signal, and nothing waits for it any more. Only one that a cancel no longer found
+      // running has ended for certain.
+      const told = yield* Fiber.join(stopping).pipe(Effect.timeoutOption(wait))
+      return { ...call, ended: Option.isSome(told) && told.value === undefined }
     }),
     { concurrency: "unbounded" },
   )
 })
+
+/**
+ * The calls among `calls` that moved by themselves, still run and may change files. Commands are left to `stopUndone`,
+ * since nothing else can be ended for certain.
+ */
+export function changing(sessionID: SessionID, calls: ReadonlySet<string>) {
+  return [...selfMoved].flatMap(([id, { sessionID: owner, work }]) =>
+    owner === sessionID && calls.has(id) && work?.changes && work.tool !== ShellID.ToolID ? [work] : [],
+  )
+}
 
 /**
  * Stops the bash commands among `calls` that moved by themselves, whose writes could land on files an undo is about to put
@@ -305,11 +332,11 @@ export const stopUndone = Effect.fn("ToolBackground.stopUndone")(function* (
     Effect.sync(() => {
       const undoing = Deferred.makeUnsafe<boolean>()
       return [...selfMoved].flatMap(([id, call]) => {
-        if (call.sessionID !== sessionID || call.command === undefined || !calls.has(id)) return []
+        if (call.sessionID !== sessionID || call.work?.tool !== ShellID.ToolID || !calls.has(id)) return []
         // The turn is taken back, so the end of its command starts no other.
         call.stopped = true
         call.undoing = undoing
-        return [{ id, call, undoing, tool: ShellID.ToolID, command: oneLine(call.command) }]
+        return [{ id, call, undoing, tool: ShellID.ToolID, command: oneLine(call.work.command) }]
       })
     }),
     (undone, exit) =>
@@ -370,6 +397,8 @@ interface Input<A extends Output> {
   readonly timeout: number | undefined
   /** A person who stops the turn stops this call too. Any other call that is executing by then finishes. */
   readonly stops: boolean
+  /** It may change something, here or elsewhere. */
+  readonly changes: boolean
   readonly parent: AbortSignal | undefined
   readonly work: (signal: AbortSignal, clock: Clock) => Promise<A>
   /** What the call has reported of itself so far, such as the subagent it started. */
@@ -495,7 +524,7 @@ const moveCall = Effect.fn("ToolBackground.move")(function* <A extends Output>(
     return error instanceof ToolTimeout.Ended ? unknown(error) : { status: "failed" as const, output: errorMessage(error) }
   })
 
-  noteMoved(id, call.sessionID, input.run)
+  noteMoved(id, call.sessionID, input.run, { tool: call.tool, command: subject.command, changes: input.changes })
   const job = yield* host.jobs
     .start({
       id,
@@ -519,7 +548,11 @@ const moveCall = Effect.fn("ToolBackground.move")(function* <A extends Output>(
             // Only a cancel marks the job first. Otherwise the instance is going away, with the call or without it.
             yield* publish(
               job?.status === "cancelled"
-                ? { status: "cancelled", output: "" }
+                ? {
+                    status: "cancelled",
+                    output:
+                      "It was told to stop. A tool can ignore that, so check what it did before repeating the call.",
+                  }
                 : { status: "unknown", output: "OpenCode closed the project while this call ran." },
             )
           }),

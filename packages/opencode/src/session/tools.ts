@@ -216,8 +216,10 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
       call?: number
       readOnly?: boolean
       background?: false
-      /** Stopping the turn stops the call, although it changes something. */
-      stops?: boolean
+      /** It only looks something up, but waits for the file snapshot like any other call. */
+      lookup?: boolean
+      /** Stopping the turn stops it, although it can change files. */
+      subagent?: boolean
       attempt?: object
     },
     execute: (call: Call) => Effect.Effect<A, E>,
@@ -258,7 +260,8 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
         times: ToolBackground.times(cfg, { id: limit.tool, background: limit.background }),
         limit: resolved.ms,
         timeout: cfg.tool_background?.timeout,
-        stops: !!limit.readOnly || !!limit.stops,
+        stops: !!limit.readOnly || !!limit.lookup || !!limit.subagent,
+        changes: !limit.readOnly && !limit.lookup,
         parent: options.abortSignal,
         work: start,
         progress: () => progress,
@@ -362,7 +365,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
           call: item.callTimeout?.(toRecord(args)),
           readOnly: item.readOnly,
           background: item.background,
-          stops: WAITS_FOR_SUBAGENT.has(item.id),
+          subagent: WAITS_FOR_SUBAGENT.has(item.id),
           attempt,
         }
         const owner = attempt
@@ -440,7 +443,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
         }),
       ),
       execute(args, opts) {
-        return guard(args, opts, { tool: MCP_RESOURCE_TOOLS.list, stops: true }, (call) =>
+        return guard(args, opts, { tool: MCP_RESOURCE_TOOLS.list, lookup: true }, (call) =>
           Effect.gen(function* () {
             const parsed = parseListMcpResourcesArgs(args)
             const ctx = context(toRecord(args), opts, call)
@@ -529,7 +532,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
         }),
       ),
       execute(args, opts) {
-        return guard(args, opts, { tool: MCP_RESOURCE_TOOLS.listTemplates, stops: true }, (call) =>
+        return guard(args, opts, { tool: MCP_RESOURCE_TOOLS.listTemplates, lookup: true }, (call) =>
           Effect.gen(function* () {
             const parsed = parseListMcpResourcesArgs(args)
             const ctx = context(toRecord(args), opts, call)
@@ -627,7 +630,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
         }),
       ),
       execute(args, opts) {
-        return guard(args, opts, { tool: MCP_RESOURCE_TOOLS.read, stops: true }, (call) =>
+        return guard(args, opts, { tool: MCP_RESOURCE_TOOLS.read, lookup: true }, (call) =>
           Effect.gen(function* () {
             const parsed = parseReadMcpResourceArgs(args)
             const ctx = context(toRecord(args), opts, call)
@@ -711,7 +714,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
     item.inputSchema = jsonSchema(transformed)
     const limit = {
       tool: key,
-      stops: entry.def.annotations?.readOnlyHint === true,
+      lookup: entry.def.annotations?.readOnlyHint === true,
       declared:
         entry.toolTimeout === undefined
           ? undefined

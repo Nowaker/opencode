@@ -1,4 +1,4 @@
-import type { BackgroundCall } from "@opencode-ai/sdk/v2"
+import type { BackgroundCall, BackgroundCallStopped } from "@opencode-ai/sdk/v2"
 import { createEffect, createMemo, createSignal, on, onCleanup } from "solid-js"
 
 /*
@@ -85,18 +85,28 @@ export function escapesIn(key: { readonly name: string; readonly raw?: string; r
   if (key.name === "escape") return key.meta ? "several" : "one"
 }
 
+const nameOf = (call: Pick<BackgroundCall, "tool" | "command">) =>
+  call.tool === "bash" ? call.command : `${call.tool} ${call.command}`
+
 export function leftRunningText(calls: readonly Pick<BackgroundCall, "tool" | "command">[]) {
   const commands = calls.every((call) => call.tool === "bash")
   const kind = commands ? "command" : "call"
-  const names = calls.map((call) => (call.tool === "bash" ? call.command : `${call.tool} ${call.command}`))
+  const names = calls.map(nameOf)
   return `${calls.length === 1 ? `1 ${kind} still runs` : `${calls.length} ${kind}s still run`} in the background: ${names.join(", ")}`
+}
+
+/** What a stop could not end for certain. A command that goes on is a failure; another tool may still be finishing. */
+export function notEnded(calls: readonly Pick<BackgroundCallStopped, "tool" | "command" | "ended">[]) {
+  const left = calls.filter((call) => !call.ended)
+  const names = (bash: boolean) => left.filter((call) => (call.tool === "bash") === bash).map(nameOf).join(", ")
+  return { commands: names(true), told: names(false) }
 }
 
 export function createLeftRunning(input: {
   readonly sessionID: () => string | undefined
   readonly idle: () => boolean
   readonly read: (sessionID: string) => Promise<readonly BackgroundCall[]>
-  readonly stop: (sessionID: string) => Promise<unknown>
+  readonly stop: (sessionID: string, calls: string[]) => Promise<unknown>
   readonly failed: (error: unknown) => void
 }) {
   const [calls, setCalls] = createSignal<readonly BackgroundCall[]>([])
@@ -123,7 +133,10 @@ export function createLeftRunning(input: {
     if (!sessionID || !visible() || stopping()) return
     setStopping(true)
     void input
-      .stop(sessionID)
+      .stop(
+        sessionID,
+        calls().map((call) => call.id),
+      )
       .catch(input.failed)
       .finally(() => {
         setStopping(false)
