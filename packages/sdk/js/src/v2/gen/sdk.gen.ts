@@ -911,42 +911,6 @@ export class Session extends HeyApiClient {
   }
 
   /**
-   * List background work
-   *
-   * The bash commands and other tool calls a session runs in the background, oldest first. Ask after an abort what still runs.
-   */
-  public running<ThrowOnError extends boolean = false>(
-    parameters: {
-      sessionID: string
-      directory?: string
-      workspace?: string
-    },
-    options?: Options<never, ThrowOnError>,
-  ) {
-    const params = buildClientParams(
-      [parameters],
-      [
-        {
-          args: [
-            { in: "path", key: "sessionID" },
-            { in: "query", key: "directory" },
-            { in: "query", key: "workspace" },
-          ],
-        },
-      ],
-    )
-    return (options?.client ?? this.client).get<
-      ExperimentalSessionRunningResponses,
-      ExperimentalSessionRunningErrors,
-      ThrowOnError
-    >({
-      url: "/experimental/session/{sessionID}/background",
-      ...options,
-      ...params,
-    })
-  }
-
-  /**
    * Background subagents
    *
    * Detach any synchronous subagents currently blocking the session and continue them in the background.
@@ -983,9 +947,45 @@ export class Session extends HeyApiClient {
   }
 
   /**
+   * List background work
+   *
+   * The bash commands and other tool calls a session runs in the background, oldest first, then the subagents that work for it in the background. Ask after an abort what still runs.
+   */
+  public running<ThrowOnError extends boolean = false>(
+    parameters: {
+      sessionID: string
+      directory?: string
+      workspace?: string
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "path", key: "sessionID" },
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).get<
+      ExperimentalSessionRunningResponses,
+      ExperimentalSessionRunningErrors,
+      ThrowOnError
+    >({
+      url: "/experimental/session/{sessionID}/background/running",
+      ...options,
+      ...params,
+    })
+  }
+
+  /**
    * Stop what a stopped turn left running
    *
-   * Stop the calls that moved to the background by themselves during the turn a person then stopped (`leftByStop`). Work somebody put in the background on purpose goes on, and once another turn has begun nothing is stopped.
+   * Stop the calls that moved to the background by themselves during the turn a person then stopped (`leftByStop`). Work somebody put in the background on purpose goes on, and once another turn has begun nothing is stopped. With `calls`, stop exactly those instead, whoever put them in the background; a subagent stops together with those it launched.
    */
   public stopLeft<ThrowOnError extends boolean = false>(
     parameters: {

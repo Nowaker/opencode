@@ -2588,36 +2588,38 @@ export type GlobalSession = {
 
 export type BackgroundCall = {
   /**
-   * The job, which `experimental.background.cancel` takes
+   * The job, which `experimental.background.cancel` takes. For a subagent (`tool` is `task`), the ID its launch gave the model
    */
   id: string
   tool: string
   /**
-   * The command, or what another tool was asked, on one line
+   * The command, what another tool was asked, or the title of a subagent, on one line
    */
   command: string
   /**
    * It moved by itself during the turn a person then stopped, so its end starts no turn
    */
   leftByStop: boolean
+  childSessionID?: string
 }
 
 export type BackgroundCallStopped = {
   /**
-   * The job, which `experimental.background.cancel` takes
+   * The job, which `experimental.background.cancel` takes. For a subagent (`tool` is `task`), the ID its launch gave the model
    */
   id: string
   tool: string
   /**
-   * The command, or what another tool was asked, on one line
+   * The command, what another tool was asked, or the title of a subagent, on one line
    */
   command: string
   /**
    * It moved by itself during the turn a person then stopped, so its end starts no turn
    */
   leftByStop: boolean
+  childSessionID?: string
   /**
-   * True for a command whose process is gone and for a call that had ended by itself. Otherwise the call was only told to stop: a command had not ended after 10 seconds, and another tool can ignore it
+   * True for a command whose process is gone, for a call that had ended by itself and for a subagent whose turn is over. Otherwise it was only told to stop: a command or a subagent had not ended after 10 seconds, and another tool can ignore it
    */
   ended: boolean
 }
@@ -8957,37 +8959,6 @@ export type ExperimentalSessionListResponses = {
 
 export type ExperimentalSessionListResponse = ExperimentalSessionListResponses[keyof ExperimentalSessionListResponses]
 
-export type ExperimentalSessionRunningData = {
-  body?: never
-  path: {
-    sessionID: string
-  }
-  query?: {
-    directory?: string
-    workspace?: string
-  }
-  url: "/experimental/session/{sessionID}/background"
-}
-
-export type ExperimentalSessionRunningErrors = {
-  /**
-   * BadRequest | InvalidRequestError
-   */
-  400: EffectHttpApiErrorBadRequest | InvalidRequestError
-}
-
-export type ExperimentalSessionRunningError = ExperimentalSessionRunningErrors[keyof ExperimentalSessionRunningErrors]
-
-export type ExperimentalSessionRunningResponses = {
-  /**
-   * What the session runs in the background
-   */
-  200: Array<BackgroundCall>
-}
-
-export type ExperimentalSessionRunningResponse =
-  ExperimentalSessionRunningResponses[keyof ExperimentalSessionRunningResponses]
-
 export type ExperimentalSessionBackgroundData = {
   body?: never
   path: {
@@ -9019,6 +8990,37 @@ export type ExperimentalSessionBackgroundResponses = {
 
 export type ExperimentalSessionBackgroundResponse =
   ExperimentalSessionBackgroundResponses[keyof ExperimentalSessionBackgroundResponses]
+
+export type ExperimentalSessionRunningData = {
+  body?: never
+  path: {
+    sessionID: string
+  }
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/experimental/session/{sessionID}/background/running"
+}
+
+export type ExperimentalSessionRunningErrors = {
+  /**
+   * BadRequest | InvalidRequestError
+   */
+  400: EffectHttpApiErrorBadRequest | InvalidRequestError
+}
+
+export type ExperimentalSessionRunningError = ExperimentalSessionRunningErrors[keyof ExperimentalSessionRunningErrors]
+
+export type ExperimentalSessionRunningResponses = {
+  /**
+   * What the session runs in the background
+   */
+  200: Array<BackgroundCall>
+}
+
+export type ExperimentalSessionRunningResponse =
+  ExperimentalSessionRunningResponses[keyof ExperimentalSessionRunningResponses]
 
 export type ExperimentalSessionStopLeftData = {
   body?: {
