@@ -193,7 +193,14 @@ const layer = Layer.effect(
       }
 
       // Before the files are read: a command that goes on would write over what this puts back.
-      const background = yield* ToolBackground.stopUndone(jobs, input.sessionID, jobsIn(all, rev))
+      const calls = jobsIn(all, rev)
+      const changing = ToolBackground.changing(input.sessionID, calls)
+      if (changing.length)
+        return yield* refuse(
+          input.sessionID,
+          `No file was changed, because this still runs in the background and may change files: ${named(changing)}. Undo again once it has ended, or use Revert messages to keep file changes.`,
+        )
+      const background = yield* ToolBackground.stopUndone(jobs, input.sessionID, calls)
       if (background.stuck.length)
         return yield* refuse(
           input.sessionID,

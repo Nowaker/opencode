@@ -799,7 +799,11 @@ export const ShellTool = Tool.define(
         const outputPath = yield* outputFile()
         releaseJob()
         if (reason !== "requested" && reason !== "user")
-          ToolBackground.noteMoved(id, ctx.sessionID, yield* SessionAbort.Current, input.command)
+          ToolBackground.noteMoved(id, ctx.sessionID, yield* SessionAbort.Current, {
+            tool: ShellID.ToolID,
+            command: input.command,
+            changes: true,
+          })
         // Stored before anything can cut the call off, or its end would read as if the command might have ended too.
         yield* ctx.metadata({ metadata: { background: true, jobId: id, outputPath } })
         yield* events.publish(ShellBackgroundEvent.Started, {

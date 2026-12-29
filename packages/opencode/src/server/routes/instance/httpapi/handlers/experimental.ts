@@ -22,6 +22,7 @@ import {
   BackgroundCancelQuery,
   ConsoleSwitchPayload,
   SessionListQuery,
+  StopLeftPayload,
   ToolListQuery,
   WorktreeApiError,
 } from "../groups/experimental"
@@ -214,8 +215,10 @@ export const experimentalHandlers = HttpApiBuilder.group(InstanceHttpApi, "exper
 
     const sessionStopLeft = Effect.fn("ExperimentalHttpApi.sessionStopLeft")(function* (ctx: {
       params: { sessionID: SessionID }
+      payload: typeof StopLeftPayload.Type | void
     }) {
-      return yield* ToolBackground.stopLeft(background, ctx.params.sessionID)
+      const calls = ctx.payload?.calls
+      return yield* ToolBackground.stopLeft(background, ctx.params.sessionID, calls && new Set(calls))
     })
 
     const resource = Effect.fn("ExperimentalHttpApi.resource")(function* () {

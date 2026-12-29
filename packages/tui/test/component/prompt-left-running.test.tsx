@@ -1,5 +1,5 @@
 import { describe, expect, setDefaultTimeout, test } from "bun:test"
-import { ALONE_MS, createLoneEscape, escapesIn, leftRunningText } from "../../src/component/prompt/left-running"
+import { ALONE_MS, createLoneEscape, escapesIn, leftRunningText, notEnded } from "../../src/component/prompt/left-running"
 import { directory, json } from "../fixture/tui-sdk"
 import { wait, withPrompt, type PromptRig } from "../fixture/prompt-app"
 
@@ -113,6 +113,16 @@ test("the line counts commands and other calls, and names them", () => {
   ).toBe("2 calls still run in the background: bun test, webfetch https://example.com")
 })
 
+test("a stop says which commands go on, and which calls it could only tell to stop", () => {
+  expect(
+    notEnded([
+      { tool: "bash", command: "bun test", ended: true },
+      { tool: "bash", command: "sleep forever", ended: false },
+      { tool: "webfetch", command: "https://example.com", ended: false },
+    ]),
+  ).toEqual({ commands: "sleep forever", told: "webfetch https://example.com" })
+})
+
 const sessionID = "ses_prompt_app"
 const line = "1 command still runs in the background: bun test"
 
@@ -123,10 +133,12 @@ function afterStop(body: (rig: PromptRig, end: () => void) => Promise<void>) {
   ]
   return withPrompt((rig) => body(rig, () => void (running = running.filter((call) => !call.leftByStop))), {
     width: 160,
-    fetch: async (url) => {
+    fetch: async (url, request) => {
       if (url.pathname === "/session/status") return json({ [sessionID]: { type: "idle" } })
       if (url.pathname === `/experimental/session/${sessionID}/background`) return json(running)
       if (url.pathname !== `/experimental/session/${sessionID}/background/stop`) return
+      // It names the calls the line showed, so that one that comes late cannot end those of the next turn.
+      expect(await request.json()).toEqual({ calls: ["bash_moved"] })
       const stopped = running.filter((call) => call.leftByStop)
       running = running.filter((call) => !call.leftByStop)
       return json(stopped.map((call) => ({ ...call, ended: true })))
