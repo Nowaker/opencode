@@ -2223,6 +2223,35 @@ describe("revert + compact workflow", () => {
     ),
   )
 
+  for (const next of ["a redo", "a second revert"] as const)
+    it.live(
+      `${next} after a revert to the middle of a message takes what the revert wrote for no edit`,
+      provideTmpdirInstance(
+        (dir) =>
+          Effect.gen(function* () {
+            const session = yield* Session.Service
+            const revert = yield* SessionRevert.Service
+            const file = path.join(dir, "main.ts")
+            yield* write(file, "0")
+            const sid = (yield* session.create({})).id
+            const one = yield* prompt(sid, dir)
+            yield* fileStep(one.a, file, { next: "1" })
+            const middle = yield* text(sid, one.a.id, "and now")
+            yield* fileStep(one.a, file, { next: "2" })
+
+            yield* revert.revert({ sessionID: sid, messageID: one.a.id, partID: middle.id })
+            expect(yield* read(file)).toBe("1")
+            if (next === "a redo") yield* revert.unrevert({ sessionID: sid })
+            else yield* revert.revert({ sessionID: sid, messageID: one.u.id })
+
+            expect(yield* read(file)).toBe(next === "a redo" ? "2" : "0")
+            const files = (yield* undosOf(sid)).flatMap((undo) => undo.files)
+            expect(files.filter((item) => item.kind === "overwritten")).toEqual([])
+          }),
+        { git: true },
+      ),
+    )
+
   it.live(
     "a redo without edits saves nothing and leaves equal files untouched",
     provideTmpdirInstance(

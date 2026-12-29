@@ -259,7 +259,10 @@ const layer = Layer.effect(
         session.revert?.snapshot
           ? {
               snapshot: session.revert.snapshot,
-              patches: patchesIn(all.slice(all.findIndex((msg) => msg.info.id === session.revert?.messageID))),
+              patches: undonePatches(
+                all.slice(all.findIndex((msg) => msg.info.id === session.revert?.messageID)),
+                session.revert,
+              ),
             }
           : undefined,
       )
@@ -335,7 +338,7 @@ const layer = Layer.effect(
           Effect.option,
         )
         const undone = [...Option.toArray(target), ...(yield* newerThan(input.sessionID, session.revert.messageID))]
-        const result = yield* snap.restore(session.revert.snapshot, patchesIn(undone), {
+        const result = yield* snap.restore(session.revert.snapshot, undonePatches(undone, session.revert), {
           id: input.sessionID,
           title: session.title,
         })
@@ -437,8 +440,12 @@ const layer = Layer.effect(
   }),
 )
 
-const patchesIn = (messages: SessionV1.WithParts[]): Snapshot.Patch[] =>
-  messages.flatMap((msg) => msg.parts.filter((part) => part.type === "patch"))
+/** The patches that `rev` undid, of its message and the later ones. In the message itself, an undo can begin at a part. */
+const undonePatches = (messages: SessionV1.WithParts[], rev: NonNullable<Session.Info["revert"]>): Snapshot.Patch[] =>
+  messages.flatMap(({ info, parts }) => {
+    const from = info.id === rev.messageID ? parts.findIndex((part) => part.id === rev.partID) : 0
+    return parts.slice(Math.max(from, 0)).filter((part) => part.type === "patch")
+  })
 
 /** The jobs of the calls a revert to `rev` takes back. */
 function jobsIn(messages: SessionV1.WithParts[], rev: NonNullable<Session.Info["revert"]>): Set<string> {
