@@ -759,6 +759,44 @@ export type TuiSessionModelDefaultReply =
   | { kind: "ready"; catalog: TuiSessionOptions }
   | { kind: "conflict"; error: "stale_revision" | "owner_changed"; catalog?: TuiSessionOptions }
 
+export type TuiSubtaskTarget = { kind: "category" | "agent"; name: string }
+/** `model` is "provider/model"; a null `variant` is the model's own default. */
+export type TuiSubtaskModelPick = { model: string; variant: string | null }
+
+export type TuiSubtaskModelRow = TuiSubtaskTarget & {
+  /** What the row runs on without a pick; a null `model` is opencode's default model. */
+  setting: { model: string | null; variant: string | null }
+  pick: TuiSubtaskModelPick | null
+  /** False: this machine cannot run the pick, so the row runs on its setting; `pickReason` is a short code for why. */
+  pickUsable: boolean
+  pickReason?: string
+  /** Why no task can start on the row right now. */
+  unavailable?: string
+}
+
+export type TuiSubtaskModels = {
+  kind: "ready"
+  ownerEpoch: string
+  /** Of the saved picks and of which rows are listed: a write names the one its choice was made from. */
+  revision: string
+  rows: readonly TuiSubtaskModelRow[]
+  models: readonly { id: string; label: string; variants: readonly string[] }[]
+  /** Picks saved for names the owner does not list. */
+  otherPicks: number
+  /** Why picks do not count in this session at all. */
+  notApplied?: string
+}
+
+/** One pick for all of `targets`, or their picks dropped with null; "all" only drops, picks for unlisted names too. */
+export type TuiSubtaskModelsWrite = {
+  sessionID: string
+  key: "session.subtaskModels"
+  ifOwnerEpoch: string
+  ifRevision: string
+  targets: readonly TuiSubtaskTarget[] | "all"
+  pick: TuiSubtaskModelPick | null
+}
+
 export type TuiSessionOptions = {
   sessionID: string | null
   rows: TuiSessionOptionRow[]
@@ -768,6 +806,12 @@ export type TuiSessionOptions = {
       state:
         | { kind: "unsupported"; reason: string }
         | { kind: "ready"; ownerEpoch: string; revision: string; rows: readonly TuiSessionModelDefaultRow[] }
+    }
+    subtaskModels?: {
+      version: 1
+      state: { kind: "unsupported"; reason: string } | TuiSubtaskModels
+      /** After a write: how many picks it really changed. */
+      changed?: number
     }
   }
   /** Which options this machine knows to be customized, by row key; supplied by a local options source only. */
@@ -784,6 +828,9 @@ export type TuiSessionOptionsSource = {
   write?: (input: { sessionID: string; key: string; value: string }) => Promise<TuiSessionOptions | undefined>
   readModelDefaults?: (input: { sessionID: string }) => Promise<TuiSessionOptions | undefined>
   writeModelDefault?: (input: TuiSessionModelDefaultWrite) => Promise<TuiSessionModelDefaultReply>
+  /** The models the session picked for its subtasks, as `extensions.subtaskModels`. */
+  readSubtaskModels?: (input: { sessionID: string }) => Promise<TuiSessionOptions | undefined>
+  writeSubtaskModels?: (input: TuiSubtaskModelsWrite) => Promise<TuiSessionModelDefaultReply>
 }
 
 export type TuiSessionOptionsApi = {

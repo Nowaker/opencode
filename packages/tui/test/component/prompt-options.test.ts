@@ -150,6 +150,24 @@ describe("prompt options", () => {
       .toMatchObject({ footer: "openai/gpt-6.2-sol xhigh · Sisyphus-Junior pin", changed: false })
   })
 
+  test("once the owner lists its subtask models, their row counts the picks, and the prompt line says how many count", () => {
+    const pick = { model: "openai/gpt-6.2-sol", variant: "low" }
+    const row = (name: string, picked: boolean, pickUsable = true) =>
+      ({ kind: "category" as const, name, setting: { model: null, variant: null }, pick: picked ? pick : null, pickUsable })
+    const shown = (rows: ReturnType<typeof row>[], notApplied?: string) => {
+      const options: TuiSessionOptions = { ...catalog, extensions: { subtaskModels: { version: 1, state: {
+        kind: "ready", ownerEpoch: "a", revision: "1", rows, models: [], otherPicks: 0, ...(notApplied ? { notApplied } : {}),
+      } } } }
+      const item = advancedRows({ options: {}, defaultPriority: "P1", session: true, catalog: options }).find((entry) => entry.title === "Subtask models")
+      return [item?.footer, item?.changed, ...changedSessionOptions(options)]
+    }
+    expect(shown([row("quick", false), row("deep", false)])).toEqual(["OMO's settings", false, "session priority low"])
+    expect(shown([row("quick", true), row("deep", true, false)])).toEqual(["2 of 2 picked", true, "session priority low", "session subtask models 2"])
+    expect(shown([row("quick", true, false), row("deep", false)]))
+      .toEqual(["1 of 2 picked", true, "session priority low", "session subtask models 1 not used"])
+    expect(shown([row("quick", true)], "a reason")).toEqual(["1 of 1 picked", true, "session priority low", "session subtask models 1 not used"])
+  })
+
   test("the engine's own auto-switch fills the session rows a host leaves out, and never replaces one it has", () => {
     const engine = { sessionID: "ses_a", autoSwitch: { text: "Auto-switch: On", detail: "default" }, autoReturn: { text: "Auto-return: Off" }, returnPreference: "off" as const }
     const stock = withEngineSessionRows(undefined, engine)

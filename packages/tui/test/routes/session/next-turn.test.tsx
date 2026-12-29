@@ -413,6 +413,67 @@ test("a saved spawn model dropped from another client leaves the prompt line wit
   })
 })
 
+test("the read-only subtask row becomes the owner's list once it answers, and the prompt line counts the picks", async () => {
+  type Models = NonNullable<NonNullable<TuiSessionOptions["extensions"]>["subtaskModels"]>
+  const subtaskRow = { ...spawnRow, key: "session.subtaskModel", label: "Subtask model" }
+  let picks = 0
+  const catalog = (): TuiSessionOptions =>
+    ({ sessionID, rows: [subtaskRow], advanced: { customized: picks > 0 ? { "session.subtaskModel": "active" } : {} } })
+  const answer = (state: Models["state"], changed?: number): TuiSessionOptions =>
+    ({ ...catalog(), extensions: { subtaskModels: { version: 1, state, ...(changed === undefined ? {} : { changed }) } } })
+  const ready = (): Models["state"] => ({
+    kind: "ready", ownerEpoch: "a", revision: String(picks), otherPicks: 0, models: [{ id: "test/other", label: "Other", variants: [] }],
+    rows: ["deep", "quick"].map((name) => ({
+      kind: "category", name, setting: { model: "test/model", variant: null }, pickUsable: true,
+      pick: picks > 0 ? { model: "test/other", variant: null } : null,
+    })),
+  })
+  let read = Promise.withResolvers<TuiSessionOptions>()
+  const plugin: BuiltinTuiPlugin = {
+    id: "test.subtask-models",
+    tui: async (api) => {
+      api.sessionOptions.register({
+        read: async () => catalog(),
+        readSubtaskModels: () => read.promise,
+        writeSubtaskModels: async (input) => {
+          picks = input.targets.length
+          return { kind: "ready", catalog: answer(ready(), picks) }
+        },
+      })
+    },
+  }
+  await withApp({ width: 120, choices: true, plugins: [plugin] }, async (rig) => {
+    await rig.ready("second answer")
+    const openRow = async () => {
+      await rig.press(CTRL_O)
+      await rig.until("the Subtask row", () => rig.filterFocused() && rig.frame().includes("Advanced options") && rig.frame().includes("Subtask model"))
+      await rig.click("Subtask model")
+      await rig.until("Loading", () => rig.frame().includes("Loading…") && !rig.frame().includes("read-only"))
+    }
+    await openRow()
+    read.resolve(answer({ kind: "unsupported", reason: "older-engine" }))
+    await rig.until("the restart hint", () =>
+      rig.frame().includes("Subtask model (read-only)") && rig.frame().includes("Restart this tab to edit"))
+    await rig.press(ESC)
+    await rig.press(ESC)
+    await rig.until("the modal to close", () => !rig.frame().includes("Subtask model"))
+
+    // The earlier answer is no reason to open read-only while the owner is asked again.
+    read = Promise.withResolvers<TuiSessionOptions>()
+    await openRow()
+    read.resolve(answer(ready()))
+    await rig.until("the owner's list", () => rig.frame().includes("All rows") && rig.frame().includes("quick"))
+    await rig.click("All rows")
+    await rig.until("the models", () => rig.frame().includes("Subtask models: all rows"))
+    await rig.click("Other")
+    await rig.until("the list with both set", () => rig.frame().includes("Clear all") && rig.frame().includes("2 picks"))
+    await rig.press(ESC)
+    await rig.until("the count in the advanced options", () => rig.frame().includes("Advanced options") && rig.frame().includes("2 of 2 picked"))
+    await rig.press(ESC)
+    await rig.until("the prompt line", () => rig.frame().includes("≡ Advanced session subtask models 2 ctrl+o"))
+  })
+})
+
 test("a used override says when, as footer.time selects", async () => {
   for (const [time, line] of [["user", /Next turn override used · .*\d\d:\d\d:\d\d/], ["assistant", /Next turn override used *$/m]] as const) {
     const fake = owner({ agent: "plan" })

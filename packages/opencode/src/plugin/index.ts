@@ -213,6 +213,7 @@ const layer = Layer.effect(
         const progress = trace?.directory === ctx.directory ? trace : undefined
         const hooks: Hooks[] = []
         let initialized = false
+        let disposing = false
         let trustworthyLoad = true
         let teardownComplete = false
         let omoInvocations = 0
@@ -231,6 +232,7 @@ const layer = Layer.effect(
         let abortBeforeDispose = false
         yield* Effect.addFinalizer(() =>
           Effect.gen(function* () {
+            disposing = true
             const hadOmoReporter = omoIdle.hasReporter()
             omoIdle.beginClose()
             if (abortBeforeDispose) lifetime.abort()
@@ -277,9 +279,27 @@ const layer = Layer.effect(
         const executeHistory = MessageHistory.make({ db, events, live, status, signal: lifetime.signal })
         const approvedAction = WorkerApprovedAction.forPlugin({ ctx, db, bridge, signal: lifetime.signal, sessions, status })
         abortBeforeDispose = approvedAction !== undefined
+        // The `task` tool whose subtasks a session's saved picks apply to. SessionTools takes the last registered tool
+        // with a given ID, and server plugins come last.
+        const pickingTask = (directory: string) => {
+          if (!initialized || disposing) return
+          try {
+            if (realpathSync(directory) !== ctx.directory) return
+          } catch {
+            return
+          }
+          if (!hooks.some((hook) => typeof hook["experimental.task.modelPick.resolve"] === "function")) return
+          const task = hooks.findLast((hook) => hook.tool && Object.prototype.propertyIsEnumerable.call(hook.tool, "task"))?.tool?.task
+          return task?.taskModelDefault === 2 && typeof task.taskModelRows === "function" ? task : undefined
+        }
         const makeInput = (ownerQuiescence: NonNullable<PluginInput["ownerQuiescence"]>): PluginInput => ({
           promptOrigin: 1,
           transformHistoricalPrompts: 1,
+          taskModelDefaults: {
+            version: 2,
+            supported: async (directory) => pickingTask(directory) !== undefined,
+            rows: async ({ directory, sessionID }) => pickingTask(directory)?.taskModelRows?.({ sessionID }),
+          },
           ownerQuiescence,
           ...(approvedAction && { approvedAction }),
           messageHistory: {

@@ -272,7 +272,8 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
   })
 
   const dimensions = useTerminalDimensions()
-  const height = createMemo(() => Math.min(rows(), Math.floor(dimensions().height / 2) - 6))
+  // At least the selected row, also in a terminal of 12 lines.
+  const height = createMemo(() => Math.max(1, Math.min(rows(), Math.floor(dimensions().height / 2) - 6)))
 
   // The list and its rows are padded by 1 and 3 columns a side.
   const columns = createMemo(() => dialogWidth(dialog.size, dimensions().width) - 8)
@@ -385,12 +386,16 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
       // centers it once the rows are drawn.
       const restored = cursor === undefined ? -1 : flat().findIndex((opt) => isDeepEqual(opt.value, cursor))
       if (restored >= 0) moveTo(restored)
+      // So is the first match, or Enter right after typing would take the row that now stands where the old one stood.
+      else if (filter.length > 0) moveTo(0, false, false)
       setTimeout(() => {
         const cursorIndex = cursor === undefined ? -1 : flat().findIndex((opt) => isDeepEqual(opt.value, cursor))
         if (cursorIndex >= 0) return moveTo(cursorIndex, true)
         if (filter.length > 0) return moveTo(0, true, false)
         const currentIndex = current ? flat().findIndex((opt) => isDeepEqual(opt.value, current)) : -1
-        if (currentIndex >= 0) moveTo(currentIndex, true)
+        if (currentIndex >= 0) return moveTo(currentIndex, true)
+        // In a list one line high the heading over the first row would hide it.
+        scrollToSelection(true)
       }, 0)
     }),
   )
@@ -422,8 +427,13 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
     if (option) props.onMove?.(option)
   }
 
-  function scrollToSelection(center: boolean) {
-    if (!scroll) return
+  function scrollToSelection(center: boolean, drawn = false) {
+    if (!scroll || scroll.isDestroyed) return
+    // Rows have no place before the first layout, which can come after the pass that opens the list.
+    if (scroll.height === 0 && !drawn) {
+      requestAnimationFrame(() => requestAnimationFrame(() => scrollToSelection(center, true)))
+      return
+    }
     let remaining = store.selected
     let index = 0
     // Locate the row by position because a unique renderable ID cannot currently be ensured.
@@ -448,7 +458,8 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
       }
       if (y < 0) {
         scroll.scrollBy(y)
-        if (isDeepEqual(flat()[0].value, selected()?.value)) {
+        // Up to the heading over the first row, where both fit.
+        if (index < scroll.height && isDeepEqual(flat()[0].value, selected()?.value)) {
           scroll.scrollTo(0)
         }
       }

@@ -1,4 +1,5 @@
 import type { TuiPromptOptions, TuiSessionModelDefaultRow, TuiSessionOptionRow, TuiSessionOptions } from "@opencode-ai/plugin/tui"
+import { readySubtaskModels, SubtaskModelKey, subtaskModelsChange, subtaskSummary } from "./subtask-models"
 
 // One prompt's own priority, auto-switch and auto-return, in the prompt's advanced options modal. The
 // vocabulary is Vibeterm's per-prompt options (opencode-tools `_lib/prompt-options/wire.ts`), sent as
@@ -106,12 +107,15 @@ export function advancedWidth(parts: readonly AdvancedPart[], width: (text: stri
 
 /**
  * The session's own changed options, as the summary names them after the prompt's: `session priority low`. A saved
- * model default is only named, `session spawn model`, because its value would take most of the line.
+ * model default is only named, `session spawn model`, because its value would take most of the line, and of the
+ * subtask models only how many are picked, `session subtask models 2`.
  */
 export function changedSessionOptions(options: TuiSessionOptions | undefined) {
   const defaults = readyModelDefaults(options)
+  const subtasks = readySubtaskModels(options)
   return (options?.rows ?? []).flatMap((row) => {
     if (row.scope !== "session") return []
+    if (row.key === SubtaskModelKey && subtasks) return subtaskModelsChange(subtasks)
     const name = `session ${row.label.toLowerCase().replace(/^session /, "")}`
     const saved = defaults.find((item) => item.key === row.key)
     if (saved) return saved.stored ? [saved.resolved.source.kind === "session" ? name : `${name} not used`] : []
@@ -201,6 +205,7 @@ export function advancedRows(input: {
   const priority = input.options.priority ?? input.defaultPriority
   const priorityLabel = PriorityChoices.find((choice) => choice.value === priority)?.label ?? priority
   const defaults = readyModelDefaults(input.catalog)
+  const subtasks = readySubtaskModels(input.catalog)
   const switchRow = (key: "autoSwitch" | "autoReturn", title: string): AdvancedRow => {
     const value = input.options[key]
     const chosen = turnChoices(input.session).find((choice) => choice.value === value)?.label ?? value ?? ""
@@ -229,6 +234,10 @@ export function advancedRows(input: {
     ...(input.catalog?.rows ?? [])
       .filter((row) => row.scope === "session")
       .map((row): AdvancedRow => {
+        if (row.key === SubtaskModelKey && subtasks) {
+          const summary = subtaskSummary(subtasks)
+          return { kind: "session", row, title: "Subtask models", footer: summary.text, changed: summary.changed }
+        }
         const current = defaults.find((item) => item.key === row.key)
         return current
           ? { kind: "session", row, title: row.label, footer: modelDefaultFooter(current), changed: current.stored !== null }

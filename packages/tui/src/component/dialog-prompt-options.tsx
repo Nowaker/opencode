@@ -8,6 +8,7 @@ import { useSessionDialog } from "../ui/session-dialog"
 import { Locale } from "../util/locale"
 import { DialogNextTurn } from "./dialog-next-turn"
 import { DialogSessionModelDefault } from "./dialog-session-model-default"
+import { DialogSubtaskModels } from "./dialog-subtask-models"
 import type { NextTurnProfile, NextTurnState } from "./prompt/next-turn"
 import {
   SpawnModelKey,
@@ -19,6 +20,7 @@ import {
   type DefaultPromptPriority,
   type NextTurnRow,
 } from "./prompt/prompt-options"
+import { readySubtaskModels, SubtaskModelKey, type SubtaskModelsChoice } from "./prompt/subtask-models"
 
 type Choice = { [K in keyof TuiPromptOptions]-?: { key: K; value: TuiPromptOptions[K] } }[keyof TuiPromptOptions]
 
@@ -33,6 +35,9 @@ type Props = {
   writeModelDefault?: (input: Omit<TuiSessionModelDefaultWrite, "sessionID">) => Promise<boolean>
   /** The session's owner is still answering what `writeModelDefault` may change. */
   modelDefaultsReading?: Accessor<boolean>
+  /** Saves one choice of subtask models; absent when the host's source has none. */
+  writeSubtaskModels?: (choice: SubtaskModelsChoice) => Promise<number | undefined>
+  subtaskModelsReading?: Accessor<boolean>
   /** The session's next-turn override; absent when its owner offers none, which leaves the row out. */
   nextTurn?: {
     state: Accessor<NextTurnState | undefined>
@@ -96,6 +101,21 @@ export function DialogAdvancedOptions(props: Props) {
         done()
       })
     }
+    const writeSubtasks = props.writeSubtaskModels
+    if (row.row.key === SubtaskModelKey && writeSubtasks) {
+      if (readySubtaskModels(props.catalog())) {
+        dialog.replace(() => (
+          <DialogSubtaskModels models={() => readySubtaskModels(props.catalog())} write={writeSubtasks} onBack={back} />
+        ), undefined, back)
+        return
+      }
+      if (props.subtaskModelsReading?.()) {
+        dialog.replace(() => (
+          <DialogLoading title="Subtask models" loading={props.subtaskModelsReading!} onLoaded={() => open(row)} />
+        ), undefined, back)
+        return
+      }
+    }
     const defaults = () => props.catalog()?.extensions?.modelDefaults?.state
     const state = defaults()
     const writeDefault = props.writeModelDefault
@@ -141,13 +161,20 @@ export function DialogAdvancedOptions(props: Props) {
         onSelect={back}
         footer={
           // This tab started before an update of the host's options, so only a restart makes the row editable.
-          row.row.key === SpawnModelKey && state?.kind === "unsupported" && state.reason === "older-engine" ? (
+          outdated(row.row.key) ? (
             <text fg={theme.warning}>Restart this tab to edit</text>
           ) : undefined
         }
       />
     ), undefined, back)
     dialog.setSize("large")
+  }
+
+  /** Whether the row is read-only only because this tab is too old for its owner's answer. */
+  function outdated(key: string) {
+    const extensions = props.catalog()?.extensions
+    const state = key === SpawnModelKey ? extensions?.modelDefaults?.state : key === SubtaskModelKey ? extensions?.subtaskModels?.state : undefined
+    return state?.kind === "unsupported" && state.reason === "older-engine"
   }
 
   // A choice such as "As the settings say" is followed by what it comes to now, dimmed; that needs the wide dialog too.

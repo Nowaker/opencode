@@ -110,6 +110,7 @@ import {
   showsOptionsSummary,
   withEngineSessionRows,
 } from "./prompt-options"
+import { createSubtaskModels, SubtaskModelKey } from "./subtask-models"
 import { changedNextTurn, hasProfile, nextTurnFooter, type NextTurnProfile } from "./next-turn"
 import { usePluginRuntime } from "../../plugin/runtime"
 import { useComposerSeal } from "../../context/composer-seal"
@@ -531,6 +532,8 @@ export function Prompt(props: PromptProps) {
         if (props.sessionID && catalog?.advanced?.customized[SpawnModelKey] &&
           !(modelDefaultsResult()?.target === target && modelDefaultsResult()?.value?.state.kind === "ready") &&
           !modelDefaultsReading()) refreshModelDefaults(target, props.sessionID)
+        if (props.sessionID && catalog?.advanced?.customized[SubtaskModelKey] &&
+          subtaskModels.value()?.state.kind !== "ready" && !subtaskModels.reading()) subtaskModels.refresh(target, props.sessionID)
       },
       () => {
         if (current()) setOptionsResult(undefined)
@@ -550,6 +553,12 @@ export function Prompt(props: PromptProps) {
     }),
   )
   createEffect(on(() => autoSwitch.state.status?.revision, () => props.sessionID && readSessionOptions(), { defer: true }))
+  const subtaskModels = createSubtaskModels({
+    target: optionsTarget,
+    // The other catalog says whether anything is picked, and now differs too.
+    onSaved: readSessionOptions,
+    onFailure: (message) => toast.show({ message, variant: "error", duration: 5000 }),
+  })
   type ModelDefaults = NonNullable<TuiSessionOptions["extensions"]>["modelDefaults"]
   const [modelDefaultsResult, setModelDefaultsResult] = createSignal<{ target: OptionsTarget; value: ModelDefaults }>()
   // The owner has not answered yet: the modal's model rows wait for it instead of opening read-only.
@@ -626,8 +635,12 @@ export function Prompt(props: PromptProps) {
       preference: autoSwitch.state.status?.preference,
       returnPreference: autoSwitch.state.status?.returnPreference,
     })
-    return withModelDefaults(catalog, modelDefaultsResult())
+    return withSubtaskModels(withModelDefaults(catalog, modelDefaultsResult()))
   })
+  function withSubtaskModels(catalog: TuiSessionOptions): TuiSessionOptions {
+    const value = subtaskModels.value()
+    return value ? { ...catalog, extensions: { ...catalog.extensions, subtaskModels: value } } : catalog
+  }
   function withModelDefaults(catalog: TuiSessionOptions, defaults: ReturnType<typeof modelDefaultsResult>): TuiSessionOptions {
     return defaults?.target === optionsTarget() && defaults.value
       ? { ...catalog, extensions: { ...catalog.extensions, modelDefaults: defaults.value } }
@@ -651,7 +664,8 @@ export function Prompt(props: PromptProps) {
     if (!props.sessionID || !options) return []
     // The catalog is read more often than the owner is asked: a default it no longer lists was dropped elsewhere.
     const saved = options.advanced?.customized[SpawnModelKey]
-    return changedSessionOptions(withModelDefaults({ ...options, extensions: undefined }, saved ? lastModelDefaults() : undefined))
+    const named = withModelDefaults({ ...options, extensions: undefined }, saved ? lastModelDefaults() : undefined)
+    return changedSessionOptions(options.advanced?.customized[SubtaskModelKey] ? withSubtaskModels(named) : named)
   }
   const changedOptions = createMemo(() => [
     ...changedPromptOptions(promptOptions(), defaultPriority()),
@@ -694,6 +708,7 @@ export function Prompt(props: PromptProps) {
     if (sessionID) {
       sdk.nextTurn.refresh(sessionID)
       refreshModelDefaults(target, sessionID)
+      subtaskModels.refresh(target, sessionID)
     }
     sessionDialog.replace(() => (
       <DialogAdvancedOptions
@@ -709,6 +724,10 @@ export function Prompt(props: PromptProps) {
           ? (input) => writeModelDefault(target, { ...input, sessionID })
           : undefined}
         modelDefaultsReading={modelDefaultsReading}
+        writeSubtaskModels={sessionID && target.source?.writeSubtaskModels
+          ? (choice) => subtaskModels.write(target, sessionID, choice)
+          : undefined}
+        subtaskModelsReading={subtaskModels.reading}
         nextTurn={
           sessionID
             ? {
