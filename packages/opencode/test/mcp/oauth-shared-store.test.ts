@@ -21,7 +21,9 @@ for (const mode of ["direct", "pending"] as const) {
       const writer = pending ?? new McpOAuthProvider(name, mcpUrl, {}, callbacks, store)
       const issuer = "https://login.example/tenant"
 
-      yield* Effect.promise(() => writer.saveClientInformation({ client_id: "registered-client", issuer }))
+      yield* Effect.promise(() =>
+        writer.saveClientInformation({ client_id: "registered-client", redirect_uris: [writer.redirectUrl], issuer }),
+      )
       yield* Effect.promise(() =>
         writer.saveTokens({ access_token: "access", refresh_token: "refresh", token_type: "Bearer", issuer }),
       )
