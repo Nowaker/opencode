@@ -189,6 +189,8 @@ export async function expireRemoved(now = Date.now()) {
   }
 }
 
+export const deleteUndo = (undo: Undo) => remove(path.join(base(), undo.id))
+
 // Without the record first, an interrupted removal cannot leave an undo that names missing copies.
 async function remove(folder: string) {
   await fs.rm(path.join(folder, record), { force: true })
