@@ -4373,11 +4373,11 @@ const layer = Layer.effect(
               })
               if (handle.dispatchBlocked) return "blocked" as const
 
-              const retireReadPrompts = () => {
+              const finishReadPrompts = () => {
                 const previousEnd = requestMessages.findLastIndex((message) =>
                   message.info.role === "assistant" && !message.info.summary &&
                   !message.info.error && !hasOutstandingTurn(message))
-                return sessions.retirePromptMoves(sessionID, new Set(requestMessages.slice(previousEnd + 1).flatMap(
+                return sessions.finishPromptMoves(sessionID, new Set(requestMessages.slice(previousEnd + 1).flatMap(
                   (message) => message.info.role === "user" && !MessageV2.isNotice(message) ? [message.info.id] : [],
                 )))
               }
@@ -4387,14 +4387,12 @@ const layer = Layer.effect(
                 handle.message.structured = structured
                 handle.message.finish = handle.message.finish ?? "stop"
                 yield* sessions.updateMessage(handle.message)
-                yield* retireReadPrompts()
+                yield* finishReadPrompts()
                 return "break" as const
               }
               if (handle.refusal) return "park" as const
 
               const finished = handle.message.finish && !["tool-calls", "unknown"].includes(handle.message.finish)
-              if (finished && !handle.retry && !handle.toolCalled && handle.message.time.completed && !handle.message.error)
-                yield* retireReadPrompts()
               if (finished && !handle.message.error) {
                 // Surface any content-filter finish (e.g. Anthropic stop_reason:
                 // refusal) as an error. These turns may have produced no visible
@@ -4405,6 +4403,7 @@ const layer = Layer.effect(
                     message: "The response was blocked by the provider's content filter",
                   }).toObject()
                   yield* sessions.updateMessage(handle.message)
+                  yield* finishReadPrompts()
                   if (!input.replacement)
                     yield* events.publish(Session.Event.Error, { sessionID, error: handle.message.error })
                   return "break" as const
@@ -4415,9 +4414,12 @@ const layer = Layer.effect(
                     retries: 0,
                   }).toObject()
                   yield* sessions.updateMessage(handle.message)
+                  yield* finishReadPrompts()
                   return "break" as const
                 }
               }
+              if (finished && !handle.retry && !handle.toolCalled && handle.message.time.completed && !handle.message.error)
+                yield* finishReadPrompts()
 
               if (result === "stop") return "break" as const
               if (result === "compact") {

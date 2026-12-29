@@ -32,7 +32,7 @@ export function advance(metadata: Readonly<Record<string, unknown>> | undefined,
     entries.delete(id)
     entries.set(id, target)
   }
-  return Object.fromEntries([...entries].slice(-limit))
+  return withAliases(metadata ?? {}, Object.fromEntries([...entries].slice(-limit)), answered(metadata))
 }
 
 export function retire(metadata: Readonly<Record<string, unknown>> | undefined, targets: ReadonlySet<string>) {
@@ -41,8 +41,34 @@ export function retire(metadata: Readonly<Record<string, unknown>> | undefined, 
   const entries = Object.entries(aliases)
   const pending = entries.filter(([, target]) => typeof target !== "string" || !targets.has(target))
   if (entries.length === pending.length) return undefined
-  const { movedPromptAliases, ...rest } = metadata
-  return pending.length ? { ...rest, movedPromptAliases: Object.fromEntries(pending) } : rest
+  return withAliases(metadata, Object.fromEntries(pending), answered(metadata))
+}
+
+export function finish(metadata: Readonly<Record<string, unknown>> | undefined, read: ReadonlySet<MessageID>) {
+  const aliases = metadata?.movedPromptAliases
+  if (!metadata || !isRecord(aliases)) return undefined
+  const previous = new Set(answered(metadata))
+  const pending = Object.fromEntries(Object.entries(aliases).filter(([, target]) =>
+    typeof target !== "string" || !previous.has(target)))
+  const next = [...read].filter((id) => Object.values(pending).includes(id))
+  if (!previous.size && !next.length) return undefined
+  return withAliases(metadata, pending, next)
+}
+
+function answered(metadata: Readonly<Record<string, unknown>> | undefined): string[] {
+  const value = metadata?.answeredMovedPrompts
+  return Array.isArray(value) ? value.filter((id): id is string => typeof id === "string") : []
+}
+
+function withAliases(metadata: Readonly<Record<string, unknown>>, aliases: Readonly<Record<string, unknown>>, answered: readonly string[]) {
+  const { movedPromptAliases, answeredMovedPrompts, ...rest } = metadata
+  const targets = new Set(Object.values(aliases))
+  const retained = answered.filter((id) => targets.has(id))
+  return {
+    ...rest,
+    ...(targets.size && { movedPromptAliases: aliases }),
+    ...(retained.length && { answeredMovedPrompts: retained }),
+  }
 }
 
 export * as MovedPromptAliases from "./moved-prompt-aliases"

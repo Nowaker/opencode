@@ -4828,7 +4828,7 @@ for (const placement of ["before", "after"] as const) it.instance(`compacting be
   30_000,
 )
 
-it.instance("answering a moved prompt expires its original retry ID", () =>
+it.instance("a late retry after compaction returns the stored answer until the next turn finishes", () =>
   Effect.gen(function* () {
     const { llm } = yield* useServerConfig((url) => ({ ...providerCfg(url), compaction: { tail_turns: 0 } }))
     const sessions = yield* Session.Service
@@ -4841,7 +4841,7 @@ it.instance("answering a moved prompt expires its original retry ID", () =>
     yield* compaction.cut({ sessionID, messageID: original.id, side: "before", agent: "build", model: ref })
     yield* llm.text("the summary")
     yield* llm.text("the key is in the drawer")
-    yield* llm.text("a duplicate answer")
+    yield* llm.text("the next answer")
     yield* prompt.loop({ sessionID })
 
     const messages = yield* sessions.messages({ sessionID })
@@ -4851,16 +4851,17 @@ it.instance("answering a moved prompt expires its original retry ID", () =>
     expect(storedAnswer.info.parentID).not.toBe(original.id)
     expect(messages.some(({ info }) => info.id === original.id)).toBe(false)
 
-    expect((yield* sessions.get(sessionID)).metadata?.movedPromptAliases).toBeUndefined()
-    const retried = yield* prompt.prompt({ ...queuedPrompt(sessionID, original.id, "Find the brass key"), noReply: true })
-
-    expect(retried.info).toMatchObject({ role: "user", id: original.id })
+    const retried = yield* prompt.prompt(queuedPrompt(sessionID, original.id, "Find the brass key"))
+    expect(retried.info.id).toBe(storedAnswer.info.id)
     expect(yield* llm.calls).toBe(3)
+    yield* prompt.prompt(typedInput(sessionID, "Look for the silver key"))
+    expect((yield* sessions.get(sessionID)).metadata?.movedPromptAliases).toBeUndefined()
+    expect(yield* llm.calls).toBe(4)
   }),
   30_000,
 )
 
-it.instance("a twice-moved unread prompt keeps both aliases until its answer", () =>
+it.instance("both previous IDs of a twice-moved prompt resolve through its answer", () =>
   Effect.gen(function* () {
     const { llm } = yield* useServerConfig((url) => ({ ...providerCfg(url), compaction: { tail_turns: 0 } }))
     const sessions = yield* Session.Service
@@ -4900,7 +4901,8 @@ it.instance("a twice-moved unread prompt keeps both aliases until its answer", (
     const answer = yield* prompt.prompt(queuedPrompt(sessionID, original.id, text))
 
     expect(answer.info).toMatchObject({ role: "assistant", parentID: current })
-    expect((yield* sessions.get(sessionID)).metadata?.movedPromptAliases).toBeUndefined()
+    const retried = yield* prompt.prompt(queuedPrompt(sessionID, intermediate, text))
+    expect(retried.info.id).toBe(answer.info.id)
     expect(yield* llm.calls).toBe(4)
   }),
   30_000,
@@ -4955,7 +4957,7 @@ it.instance("retrying a reverted moved prompt unpauses and sends only the newly 
   30_000,
 )
 
-it.instance("one answer expires both moved prompts in its request", () =>
+it.instance("the turn after a shared answer expires both moved aliases", () =>
   Effect.gen(function* () {
     const { llm } = yield* useServerConfig((url) => ({ ...providerCfg(url), compaction: { tail_turns: 0 } }))
     const sessions = yield* Session.Service
@@ -4980,8 +4982,14 @@ it.instance("one answer expires both moved prompts in its request", () =>
     const sharedRequest = JSON.stringify((yield* llm.inputs)[2])
     expect(sharedRequest).toContain("Find the brass key")
     expect(sharedRequest).toContain("Find the silver key")
+    expect((yield* sessions.get(sessionID)).metadata?.movedPromptAliases).toMatchObject({
+      [first.id]: movedFirst.info.id,
+      [second.id]: movedSecond.info.id,
+    })
+    yield* llm.text("the next answer")
+    yield* prompt.prompt(typedInput(sessionID, "Are there any other keys?"))
     expect((yield* sessions.get(sessionID)).metadata?.movedPromptAliases).toBeUndefined()
-    expect(yield* llm.calls).toBe(3)
+    expect(yield* llm.calls).toBe(4)
   }),
   30_000,
 )
