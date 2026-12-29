@@ -212,6 +212,20 @@ function isLoopTask(msg: SessionV1.WithParts) {
   return msg.parts.some((part) => part.type === "compaction" || part.type === "subtask")
 }
 
+/** The reply of a `!` command. It has no finish, like a step a killed engine left, but such a step starts with a step-start. */
+function isShellReply({ info, parts }: SessionV1.WithParts) {
+  return info.role === "assistant" && !info.finish && !parts.some((part) => part.type === "step-start") &&
+    parts.some((part) => part.type === "tool" && part.tool === ShellID.ToolID)
+}
+
+/** Whether the turn whose newest step is `step` goes on. A `!` command asks for no answer: the step before it decides. */
+function turnGoesOn(msgs: SessionV1.WithParts[], step: SessionV1.WithParts) {
+  if (!isShellReply(step)) return hasOutstandingTurn(step)
+  const last = newestStep(msgs.filter((msg) => !isShellReply(msg))).assistant
+  const before = last && !last.error && msgs.find((msg) => msg.info.id === last.id)
+  return !!before && hasOutstandingTurn(before)
+}
+
 /*
  * With `queued_prompts: "turn_end"`, a turn still in its tool chain reads no user input stored after its own prompt.
  * Those prompts and notes stay in history and the loop answers them once the turn ends. A compaction or subtask
@@ -220,8 +234,9 @@ function isLoopTask(msg: SessionV1.WithParts) {
 function holdForTurnEnd(msgs: SessionV1.WithParts[]) {
   const last = MessageV2.latest(msgs).assistant
   const step = last && msgs.findLast((msg) => msg.info.id === last.id)
-  if (!last?.finish || last.error || !step) return msgs
-  if (!hasOutstandingTurn(step)) return msgs
+  // A step without a finish is one a killed engine left: its prompt has no answer yet, and goes on alone too.
+  if (!last || last.error || !step || (last.summary && !last.finish)) return msgs
+  if (!turnGoesOn(msgs, step)) return msgs
   const prompt = msgs.find((msg) => msg.info.id === last.parentID)?.info
   if (!prompt) return msgs
   return msgs.filter(
@@ -307,7 +322,7 @@ function projectTurnHistory(
   const step = last && msgs.find((msg) => msg.info.id === last.id)
   // A pending continuation opens a turn of its own, though the step it was cut off after ended on tool calls.
   const active = !pinned && !canceled && !continuation && parent?.role === "user" && !!step && !last?.error &&
-    hasOutstandingTurn(step)
+    turnGoesOn(msgs, step)
   if (!pinned && !linked && rule.turnEnd && !canceled && !continuation && (active || !parent || !hasCompactionCohort(msgs, parent))) {
     return holdForTurnEnd(msgs)
   }
@@ -4468,7 +4483,8 @@ const layer = Layer.effect(
             const unread = last ? unreadAfter(history, last) : []
             // Once a person ended the turn, that goes without a continuation, which would take the ended work up again.
             // Input that cannot move behind the summary still needs one to be answered.
-            const ended = stopped && !owed?.resume && !unreadContinuation && unread.every(isRequeueable)
+            const over = stopped && !owed?.resume && !unreadContinuation
+            const ended = over && unread.every(isRequeueable)
             const profileDeferred = new Set(held.flatMap((msg) => !rule.turnEnd || (override && compareMessageTime(msg.info, override.info) >= 0)
               ? [msg.info.id] : []))
             // A request left pending, as by an abort or a revert, is older than what a person typed since: that waits
@@ -4480,6 +4496,11 @@ const layer = Layer.effect(
             for (const msg of meanwhile ?? []) if (isQueuedInput(msg)) profileDeferred.add(msg.info.id)
             if (inflight || task.auto) for (const msg of unread) {
               if (ended || isQueuedInput(msg)) profileDeferred.add(msg.info.id)
+            } else if (!stopped && !(last && MessageV2.isCanceled(last))) {
+              // At rest, a killed engine can have left a prompt it never read. A note asked for no turn, so on its own it is
+              // summarized, and what waited when a person stopped the session does not come back through a /compact.
+              const waits = unread.findIndex((msg) => isQueuedInput(msg) && msg.info.noReply !== true)
+              if (waits >= 0) for (const msg of unread.slice(waits)) if (isQueuedInput(msg)) profileDeferred.add(msg.info.id)
             }
             // Nor is a prompt behind a continuation nothing has read history yet, also when a killed engine left both.
             if (unreadContinuation) for (const msg of history) {
@@ -4508,6 +4529,7 @@ const layer = Layer.effect(
               resume: resume || meanwhile !== undefined,
               needed: task.overflow === true || rejected,
               ended,
+              answersOnly: over,
               // A command or an approved action's outcome cannot move behind the summary. A turn that has one to answer
               // goes on at once, and the canceled work with it, as nothing else would have it answered.
               owes: meanwhile?.every(isQueuedInput) ? owed?.owner : undefined,
