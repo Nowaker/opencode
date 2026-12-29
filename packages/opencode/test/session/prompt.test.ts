@@ -10019,3 +10019,49 @@ describe("busy stage", () => {
     30_000,
   )
 })
+
+describe("a turn stopped while two calls run", () => {
+  it.instance(
+    "throws nothing when they end one after the other",
+    () =>
+      Effect.gen(function* () {
+        const { directory } = yield* TestInstance
+        type Held = { readonly abort: AbortSignal; readonly finish: (output: string) => void; readonly fail: (error: Error) => void }
+        const calls = new Map<string, Held>()
+        const key = `test.stopped.${directory}`
+        const holder = globalThis as unknown as Record<string, unknown>
+        holder[key] = (name: string, abort: AbortSignal) =>
+          new Promise<string>((finish, fail) => void calls.set(name, { abort, finish, fail }))
+        yield* Effect.addFinalizer(() => Effect.sync(() => delete holder[key]))
+        yield* writeText(
+          path.join(directory, ".opencode", "tool", "stopped.ts"),
+          `export const call = { description: "held", args: { name: { type: "string" } }, execute: (args, context) => globalThis[${JSON.stringify(key)}](args.name, context.abort) }`,
+        )
+        const { llm } = yield* useServerConfig(twoModelCfg)
+        yield* llm.push(
+          reply().tool("stopped_call", { name: "first" }).tool("stopped_call", { name: "second" }).hang(),
+        )
+        const prompt = yield* SessionPrompt.Service
+        const chat = yield* (yield* Session.Service).create({ title: "Pinned", permission: allowAll })
+        const turn = yield* prompt
+          .prompt(queuedPrompt(chat.id, MessageID.ascending(), "do the work"))
+          .pipe(Effect.forkChild)
+        const held = (name: string) =>
+          pollWithTimeout(Effect.sync(() => calls.get(name)), `the ${name} call never ran`, "10 seconds")
+        const first = yield* held("first")
+        const second = yield* held("second")
+        first.abort.addEventListener("abort", () => first.fail(new Error("stopped")))
+
+        yield* prompt.cancel(chat.id, { requester: "tui", endsTurn: true })
+        yield* awaitWithTimeout(Fiber.join(turn), "the turn did not end", "10 seconds")
+        expect(second.abort.aborted).toBe(true)
+        // The AI SDK closed its stream at the first late result and threw at the second. Bun fails the test for that.
+        second.finish("late")
+        yield* Effect.promise(async () => {
+          for (let turn = 0; turn < 50; turn++) await new Promise((resolve) => setImmediate(resolve))
+        })
+      }),
+    { git: true },
+    30_000,
+  )
+})
