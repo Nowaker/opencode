@@ -168,6 +168,7 @@ import { TuiConfig, useTuiConfig } from "../../config"
 import { useClipboard } from "../../context/clipboard"
 import { reasoningSummary } from "../../context/thinking"
 import { getScrollAcceleration, keepScrollAnchor } from "../../util/scroll"
+import { wrapBesideFloat } from "../../util/float-wrap"
 import {
   isLandmark,
   navigationTargets,
@@ -683,9 +684,10 @@ export function Session(props: {
       height: dimensions().height,
     })
   })
-  const contentWidth = createMemo(() =>
-    TuiLayout.sessionContentWidth(dimensions().width, sidebarVisible() && !sidebarFloats()),
-  )
+  const floatSpace = () => dimensions().height - bottomRows() - TuiLayout.Session.paddingBottom - TuiLayout.Session.gap
+  // Blocks beside a floating sidebar wrap at the width they have beside a column, so what is chosen by width, such as a
+  // split diff, is chosen for that width everywhere.
+  const contentWidth = createMemo(() => TuiLayout.sessionContentWidth(dimensions().width, sidebarVisible()))
   const providers = createMemo(() => Model.index(sync.data.provider))
 
   const scrollAcceleration = createMemo(() => getScrollAcceleration(tuiConfig))
@@ -2132,7 +2134,16 @@ export function Session(props: {
                 ref={(r) => {
                   scroll = r
                   markTranscript(r)
-                  keepScrollAnchor(renderer, r)
+                  const anchor = keepScrollAnchor(renderer, r)
+                  if (tuiConfig.sidebar?.float)
+                    wrapBesideFloat(renderer, r, {
+                      rows: () =>
+                        sidebarVisible() && sidebarFloats()
+                          ? Math.min(sidebarRows() ?? 0, floatSpace()) + TuiLayout.Session.gap
+                          : undefined,
+                      columns: TuiLayout.Sidebar.width,
+                      placed: anchor.placed,
+                    })
                   // The JSX scroll listener runs before OpenTUI applies the wheel delta.
                   const processMouseEvent = r.processMouseEvent.bind(r)
                   r.processMouseEvent = (event) => {
@@ -2464,9 +2475,7 @@ export function Session(props: {
                   sessionID={route.sessionID}
                   onRows={setSidebarRows}
                   floating={
-                    sidebarFloats()
-                      ? dimensions().height - bottomRows() - TuiLayout.Session.paddingBottom - TuiLayout.Session.gap
-                      : undefined
+                    sidebarFloats() ? floatSpace() : undefined
                   }
                 />
               </Match>

@@ -40,14 +40,18 @@ export function keepScrollAnchor(renderer: CliRenderer, scroll: ScrollBoxRendera
     scroll.scrollTo(top)
   }
 
-  const keep = () => {
-    // Layout is computed here, but the scrollbox has not applied its new bounds.
-    pending = undefined
-    const old = previous
+  const measure = () => {
     previous = scroll.getChildren().map((child) => {
       const layout = child.getLayoutNode().getComputedLayout()
       return { id: child.id, top: layout.top, height: layout.height }
     })
+  }
+
+  const keep = () => {
+    // Layout is computed here, but the scrollbox has not applied its new bounds.
+    pending = undefined
+    const old = previous
+    measure()
     const top = scroll.scrollTop
     if (top >= scroll.scrollHeight - scroll.viewport.height) return
 
@@ -74,4 +78,6 @@ export function keepScrollAnchor(renderer: CliRenderer, scroll: ScrollBoxRendera
   scroll.content.on("resize", restore)
   scroll.viewport.on("resize", restore)
   scroll.once("destroyed", () => renderer.root.off("layout-changed", keep))
+  // For whoever changes the layout and sets the scroll position itself: takes the blocks where they are now.
+  return { placed: () => ((pending = undefined), measure()) }
 }
