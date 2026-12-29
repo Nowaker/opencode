@@ -1,14 +1,19 @@
 import type { TuiPlugin, TuiPluginApi } from "@opencode-ai/plugin/tui"
 import type { BuiltinTuiPlugin } from "../builtins"
-import { headingText, onHeaderClick } from "./click"
+import { onHeaderClick } from "./click"
 import { createEffect, createMemo, For, on, Show, createSignal } from "solid-js"
 import { unwrap } from "solid-js/store"
 import { TodoItem } from "../../component/todo-item"
 import { useTuiConfig } from "../../config"
 import { useClipboard } from "../../context/clipboard"
 import { copyText, onClick } from "../../ui/click"
+import type { MouseEvent } from "@opentui/core"
 
 const id = "internal:sidebar-todo"
+
+const marks = ["[ ]", "[•]", "[✓]"] as const
+type Mark = (typeof marks)[number]
+const mark = (status: string): Mark => (status === "completed" ? "[✓]" : status === "in_progress" ? "[•]" : "[ ]")
 
 function View(props: { api: TuiPluginApi; session_id: string }) {
   const [open, setOpen] = createSignal(true)
@@ -26,6 +31,15 @@ function View(props: { api: TuiPluginApi; session_id: string }) {
     return todoSummary(list(), tuiConfig.sidebar?.todo_summary_style ?? "progress")
   })
 
+  // A list too short to collapse has no buttons, and without them nothing may be hidden.
+  const buttons = () => tuiConfig.sidebar?.todo_filter === true && list().length > 2
+  const hidden = createMemo(() => (buttons() ? props.api.kv.get<readonly Mark[]>("sidebar_todo_hidden", []) : []))
+  const toggle = (item: Mark) =>
+    props.api.kv.set(
+      "sidebar_todo_hidden",
+      marks.filter((other) => hidden().includes(other) !== (other === item)),
+    )
+
   // "collapsed" folds the list when its last item completes and unfolds it when
   // open work returns; a click in between still toggles it as usual.
   createEffect(
@@ -39,19 +53,35 @@ function View(props: { api: TuiPluginApi; session_id: string }) {
       <box>
         <box flexDirection="row" gap={1} {...onHeaderClick(() => list().length > 2 && setOpen((x) => !x))}>
           <Show when={list().length > 2}>
-            <text fg={theme().text} ref={headingText}>
-              {open() ? "▼" : "▶"}
-            </text>
+            <text fg={theme().text}>{open() ? "▼" : "▶"}</text>
           </Show>
-          <text fg={theme().text} ref={headingText}>
+          <text fg={theme().text}>
             <b>Todo</b>
           </text>
           <Show when={summary()}>
             <text fg={theme().text}>{summary()}</text>
           </Show>
+          {/* Shown with the list they filter. */}
+          <Show when={buttons() && open()}>
+            <box flexDirection="row" gap={1} flexGrow={1} flexShrink={0} justifyContent="flex-end">
+              <For each={marks}>
+                {(item) => (
+                  <text
+                    fg={hidden().includes(item) ? theme().error : theme().success}
+                    {...onClick((event: MouseEvent) => {
+                      event.stopPropagation()
+                      toggle(item)
+                    })}
+                  >
+                    {item}
+                  </text>
+                )}
+              </For>
+            </box>
+          </Show>
         </box>
         <Show when={list().length <= 2 || open()}>
-          <For each={list()}>
+          <For each={list().filter((item) => !hidden().includes(mark(item.status)))}>
             {(item) => (
               <box {...onClick(() => pick(props.api, clipboard, item.content))}>
                 <TodoItem status={item.status} content={item.content} />

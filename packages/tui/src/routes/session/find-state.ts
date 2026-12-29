@@ -98,6 +98,8 @@ export function createFindState(options: {
       : -1
   })
   const active = () => matches()[activeIndex()]
+  /** The choice of the active match: a new object each time find goes to one. */
+  const chosen = () => (activeIndex() === -1 ? undefined : selection())
 
   function setActive(match: FindMatch | undefined) {
     const current = request()
@@ -233,6 +235,7 @@ export function createFindState(options: {
     },
     active,
     activeIndex,
+    chosen,
     select,
     setActive,
     step,

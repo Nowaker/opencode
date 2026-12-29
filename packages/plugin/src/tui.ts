@@ -732,7 +732,8 @@ export type TuiSessionOptionRow = {
   /** Differs from what the session gets without anyone choosing. */
   changed: boolean
   editable: boolean
-  choices?: { value: string; label: string }[]
+  /** `detail` says what a choice comes to that has no value of its own, such as `inherit`; shown dimmed behind the label. */
+  choices?: { value: string; label: string; detail?: string }[]
   details?: { label: string; value: string }[]
 }
 
@@ -740,8 +741,10 @@ export type TuiSessionOptions = { sessionID: string | null; rows: TuiSessionOpti
 
 /** Where the prompt's advanced options modal reads its session rows. Without one, it shows the prompt's own options only. */
 export type TuiSessionOptionsSource = {
+  /** Older sources reject a home target's directory. Send it only after they opt in. */
+  supportsHomeDirectory?: true
   /** A home prompt has no `sessionID` and names the agent and model it will start on. Undefined: nothing to show. */
-  read: (target: { sessionID?: string; agent?: string; model?: string; variant?: string }) => Promise<TuiSessionOptions | undefined>
+  read: (target: { sessionID?: string; agent?: string; model?: string; variant?: string; directory?: string }) => Promise<TuiSessionOptions | undefined>
   /** Sets one editable session row and answers the new options; a refusal rejects with a message to show. */
   write?: (input: { sessionID: string; key: string; value: string }) => Promise<TuiSessionOptions | undefined>
 }
@@ -749,6 +752,50 @@ export type TuiSessionOptionsSource = {
 export type TuiSessionOptionsApi = {
   /** The newest registration wins; disposing it restores the one before. */
   register: (source: TuiSessionOptionsSource) => () => void
+}
+
+/** A failed turn, or an error opencode reports without a message. */
+export type TuiTurnErrorInput = {
+  sessionID?: string
+  messageID?: string
+  providerID?: string
+  modelID?: string
+  /** The error as stored: its `name`, and `data` with the message and whatever else came with it. */
+  error: { name: string; data?: unknown }
+  /** The session's newest turn, with nothing after it. The card is described again when that ends. */
+  newest: boolean
+  /** Aborts when the card leaves the screen or is described again; a later answer is ignored after that. */
+  signal: AbortSignal
+}
+
+export type TuiTurnErrorAction = { id: string; label: string }
+
+export type TuiTurnErrorCard = {
+  /** What went wrong, on one line. */
+  title: string
+  /** What happens next. */
+  next?: string
+  /** The provider's request ID, copied on a click once the details are open. */
+  requestID?: string
+  /** The complete error, shown as written. Called once, when the user first opens, copies or searches it. */
+  details: () => string
+  /** Shown before "details"; a click hands the ID to `act`. */
+  actions?: TuiTurnErrorAction[]
+}
+
+/** Words for the card of a failed turn. Without a source, opencode shows the error's own first sentence. */
+export type TuiTurnErrorSource = {
+  /**
+   * Called once per card and again when its input, the stored error included, changes, never on a repaint. It answers synchronously; `change`
+   * replaces the answer later, until `input.signal` aborts.
+   */
+  describe: (input: TuiTurnErrorInput, change: (card: TuiTurnErrorCard) => void) => TuiTurnErrorCard
+  act?: (input: { sessionID: string; messageID: string; actionID: string }) => void
+}
+
+export type TuiTurnErrorsApi = {
+  /** The newest registration wins; disposing it restores the one before. */
+  register: (source: TuiTurnErrorSource) => () => void
 }
 
 export type TuiActivityEvent = {
@@ -782,6 +829,7 @@ export type TuiPluginApi = {
   click: TuiClick
   blocks: TuiMessageBlocks
   sessionOptions: TuiSessionOptionsApi
+  turnErrors: TuiTurnErrorsApi
   keys: TuiKeys
   keymap: TuiKeymap
   mode: TuiModeApi

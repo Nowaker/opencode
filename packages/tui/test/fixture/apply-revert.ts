@@ -7,6 +7,7 @@ import { Effect } from "effect"
 import { Global } from "@opencode-ai/core/global"
 import type { BuiltinTuiPlugin } from "../../src/feature-plugins/builtins"
 import type { ApprovedActivitySource } from "../../src/routes/session/approved-action"
+import type { BashBackgroundOwner } from "../../src/routes/session/bash-background-action"
 import type { NextTurnSource } from "../../src/component/prompt/next-turn"
 import { tmpdir } from "./fixture"
 import { pluginMeta, withSlots } from "./sidebar"
@@ -85,6 +86,10 @@ export async function withApp(
     turns?: boolean
     /** A second primary agent, `plan`, and a second model, `other`, with variants, to choose between. */
     choices?: boolean
+    /** Providers the server lists after `test`, to search and tell apart in a model list. */
+    providers?: readonly { id: string; name: string; models: readonly { id: string; name: string; release_date: string }[] }[]
+    /** Models the user had marked as favorites before the TUI started. */
+    favorites?: readonly { providerID: string; modelID: string }[]
     /** Agents and models, by name or ID, the server no longer lists; read on every request, so a test can add to it. */
     gone?: string[]
     /** The session behind `forkID` is a subagent of this one, whose screen has no prompt. */
@@ -97,13 +102,17 @@ export async function withApp(
     withoutMessageCut?: boolean
     /** The embedded owner's approved action activity; without it the TUI runs with no owner capability. */
     approvedAction?: ApprovedActivitySource
+    /** The owner's move of a running Bash command to the background; without it the TUI offers none. */
+    bashBackground?: BashBackgroundOwner
     /** The owner's next-turn override; without it the TUI offers none. */
     nextTurn?: NextTurnSource
     /** Built-in plugins to load, such as sidebar sections; the rig loads none by default. */
     plugins?: BuiltinTuiPlugin[]
     /** tui.json settings the scenario runs under, beside the defaults. */
     config?: Parameters<typeof createTuiResolvedConfig>[0]
-    history?: (url: URL, messages: readonly (typeof transcript)[number][]) => Response
+    history?: (url: URL, messages: readonly (typeof transcript)[number][]) => Response | Promise<Response>
+    /** The agent and model the server has on the session's row; none without it. */
+    row?: Pick<Session, "agent" | "model">
     /** Messages the server holds that no page of `history` returned yet. */
     unread?: readonly { readonly info: { readonly id: string } }[]
     /** A message the server fails to read by its ID. */
@@ -113,6 +122,7 @@ export async function withApp(
 ) {
   await using tmp = await tmpdir()
   await Bun.write(`${tmp.path}/kv.json`, JSON.stringify(options.mode ? { theme_mode_lock: options.mode } : {}))
+  if (options.favorites) await Bun.write(`${tmp.path}/model.json`, JSON.stringify({ favorite: options.favorites }))
   const setup = await createTestRenderer({ width: options.width, height: options.height ?? 40, useThread: false, autoFocus: false })
   const core = await import("@opentui/core")
   mock.module("@opentui/core", () => ({
@@ -124,11 +134,11 @@ export async function withApp(
     },
   }))
   const server = {
-    session: { ...session, revert: options.reverted ? { messageID: "msg_0003" } : undefined },
+    session: { ...session, ...options.row, revert: options.reverted ? { messageID: "msg_0003" } : undefined },
     messages: transcript,
   }
   const events = createEventSource()
-  const requests: { method: string; path: string; body?: string }[] = []
+  const requests: { method: string; path: string; search: string; body?: string }[] = []
   const gates = new Map<string, PromiseWithResolvers<Response>[]>()
   const checks = new Set<() => void>()
   const check = () => checks.forEach((run) => run())
@@ -189,6 +199,14 @@ export async function withApp(
                 : {}),
             },
           },
+          ...(options.providers ?? []).map((provider) => ({
+            id: provider.id,
+            name: provider.name,
+            source: "config",
+            env: [],
+            options: {},
+            models: Object.fromEntries(provider.models.map((item) => [item.id, { ...item, providerID: provider.id }])),
+          })),
         ],
         default: { [model.providerID]: model.modelID },
       })
@@ -199,6 +217,7 @@ export async function withApp(
       const call = {
         method: request.method,
         path: new URL(request.url).pathname,
+        search: new URL(request.url).search,
         ...(written(request.method) ? { body: await request.clone().text() } : {}),
       }
       requests.push(call)
@@ -230,6 +249,7 @@ export async function withApp(
         fetch,
         events: events.source,
         approvedAction: options.approvedAction,
+        bashBackground: options.bashBackground,
         nextTurn: options.nextTurn,
         clipboard,
         args: { continue: true },
@@ -302,7 +322,7 @@ function createRig(input: {
   api: TuiPluginApi
   setup: Awaited<ReturnType<typeof createTestRenderer>>
   server: { session: Session; messages: typeof transcript }
-  requests: { method: string; path: string; body?: string }[]
+  requests: { method: string; path: string; search: string; body?: string }[]
   gates: Map<string, PromiseWithResolvers<Response>[]>
   checks: Set<() => void>
   copied: string[]
@@ -368,6 +388,9 @@ function createRig(input: {
       input.requests.filter((call) => call.method === method && call.path === path).length,
     bodies: (path: string, method = "POST") =>
       input.requests.flatMap((call) => (call.method === method && call.path === path ? [JSON.parse(call.body ?? "null")] : [])),
+    /** The query of each POST to `path`. */
+    queries: (path: string) =>
+      input.requests.flatMap((call) => (call.method === "POST" && call.path === path ? [new URLSearchParams(call.search)] : [])),
     /** Holds the next POST or PUT to `path` until the scenario answers it. */
     gate(path: string) {
       const gate = Promise.withResolvers<Response>()
@@ -450,12 +473,16 @@ function createRig(input: {
         line.spans.some((span) => span.text.includes(text) && rgb(span.bg).join(",") === expected),
       )
     },
-    /** The drawn foreground of the first span holding `text` on the line that also holds `row`, as 0-255 RGB. */
-    fg(text: string, row = text) {
+    /** The first drawn span holding `text` on the line that also holds `row`. */
+    span(text: string, row = text) {
       const line = input.setup
         .captureSpans()
         .lines.find((item) => item.spans.map((span) => span.text).join("").includes(row) && item.spans.some((span) => span.text.includes(text)))
-      const span = line?.spans.find((item) => item.text.includes(text))
+      return line?.spans.find((item) => item.text.includes(text))
+    },
+    /** That span's foreground, as 0-255 RGB. */
+    fg(text: string, row = text) {
+      const span = this.span(text, row)
       return span && rgb(span.fg)
     },
     /** The text of every crossed-out span on screen. */

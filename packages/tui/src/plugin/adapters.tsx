@@ -49,6 +49,7 @@ type Input = {
   click: TuiPluginApi["click"]
   blocks: TuiPluginApi["blocks"]
   sessionOptions: TuiPluginApi["sessionOptions"]
+  turnErrors: TuiPluginApi["turnErrors"]
 }
 
 function routeNavigate(route: ReturnType<typeof useRoute>, name: string, params?: Record<string, unknown>) {
@@ -148,7 +149,7 @@ function stateApi(sync: ReturnType<typeof useSync>): TuiPluginApi["state"] {
         return sync.data.message[sessionID] ?? []
       },
       status(sessionID) {
-        return sync.data.session_status[sessionID]
+        return sync.session.reported(sessionID)
       },
       permission(sessionID) {
         return sync.data.permission[sessionID] ?? []
@@ -221,6 +222,7 @@ export function createTuiApiAdapters(input: Input): Omit<TuiPluginApi, "lifecycl
     click: input.click,
     blocks: input.blocks,
     sessionOptions: input.sessionOptions,
+    turnErrors: input.turnErrors,
     keys: {
       formatSequence(parts) {
         return Keymap.formatKeySequence(parts, input.tuiConfig)

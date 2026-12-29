@@ -46,7 +46,7 @@ const ESC = "\x1b"
 // Picks `value` for the session row showing `shown`: a click opens its choices, typing filters them.
 async function choose(rig: Rig, row: "Auto-switch" | "Auto-return", shown: string, value: "Inherit" | "On" | "Off") {
   await rig.click(shown, row)
-  await rig.until(`the ${row} choices`, () => rig.frame().includes("Inherit") && !rig.frame().includes("This session"))
+  await rig.until(`the ${row} choices`, () => rig.frame().includes("Inherit") && !rig.frame().includes("This session") && rig.filterFocused())
   await rig.press(value)
   await rig.press(ENTER)
 }
@@ -56,7 +56,7 @@ test("the toggle beside the model saves through the owner, shows Saving, and kee
   await withApp({ width: 100, autoSwitch: () => json(server.status) }, async (rig) => {
     await rig.ready("second answer")
     // Nothing differs from the defaults, so the prompt shows no summary and the session's state stays out of sight.
-    expect(rig.frame()).not.toContain("▸ Advanced")
+    expect(rig.frame()).not.toContain("≡ Advanced")
     rig.setDraft("half-typed thought")
     await rig.press(CTRL_O)
     await rig.until("the session row", () => switchRow(rig.frame()).includes("On · default"))
@@ -77,7 +77,7 @@ test("the toggle beside the model saves through the owner, shows Saving, and kee
     expect(switchRow(rig.frame())).not.toContain("Saving")
     await rig.press(ESC)
     // A choice of the session's own now differs from what it gets by itself, so the summary names it.
-    await rig.until("the summary", () => rig.frame().includes("▸ Advanced: session auto-switch off"))
+    await rig.until("the summary", () => rig.frame().includes("≡ Advanced session auto-switch off"))
     expect(rig.draft().input).toBe("half-typed thought")
   })
 })
@@ -111,7 +111,7 @@ test("/auto-switch toggles from the keyboard without sending a prompt", async ()
       { action: "set-preference", preference: "on", ownerEpoch: "epoch-1", revision: 3 },
     ])
     saved.resolve(json(status({ preference: "on", reason: "session-on", revision: 4 })))
-    await rig.until("the summary", () => rig.frame().includes("▸ Advanced: session auto-switch on"))
+    await rig.until("the summary", () => rig.frame().includes("≡ Advanced session auto-switch on"))
     await rig.press(CTRL_O)
     await rig.until("the owner's acknowledgement", () => /On\s*$/.test(switchRow(rig.frame()).trimEnd()))
     expect(rig.draft().input).toBe("")

@@ -111,7 +111,7 @@ test("a copy made in the TUI gives back the times as written, whole, across bloc
     expect(app.renderer.getSelection()?.getSelectedText()).toBe(
       "Deploy at 2026-11-29T05:57Z, done 05:57Z. Later 2026-11-29T13:00Z.",
     )
-    expect(Selection.copy(app.renderer, toast, clipboard)).toBe(true)
+    expect(Selection.copy(app.renderer, toast, clipboard, "shown")).toBe(true)
     expect(copied).toEqual(["Deploy at 2026-11-29T05:57Z, done 05:57Z. Later 2026-11-29T13:00Z."])
 
     // Ends inside the first converted time: the time is copied whole, never a piece of its label.

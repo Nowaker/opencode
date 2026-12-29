@@ -312,3 +312,47 @@ test("a plugin's session options source reaches the host and is unregistered whe
     restore()
   }
 })
+
+test("a plugin's turn error words reach the host and are unregistered when the plugin unloads", async () => {
+  await using tmp = await tmpdir({
+    init: async (dir) => {
+      const file = path.join(dir, "plugin.ts")
+      await Bun.write(
+        file,
+        `export default {
+  id: "demo.turn-errors",
+  tui: async (api) => {
+    api.turnErrors.register({ describe: () => ({ title: "", details: () => "" }) })
+  },
+}
+`,
+      )
+      return { spec: pathToFileURL(file).href }
+    },
+  })
+
+  const { config, restore } = mockTuiRuntime(tmp.path, [tmp.extra.spec])
+  const registered: unknown[] = []
+  const state = { removed: 0 }
+  const api = {
+    ...createTuiPluginApi(),
+    turnErrors: {
+      register: (source: unknown) => {
+        registered.push(source)
+        return () => {
+          state.removed++
+        }
+      },
+    },
+  }
+  try {
+    await TuiPluginRuntime.init({ api, config })
+    expect(registered).toHaveLength(1)
+    expect(state.removed).toBe(0)
+    await TuiPluginRuntime.dispose()
+    expect(state.removed).toBe(1)
+  } finally {
+    await TuiPluginRuntime.dispose()
+    restore()
+  }
+})

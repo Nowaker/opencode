@@ -1,5 +1,5 @@
 import { createMemo, createSignal, For, Show, type JSX } from "solid-js"
-import { MouseButton, type MouseEvent } from "@opentui/core"
+import { MouseButton, type MouseEvent, type TextRenderable } from "@opentui/core"
 import { useRenderer } from "@opentui/solid"
 import type { Part } from "@opencode-ai/sdk/v2"
 import { splitVibetermHead } from "@opencode-ai/core/util/vibeterm-head"
@@ -8,6 +8,7 @@ import { useTheme } from "../../context/theme"
 import { toolInputColors } from "../../theme/tool-code"
 import { SplitBorder } from "../../ui/border"
 import { copyText, onClick } from "../../ui/click"
+import { COLLAPSE_HINT, markCollapsed } from "../../ui/collapsed-copy"
 import { idUnder } from "../../ui/id-click"
 import { useToast } from "../../ui/toast"
 import { yamlSegments } from "../../util/message-blocks"
@@ -137,6 +138,18 @@ export function VibetermSection(props: { head: VibetermHead; children?: JSX.Elem
   const expanded = () => provenanceExpanded(props.head.id) ? expansion() : undefined
   const fields = createMemo(() => yamlSegments(expanded()?.fields ?? props.head.fields))
   const colors = createMemo(() => toolInputColors(theme))
+  const hint = () =>
+    expanded()
+      ? `▾ ${COLLAPSE_HINT}`
+      : `▸ ${expansion()?.count} ${expansion()?.count === 1 ? "field" : "fields"} in the full record · Click to expand`
+  // The fields stand for what a click on the section shows; with none shown, the hint does.
+  const collapsed = () => {
+    const found = expanded() ? undefined : expansion()
+    if (!found) return
+    const full = found.body === undefined ? found.fields : `${found.fields}\n\nFull message as delivered\n${found.body}`
+    const shown = new Set(props.head.fields.split("\n"))
+    return { full, hiddenLines: full.split("\n").filter((line) => line && !shown.has(line)).length }
+  }
   const click = onClick((event: MouseEvent) => {
     if (idUnder(renderer.currentRenderBuffer, event)) return
     event.stopPropagation()
@@ -162,7 +175,7 @@ export function VibetermSection(props: { head: VibetermHead; children?: JSX.Elem
         flexShrink={0}
       >
         <Show when={fields().length}>
-          <text fg={theme.text}>
+          <text fg={theme.text} ref={(target: TextRenderable) => markCollapsed(target, collapsed)}>
             <For each={fields()}>{(segment) => <span style={{ fg: colors()[segment.kind] }}>{segment.text}</span>}</For>
           </text>
         </Show>
@@ -173,13 +186,14 @@ export function VibetermSection(props: { head: VibetermHead; children?: JSX.Elem
           {props.children}
         </Show>
         <Show when={expansion()}>
-          {(full) => (
-            <text fg={theme.textMuted}>
-              {expanded()
-                ? "▾ Click to collapse"
-                : `▸ ${full().count} ${full().count === 1 ? "field" : "fields"} in the full record · Click to expand`}
-            </text>
-          )}
+          <text
+            fg={theme.textMuted}
+            ref={(target: TextRenderable) =>
+              markCollapsed(target, () => ({ hint: hint(), ...(fields().length ? {} : collapsed()) }))
+            }
+          >
+            {hint()}
+          </text>
         </Show>
       </box>
     </box>

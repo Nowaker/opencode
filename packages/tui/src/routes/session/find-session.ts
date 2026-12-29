@@ -98,6 +98,11 @@ export function useSessionFind(input: {
     const hit = find.active()
     if (hit) return position(hit.id)?.anchorID
   })
+  /** What find is on, while that is in one of these rows. */
+  const revealing = (...anchorIDs: string[]) => {
+    const at = revealed()
+    return at !== undefined && anchorIDs.includes(at) ? find.chosen() : undefined
+  }
   const focus = useFindFocus({
     opened: find.isOpen,
     open: find.open,
@@ -233,6 +238,7 @@ export function useSessionFind(input: {
     find,
     focus,
     revealed,
+    revealing,
     olderView,
     older,
     partial,
