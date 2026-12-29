@@ -77,8 +77,7 @@ export function followsUp(parts: readonly Part[]) {
 }
 
 function holdsOnly(parts: readonly Part[], accept: (part: TextPart) => boolean) {
-  const automatic = parts.filter(isAutomatic)
-  return automatic.length > 0 && automatic.every(accept) && !parts.some((part) => part.type === "text" && !part.synthetic)
+  return automaticOnly(parts) && parts.filter(isAutomatic).every(accept)
 }
 
 export function typedText(parts: readonly Part[]) {

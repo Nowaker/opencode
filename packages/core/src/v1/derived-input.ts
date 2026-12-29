@@ -33,19 +33,17 @@ export type OmoDirective = (typeof DIRECTIVE_TEXTS)[number][0] | "continuation"
 /**
  * Which of its own directives (a to-do reminder, a loop's next round) Oh My OpenAgent wrote this part as, "continuation"
  * for one not known here. OMO marks them `compaction_continue` like a compaction's own continuation, to have them
- * scheduled alike, so that mark alone does not say a compaction wrote the part. Older ones have only OMO's
- * marker in the text, which its background notices and a quote of one, as in an attached file, have too: without the
- * mark only a text known here is a directive.
+ * scheduled alike, so that mark alone does not say a compaction wrote the part. Older ones have that mark and OMO's
+ * marker in the text. The text alone proves nothing: an attached file is stored as its bare content, which can be a copy.
  */
 export function omoDirective(part: InputPart): OmoDirective | undefined {
   if (part.type !== "text" || !part.synthetic) return
   const text = part.text ?? ""
   const stored = part.metadata?.omoDirective
-  if (stored === undefined && !INTERNAL_INITIATOR.test(text)) return
+  if (stored === undefined && !(part.metadata?.compaction_continue === true && INTERNAL_INITIATOR.test(text))) return
   const kind = typeof stored === "object" && stored !== null && "kind" in stored ? stored.kind : undefined
-  const known = DIRECTIVE_TEXTS.find(([name]) => name === kind) ?? DIRECTIVE_TEXTS.find(([, pattern]) => pattern.test(text))
-  if (known) return known[0]
-  return stored !== undefined || part.metadata?.compaction_continue === true ? "continuation" : undefined
+  return (DIRECTIVE_TEXTS.find(([name]) => name === kind) ?? DIRECTIVE_TEXTS.find(([, pattern]) => pattern.test(text)))?.[0] ??
+    "continuation"
 }
 
 /** Whether a compaction wrote the part, to go on with the work it interrupted. */
