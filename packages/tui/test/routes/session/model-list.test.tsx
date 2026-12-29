@@ -481,6 +481,37 @@ test.each(pickers.flatMap((picker) => [60, 44].map((width) => [picker, width] as
   },
 )
 
+// One long word each. The second three have a sibling that is short, so all of the rest differs from it.
+const packed = [
+  ["Claude Opus 5.6", ["claudeopus0123456789a0123456789preview", "claudeopus0123456789b0123456789preview"]],
+  ["Claude Opus 5.6 Dated", ["claudeopus", "claudeopus9876543210x9876543210preview", "claudeopus9876543210y9876543210preview"]],
+] as const
+const packedProviders = [
+  {
+    id: "openrouter",
+    name: "OpenRouter",
+    models: packed.flatMap(([name, ids]) => ids.map((id) => ({ id, name, release_date: "2026-11-01" }))),
+  },
+]
+
+test.each(pickers.flatMap((picker) => [60, 44].map((width) => [picker, width] as const)))(
+  "%s: IDs of one word that differ in one character in the middle keep it at %i columns",
+  async (picker, width) => {
+    for (const config of [{}, byID])
+      await withApp({ width, height: 60, providers: packedProviders, nextTurn: owner().source, config }, async (rig) => {
+        const tellsApart = () => {
+          const lines = models(rig, picker).filter((line) => /^(Cla|openrouter)/.test(line))
+          expect(lines).toHaveLength(5)
+          expect([...new Set(lines)]).toEqual(lines)
+        }
+        await open(rig, picker)
+        tellsApart()
+        await search(rig, picker, "opus")
+        tellsApart()
+      })
+  },
+)
+
 // A dialog that puts its cursor somewhere in a timer set it when the filter changed. One set now runs after it.
 const settled = () => new Promise((resolve) => setTimeout(resolve, 1))
 

@@ -6,7 +6,7 @@ import { findContrast } from "../routes/session/find-contrast"
 import type { DialogSelectRow } from "../ui/dialog-select"
 import { contrast } from "../util/contrast"
 import { matchedPositions, searchWords, type SearchedModel } from "../util/model-search"
-import { differingSpans, join, leastWidth, shorten, slice, tellingSpans, width, type MarkedText, type Span } from "../util/marked-text"
+import { differingSpans, join, leastWidth, shorten, slice, tellingSpans, width, type MarkedText, type Telling } from "../util/marked-text"
 import { stringWidth } from "../util/tool-input"
 
 /** What a model list's line shows. */
@@ -90,7 +90,7 @@ export function matchStyle(theme: Theme, state: DialogSelectRow["state"]): Style
 const block = (fg: RGBA, bg: RGBA): Style => ({ fg: findContrast(fg, bg), bg, attributes: TextAttributes.BOLD })
 
 /** For the ID of each model whose provider has another one of the same name: what in its model ID tells them apart. */
-function twinSpans(models: readonly SearchedModel[]): ReadonlyMap<string, Span> {
+function twinSpans(models: readonly SearchedModel[]): ReadonlyMap<string, Telling> {
   return new Map(
     Object.values(Object.groupBy(models, (model) => `${model.providerID.text}\n${model.name.text}`)).flatMap(
       (twins = []) => {
@@ -128,7 +128,7 @@ function layoutModelLine(
   }: {
     words: readonly string[]
     columns: number
-    telling: Record<"ids" | "names" | "twins", ReadonlyMap<string, Span>>
+    telling: Record<"ids" | "names" | "twins", ReadonlyMap<string, Telling>>
   },
 ): MarkedText[] {
   const model = line.model

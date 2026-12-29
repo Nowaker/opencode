@@ -3,7 +3,10 @@ import { stringWidth } from "./tool-input"
 /** A stretch of a line. `marks` is as long as `text`, with a "^" under every matched letter. */
 export type MarkedText = { readonly text: string; readonly marks: string; readonly weak?: "detail" | "end" }
 
-export type Span = { readonly start: number; readonly end: number }
+type Span = { readonly start: number; readonly end: number }
+
+/** What of a text tells it from others, and the `least` of it that still does where all of it does not fit. */
+export type Telling = Span & { readonly least?: Span }
 
 const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" })
 const ELLIPSIS: MarkedText = { text: "…", marks: " " }
@@ -58,7 +61,7 @@ export function tellingSpans(texts: readonly string[]): ReadonlyMap<string, Span
 const WORD_BEFORE = /(?:\d+[.-](?=\d{1,2}(?!\d)))?[\p{L}\p{N}]+[^\p{L}\p{N}]*$/u
 
 /** Where these texts differ, for `shorten` to keep: from the word the first difference is in or behind to the last one. */
-export function differingSpans(texts: readonly string[]): ReadonlyMap<string, Span> {
+export function differingSpans(texts: readonly string[]): ReadonlyMap<string, Telling> {
   const shortest = Math.min(...texts.map((text) => text.length))
   const common = (at: (text: string, index: number) => string, most: number) => {
     const index = Array.from({ length: most }, (_, index) => index).find((index) =>
@@ -76,10 +79,24 @@ export function differingSpans(texts: readonly string[]): ReadonlyMap<string, Sp
         {
           start: before - (text.slice(0, before).match(WORD_BEFORE)?.[0].length ?? 0),
           end: last + (text.slice(last).match(/^[^\p{L}\p{N}]*[\p{L}\p{N}]+/u)?.[0].length ?? 0),
+          least: ownPiece(
+            text,
+            texts.filter((other) => other !== text),
+          ),
         },
       ] as const
     }),
   )
+}
+
+/** The shortest piece of the text that no other has. One that is a part of another has none, but then the other does. */
+function ownPiece(text: string, others: readonly string[]): Span | undefined {
+  const bounds = [...Array.from(graphemes.segment(text), (item) => item.index), text.length]
+  for (let size = 1; size < bounds.length; size++)
+    for (let index = 0; index + size < bounds.length; index++) {
+      const piece = { start: bounds[index], end: bounds[index + size] }
+      if (!others.some((other) => other.includes(text.slice(piece.start, piece.end)))) return piece
+    }
 }
 
 /** The columns `shorten` needs to keep this span of the text. */
@@ -96,7 +113,7 @@ export const leastWidth = (text: string, telling: Span) =>
 export function shorten(
   part: MarkedText,
   room: number,
-  { telling, share = 0.5 }: { telling?: Span; share?: number } = {},
+  { telling, share = 0.5 }: { telling?: Telling; share?: number } = {},
 ): MarkedText {
   if (width(part) <= room) return part
   if (room < 1) return slice(part, 0, 0)
@@ -107,8 +124,12 @@ export function shorten(
     start: run.index,
     end: run.index + run[0].length,
   }))
-  const always = telling ? [telling] : []
-  for (const spans of [[...always, ...matches], [...always, ...matches.slice(0, 1)], always]) {
+  const tellings = telling ? [[telling], ...(telling.least ? [[telling.least]] : [])] : [[]]
+  for (const spans of tellings.flatMap((always) => [
+    [...always, ...matches],
+    [...always, ...matches.slice(0, 1)],
+    always,
+  ])) {
     if (spans.every((span) => span.end <= first.text.length || span.start >= part.text.length - last.text.length))
       return once
     const kept = keep(part, merge(spans), room)
@@ -140,8 +161,10 @@ const merge = (spans: readonly Span[]) =>
     .reduce<Span[]>((merged, span) => {
       const last = merged[merged.length - 1]
       // A gap of one character takes the column its ellipsis would.
-      if (!last || span.start > last.end + 1) return [...merged, span]
-      return [...merged.slice(0, -1), { start: last.start, end: Math.max(last.end, span.end) }]
+      const joins = last && span.start <= last.end + 1
+      if (joins) merged.pop()
+      merged.push(joins ? { start: last.start, end: Math.max(last.end, span.end) } : span)
+      return merged
     }, [])
 
 const head = (part: MarkedText, room: number) => slice(part, 0, fitting(characters(part.text), room))
