@@ -146,7 +146,7 @@ test("the override is set from the modal, waits at the bottom of the transcript,
     expect(fake.writes[2]).toEqual({ agent: "plan", model: { providerID: "test", modelID: "other" }, variant: "max" })
 
     await rig.press(ESC)
-    await rig.until("the advanced options", () => rig.frame().includes("Advanced options"))
+    await rig.until("the advanced options again", () => rig.frame().includes("Advanced options"))
     await rig.press(ESC)
     await rig.until("the dialog to close", () => !rig.frame().includes("Advanced options"))
     // Editing started no turn and left the draft alone.
@@ -293,7 +293,7 @@ test("a model default opened before the owner answered says Loading, then become
     await rig.ready("second answer")
     const openRow = async () => {
       await rig.press(CTRL_O)
-      await rig.until("the Spawn row", () => rig.frame().includes("Advanced options") && rig.frame().includes("Spawn model"))
+      await rig.until("the Spawn row", () => rig.filterFocused() && rig.frame().includes("Advanced options") && rig.frame().includes("Spawn model"))
       await rig.click("Spawn model")
       await rig.until("Loading", () => rig.frame().includes("Loading…") && !rig.frame().includes("read-only"))
     }

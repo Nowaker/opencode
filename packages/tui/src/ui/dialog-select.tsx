@@ -9,7 +9,7 @@ import {
   type TextRenderable,
 } from "@opentui/core"
 import type { Binding } from "@opentui/keymap"
-import { useTheme, selectedForeground } from "../context/theme"
+import { useTheme, selectedForeground, weakerText } from "../context/theme"
 import { entries, filter, flatMap, groupBy, pipe } from "remeda"
 import { batch, createEffect, createMemo, createSignal, For, Show, type JSX, on, onCleanup } from "solid-js"
 import { createStore } from "solid-js/store"
@@ -72,6 +72,8 @@ export interface DialogSelectOption<T = any> {
   titleView?: JSX.Element
   value: T
   description?: string
+  /** Keeps the description weaker than the title on the highlighted row too: fainter where the theme allows it, and never bold. */
+  dimDescription?: boolean
   details?: string[]
   footer?: JSX.Element | string
   titleWidth?: number
@@ -582,7 +584,7 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
               {props.title}
             </text>
           )}
-          <text fg={theme.textMuted} onMouseUp={(event: MouseEvent) => isClick(event) && dialog.clear()}>
+          <text fg={theme.textMuted} onMouseUp={(event: MouseEvent) => isClick(event) && dialog.back()}>
             esc
           </text>
         </box>
@@ -722,6 +724,8 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
                               truncateTitle={option.truncateTitle}
                               localizeTitle={option.localizeTitle}
                               description={option.description !== category ? option.description : undefined}
+                              dimDescription={option.dimDescription}
+                              bg={option.bg}
                               active={active()}
                               current={current()}
                               muted={actionFocused()}
@@ -766,6 +770,9 @@ function Option(props: {
   title: string
   titleView?: JSX.Element
   description?: string
+  dimDescription?: boolean
+  /** The highlighted row's own background, when it is not the theme's. */
+  bg?: RGBA
   active?: boolean
   current?: boolean
   muted?: boolean
@@ -807,6 +814,11 @@ function Option(props: {
     if (!title || !target) return
     record(target, title.text + (props.description ? ` ${props.description}` : ""), title.spans)
   })
+  const highlighted = () => props.active && !props.muted
+  const descriptionColor = () => {
+    if (!highlighted()) return theme.textMuted
+    return props.dimDescription ? weakerText(fg, props.bg ?? theme.primary) : fg
+  }
   const text = createMemo(() => {
     if (props.active && !props.muted) return fg
     if (props.muted && (props.active || props.current)) return theme.textMuted
@@ -829,7 +841,7 @@ function Option(props: {
       <text
         flexGrow={1}
         fg={text()}
-        attributes={props.active && !props.muted ? TextAttributes.BOLD : undefined}
+        attributes={highlighted() && !props.dimDescription ? TextAttributes.BOLD : undefined}
         overflow="hidden"
         wrapMode="none"
         paddingLeft={3}
@@ -841,10 +853,12 @@ function Option(props: {
               {(segment) => (segment.time ? <u>{segment.text}</u> : <span>{segment.text}</span>)}
             </For>
           ) : (
-            truncated(props.title)
+            <Show when={highlighted() && props.dimDescription} fallback={truncated(props.title)}>
+              <b>{truncated(props.title)}</b>
+            </Show>
           ))}
         <Show when={props.description}>
-          <span style={{ fg: props.active && !props.muted ? fg : theme.textMuted }}> {props.description}</span>
+          <span style={{ fg: descriptionColor() }}> {props.description}</span>
         </Show>
       </text>
       <Show when={props.footer}>

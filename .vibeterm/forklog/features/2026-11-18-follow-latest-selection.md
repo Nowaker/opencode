@@ -4,9 +4,9 @@
 
 - Status: active
 - Integration branch: `dev-nowaker`
-- Development branch(es): `adopt-latest-model`, `follow-model-bump`
+- Development branch(es): `adopt-latest-model`, `follow-model-bump`, `fix/open-keeps-bump`
 - First local commit: `3f66b2094a`
-- Current local commit(s): `3f66b2094a`, `031bf5bc24`, `85601844ca`, `8891b92495`, `fb80489263`
+- Current local commit(s): `3f66b2094a`, `031bf5bc24`, `85601844ca`, `8891b92495`, `fb80489263`, `d207422aa0`, `09bc8f1a25`, `8566677506`, `ef3ddf04f6`, `20dcfb4cc0`, `041995af15`, `a4557800b1`
 - Upstream base when introduced: `006d837c50` (merge-base with `github/v1`)
 - Last checked against upstream: `006d837c50`
 
@@ -49,6 +49,13 @@
 | `85601844ca` | 2026-11-18 | change the stored next-turn model through a model-only PATCH without touching session activity time; publish the normal `session.updated` | `packages/opencode/src/session/session.ts` `setModel` and the v1 `SessionHttpApi.update` handler |
 | `8891b92495` | 2026-12-19 | PATCH also takes `agent` together with `model`, resolved by the explicit-choice route rules, written without activity time; success adds `x-vibeterm-session-agent: 1`; an agent without a model or one the registry lacks is a 400 `InvalidRequestError` (field `agent`) before any write | `UpdatePayload.agent` in `httpapi/groups/session.ts`; `explicitAgent` in `httpapi/handlers/session.ts`; optional `time` on `Session.setAgentModel`; tests in `test/server/httpapi-session.test.ts`; `packages/sdk/openapi.json`, v2 `types.gen.ts` |
 | `fb80489263` | 2026-12-20 | PATCH takes `expected: { agent, model }` with `model`: the switch is written only while the session still holds that agent and model, checked by the read under the write lock. No variant and `default` count as the same, and a model without a variant keeps the expected one. Otherwise 409 `SessionModelMoved` with what the session holds, and nothing changes. Success adds `x-vibeterm-session-expected: 1`. `expected` without `model`, or with title, metadata, permission or time, is a 400 before the session is read | `UpdatePayload.expected` and `SessionModelMovedError` in `httpapi/groups/session.ts` and `httpapi/errors.ts`; `expectedOnlyWithModel` in `httpapi/handlers/session.ts`; `guardedPatch` and `holdsExpected` in `session/session.ts`; the "expected PATCH" and race tests in `test/server/httpapi-session.test.ts` |
+| `d207422aa0` | 2026-12-25 | history that loads after the session's row no longer undoes a model bump made since the last prompt | `packages/tui/src/component/prompt/index.tsx`, the follow effect |
+| `09bc8f1a25` | 2026-12-25 | an Oh My OpenAgent background notice does not move the pick; the server and the prompt share one check for its marker | `packages/core/src/v1/derived-input.ts`; `packages/opencode/src/session/prompt-profile.ts` |
+| `8566677506` | 2026-12-25 | a `!command` or a one-turn prompt does not release a pick made by hand, because neither stores it as the session's choice | `packages/tui/src/component/prompt/index.tsx` |
+| `ef3ddf04f6` | 2026-12-25 | a `plan_exit` or `plan_enter` that pruning publishes again does not set the agent | `packages/tui/src/routes/session/index.tsx` |
+| `20dcfb4cc0` | 2026-12-25 | when the session's own model or agent is gone, the choice of its newest prompt counts instead of an unrelated default | `packages/tui/src/component/prompt/index.tsx` |
+| `041995af15` | 2026-12-25 | the same when row and history are both there on opening; the missing model is still named | `packages/tui/src/component/prompt/index.tsx` |
+| `a4557800b1` | 2026-12-25 | agent and model are settled apart: a missing agent does not move the session to another model, and a missing model keeps the variant | `packages/tui/src/component/prompt/index.tsx` |
 
 ## Verification
 
@@ -57,6 +64,7 @@
 - Full `packages/tui` suite - 906 pass, 1 skip, 1 fail at load average 222: `prompt-undo` "undo brings back a line deleted with ctrl+u", which passed 2/2 in isolation both with and without this change at load 38-55; a keystroke delayed past `PromptUndoPauseMs` (1 s) splits its undo group. Pre-existing load flakes fixed alongside: `329b87dfc7`, `69ef861397`, `ce2f63eb5f`.
 - Manual surface, isolated v1 TUI (scratch XDG/DB, throwaway tmux socket, fake provider): `prompt_async` naming `plan`/`other-model`/`high` -> footer `Plan · Other Model · high`, next typed prompt stored as `plan`/`other-model`/`high`. Unchanged `dev-nowaker` control: footer stayed `Build · Fake Model`, typed prompt `build`/`fake-model`.
 - Initial manual surface, same rig: a direct row write followed by a metadata PATCH updated the footer and next prompt, but that PATCH advanced `time.updated`. Vibeterm commit [`4897aee`](https://gitlab.com/Nowaker/opencode-tools/-/commit/4897aee) replaces this path. Its two isolated real-engine tests verify that the model-only PATCH preserves the time in the persisted row and live event, and the next prompt uses the new model. The fork's session and HTTP suites passed 55 tests; disabling the write transaction made the concurrent-update regression fail.
+- 2026-12-25 fixes: new cases in `packages/tui/test/routes/session/adopt-latest-selection.test.tsx`. The whole suite on GitHub, merged with the call limit of `2026-10-11-tool-call-time-limit.md` as scratch commit `893930b180`: 10,463 passed, no file red in both attempts that the baseline `e351c93275` did not have red too ([run](https://github.com/Nowaker/opencode/actions/runs/52044093931)).
 
 ## Timeline
 
@@ -65,6 +73,7 @@
 - 2026-11-18 [`ses_e121d0821ffePgkVtkTFCzTEv6`](https://portal.vibeterm.desktop.ts.nowaker.net/session/ses_e121d0821ffePgkVtkTFCzTEv6) - preserve activity time when setting the next-turn model; restore two confirmed historical timestamp changes from adjacent events.
 - 2026-12-19 [`ses_d721526c6ffeaXmV9lPCDxrq2x`](../sessions/2026-12-19-delivered-prompt-profile.md) - set the agent with the model through PATCH, for returning a worker moved Hephaestus to Sisyphus (`8891b92495`, requested by `ses_d714bce06ffeug3tRGIgzq0BC9`); vt-905.
 - 2026-12-20 [`ses_dacd14cf2ffeQdZPnL5faotfZe`](https://portal.vibeterm.hania-arch.ts.nowaker.net/session/ses_dacd14cf2ffeQdZPnL5faotfZe) - a guarded switch that cannot overwrite another writer's choice (`fb80489263`). opencode-tools uses it in `opencode-vibeterm-spawn-plugin/src/control-session-model.ts`.
+- 2026-12-25 `ses_d68025cadffeGgP6I9MAZi391s` - opening a session keeps its own model and agent (`d207422aa0` to `a4557800b1`).
 
 ## Current maintenance notes
 

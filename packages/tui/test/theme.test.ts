@@ -2,8 +2,9 @@ import { expect, test } from "bun:test"
 import { mkdir, writeFile } from "node:fs/promises"
 import path from "node:path"
 import type { TerminalColors } from "@opentui/core"
-import { DEFAULT_THEMES, addTheme, allThemes, hasTheme, resolveTheme, terminalMode } from "../src/theme"
+import { DEFAULT_THEMES, addTheme, allThemes, hasTheme, resolveTheme, selectedForeground, terminalMode, weakerText } from "../src/theme"
 import { discoverThemes } from "../src/context/theme"
+import { contrast } from "../src/util/contrast"
 import { tmpdir } from "./fixture/fixture"
 
 test("addTheme writes into module theme store", () => {
@@ -42,6 +43,25 @@ test("resolveTheme rejects circular color refs", () => {
   item.defs = { ...item.defs, one: "two", two: "one" }
   item.theme.primary = "one"
   expect(() => resolveTheme(item, "dark")).toThrow("Circular color reference")
+})
+
+test("weaker text on a highlighted row stays readable in every theme, and is left alone where the row's own text barely is", () => {
+  const same: string[] = []
+  for (const [name, theme] of Object.entries(DEFAULT_THEMES))
+    for (const mode of ["dark", "light"] as const) {
+      const { primary } = resolveTheme(theme, mode)
+      const text = selectedForeground(resolveTheme(theme, mode))
+      const weaker = weakerText(text, primary)
+      if (weaker.equals(text)) {
+        same.push(`${name}/${mode}`)
+        expect(contrast(text, primary)).toBeLessThan(3.2)
+        continue
+      }
+      expect(contrast(weaker, primary)).toBeGreaterThanOrEqual(3)
+      expect(contrast(weaker, primary)).toBeLessThan(contrast(text, primary))
+    }
+  expect(same).not.toContain("opencode/dark")
+  expect(same).not.toContain("opencode/light")
 })
 
 function terminalColors(defaultBackground: string | null, palette: Array<string | null> = []): TerminalColors {

@@ -3,8 +3,8 @@ import { useTerminalDimensions } from "@opentui/solid"
 import { createEffect, createMemo, type Accessor } from "solid-js"
 import { useLocal } from "../context/local"
 import { useTheme } from "../context/theme"
-import { escapeBack, useDialog } from "../ui/dialog"
-import { DialogSelect } from "../ui/dialog-select"
+import { DialogSelect, type DialogSelectRef } from "../ui/dialog-select"
+import { useSessionDialog } from "../ui/session-dialog"
 import { Locale } from "../util/locale"
 import { DialogNextTurn } from "./dialog-next-turn"
 import { DialogSessionModelDefault } from "./dialog-session-model-default"
@@ -41,16 +41,17 @@ type Props = {
   }
   /** The row the cursor starts on, when the modal reopens after a choice. */
   cursor?: string
+  /** The search the list opens with, when a step back returns to it. */
+  filter?: string
 }
 
 const rowKey = (row: AdvancedRow) =>
   row.kind === "prompt" ? `prompt.${row.key}` : row.kind === "nextTurn" ? "session.nextTurn" : row.row.key
 
 // The prompt's advanced options: one row per option with what it is set to and why. Enter opens that
-// option's choices and comes back here; a read-only row shows what it is made of. Escape in a row's own screen
-// comes back here too, on that row; only Escape here closes the modal.
+// option's choices and comes back here, as Escape does; a read-only row shows what it is made of.
 export function DialogAdvancedOptions(props: Props) {
-  const dialog = useDialog()
+  const dialog = useSessionDialog()
   const { theme } = useTheme()
   const local = useLocal()
   const dimensions = useTerminalDimensions()
@@ -65,28 +66,34 @@ export function DialogAdvancedOptions(props: Props) {
       nextTurn: props.nextTurn?.row(),
     }),
   )
+  const wide = () => Math.min(88, dimensions().width - 2)
   // A value never pushes its label off the row: it gets what the longest label leaves of the dialog, less the
   // dialog's and the row's padding.
   const valueRoom = createMemo(() => {
     const labels = Math.max(...rows().map((row) => row.title.length))
-    return Math.max(8, Math.min(88, dimensions().width - 2) - 4 - 6 - 3 - labels - 2)
+    return Math.max(8, wide() - 4 - 6 - 3 - labels - 2)
   })
-  const reopen = (cursor: string) => dialog.replace(() => <DialogAdvancedOptions {...props} cursor={cursor} />)
+  let list: DialogSelectRef<string> | undefined
+  const reopen = (cursor: string, filter = "") =>
+    dialog.replace(() => <DialogAdvancedOptions {...props} cursor={cursor} filter={filter} />)
 
   function open(row: AdvancedRow) {
-    const back = () => reopen(rowKey(row))
+    const filter = list?.filter
+    // A step back finds the list as it was left; after a choice it starts over, on the row that changed.
+    const back = () => reopen(rowKey(row), filter)
+    const done = () => reopen(rowKey(row))
     if (row.kind === "nextTurn") {
       const nextTurn = props.nextTurn
       if (!nextTurn) return
-      dialog.replace(() => <DialogNextTurn state={nextTurn.state} write={nextTurn.write} onBack={back} />)
+      dialog.replace(() => <DialogNextTurn state={nextTurn.state} write={nextTurn.write} onBack={back} onCleared={done} />, undefined, back)
       return
     }
     if (row.kind === "prompt") {
-      const choices = promptChoices(row.key, props.session)
+      const choices = promptChoices(row.key, props.session, props.catalog())
       const current = choices.find((choice) => choice.value === props.options()[row.key])?.label
       return pick(row.title, choices, current, back, (choice) => {
         props.onChoose({ key: row.key, value: choice.value } as Choice)
-        back()
+        done()
       })
     }
     const defaults = () => props.catalog()?.extensions?.modelDefaults?.state
@@ -94,8 +101,8 @@ export function DialogAdvancedOptions(props: Props) {
     const writeDefault = props.writeModelDefault
     if (!state && writeDefault && props.modelDefaultsReading?.() && row.row.key === SpawnModelKey) {
       dialog.replace(() => (
-        <DialogLoading title={row.title} loading={props.modelDefaultsReading!} onLoaded={() => open(row)} onBack={back} />
-      ))
+        <DialogLoading title={row.title} loading={props.modelDefaultsReading!} onLoaded={() => open(row)} />
+      ), undefined, back)
       return
     }
     if (state?.kind === "ready" && writeDefault) {
@@ -112,7 +119,7 @@ export function DialogAdvancedOptions(props: Props) {
             write={(value) => writeDefault({ key: selected.key, ifOwnerEpoch: state.ownerEpoch, ifRevision: state.revision, value })}
             onBack={back}
           />
-        ))
+        ), undefined, back)
         return
       }
     }
@@ -121,7 +128,7 @@ export function DialogAdvancedOptions(props: Props) {
       const current = choices.find((choice) => choice.value === row.row.value)?.label
       return pick(row.title, choices, current, back, (choice) => {
         props.onSession(row.row, choice.value)
-        back()
+        done()
       })
     }
     dialog.replace(() => (
@@ -131,7 +138,6 @@ export function DialogAdvancedOptions(props: Props) {
           { title: row.row.resolved, value: "", footer: row.row.source.label },
           ...(row.row.details ?? []).map((detail) => ({ title: detail.label, value: detail.label, footer: detail.value })),
         ]}
-        bindings={escapeBack(back)}
         onSelect={back}
         footer={
           // This tab started before an update of the host's options, so only a restart makes the row editable.
@@ -140,29 +146,31 @@ export function DialogAdvancedOptions(props: Props) {
           ) : undefined
         }
       />
-    ))
+    ), undefined, back)
     dialog.setSize("large")
   }
 
-  function pick<T extends { label: string }>(
-    title: string,
-    choices: readonly T[],
-    current: string | undefined,
-    back: () => void,
-    choose: (choice: T) => void,
+  // A choice such as "As the settings say" is followed by what it comes to now, dimmed; that needs the wide dialog too.
+  function pick<T extends { label: string; detail?: string }>(
+    title: string, choices: readonly T[], current: string | undefined, back: () => void, choose: (choice: T) => void,
   ) {
     dialog.replace(() => (
       <DialogSelect<string>
         title={title}
         current={current}
-        bindings={escapeBack(back)}
-        options={choices.map((choice) => ({ title: choice.label, value: choice.label }))}
+        options={choices.map((choice) => ({
+          title: choice.label,
+          value: choice.label,
+          description: choice.detail && `  ${Locale.truncate(choice.detail, Math.max(8, wide() - 14 - choice.label.length))}`,
+          dimDescription: true,
+        }))}
         onSelect={(option) => {
           const choice = choices.find((item) => item.label === option.value)
           if (choice) choose(choice)
         }}
       />
-    ))
+    ), undefined, back)
+    if (choices.some((choice) => choice.detail)) dialog.setSize("large")
   }
 
   // A changed value shows in the warning color, except the next-turn override: an agent's own color can be the warning
@@ -184,7 +192,9 @@ export function DialogAdvancedOptions(props: Props) {
   return (
     <DialogSelect<string>
       title="Advanced options"
+      ref={(ref) => (list = ref)}
       initialCursor={props.cursor}
+      initialFilter={props.filter}
       options={rows().map((row) => ({
         title: row.title,
         value: rowKey(row),
@@ -200,7 +210,7 @@ export function DialogAdvancedOptions(props: Props) {
 }
 
 // Stands in for a row's own screen until the session's owner has answered.
-function DialogLoading(props: { title: string; loading: Accessor<boolean>; onLoaded: () => void; onBack: () => void }) {
+function DialogLoading(props: { title: string; loading: Accessor<boolean>; onLoaded: () => void }) {
   const { theme } = useTheme()
   createEffect(() => {
     if (!props.loading()) props.onLoaded()
@@ -209,7 +219,6 @@ function DialogLoading(props: { title: string; loading: Accessor<boolean>; onLoa
     <DialogSelect<string>
       title={props.title}
       options={[]}
-      bindings={escapeBack(props.onBack)}
       emptyView={
         <box paddingLeft={4} paddingRight={4} paddingTop={1}>
           <text fg={theme.textMuted}>Loading…</text>
@@ -219,7 +228,15 @@ function DialogLoading(props: { title: string; loading: Accessor<boolean>; onLoa
   )
 }
 
-function promptChoices(key: keyof TuiPromptOptions, session: boolean): readonly { value: TuiPromptOptions[typeof key]; label: string }[] {
+function promptChoices(
+  key: keyof TuiPromptOptions, session: boolean, catalog: TuiSessionOptions | undefined,
+): readonly { value: TuiPromptOptions[typeof key]; label: string; detail?: string }[] {
   if (key === "priority") return PriorityChoices
-  return turnChoices(session)
+  const host = catalog?.rows.find((row) => row.key === `prompt.${key}`)?.choices
+  // The host names the choice this prompt has when nothing is picked; here it is `undefined`.
+  const unpicked = session ? "session" : "inherit"
+  return turnChoices(session).map((choice) => ({
+    ...choice,
+    detail: host?.find((item) => item.value === (choice.value ?? unpicked))?.detail,
+  }))
 }
