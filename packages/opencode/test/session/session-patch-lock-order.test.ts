@@ -1,5 +1,9 @@
 import { expect } from "bun:test"
 import { Deferred, Effect, Fiber } from "effect"
+import { sql } from "drizzle-orm"
+import { Database } from "@opencode-ai/core/database/database"
+import { ModelV2 } from "@opencode-ai/core/model"
+import { ProviderV2 } from "@opencode-ai/core/provider"
 import { LiveEvents } from "@/session/live-events"
 import { Session } from "@/session/session"
 import { awaitWithTimeout } from "../lib/effect"
@@ -15,6 +19,44 @@ it.instance("a pause metadata patch can leave the session timestamp alone", () =
     expect(yield* session.get(target.id)).toMatchObject({ time: { updated: target.time.updated }, metadata: { pause } })
     yield* session.setPauseMetadata(target.id, null, { touch: false })
     expect(yield* session.get(target.id)).toMatchObject({ time: { updated: target.time.updated }, metadata: { pause: null } })
+  }),
+)
+
+// Vibeterm's continuation journal has such a trigger. It takes a metadata write that leaves the time alone for one by a
+// stranger, and then never applies the claim that waits there.
+it.instance("no session update writes the metadata again under an unchanged time", () =>
+  Effect.gen(function* () {
+    const session = yield* Session.Service
+    const { db } = yield* Database.Service
+    const { id: sessionID } = yield* session.create({ metadata: { label: "kept" } })
+    yield* db.run(sql`create table quiet (n integer)`).pipe(Effect.orDie)
+    yield* db.run(sql`create trigger quiet_metadata after update of metadata on session
+      when new.time_updated is old.time_updated begin insert into quiet values (1); end`).pipe(Effect.orDie)
+    const model = { id: ModelV2.ID.make("model"), providerID: ProviderV2.ID.make("provider") }
+    const current = () => Effect.succeed(true)
+    const updates = {
+      setTitle: session.setTitle({ sessionID, title: "Renamed" }),
+      setModel: session.setModel({ sessionID, model }),
+      setAgentModel: session.setAgentModel({ sessionID, agent: "build", model }),
+      setMetadata: session.setMetadata({ sessionID, metadata: { label: "changed" } }),
+      updateAutoSwitch: session.updateAutoSwitch({ sessionID, revision: 0, preference: "on", episode: undefined, current }),
+      setCybersecPreservation: session.setCybersecPreservation({ sessionID, preference: "on", current }),
+      updateNextTurn: session.updateNextTurn({ sessionID, revision: 0, pending: null, current }),
+    }
+    const quiet: string[] = []
+    for (const [name, update] of Object.entries(updates)) {
+      yield* Effect.sleep("2 millis")
+      yield* update
+      const rows = yield* db.get<{ n: number }>(sql`select count(*) as n from quiet`).pipe(Effect.orDie)
+      if (rows?.n) quiet.push(name)
+      yield* db.run(sql`delete from quiet`).pipe(Effect.orDie)
+    }
+    expect(quiet).toEqual([])
+    expect(yield* session.get(sessionID)).toMatchObject({
+      title: "Renamed",
+      agent: "build",
+      metadata: { label: "changed", vibeterm: { autoSwitch: { preference: "on" }, cybersecPreservation: { preference: "on" } } },
+    })
   }),
 )
 
