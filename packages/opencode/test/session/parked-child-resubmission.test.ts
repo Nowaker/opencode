@@ -1628,7 +1628,8 @@ for (const [pausedBy, next] of [["the parent", "a person's prompt"], ["the child
       const arrived = yield* Latch.make()
       yield* Effect.addFinalizer(() => arrived.open)
       fixture.enqueue("openai", { refusal: "quota_exhausted" }, "Answer to the next question", "Answer to the next question")
-      fixture.enqueue("anthropic", { tool: glob, inputTokens: 99_000, wait: Effect.runPromise(arrived.await) }, "Summary on the linked route")
+      fixture.enqueue("anthropic", { tool: glob, inputTokens: 99_000, wait: Effect.runPromise(arrived.await) }, "Summary on the linked route",
+        "Never asked for")
       const waiter = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source, variant: source.variant,
         agent: "general", parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
       const handoff = yield* request(child.id, originalID, { model: target, operationID: `rejected-held-tool-${pausedBy}-${next}`, waiter })
@@ -2320,7 +2321,8 @@ it.instance("a Stop before the linked run a person's prompt brings back is recor
       "the linked turn never compacted", "10 seconds")
     yield* prompts.cancel(child.id)
     yield* awaitWithTimeout(Fiber.await(waiter), "the cancelled caller never returned", "10 seconds")
-    const before = fixture.captured.filter(({ method }) => method === "POST").length
+    const before = postsOf(fixture)
+    const stopped = (yield* sessions.messages({ sessionID: child.id })).findLast(({ info }) => info.role === "assistant")?.info.id
     // Only the prompt's first start, the linked drive, is held; a second one passes.
     const [reached, go] = yield* Effect.all([Deferred.make<void>(), Deferred.make<void>()])
     let first = true
@@ -2335,8 +2337,9 @@ it.instance("a Stop before the linked run a person's prompt brings back is recor
     yield* prompts.cancel(child.id)
     yield* Deferred.succeed(go, undefined)
     const answer = yield* awaitWithTimeout(Fiber.join(asked), "the person's prompt never returned", "10 seconds")
-    expect(answer.parts).not.toContainEqual(expect.objectContaining({ type: "text", text: "Answer to the person" }))
-    expect(fixture.captured.filter(({ method }) => method === "POST")).toHaveLength(before)
+    // A run started after the Stop would take up the linked turn first and give the caller that turn's answer.
+    expect(postsOf(fixture)).toEqual(before)
+    expect(answer.info.id).toBe(stopped!)
     expect((yield* sessions.messages({ sessionID: child.id })).some(({ parts }) =>
       parts.some((part) => part.type === "text" && ["Linked answer", "Linked answer again", "Answer to the person"].includes(part.text))))
       .toBe(false)
@@ -3507,6 +3510,8 @@ for (const caller of ["an unpause of the child", "an unpause of its parent", "a 
 // A person's prompt that lifts a recovery pause reopens the linked input's receipt and drives the linked turn itself. A Stop
 // before that run is recorded ends it at once, so no run takes the input: the prompt's own end has to put the input back
 // under its recovery pause, or the receipt stays handed over, nothing settles it and every later prompt dies on it.
+// A run of the child that waited in the pause is woken with the input instead, and the unpause ends the hand-over: there the
+// stopped run's own end puts the input back. That run is held once its step is stored, before it claims the input to send it.
 for (const waiter of ["an engine that is gone", "the child's own waiting run"] as const) {
   it.instance(`a Stop before the linked run a prompt that unpauses drives is recorded puts the released input back, waiter ${waiter}`, () =>
     withFixture((fixture) => Effect.gen(function* () {
@@ -3514,6 +3519,7 @@ for (const waiter of ["an engine that is gone", "the child's own waiting run"] a
       const prompts = yield* SessionPrompt.Service
       const pauses = yield* SessionPause.Service
       let child: Session.Info, linkedID: MessageID, caller: Fiber.Fiber<SessionV1.WithParts, unknown> | undefined
+      const woken = yield* Deferred.make<void>()
       if (waiter === "an engine that is gone") {
         const crashed = yield* crashedUnderPause(fixture, "stop-before-released-run", "user")
         child = crashed.child
@@ -3524,12 +3530,22 @@ for (const waiter of ["an engine that is gone", "the child's own waiting run"] a
         fixture.enqueue("openai", { refusal: "quota_exhausted" })
         fixture.enqueue("anthropic", { refusal: "quota_exhausted" })
         const originalID = MessageID.ascending()
+        const childID = child.id
+        let refused: MessageID | undefined
+        // A run reads the config for its tools, between storing its step and sending it.
+        const holdWoken = Effect.gen(function* () {
+          if (!refused) return
+          const messages = yield* sessions.messages({ sessionID: childID })
+          if (!messages.some(({ info }) => info.role === "assistant" && info.parentID === refused)) return
+          yield* Deferred.succeed(woken, undefined)
+          yield* Effect.never
+        }).pipe(Effect.orDie)
         caller = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source, variant: source.variant,
-          agent: "general", parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
+          agent: "general", parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.provideService(OnConfig, holdWoken), Effect.forkChild)
         const first = yield* request(child.id, originalID, { model: target, operationID: "stop-before-released-run", waiter: caller })
         expect(yield* prompts.resubmitParkedChild(first)).toMatchObject({ kind: "accepted", messageID: first.messageID })
         yield* request(child.id, first.messageID, { model: source, operationID: "refused-again", waiter: caller })
-        linkedID = first.messageID
+        linkedID = refused = first.messageID
       }
       expect(yield* pauses.get(child.id)).toMatchObject({ error: { retryMessageID: linkedID } })
       const posts = () => fixture.captured.filter(({ method }) => method === "POST").length
@@ -3544,6 +3560,7 @@ for (const waiter of ["an engine that is gone", "the child's own waiting run"] a
       const prompt = yield* prompts.prompt({ sessionID: child.id, model: source, variant: source.variant, agent: "general", unpause: true,
         parts: [{ type: "text", text: "Go on" }] }).pipe(Effect.provideService(BeforeRun, hold), Effect.forkChild)
       yield* awaitWithTimeout(Deferred.await(reached), "the prompt never reached a run", "10 seconds")
+      if (caller) yield* awaitWithTimeout(Deferred.await(woken), "the child's own run was never woken with the input", "10 seconds")
       yield* prompts.cancel(child.id)
       yield* Deferred.succeed(go, undefined)
       yield* awaitWithTimeout(Fiber.await(prompt), "the stopped prompt never returned", "10 seconds")
