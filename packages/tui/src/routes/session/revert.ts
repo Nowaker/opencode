@@ -175,9 +175,13 @@ function showRevert(sync: Sync, sessionID: string, revert: Session["revert"]) {
   // Stores merge an object set over another and keep the raw object, so both sides are copies, set by assignment.
   const current = sync.data.session[index].revert
   const previous = current && structuredClone(unwrap(current))
-  const shown = revert?.messageID
-  // What was stored since the undo stays outside a further one.
-  const next = revert && { ...revert, kept: previous?.kept }
+  // What was stored since the undo stays outside a further one, unless that takes such a message back itself.
+  const at = (revert && previous?.kept?.indexOf(revert.messageID)) ?? -1
+  const next =
+    previous && at >= 0
+      ? { ...previous, kept: previous.kept?.slice(0, at) }
+      : revert && { ...revert, kept: previous?.kept }
+  const shown = next?.messageID
   const assign = (at: number, value: Session["revert"]) =>
     sync.set(
       "session",

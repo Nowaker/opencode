@@ -3554,6 +3554,16 @@ const layer = Layer.effect(
         Busy.track("retry.wait", { session: sessionID, detail: `attempt ${attempt}` }),
       )
 
+    // A redo puts files back as they were at the undo, so work that can change some ends the undo first.
+    const endUndo = Effect.fn("SessionPrompt.endUndo")((sessionID: SessionID) =>
+      live
+        .guard(
+          sessionID,
+          DatabaseTransaction.batch(db, Effect.flatMap(sessions.requireExecutionHome(sessionID), revert.cleanup)),
+        )
+        .pipe(Effect.orDie),
+    )
+
     const runLoop = Effect.fn("SessionPrompt.run")(
       function* (sessionID: SessionID, run: Run) {
         const takesUp = takingUp.get(sessionID)
@@ -3571,13 +3581,7 @@ const layer = Layer.effect(
         let activeRelease: MessageID | undefined
         const session = yield* sessions.requireExecutionHome(sessionID)
         // A turn can begin without a prompt of its own, such as one that only reads stored notes.
-        if (session.revert)
-          yield* live
-            .guard(
-              sessionID,
-              DatabaseTransaction.batch(db, Effect.flatMap(sessions.requireExecutionHome(sessionID), revert.cleanup)),
-            )
-            .pipe(Effect.orDie)
+        if (session.revert) yield* endUndo(sessionID)
         const previousIdle = AutoSwitch.begin(sessionID)
         let declinedReturn = false
         // After a compaction failed, how full the conversation must be for another one on the same model. Another model
@@ -4992,7 +4996,8 @@ const layer = Layer.effect(
       if (shellMatches.length > 0) {
         const cfg = yield* config.get()
         const sh = Shell.preferred(cfg.shell)
-        yield* sessions.requireExecutionHome(input.sessionID)
+        const current = yield* sessions.requireExecutionHome(input.sessionID)
+        if (current.revert) yield* endUndo(input.sessionID)
         const results = yield* OwnerQuiescence.promise(() =>
           Promise.all(
             shellMatches.map(async ([, cmd]) => (await Process.text([cmd], { shell: sh, nothrow: true })).text),
@@ -5061,9 +5066,10 @@ const layer = Layer.effect(
 
         const parsed = Command.parseToolCommandArguments(input.arguments ?? "", params)
         const args = parsed.ok ? parsed.args : {}
-        yield* sessions.requireExecutionHome(input.sessionID).pipe(
+        const current = yield* sessions.requireExecutionHome(input.sessionID).pipe(
           Effect.mapError((error) => shellMatches.length > 0 ? MachineProvenance.afterAdmission(error) : error),
         )
+        if (current.revert && parsed.ok && (def || mcpEntry)) yield* endUndo(input.sessionID)
         let executed = false
         const output = yield* Effect.gen(function* () {
           if (!parsed.ok) return `error: ${parsed.error}\n\n${Command.toolCommandUsage(input.command, params)}`
