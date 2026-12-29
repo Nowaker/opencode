@@ -42,6 +42,7 @@ export function searchWords(query: string) {
     .split(/\s+/)
     .filter(Boolean)
     .map((word) => fold(word).text.toLowerCase())
+    .filter(Boolean)
 }
 
 /**
@@ -125,6 +126,7 @@ function searchedFields(model: SearchedModel, word: string) {
 
 /** The best place that has the whole word in one piece. */
 function piece(item: Field, word: string) {
+  if (!word) return undefined
   let best: { kind: number; at: number } | undefined
   for (let at = item.folded.indexOf(word); at !== -1; at = item.folded.indexOf(word, at + 1)) {
     const starts = !alphanumeric(item.folded[at - 1])

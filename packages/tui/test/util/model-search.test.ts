@@ -27,6 +27,25 @@ test("a word no field has finds nothing, whatever the others find", () => {
   expect(find("gpt zzz")).toEqual([])
 })
 
+test("a word that folds to nothing, an accent alone, is no word", () => {
+  expect(searchWords("\u0301")).toEqual([])
+  expect(searchWords("gpt \u0301 5")).toEqual(["gpt", "5"])
+  expect(find("gpt \u0301")).toEqual(find("gpt"))
+})
+
+test("an empty word in a search returns, highlighting nothing", () => {
+  // Run apart, so that a loop that never ends fails the test instead of hanging the run.
+  const source = new URL("../../src/util/model-search.ts", import.meta.url).href
+  const script = `
+    const { matchedPositions, searchedModel } = await import(${JSON.stringify(source)})
+    const model = searchedModel({ providerID: "test", modelID: "zzz", provider: "Test", name: "Alpha" })
+    console.log(matchedPositions(model, [""], [{ field: model.name, at: 0 }]).size)
+  `
+  const run = Bun.spawnSync({ cmd: [process.execPath, "-e", script], timeout: 5000 })
+  expect(run.exitCode).toBe(0)
+  expect(run.stdout.toString().trim()).toBe("0")
+})
+
 test.each([
   ["alpha", "İ Alpha", "Alpha"],
   ["alp", "İ Alpha", "Alp"],
