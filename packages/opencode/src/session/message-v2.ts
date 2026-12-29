@@ -190,7 +190,6 @@ function buildUserInfo(row: typeof MessageTable.$inferSelect): Info {
     promptOrigin,
     ...(d.promptOptions === undefined ? {} : { promptOptions: d.promptOptions }),
     ...(typeof d.noReply === "boolean" && { noReply: d.noReply }),
-    ...(d.movedFrom === undefined ? {} : { movedFrom: d.movedFrom }),
     time: d.time,
     format: d.format,
     summary: d.summary,

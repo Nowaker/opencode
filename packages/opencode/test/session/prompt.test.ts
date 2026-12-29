@@ -5,7 +5,7 @@ import { Database } from "@opencode-ai/core/database/database"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { Global } from "@opencode-ai/core/global"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
-import { eq } from "drizzle-orm"
+import { eq, sql } from "drizzle-orm"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { describe, expect, spyOn, test } from "bun:test"
 import { APICallError } from "ai"
@@ -4885,6 +4885,15 @@ it.instance("retrying either previous ID of a twice-moved unread prompt answers 
     })
     const intermediate = yield* move(original.id)
     const current = yield* move(intermediate)
+    expect((yield* sessions.get(sessionID)).metadata?.movedPromptAliases).toEqual({
+      [original.id]: current,
+      [intermediate]: current,
+    })
+    yield* sessions.setMetadata({ sessionID, metadata: { label: "updated" } })
+    expect((yield* sessions.get(sessionID)).metadata).toMatchObject({
+      label: "updated", movedPromptAliases: { [original.id]: current },
+    })
+    yield* sessions.setMetadata({ sessionID, metadata: { label: "updated", movedPromptAliases: { [original.id]: intermediate } } })
     yield* llm.text("the key is in the drawer")
     yield* llm.text("an unexpected second answer")
 
@@ -4968,6 +4977,53 @@ for (const moved of [false, true]) it.instance(`unpause on an ${moved ? "already
   30_000,
 )
 
+it.instance("a fresh explicit prompt ID ignores old message-row aliases when the session map is absent", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig(providerCfg)
+    const sessions = yield* Session.Service
+    const prompt = yield* SessionPrompt.Service
+    const { db } = yield* Database.Service
+    const { id: sessionID } = yield* sessions.create({ title: "Pinned" })
+    const original = MessageID.ascending()
+    const previous = yield* user(sessionID, "Earlier note")
+    yield* db.update(MessageTable)
+      .set({ data: sql`json_set(${MessageTable.data}, '$.movedFrom', json_array(${original}))` })
+      .where(eq(MessageTable.id, previous.id)).run().pipe(Effect.orDie)
+    yield* llm.text("The fresh answer")
+
+    const answer = yield* prompt.prompt(queuedPrompt(sessionID, original, "Fresh prompt"))
+
+    expect(answer.info).toMatchObject({ role: "assistant", parentID: original })
+    expect(yield* llm.calls).toBe(1)
+  }),
+  30_000,
+)
+
+it.instance("the session keeps only the 50 newest moved prompt IDs", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig((url) => ({ ...providerCfg(url), compaction: { tail_turns: 0 } }))
+    const sessions = yield* Session.Service
+    const prompt = yield* SessionPrompt.Service
+    const compaction = yield* SessionCompaction.Service
+    const { id: sessionID } = yield* sessions.create({ title: "Pinned" })
+    yield* llm.text("the earlier answer")
+    yield* prompt.prompt(typedInput(sessionID, "earlier work"))
+    const pending = yield* Effect.forEach(Array.from({ length: 51 }, (_, i) => i),
+      (i) => user(sessionID, `Waiting prompt ${i}`, true))
+    yield* compaction.create({ sessionID, agent: "build", model: ref, auto: false })
+    const messages = yield* sessions.messages({ sessionID })
+    const marker = messages.at(-1)?.parts.find((part) => part.type === "compaction")
+    if (!marker) throw new Error("missing compaction marker")
+    yield* llm.text("the summary")
+
+    yield* compaction.process({ sessionID, messages, part: marker, profileDeferred: new Set(pending.map(({ id }) => id)) })
+
+    const aliases = (yield* sessions.get(sessionID)).metadata?.movedPromptAliases
+    expect(Object.keys(aliases ?? {})).toEqual(pending.slice(1).map(({ id }) => id))
+  }),
+  30_000,
+)
+
 it.instance("a fork does not inherit retry IDs from a prompt moved in the source session", () =>
   Effect.gen(function* () {
     const { llm } = yield* useServerConfig((url) => ({ ...providerCfg(url), compaction: { tail_turns: 0 } }))
@@ -4983,6 +5039,7 @@ it.instance("a fork does not inherit retry IDs from a prompt moved in the source
     yield* llm.text("the key is in the drawer")
     yield* prompt.loop({ sessionID })
     const fork = yield* sessions.fork({ sessionID })
+    expect(fork.metadata?.movedPromptAliases).toBeUndefined()
 
     const note = yield* prompt.prompt({ ...queuedPrompt(fork.id, original.id, "A different note"), noReply: true })
 

@@ -294,7 +294,6 @@ export type UserMessage = {
   promptOrigin?: PromptOrigin
   promptOptions?: PromptOptions
   noReply?: boolean
-  movedFrom?: Array<string>
   time: {
     created: number
   }

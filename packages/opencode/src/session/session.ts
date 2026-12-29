@@ -36,6 +36,7 @@ import { ProjectTable } from "@opencode-ai/core/project/sql"
 import { MessageV2 } from "./message-v2"
 import { MachineProvenance } from "./machine-provenance"
 import { hasApprovedCallbackClaim, mergeMetadata } from "@opencode-ai/schema/machine-provenance"
+import { MovedPromptAliases } from "./moved-prompt-aliases"
 import { ApprovedCallbackClaim } from "./approved-callback-claim"
 import { AutoSwitchSchema } from "./auto-switch-schema"
 import { CybersecPreservation } from "./cybersec-preservation"
@@ -202,14 +203,16 @@ function settlePart(part: SessionV1.Part, end: number): SessionV1.Part {
 }
 
 export function withoutRoutingJournals(metadata: Info["metadata"]) {
-  const incoming: unknown = metadata?.vibeterm
-  if (!isRecord(incoming)) return metadata
+  if (!metadata) return undefined
+  const { movedPromptAliases, ...rest } = metadata
+  const incoming: unknown = rest.vibeterm
+  if (!isRecord(incoming)) return rest
   if (!("autoSwitch" in incoming || "autoSwitchEpisode" in incoming || "cybersecPreservation" in incoming ||
     "nextTurn" in incoming || hasApprovedCallbackClaim(metadata))) {
-    return metadata
+    return rest
   }
   const { autoSwitch, autoSwitchEpisode, cybersecPreservation, nextTurn, approvedCallbackClaim, ...vibeterm } = incoming
-  return { ...metadata, vibeterm }
+  return { ...rest, vibeterm }
 }
 
 function forkMetadata(metadata: Info["metadata"], sessionId: SessionID, forkedFrom: SessionID) {
@@ -545,6 +548,7 @@ export interface Interface {
   }) => Effect.Effect<void>
   readonly setArchived: (input: { sessionID: SessionID; time?: number }) => Effect.Effect<void>
   readonly setMetadata: (input: typeof SetMetadataInput.Type) => Effect.Effect<void>
+  readonly recordPromptMoves: (sessionID: SessionID, moves: ReadonlyMap<string, MessageID>) => Effect.Effect<void>
   readonly setCybersecPreservation: (input: {
     readonly sessionID: SessionID
     readonly preference: CybersecPreservation.Preference
@@ -1027,7 +1031,7 @@ const layer: Layer.Layer<
 
         const parentID = msg.info.role === "assistant" && msg.info.parentID ? idMap.get(msg.info.parentID) : undefined
         // The source session already counted this usage; a copy that kept it would be counted again.
-        const copy = {
+        const cloned = yield* updateMessage({
           ...msg.info,
           ...(msg.info.role === "user" && { promptOrigin: MessageV2.storedPromptOrigin(msg.info) }),
           ...(msg.info.role === "assistant" && { cost: 0, tokens: zeroTokens(msg.info.tokens) }),
@@ -1036,9 +1040,7 @@ const layer: Layer.Layer<
           id: newID,
           vibeterm: MachineProvenance.copy(msg.info, newID),
           ...(parentID && { parentID }),
-        }
-        if (copy.role === "user") delete copy.movedFrom
-        const cloned = yield* updateMessage(copy)
+        })
 
         for (const part of msg.parts) {
           const p: SessionV1.Part = {
@@ -1147,7 +1149,7 @@ const layer: Layer.Layer<
         Effect.gen(function* () {
           // Generic metadata writers cannot replace the owner journals or roll back their revisions.
           const current = yield* get(input.sessionID)
-          const { messageHistory: ignoredHistory, ...incoming } = input.metadata
+          const { messageHistory: ignoredHistory, movedPromptAliases: ignoredAliases, ...incoming } = input.metadata
           const previous = current.metadata?.vibeterm
           const { autoSwitch, autoSwitchEpisode, cybersecPreservation, nextTurn, lastExecution, transferHome, transferPending, transferReplica } = previous ?? {}
           const {
@@ -1166,6 +1168,9 @@ const layer: Layer.Layer<
             ...incoming,
             ...(current.metadata && Object.hasOwn(current.metadata, "messageHistory") && {
               messageHistory: current.metadata.messageHistory,
+            }),
+            ...(current.metadata && Object.hasOwn(current.metadata, "movedPromptAliases") && {
+              movedPromptAliases: current.metadata.movedPromptAliases,
             }),
             ...((previous || incoming.vibeterm) && {
               vibeterm: {
@@ -1186,6 +1191,16 @@ const layer: Layer.Layer<
         }),
       )
     })
+
+    const recordPromptMoves: Interface["recordPromptMoves"] = (sessionID, moves) =>
+      writeSession(sessionID, Effect.gen(function* () {
+        const current = yield* get(sessionID)
+        const metadata = { ...current.metadata, movedPromptAliases: MovedPromptAliases.advance(current.metadata, moves) }
+        yield* events.publish(SessionV1.Event.Updated, {
+          sessionID,
+          info: { ...current, metadata, time: { ...current.time, updated: Date.now() } },
+        })
+      }))
 
     const setCybersecPreservation: Interface["setCybersecPreservation"] = (input) =>
       live.guard(
@@ -1439,6 +1454,7 @@ const layer: Layer.Layer<
       setTitle,
       setArchived,
       setMetadata,
+      recordPromptMoves,
       setCybersecPreservation,
       updateAutoSwitch,
       updateNextTurn,

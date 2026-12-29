@@ -301,13 +301,14 @@ export const settleContinuation = Effect.fnUntraced(function* (input: Input) {
       if (tailStart) yield* session.updatePart({ ...tailStart.part, tail_start_id: tailStart.id })
       const copies = new Map<string, MessageID>()
       let continuation: SessionV1.TextPart | undefined
-      if (replay) yield* copyPrompt(replay, { kind: "replay", profile: replacement })
+      if (replay) yield* copyPrompt(replay, { profile: replacement })
       for (const msg of requeue) {
         if (carry && msg.info.id === explicit?.info.id) continuation = yield* writeContinuation(input, profile, asked, waiting)
-        const movedID = yield* copyPrompt(msg, { kind: "move" })
+        const movedID = yield* copyPrompt(msg)
         copies.set(msg.info.id, movedID)
         yield* session.removeMessage({ sessionID, messageID: msg.info.id })
       }
+      if (copies.size) yield* session.recordPromptMoves(sessionID, copies)
       if (carry && !explicit) continuation = yield* writeContinuation(input, profile, asked, waiting)
       if (continuation) {
         const tail = requeue.findLast((msg) => isExplicitInput(msg) && !sameProfile(msg.info, profile))
@@ -349,15 +350,13 @@ export const settleContinuation = Effect.fnUntraced(function* (input: Input) {
 
 const copyPrompt = Effect.fnUntraced(function* (
   msg: UserMessage,
-  copy: { readonly kind: "move" } | { readonly kind: "replay"; readonly profile?: Profile },
+  replay?: { readonly profile?: Profile },
 ) {
   const session = yield* Session.Service
   const id = MessageID.ascending()
-  const { movedFrom, ...info } = msg.info
   yield* session.updateMessage({
-    ...info,
-    ...(copy.kind === "move" && { movedFrom: [...(movedFrom ?? []), info.id] }),
-    ...(copy.kind === "replay" && copy.profile && { agent: copy.profile.agent, model: copy.profile.model }),
+    ...msg.info,
+    ...(replay?.profile && { agent: replay.profile.agent, model: replay.profile.model }),
     id,
     vibeterm: MachineProvenance.copy(msg.info, id),
     promptOrigin: MessageV2.storedPromptOrigin(msg.info),
@@ -367,10 +366,10 @@ const copyPrompt = Effect.fnUntraced(function* (
   const ids = new Map<string, PartID>(parts.map((item) => [item.part.id, item.id]))
   for (const item of parts) {
     const part = item.part
-    const replay = copy.kind === "replay" && part.type === "file" && MessageV2.isMedia(part.mime)
+    const copied = replay && part.type === "file" && MessageV2.isMedia(part.mime)
       ? { type: "text" as const, text: `[Attached ${part.mime}: ${part.filename ?? "file"}]` }
       : rebindReceipt(part, ids)
-    yield* session.updatePart({ ...replay, id: item.id, messageID: id, sessionID: msg.info.sessionID })
+    yield* session.updatePart({ ...copied, id: item.id, messageID: id, sessionID: msg.info.sessionID })
   }
   return id
 })

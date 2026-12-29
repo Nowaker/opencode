@@ -378,8 +378,6 @@ export const User = Schema.Struct({
   promptOptions: Schema.optionalKey(PromptOptions),
   /** A note admitted without asking for its own turn. */
   noReply: Schema.optionalKey(Schema.Boolean),
-  /** Earlier IDs of this same prompt, replaced by compaction in this session. */
-  movedFrom: Schema.optionalKey(Schema.Array(MessageID)),
   time: Schema.Struct({
     created: Timestamp,
   }),

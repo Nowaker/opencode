@@ -38,7 +38,7 @@ for (const outcome of ["succeeds", "fails", "finished before settlement"] as con
         yield* llm.text("fixture retried summary")
       } else yield* llm.text(answer)
 
-      const sessionID = yield* Effect.scoped(Effect.gen(function* () {
+      const earlier = yield* Effect.scoped(Effect.gen(function* () {
         const server = yield* opencode.serve(launch)
         const api = createOpencodeClient({ baseUrl: server.url, directory: home })
         const earlier = yield* Effect.promise(async () => {
@@ -50,9 +50,13 @@ for (const outcome of ["succeeds", "fails", "finished before settlement"] as con
         })
         expect(earlier.finish).toBe("stop")
         expect(yield* llm.hits).toHaveLength(1)
+        return earlier
+      }))
+      const sessionID = earlier.sessionID
 
+      {
         // Persist the state immediately before the loop sees the marker. The summarize endpoint creates the
-        // marker and runs the loop in one call; SQL makes this restart boundary deterministic.
+        // marker and runs the loop in one call; seed SQLite after the first server has stopped.
         using db = new Database(dbPath)
         const time = Math.max(Date.now(), (earlier.time.completed ?? earlier.time.created) + 1)
         db.transaction(() => {
@@ -75,8 +79,7 @@ for (const outcome of ["succeeds", "fails", "finished before settlement"] as con
         })()
         // Roll back the settlement transaction after the provider finishes, without a race against the next write.
         if (finished) db.run("CREATE TRIGGER interrupt_settlement BEFORE DELETE ON message BEGIN SELECT RAISE(ABORT, 'fixture settlement interrupted'); END")
-        return earlier.sessionID
-      }))
+      }
 
       const drain = (receipt: number) => Effect.scoped(Effect.gen(function* () {
         const server = yield* opencode.serve(launch)

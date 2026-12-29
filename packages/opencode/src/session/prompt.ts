@@ -105,7 +105,8 @@ import { LiveEvents } from "./live-events"
 import { ModelV2 } from "@opencode-ai/core/model"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { NonNegativeInt } from "@opencode-ai/core/schema"
-import { and, count, desc, eq, inArray, max, ne, or, sql } from "drizzle-orm"
+import { and, count, desc, eq, inArray, max, ne, or } from "drizzle-orm"
+import { MovedPromptAliases } from "./moved-prompt-aliases"
 import { MessageTable, PartTable, SessionTable } from "@opencode-ai/core/session/sql"
 import { SessionReminders } from "./reminders"
 import { NotFoundError } from "@/storage/storage"
@@ -1891,7 +1892,6 @@ const layer = Layer.effect(
 
       const admittedInfo = { ...info }
       delete admittedInfo.promptOrigin
-      delete admittedInfo.movedFrom
       admittedInfo.noReply = input.noReply === true
       const message = { info: admittedInfo, parts }
       const routeGuard = AutoSwitchAdmission.takeRouteGuard(message)
@@ -3282,7 +3282,7 @@ const layer = Layer.effect(
           return replied.value
         }
         if (input.messageID) {
-          const moved = yield* movedPromptID(input.sessionID, messageID)
+          const moved = MovedPromptAliases.find(session.metadata, messageID)
           if (moved) return yield* retryMoved(input, moved, accepted)
         }
         yield* SessionArchive.check(session, input)
@@ -3338,15 +3338,9 @@ const layer = Layer.effect(
     }, (work, input) => OwnerQuiescence.activity(work).pipe(OwnerQuiescence.subject(input.sessionID)))
 
     const movedPromptID = Effect.fnUntraced(function* (sessionID: SessionID, messageID: MessageID) {
-      const row = yield* db.select({ id: MessageTable.id }).from(MessageTable).where(and(
-        eq(MessageTable.session_id, sessionID),
-        sql`json_extract(${MessageTable.data}, '$.role') = 'user'`,
-        sql`json_type(${MessageTable.data}, '$.movedFrom') = 'array'`,
-        or(eq(MessageTable.id, messageID), sql`exists (
-          select 1 from json_each(${MessageTable.data}, '$.movedFrom') where value = ${messageID}
-        )`),
-      )).get().pipe(Effect.orDie)
-      return row?.id
+      const row = yield* db.select({ metadata: SessionTable.metadata }).from(SessionTable)
+        .where(eq(SessionTable.id, sessionID)).get().pipe(Effect.orDie)
+      return MovedPromptAliases.find(row?.metadata ?? undefined, messageID)
     })
 
     const retryMoved = Effect.fnUntraced(function* (
