@@ -120,3 +120,18 @@ test("an answer with more than 200 lines of YAML stays plain, whichever block th
     expect(color(rig, "c1: x")).toBe(color(rig, "The end"))
   })
 })
+
+test("a word the answer colors keeps its color inside a key: value line", async () => {
+  await withApp({ width: 120, config: { syntax: { yaml_text: true, answer_colors: true } } }, async (rig) => {
+    await rig.ready("second answer")
+    arrive(rig, "msg_0101", "user", prompt)
+    arrive(rig, "msg_0102", "assistant", ["Suites:", "", "tui: it [failed](color:red) twice", "server: passed"].join("\n"))
+    await rig.until("the answer", () => rig.frame().includes("tui: it failed twice"))
+    await rig.until("the colors", () => color(rig, "tui: it") === color(rig, "bleh: blah"))
+    const value = color(rig, "passed")
+    expect(color(rig, "it failed")).toBe(value)
+    expect(color(rig, "twice")).toBe(value)
+    expect(color(rig, "failed twice")).not.toBe(value)
+    expect(color(rig, "failed twice")).not.toBe(color(rig, "Suites:"))
+  })
+})

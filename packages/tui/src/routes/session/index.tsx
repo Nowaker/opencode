@@ -108,6 +108,7 @@ import { subagentEntry, subagentOrder } from "./subagent"
 import { detectFiletype, filetype } from "../../util/filetype"
 import { highlightCached } from "../../util/highlight-cache"
 import { forgivingMarkdown, TRANSCRIPT_MARKDOWN_LIMIT } from "../../util/user-markdown"
+import { answerColor } from "../../theme/answer-color"
 import { messageSegments, yamlSegments, type MessageSegment } from "../../util/message-blocks"
 import { answerYaml, colorYaml } from "../../ui/yaml-text"
 import {
@@ -1971,7 +1972,8 @@ export function Session(props: {
       a.ordinal - b.ordinal
   })
   const subtleSyntax = createSyntaxStyleMemo(() => generateSubtleSyntax(theme))
-  const findPreparation = createMemo(() => ({ renderer, syntax: syntax(), subtleSyntax: subtleSyntax(), conceal: conceal(), format: tuiConfig.datetime_format }))
+  const linkColor = (address: string) => answerColor(address, theme, tuiConfig.syntax?.answer_colors === true)
+  const findPreparation = createMemo(() => ({ renderer, syntax: syntax(), subtleSyntax: subtleSyntax(), conceal: conceal(), linkColor, format: tuiConfig.datetime_format }))
   const findTool = (part: ToolPart): ToolBodySource[] => {
     if (part.state.status === "pending" && part.state.metadata?.deferred) return []
     const summary = toolCallText(part, (path) => formatPath(path, location()?.directory || paths.cwd, paths.home))
@@ -3654,6 +3656,7 @@ function SpeechText(props: {
           content={props.text}
           tableOptions={{ style: "grid" }}
           conceal={ctx.conceal()}
+          linkColor={(address) => answerColor(address, theme, ctx.tui.syntax?.answer_colors === true)}
           fg={theme.markdownText}
           bg={theme.background}
         />
