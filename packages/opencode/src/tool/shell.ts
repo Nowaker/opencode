@@ -615,7 +615,7 @@ export const ShellTool = Tool.define(
           const job = yield* background.get(id)
           if (job?.metadata?.background !== true) return
           yield* Deferred.await(announced)
-          const undone = ToolBackground.isUndone(id)
+          const takenBack = ToolBackground.takenBack(id)
           const turnStopped = ToolBackground.noteEnded(id)
           const status = capped
             ? "timeout"
@@ -628,14 +628,14 @@ export const ShellTool = Tool.define(
                 : "failed"
           const raw = bufferedOutput()
           const finalLines = observed?.finish()
+          // A notice of a command that was taken back would end the undo: every stored message makes it permanent.
+          const told = status === "cancelled" && ((yield* takenBack) || job.cancelReportedBy === "background_cancel")
           yield* events.publish(ShellBackgroundEvent.Exited, {
             sessionID: ctx.sessionID,
             id,
             command: input.command,
             status,
-            ...(status === "cancelled" && (undone || job.cancelReportedBy === "background_cancel")
-              ? { reportedBy: "background_cancel" as const }
-              : {}),
+            ...(told ? { reportedBy: "background_cancel" as const } : {}),
             ...(turnStopped && { turnStopped: true }),
             ...(exited.code === null ? {} : { exitCode: exited.code }),
             durationMs: Math.max(0, (exited.at ?? Date.now()) - (exited.spawnedAt ?? startedAt)),
