@@ -246,6 +246,8 @@ type ProcessInput = {
   readonly needed?: boolean
   /** A person ended the turn before this compaction: nothing goes on after the summary but what is queued. */
   readonly ended?: boolean
+  /** A person ended the turn, but input that cannot move behind the summary still wants an answer. */
+  readonly answersOnly?: boolean
   readonly profileDeferred?: ReadonlySet<MessageID>
   /** Earlier compactions left out of `messages` because they failed; the note of a chosen cut counts them. */
   readonly settled?: readonly SessionV1.WithParts[]
@@ -907,6 +909,7 @@ const layer = Layer.effect(
           boundary: {
             kind: "summarized", summary: processor.message, notes, queued, resume, replay, turn: input.turn,
             tooLarge: overflow && (mostlyMedia(history) ? "media" : "tokens"), waits, tailStart,
+            answersOnly: input.answersOnly,
           },
         }).pipe(
           Effect.provideService(Database.Service, database),

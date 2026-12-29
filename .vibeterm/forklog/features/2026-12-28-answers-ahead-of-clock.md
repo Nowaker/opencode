@@ -37,6 +37,7 @@ The forks coordinator [`ses_d63d4bd4cffe1wuhnRs1HsBQAu`](https://portal.vibeterm
 |---|---|---|---|
 | `c45eb6864c` | 2026-12-28 | What the engine stores comes behind the history | `timeAfter`, `nextTime` in `message-v2.ts`; `nextTime` in `runLoop`; `canceledUntil` in `abort.ts` |
 | `8af95999a5` | 2026-12-28 | Input goes behind rows from the future | `arrivalTime`, `arrivesAfter` in `message-v2.ts` |
+| the commit that adds this row | 2026-12-28 | A Stop covers what was stored ahead of the clock before it, a `/compact` sent during a step included, and nothing sent after it, also when the run had read nothing yet. Input from the newest row's own millisecond goes behind it | `noteStored`, `markCanceled` in `abort.ts`; `updateMessage` in `session.ts`; `arrivesAfter` |
 
 ## Verification
 
@@ -48,11 +49,10 @@ The forks coordinator [`ses_d63d4bd4cffe1wuhnRs1HsBQAu`](https://portal.vibeterm
 
 - 2026-12-28 `ses_d63b75b4fffe55RYk6tGVpL6ds` - carried over from the linked resubmission: `98473782b6`, `94438a6ced`, `676771c348` and `2c290da2ed` (`ses_d695bbd88ffeBBmTT52yFUvglR`) without their parts for linked turns, and `a5aa05ebc6` from `turn-reads-once`. Evidence: the commits above.
 
+- 2026-12-28 `ses_d63b75b4fffe55RYk6tGVpL6ds` - the two gaps a Stop had ahead of the clock, on `clock-followups` (on the linked resubmission `3f6d5ed283`). The millisecond was reported by `ses_d696b412cffeV0bHMa497ubl9G`.
+
 ## Current maintenance notes
 
+- `noteStored` keeps a session's newest time in memory only while that is ahead of the clock, so a Stop never waits for the database. Rows another process stored are not in it: before the run's first read the clock alone then decides, as before.
+
 - The linked resubmission changes the same lines. Where the two differ, its side is the later one.
-
-### Known gaps, only while a session is ahead of the clock
-
-- A Stop does not cover a `/compact` sent during a step: it is stored behind what the run has seen, and runs later (`canceledUntil`).
-- A Stop before the run has read anything also covers a prompt sent right after it. Recording the newest row when the Stop comes would tell them apart.
