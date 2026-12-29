@@ -3735,6 +3735,31 @@ for (const [queued_prompts, name, override] of [
   )
 }
 
+it.instance("canceled work is still taken up when a failed step left a selection for the prompt behind it", () =>
+  Effect.gen(function* () {
+    const { llm, sessionID, prompt, ask, wake, requests, continuations } = yield* canceledCompaction({})
+    const gate = yield* Deferred.make<void>()
+    yield* llm.push(httpError(400, { error: { message: "refused" } }, deferredAsPromise(gate)))
+    yield* llm.text("one answer")
+    yield* llm.text("another answer")
+    const machine = yield* wake("machine wake").pipe(Effect.forkChild)
+    yield* llm.wait(3)
+    yield* prompt.pause({ sessionID })
+    yield* ask("the person's prompt")
+    yield* prompt.unpause({ sessionID, selection: { agent: "plan", model: ref } })
+    yield* Deferred.succeed(gate, undefined)
+    yield* Fiber.await(machine)
+    yield* llm.wait(4)
+    yield* pollWithTimeout(continuations.pipe(Effect.map((parts) => parts.length > 0 || undefined)), "the canceled work was not taken up")
+
+    const answered = (yield* requests).filter((body) => body.includes("the person's prompt"))
+    expect(occurrences(answered[0]!, goOn)).toBe(1)
+    expect(answered[0]!.indexOf(goOn)).toBeLessThan(answered[0]!.indexOf("the person's prompt"))
+    expect(yield* continuations).toHaveLength(1)
+  }),
+  30_000,
+)
+
 for (const queued_prompts of ["next_step", "turn_end"] as const) {
   it.instance(`with ${queued_prompts}, a prompt for another model after a canceled compaction is read with the work it continues`, () =>
     Effect.gen(function* () {

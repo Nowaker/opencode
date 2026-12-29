@@ -91,11 +91,12 @@ import { Image } from "@/image/image"
 import { decodeDataUrl } from "@/util/data-url"
 import { isTextAttachment } from "@/util/media"
 import { Process } from "@/util/process"
-import { Cause, Clock, Deferred, Effect, Exit, Latch, Layer, Option, Scope, Semaphore, Context, Schema, Types } from "effect"
+import { Cause, Clock, Deferred, Effect, Exit, Fiber, Latch, Layer, Option, Scope, Semaphore, Context, Schema, Types } from "effect"
 import { InstanceState } from "@/effect/instance-state"
 import { TaskTool, type TaskPromptOps } from "@/tool/task"
 import { SessionRunState } from "./run-state"
 import { SessionAbort } from "./abort"
+import { LeftSelection } from "./left-selection"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { EventV2 } from "@opencode-ai/core/event"
@@ -844,6 +845,9 @@ const layer = Layer.effect(
       // The input a lifted pause was to go on with. Left here, it would hide the next prompt from its own run, which can
       // start as soon as the session is free and so before the canceled run has ended.
       releasedInput.delete(sessionID)
+      // Nor does a selection outlive a Stop, which can come before the run it was handed to has read what it is for.
+      LeftSelection.drop(sessionID)
+      if (run) run.resume = undefined
       yield* state.cancel(sessionID, options)
       yield* dropTakingUp(sessionID, pause)
       // A run stores what the cancel ended as it stops. Before one began, nobody else does.
@@ -2439,6 +2443,27 @@ const layer = Layer.effect(
       yield* sessions.setAgentModel({ sessionID: user.sessionID, agent: selection.agent, model, time: Date.now() })
     })
 
+    // A newer choice ends what an older one left for the next run, also when it finds no prompt to rewrite itself.
+    const supersedeLeft = (sessionID: SessionID) =>
+      DatabaseTransaction.afterCommit(Effect.sync(() => LeftSelection.drop(sessionID)))
+
+    const expectingRun = <A, E, R>(sessionID: SessionID, work: Effect.Effect<A, E, R>) =>
+      Effect.acquireUseRelease(
+        Effect.sync(() => LeftSelection.expectRun(sessionID)),
+        () => work,
+        (done) => Effect.sync(done),
+      )
+    // Counts from before the fork until the fiber has ended, also one that never got a turn. A sealed owner refuses the
+    // fork, and then nothing is left to wait for.
+    const expectingFork = <A, E, E2, R>(sessionID: SessionID, forked: Effect.Effect<Fiber.Fiber<A, E>, E2, R>) =>
+      Effect.suspend(() => {
+        const done = LeftSelection.expectRun(sessionID)
+        return forked.pipe(
+          Effect.tap((fiber) => Effect.sync(() => void fiber.addObserver(done))),
+          Effect.onError(() => Effect.sync(done)),
+        )
+      })
+
     const hasPauseExpectation = (input: SessionPause.Expected) =>
       input.expectedPauseAt !== undefined || input.expectedPauseSource !== undefined
 
@@ -2467,12 +2492,14 @@ const layer = Layer.effect(
           yield* sessions.requireExecutionHome(input.sessionID)
           if (!current) return undefined
           const selection = input.selection
+          if (selection) yield* supersedeLeft(input.sessionID)
           let exact = resume?.kind === "escape" ? resume.messageID : current.error?.retryMessageID
           if (selection && resume?.kind === "selection") {
             const run = runs.get(input.sessionID)
-            if (run && !run.drained && current.state === "pending") {
+            if (run && !run.drained && (current.state === "pending" || !needsResume(current, 0))) {
               // The streaming step may finish or require another step. Let its next history read decide, but
-              // never retarget an input admitted after this transaction clears the pause.
+              // never retarget an input admitted after this transaction clears the pause. A run that has just begun
+              // decides too when the pause names no work itself: a prompt an earlier pause held is known only from history.
               const ids = yield* db
                 .select({ id: MessageTable.id })
                 .from(MessageTable)
@@ -2760,7 +2787,7 @@ const layer = Layer.effect(
       const history = yield* MessageV2.filterCompactedEffect(sessionID).pipe(Effect.provideService(Database.Service, database))
       const deferred = history.reduce((count, message) => count + message.parts.filter(isDeferredToolPart).length, 0)
       const resume = yield* Effect.gen(function* () {
-        if (!selection || observed?.state !== "pending") return
+        if (!selection || !observed || (observed.state !== "pending" && needsResume(observed, deferred))) return
         const ids = yield* db.select({ id: MessageTable.id }).from(MessageTable)
           .where(eq(MessageTable.session_id, sessionID)).all().pipe(Effect.orDie)
         const withdrawn = withdrawals.get(sessionID)
@@ -2795,6 +2822,8 @@ const layer = Layer.effect(
             (!handoff && target && (user?.role !== "user" || withdrawals.get(sessionID)?.has(target.id))))
             return yield* new SessionPause.ChangedError({ sessionID })
 
+          // Before the handoff below is told that it is committed: what that one leaves must stay.
+          if (selection) yield* supersedeLeft(sessionID)
           const exact = !handoff && !rule.turnEnd && user?.role === "user" ? user.id : retry
           if (exact) yield* DatabaseTransaction.afterCommit(Effect.sync(() => releasedInput.set(sessionID, exact)))
           if (handoff && resume) {
@@ -2843,12 +2872,13 @@ const layer = Layer.effect(
           Effect.ignore,
           Effect.ensuring(dropTakingUp(input.sessionID, current)),
           (run) => OwnerQuiescence.fork(run, scope),
+          (forked) => input.selection ? expectingFork(input.sessionID, forked) : forked,
         )
       else if (!orphans.includes(input.sessionID)) yield* dropTakingUp(input.sessionID, current)
       yield* resumeOrphans(orphans, guarded !== undefined)
       return { sessionID: input.sessionID, deferred, ...result }
       // A caller that goes away halfway, as Portal on a phone does, would leave subagents paused and their work idle.
-    }, Effect.uninterruptible)
+    }, (work, input) => input.selection ? expectingRun(input.sessionID, work) : work, Effect.uninterruptible)
 
     const discard = Effect.fn("SessionPrompt.discard")(function* (input: DiscardInput) {
       const observed = yield* observeHistory(input.sessionID)
@@ -3581,6 +3611,58 @@ const layer = Layer.effect(
           !compactAgain || !sameRoute(compactAgain.model, route) || tokenCount(tokens) >= compactAgain.at
         const turnSpan = yield* Busy.Current
         let stepSpan: Busy.Span | undefined
+        // Puts the input this run answers next on the selection of an unpause. The session's own profile follows only
+        // while no input newer than those the selection was meant for has come in.
+        const takeSelection = Effect.fnUntraced(function* (
+          messageID: MessageID,
+          selection: ResumeSelection,
+          inputs: ReadonlySet<MessageID>,
+          current: () => boolean = () => true,
+        ) {
+          yield* input?.advance(true) ?? Effect.void
+          yield* live
+            .guard(
+              sessionID,
+              DatabaseTransaction.batch(
+                db,
+                Effect.gen(function* () {
+                  if (!current()) return
+                  const target = yield* MessageV2.get({ sessionID, messageID }).pipe(
+                    Effect.provideService(Database.Service, database),
+                    Effect.option,
+                  )
+                  if (Option.isNone(target) || target.value.info.role !== "user") return
+                  const newest = yield* sessions
+                    .findMessage(sessionID, (msg) => msg.info.role === "user" && !MessageV2.isNotice(msg))
+                    .pipe(Effect.orDie)
+                  yield* applyResumeSelection(
+                    target.value.info,
+                    selection,
+                    Option.isSome(newest) && inputs.has(newest.value.info.id),
+                  )
+                }),
+              ),
+            )
+            .pipe(Effect.orDie)
+        })
+        // A failed step ends the run before it reads what waits behind it. The next run gets the selection for exactly
+        // those inputs, and for nothing when none is left. While another pause is in force, whoever lifts that one decides.
+        const leaveSelection = Effect.fnUntraced(function* () {
+          const { resume } = run
+          if (!resume || !(yield* Deferred.await(resume.committed))) return
+          const history = yield* MessageV2.filterCompactedEffect(sessionID).pipe(
+            Effect.provideService(Database.Service, database),
+          )
+          const inputs = new Set(history.flatMap((msg) =>
+            msg.info.role === "user" && !MessageV2.isNotice(msg) && !isLoopTask(msg) && resume.eligible.has(msg.info.id) &&
+              !run.seen.has(msg.info.id) && !run.withdrawn.has(msg.info.id) ? [msg.info.id] : []))
+          if (inputs.size === 0 || (yield* pauses.get(sessionID))) return
+          // Read last and without yielding: a Stop takes the selection off this run, and another run may own the session.
+          if (run.resume !== resume || runs.get(sessionID) !== run) return
+          run.resume = undefined
+          LeftSelection.leave(sessionID, { selection: resume.selection, inputs })
+        })
+        let failed = false
 
         turnLoop: while (true) {
           stepSpan = Busy.swap(stepSpan, "session.step", { parent: turnSpan, session: sessionID, detail: `${step + 1}` })
@@ -3705,34 +3787,20 @@ const layer = Layer.effect(
             if (run.resume !== resume) continue
             run.resume = undefined
             if (committed && resume.eligible.has(lastUser.id)) {
-              yield* input?.advance(true) ?? Effect.void
-              yield* live
-                .guard(
-                  sessionID,
-                  DatabaseTransaction.batch(
-                    db,
-                    Effect.gen(function* () {
-                      const target = yield* MessageV2.get({ sessionID, messageID: lastUser.id }).pipe(
-                        Effect.provideService(Database.Service, database),
-                        Effect.option,
-                      )
-                      if (Option.isNone(target) || target.value.info.role !== "user") return
-                      const newest = yield* sessions
-                        .findMessage(sessionID, (msg) => msg.info.role === "user" && !MessageV2.isNotice(msg))
-                        .pipe(Effect.orDie)
-                      yield* applyResumeSelection(
-                        target.value.info,
-                        resume.selection,
-                        Option.isSome(newest) && resume.eligible.has(newest.value.info.id),
-                      )
-                    }),
-                  ),
-                )
-                .pipe(Effect.orDie)
+              yield* takeSelection(lastUser.id, resume.selection, resume.eligible)
               if (!rule.turnEnd) nextInput = lastUser.id
             }
             continue
           }
+          const left = LeftSelection.get(sessionID)
+          if (left?.inputs.has(lastUser.id)) {
+            // A newer choice can be committed while this waits for the writer.
+            yield* takeSelection(lastUser.id, left.selection, left.inputs, () => LeftSelection.get(sessionID) === left)
+            LeftSelection.drop(sessionID)
+            if (!rule.turnEnd) nextInput = lastUser.id
+            continue
+          }
+          LeftSelection.drop(sessionID)
           const resumed = released !== undefined && released !== activeRelease
           activeRelease = released
           const deferred = lastAssistantMsg?.parts.filter(isDeferredToolPart) ?? []
@@ -4700,12 +4768,18 @@ const layer = Layer.effect(
             // The history does not fit there, or no longer. A step that ran is kept, and its turn goes on at home, which
             // can compact; one that was refused goes again there, unless it already did something.
             const ran = !!handle.message.finish && !refusedForSize
-            if (!sticky?.early || (!ran && (handle.hasEffects || handle.toolCalled))) break
+            if (!sticky?.early || (!ran && (handle.hasEffects || handle.toolCalled))) {
+              failed = handle.message.error !== undefined
+              break
+            }
             if (!ran) yield* sessions.removeMessage({ sessionID, messageID: handle.message.id })
             goHome(ran)
             continue
           }
-          if (outcome === "break") break
+          if (outcome === "break") {
+            failed = handle.message.error !== undefined
+            break
+          }
           failures = handle.retry?.attempt ?? 0
           if (handle.retry) {
             brokenSteps++
@@ -4916,7 +4990,10 @@ const layer = Layer.effect(
                       })
                       if (session.parentID) nextInput = lastUser.id
                     }
-                    if (attempt.outcome === "break") break turnLoop
+                    if (attempt.outcome === "break") {
+                      failed = attempt.handle.message.error !== undefined
+                      break turnLoop
+                    }
                     continue turnLoop
                   }
                 }
@@ -4962,6 +5039,7 @@ const layer = Layer.effect(
         Busy.exit(stepSpan)
 
         yield* input?.advance() ?? Effect.void
+        if (failed) yield* leaveSelection()
         run.drained = true
         // A turn that ended on its own while a pause was pending leaves the session paused, with nothing cut. The
         // pause is read after the snapshots settle, so one taken while they ran is marked too.

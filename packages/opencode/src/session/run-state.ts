@@ -17,6 +17,7 @@ import { OwnerQuiescence } from "@/owner/quiescence"
 import { observeDisposal } from "@/effect/instance-registry"
 import { SessionAbort } from "./abort"
 import { AutoSwitch } from "./auto-switch"
+import { LeftSelection } from "./left-selection"
 import type { MachineProvenance } from "./machine-provenance"
 import { type ExactOwnerFence, claimExactOwner } from "./exact-owner-fence"
 
@@ -110,6 +111,7 @@ const layer = Layer.effect(
           if (current && (current.runner !== next || current.runner.busy)) return
           data.runners.delete(sessionID)
           AutoSwitch.noteIdle(sessionID)
+          LeftSelection.rest(sessionID)
           yield* status.set(sessionID, { type: "idle" })
         }),
         onBusy: status.set(sessionID, { type: "busy" }),
