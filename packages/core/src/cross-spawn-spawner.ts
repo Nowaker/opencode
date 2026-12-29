@@ -53,6 +53,19 @@ export function wasOutputCut(handle: ChildProcessHandle): boolean {
   return hasOutputCapture(handle) && handle[OutputCapture].wasCut()
 }
 
+const ExitSignal = Symbol("CrossSpawnSpawner.exitSignal")
+
+function hasExitSignal(handle: ChildProcessHandle): handle is ChildProcessHandle & {
+  readonly [ExitSignal]: () => NodeJS.Signals | null
+} {
+  return ExitSignal in handle
+}
+
+/** The signal that ended the process. `exitCode` fails for such an exit and names it only in its message. */
+export function exitSignal(handle: ChildProcessHandle): NodeJS.Signals | null {
+  return hasExitSignal(handle) ? handle[ExitSignal]() : null
+}
+
 const toError = (err: unknown): Error => (err instanceof globalThis.Error ? err : new globalThis.Error(String(err)))
 
 const toTag = (err: NodeJS.ErrnoException): PlatformError.SystemErrorTag => {
@@ -611,7 +624,7 @@ export const make = Effect.gen(function* () {
               })
             }),
           })
-          return Object.assign(handle, { [OutputCapture]: outputCapture })
+          return Object.assign(handle, { [OutputCapture]: outputCapture, [ExitSignal]: () => proc.signalCode })
         }
         case "PipedCommand": {
           const flat = flatten(command)
