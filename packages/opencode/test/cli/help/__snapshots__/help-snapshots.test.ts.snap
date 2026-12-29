@@ -384,7 +384,9 @@ Options:
       --list        only list the files of the undo                       [boolean] [default: false]
       --changed     also the newer versions of files that the undo changed back
                                                                           [boolean] [default: false]
-      --to          restore below this folder instead of the project                        [string]"
+      --to          restore below this folder instead of the project                        [string]
+      --delete      delete the saved files of the undo for good           [boolean] [default: false]
+      --project     with --delete, of all undos of this project           [boolean] [default: false]"
 `;
 
 exports[`opencode CLI help-text snapshots every documented command emits stable help text: opencode plugin --help 1`] = `

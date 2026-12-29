@@ -45,7 +45,7 @@ export const keptReasons: Record<KeptReason, string> = {
   file: "a file is in the place of a folder",
   unreadable: "the current state could not be read",
   unsaved: "a copy to bring it back later could not be made",
-  space: "there is no room for a copy to bring it back later",
+  space: "there is no room for a copy to bring it back later (opencode recover --delete makes room)",
   written: "it was changed during the undo",
   original: "it was moved here, and undo could not bring it back to its old place",
   failed: "the change failed",
