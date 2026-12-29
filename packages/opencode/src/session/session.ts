@@ -544,7 +544,8 @@ export interface Interface {
     readonly onlyIfDefault?: true
   }) => Effect.Effect<void>
   readonly setArchived: (input: { sessionID: SessionID; time?: number }) => Effect.Effect<void>
-  readonly setMetadata: (input: typeof SetMetadataInput.Type) => Effect.Effect<void>
+  /** `touch: false` keeps `time.updated`, for a write that says nothing about what the session did. */
+  readonly setMetadata: (input: typeof SetMetadataInput.Type & { readonly touch?: false }) => Effect.Effect<void>
   readonly setCybersecPreservation: (input: {
     readonly sessionID: SessionID
     readonly preference: CybersecPreservation.Preference
@@ -1133,13 +1134,18 @@ const layer: Layer.Layer<
       yield* patch(input.sessionID, { time: { archived: input.time } }).pipe(Effect.orDie)
     })
 
-    const storeMetadata = (sessionID: SessionID, metadata: NonNullable<Info["metadata"]>) =>
+    const storeMetadata = (sessionID: SessionID, metadata: NonNullable<Info["metadata"]>, touch = true) =>
       db.update(SessionTable)
-        .set({ metadata: ApprovedCallbackClaim.preserveInReplacement(metadata) })
+        .set({
+          metadata: ApprovedCallbackClaim.preserveInReplacement(metadata),
+          ...(!touch && { time_updated: sql`${SessionTable.time_updated}` }),
+        })
         .where(eq(SessionTable.id, sessionID))
         .run()
 
-    const setMetadata = Effect.fn("Session.setMetadata")(function* (input: typeof SetMetadataInput.Type) {
+    const setMetadata = Effect.fn("Session.setMetadata")(function* (
+      input: typeof SetMetadataInput.Type & { readonly touch?: false },
+    ) {
       yield* writeSession(
         input.sessionID,
         Effect.gen(function* () {
@@ -1179,8 +1185,8 @@ const layer: Layer.Layer<
               },
             }),
           }
-          yield* storeMetadata(input.sessionID, metadata)
-          yield* publishPatch(input.sessionID, { metadata, time: { updated: Date.now() } })
+          yield* storeMetadata(input.sessionID, metadata, input.touch)
+          yield* publishPatch(input.sessionID, { metadata, ...(input.touch !== false && { time: { updated: Date.now() } }) })
         }),
       )
     })
