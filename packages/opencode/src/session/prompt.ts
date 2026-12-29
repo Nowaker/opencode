@@ -4822,10 +4822,12 @@ const layer = Layer.effect(
           )
           const info = Option.getOrUndefined(parent)?.info
           const finished = yield* AutoSwitch.inspect(sessions, sessionID, info?.role === "user" ? info.promptOptions : undefined)
-          if (finished?.episode?.state === "active") {
-            if (finished.episode.returnCooldown && finished.episode.turnID !== result.info.parentID &&
+          if (finished?.episode?.state === "active" || finished?.episode?.state === "failed") {
+            // A clean answer from there also says that a first one that failed no longer counts.
+            const failed = finished.episode.state === "failed"
+            if ((finished.episode.returnCooldown || failed) && finished.episode.turnID !== result.info.parentID &&
               finished.episode.target.providerID === result.info.providerID && finished.episode.target.modelID === result.info.modelID) {
-              yield* AutoSwitch.save(sessions, finished, { episode: { ...finished.episode, returnCooldown: false } })
+              yield* AutoSwitch.save(sessions, finished, { episode: { ...finished.episode, state: "active", returnCooldown: false } })
             }
             AutoSwitch.noteCleanEnd(sessionID)
           }

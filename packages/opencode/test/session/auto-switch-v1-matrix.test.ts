@@ -559,6 +559,20 @@ for (const { name, home, away, homeWire, awayWire } of directions) {
     expect(AutoSwitch.stored(yield* ctx.sessions.get(ctx.sessionID)).episode).toBeUndefined()
   }))
 
+  it.instance(`a ${name} session whose first answer on the other side failed comes home once a later one went well`, () => Effect.gen(function* () {
+    const ctx = yield* setup({ when: "out" })
+    ctx.fixture.enqueue(homeWire, refusal, "Back home")
+    ctx.fixture.enqueue(awayWire, { down: true }, "Went on there")
+    yield* ctx.submit(submission(ctx.sessionID, home, "First."))
+    expect(AutoSwitch.stored(yield* ctx.sessions.get(ctx.sessionID)).episode).toMatchObject({ state: "failed" })
+    const second = submission(ctx.sessionID, home, "Second.")
+    expectAnswer(yield* ctx.submit(second), away, second.messageID, "Went on there")
+    expect(AutoSwitch.stored(yield* ctx.sessions.get(ctx.sessionID)).episode).toMatchObject({ state: "active" })
+    yield* awaitFreshAdmission(ctx.sessionID)
+    const third = submission(ctx.sessionID, home, "Third.")
+    expectAnswer(yield* ctx.submit(third), home, third.messageID, "Back home")
+  }))
+
   for (const [answer, old] of [["an old reading", { observedAt: 1 }], ["no", false]] as const) {
     it.instance(`a ${name} session asks the other side again when it first answers with ${answer}`, () => Effect.gen(function* () {
       const ctx = yield* setup({ when: "out" })
