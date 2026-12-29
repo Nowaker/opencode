@@ -623,7 +623,7 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       yield* requireSession(ctx.params.sessionID)
       return yield* revertSvc.revert({ sessionID: ctx.params.sessionID, ...ctx.payload }).pipe(
         SessionError.mapBusy,
-        Effect.catchTag("NoUndoSnapshot", () => Effect.fail(new HttpApiError.BadRequest({}))),
+        Effect.catchTag("UndoRefused", () => Effect.fail(new HttpApiError.BadRequest({}))),
         SessionError.mapProtectedHistory,
       )
     })

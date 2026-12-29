@@ -615,6 +615,7 @@ export const ShellTool = Tool.define(
           const job = yield* background.get(id)
           if (job?.metadata?.background !== true) return
           yield* Deferred.await(announced)
+          const undone = ToolBackground.isUndone(id)
           const turnStopped = ToolBackground.noteEnded(id)
           const status = capped
             ? "timeout"
@@ -632,7 +633,7 @@ export const ShellTool = Tool.define(
             id,
             command: input.command,
             status,
-            ...(status === "cancelled" && job.cancelReportedBy === "background_cancel"
+            ...(status === "cancelled" && (undone || job.cancelReportedBy === "background_cancel")
               ? { reportedBy: "background_cancel" as const }
               : {}),
             ...(turnStopped && { turnStopped: true }),
@@ -645,6 +646,8 @@ export const ShellTool = Tool.define(
         }).pipe(
           Effect.provideService(InstanceRef, instance),
           Effect.catchCause((cause) => Effect.logError("shell background exit event failed", { id, cause })),
+          // The process is gone even if nobody could be told, for instance because the project was closed.
+          Effect.ensuring(Effect.sync(() => ToolBackground.noteEnded(id))),
         )
 
       // The process runs inside a background job rather than the call's own scope, so a command can keep running
@@ -796,7 +799,7 @@ export const ShellTool = Tool.define(
         const outputPath = yield* outputFile()
         releaseJob()
         if (reason !== "requested" && reason !== "user")
-          ToolBackground.noteMoved(id, ctx.sessionID, yield* SessionAbort.Current)
+          ToolBackground.noteMoved(id, ctx.sessionID, yield* SessionAbort.Current, input.command)
         // Stored before anything can cut the call off, or its end would read as if the command might have ended too.
         yield* ctx.metadata({ metadata: { background: true, jobId: id, outputPath } })
         yield* events.publish(ShellBackgroundEvent.Started, {

@@ -468,7 +468,7 @@ A stopped session stays stopped: the end of a call that moved during that turn, 
 
 The TUI then says what still runs from that turn. One more Escape stops it, as do a click on the hint and `/abort`. That Escape has to come alone, a second after the line came up and with no other within a second, so that pressing Escape a few times too often stops the turn only. Work you or the model put in the background on purpose goes on. `GET /experimental/session/:id/background` lists what a session runs in the background, with `leftByStop` for what a second stop ends, and `POST /experimental/session/:id/background/stop` ends that. Its answer says of each call whether it has `ended`.
 
-An undo stops the bash commands that moved by themselves in the part it takes back, before it restores the files, because they could write over them. It says which ones, and names what still runs.
+An undo stops the bash commands that moved by themselves in the part it takes back, before it restores the files, because they could write over them. It says which ones, and names what still runs. If such a command is not gone within 10 seconds, the undo changes no file and names the command. Undo again once it has ended, or use Revert messages, which leaves the files alone.
 
 The events are the ones of [background commands](#background-commands), with two more fields: `tool` names the tool, and `startedAt` says when the call began. `status` is `unknown` when the call was no longer waited for, so it may have done its work. `POST /experimental/background/{jobID}/cancel` stops a moved call early.
 
