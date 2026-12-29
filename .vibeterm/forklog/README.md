@@ -67,6 +67,7 @@ carries every feature forward unchanged. That commit includes the full
 - [A retry after a tool ran goes on in a new step](./features/2026-12-23-retry-after-tool-ran.md)
 - [The model keeps the tool calls of a step that ended with an error](./features/2026-12-23-errored-step-tool-history.md)
 - [Work a person ended stays ended, and work a pause cut goes on](./features/2026-12-23-ended-and-cut-turns.md)
+- [A Meridian restart pauses only what is at work](./features/2026-12-29-restart-pause-at-work.md)
 - [An unpause releases only the subagents its own pause stopped](./features/2026-12-23-inherited-pause-identity.md)
 - [Canceled, held and interrupted turns keep their prompts in order](./features/2026-12-23-canceled-and-held-turns.md)
 - [A rejected permission ends the turn in a nearly full conversation](./features/2026-12-23-rejected-permission-ends-turn.md)
