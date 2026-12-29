@@ -75,6 +75,7 @@ export const VT_DELIVERIES: Readonly<Record<string, VtDelivery>> = {
   vibeterm_held_prompt: { tag: "vt-held" },
   vibeterm_bash_exit: { tag: "vt-bash-exit" },
   vibeterm_bash_lines: { tag: "vt-bash-lines" },
+  vibeterm_bash_stopped: { tag: "vt-bash-stopped" },
   vibeterm_monitor_event: { tag: "vt-monitor" },
   /* OMO's own notices about subagents and monitors, in the form `../background-notice` describes. */
   background_task: { tag: "omo-task" },

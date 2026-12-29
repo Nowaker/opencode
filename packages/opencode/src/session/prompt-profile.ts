@@ -60,7 +60,7 @@ type InputPart = {
  */
 const NOTICE_HEAD = /^\[vibeterm_metadata\]\n[\s\S]*?\n\[\/vibeterm_metadata\](?=\n|$)/
 const NOTICE_OPENING =
-  /^\[vibeterm_metadata\]\ncall: (?:vibeterm_bash_exit|vibeterm_bash_lines|vibeterm_monitor_event|background_task|background_reminder)\nstatus: /
+  /^\[vibeterm_metadata\]\ncall: (?:vibeterm_bash_exit|vibeterm_bash_lines|vibeterm_bash_stopped|vibeterm_monitor_event|background_task|background_reminder)\nstatus: /
 // Vibeterm's inbox puts the ticket for a delivery's own agent or model above its call.
 const NOTICE_TICKET = /^(\[vibeterm_metadata\]\n)profile_override: \S+\n/
 // The lines of OMO's head that only OMO reads; the text leaves them out.
