@@ -9,7 +9,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `feat/chat-visibility-fleet-dialog`
 - Upstream base: unchanged
-- Source result commit(s): `bfd3b95473`
+- Source result commit(s): `bfd3b95473`, `13cc48612b`
 - Forklog commit: this file's introducing commit
 
 ## User requests
@@ -20,7 +20,7 @@ The original request is quoted in the [feature record](../features/2026-12-19-ch
 
 ## Goals
 
-- A save can take 15 s with the dialog usable, a save the settings master can't be reached for names it and keeps the picked choices, and opening the dialog reads the settings again.
+- A save can take about half a minute with the dialog usable, a save the settings master can't be reached for names it and keeps the picked choices, and opening the dialog reads the settings again.
 
 ## Constraints and non-goals
 
