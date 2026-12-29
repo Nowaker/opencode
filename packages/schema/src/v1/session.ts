@@ -588,6 +588,9 @@ const SessionRevert = Schema.Struct({
   partID: optional(PartID),
   snapshot: optional(Schema.String),
   diff: optional(Schema.String),
+  kept: optional(Schema.Array(MessageID)).annotate({
+    description: "Messages stored since the revert that start no turn, such as notices. They are not part of it and stay",
+  }),
 })
 
 const SessionModel = Schema.Struct({

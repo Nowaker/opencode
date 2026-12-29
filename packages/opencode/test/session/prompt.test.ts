@@ -6,6 +6,7 @@ import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { Global } from "@opencode-ai/core/global"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
 import { eq } from "drizzle-orm"
+import { disposeInstance } from "@/effect/instance-registry"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { describe, expect, spyOn, test } from "bun:test"
 import { APICallError } from "ai"
@@ -38,7 +39,7 @@ import { Image } from "../../src/image/image"
 import { Question } from "../../src/question"
 import { Todo } from "../../src/session/todo"
 import { Session } from "@/session/session"
-import { MessageTable, PartTable, SessionMessageTable } from "@opencode-ai/core/session/sql"
+import { MessageTable, PartTable, SessionMessageTable, SessionTable } from "@opencode-ai/core/session/sql"
 import { LLM } from "../../src/session/llm"
 import { MessageV2 } from "../../src/session/message-v2"
 import { FSUtil } from "@opencode-ai/core/fs-util"
@@ -10987,7 +10988,7 @@ describe.skipIf(process.platform === "win32")("tool_background", () => {
         })
 
         yield* run.revert.revert({ sessionID: run.sessionID, messageID: run.asked })
-        // A notice of its end would make the undo permanent.
+        // The call is taken back, so nobody has to be told how it ended.
         expect(yield* run.ended).toMatchObject([{ id: run.command.id, status: "cancelled", reportedBy: "background_cancel" }])
         expect(yield* run.read).toBe("before\n")
         expect((yield* ToolBackground.running(run.jobs, run.sessionID)).map((item) => item.id)).toEqual(["bash_on_purpose"])
@@ -11222,6 +11223,108 @@ describe.skipIf(process.platform === "win32")("tool_background", () => {
         yield* turn
         expect(held.started).toEqual([])
         expect((yield* held.tools(sessionID))[0].state).toMatchObject({ status: "completed", output: "the result" })
+      }),
+    { git: true },
+    30_000,
+  )
+})
+
+describe("a message that starts no turn while an undo is open", () => {
+  const notice = "a background command has ended"
+  // A turn that wrote a file and was undone, and then a stored notice.
+  const undone = Effect.fn("test.undone")(function* () {
+    const { dir, llm } = yield* useServerConfig((url) => twoModelCfg(url))
+    const file = path.join(dir, "kept.txt")
+    yield* writeText(file, "before\n")
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({ title: "Pinned", permission: allowAll })
+    yield* llm.push(
+      reply().tool("bash", { command: "echo written > kept.txt", workdir: dir }),
+      reply().text("the undone answer").stop(),
+    )
+    const asked = MessageID.ascending()
+    yield* prompt.prompt(queuedPrompt(chat.id, asked, "write the file"))
+    yield* (yield* SessionRevert.Service).revert({ sessionID: chat.id, messageID: asked })
+    const read = Effect.promise(() => Bun.file(file).text())
+    expect(yield* read).toBe("before\n")
+    const stored = yield* prompt.prompt({
+      sessionID: chat.id,
+      agent: "build",
+      model: ref,
+      noReply: true,
+      parts: [{ type: "text", text: notice, synthetic: true }],
+    })
+    const texts = sessions
+      .messages({ sessionID: chat.id })
+      .pipe(Effect.map((msgs) => msgs.flatMap((msg) => msg.parts.flatMap((part) => (part.type === "text" ? [part.text] : [])))))
+    return { llm, prompt, sessions, sessionID: chat.id, asked, noticeID: stored.info.id, read, texts }
+  })
+
+  it.instance(
+    "leaves redo possible, which brings back the messages and the file",
+    () =>
+      Effect.gen(function* () {
+        const run = yield* undone()
+        expect((yield* run.sessions.get(run.sessionID)).revert).toMatchObject({ messageID: run.asked, kept: [run.noticeID] })
+        const redone = yield* (yield* SessionRevert.Service).unrevert({ sessionID: run.sessionID })
+        expect(redone.revert).toBeUndefined()
+        expect(yield* run.read).toBe("written\n")
+        expect(yield* run.texts).toEqual(["write the file", "the undone answer", notice])
+        expect(yield* run.llm.calls).toBe(2)
+      }),
+    { git: true },
+    30_000,
+  )
+
+  for (const restarted of [false, true]) {
+    it.instance(
+      `goes to the model with the next prompt, without the undone part${restarted ? ", also after a restart" : ""}`,
+      () =>
+        Effect.gen(function* () {
+          const run = yield* undone()
+          if (restarted) {
+            // What a new process has: nothing but the row.
+            const { db } = yield* Database.Service
+            const row = yield* db
+              .select({ revert: SessionTable.revert })
+              .from(SessionTable)
+              .where(eq(SessionTable.id, run.sessionID))
+              .get()
+            expect(row?.revert).toMatchObject({ messageID: run.asked, kept: [run.noticeID] })
+            const { directory } = yield* TestInstance
+            yield* Effect.promise(() => disposeInstance(directory))
+          }
+          yield* run.llm.push(reply().text("the next answer").stop())
+          yield* run.prompt.prompt(queuedPrompt(run.sessionID, MessageID.ascending(), "go on"))
+          expect((yield* run.sessions.get(run.sessionID)).revert).toBeUndefined()
+          expect(yield* run.texts).toEqual([notice, "go on", "the next answer"])
+          const request = JSON.stringify((yield* run.llm.inputs).at(-1))
+          expect(request).toContain(notice)
+          expect(request).not.toContain("the undone answer")
+          expect(request.indexOf(notice)).toBeLessThan(request.indexOf("go on"))
+        }),
+      { git: true },
+      30_000,
+    )
+  }
+
+  it.instance(
+    "stays through a further undo, unless it was stored before the first one",
+    () =>
+      Effect.gen(function* () {
+        const run = yield* undone()
+        const revert = yield* SessionRevert.Service
+        yield* revert.unrevert({ sessionID: run.sessionID })
+        yield* revert.revert({ sessionID: run.sessionID, messageID: run.asked })
+        // Stored before this undo, so it is taken back with the rest.
+        expect((yield* run.sessions.get(run.sessionID)).revert?.kept).toBeUndefined()
+        yield* run.prompt.prompt({
+          sessionID: run.sessionID, agent: "build", model: ref, noReply: true, parts: [{ type: "text", text: "a later note" }],
+        })
+        yield* revert.revert({ sessionID: run.sessionID, messageID: run.asked, files: false })
+        yield* revert.apply({ sessionID: run.sessionID })
+        expect(yield* run.texts).toEqual(["a later note"])
       }),
     { git: true },
     30_000,
