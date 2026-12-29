@@ -102,6 +102,7 @@ The user's setting: `bash: 0, generic: 0, write: 0, edit: 0, apply_patch: 0`.
   `c1bda8483f`: `tool_output.head` (2 first lines, `(N more lines)`, 2 last
   lines at `collapse` 5); PR #55421 amended to `e8abdfb98b`; installed
   `vt-298` on desktop and m4max.
+- 2026-12-27 [`ses_d463a755effeU7X1RHV7y8gnde`](../sessions/2026-12-27-copy-modes-tool-box.md) - `7fd44e7a1c`: a call and its output are [one box](./2026-12-27-tool-call-box.md) with one footer; each part keeps its hint, and a cut command offers it while it runs too.
 
 ## Current maintenance notes
 

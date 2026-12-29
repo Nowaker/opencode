@@ -34,6 +34,7 @@ import { useKV } from "./kv"
 import { usePermission } from "./permission"
 import { TuiConfig, useTuiConfig } from "../config"
 import { errorMessage } from "../util/error"
+import { storedPause } from "../prompt/stored-pause"
 import { createHistoryResidency, settledHistory, settledPart } from "./history-residency"
 
 const emptyConsoleState: ConsoleState = {
@@ -855,6 +856,14 @@ export const {
         async refresh() {
           const list = await listSessions()
           setStore("session", reconcile(list))
+        },
+        // What the engine reported for the session. The status list names only the pauses of its directory's project, and
+        // the open session can belong to another one, so without a report its own stored pause counts.
+        reported(sessionID: string): SessionStatus | undefined {
+          const status = store.session_status[sessionID]
+          if (status) return status
+          const paused = storedPause(result.session.get(sessionID))
+          return paused && { type: "idle", paused }
         },
         status(sessionID: string) {
           const session = result.session.get(sessionID)

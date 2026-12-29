@@ -1,3 +1,4 @@
+import { isDerivedInput } from "@opencode-ai/core/v1/derived-input"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { PermissionV1 } from "@opencode-ai/core/v1/permission"
 import { Global } from "@opencode-ai/core/global"
@@ -42,7 +43,6 @@ import {
 } from "./compaction-continuation"
 import {
   compareMessageTime,
-  isDerivedInput,
   isMachineInput,
   queueRule,
   sameProfile,
@@ -721,6 +721,12 @@ const HISTORY_OBSERVATIONS = 3
 const RELEASE_STALL_MS = 60_000
 const RELEASE_LIMIT_MS = 5 * 60_000
 type PauseIdentity = Pick<SessionPause.Info, "at" | "source">
+
+function isPromptRefusal(error: unknown): error is { promptRefusal: true; message: string } {
+  return typeof error === "object" && error !== null && Object.hasOwn(error, "promptRefusal") &&
+    "promptRefusal" in error && error.promptRefusal === true &&
+    "message" in error && typeof error.message === "string" && error.message !== ""
+}
 
 type FencedRunError = MessageHistoryState.Error | MachineProvenance.ExecutionError
 
@@ -1860,6 +1866,12 @@ const layer = Layer.effect(
           variant: once?.variant ?? input.variant,
         },
         { message: info, parts: resolvedParts },
+      ).pipe(
+        // A hook refuses this one prompt by throwing an error with its own `promptRefusal: true`; its message is
+        // what the sender is shown. Anything else a hook throws stays a defect.
+        Effect.catchDefect((error) =>
+          isPromptRefusal(error) ? new AdmissionRejected({ message: error.message }) : Effect.die(error),
+        ),
       )
 
       // A chat.message hook can replace the requested profile (for example, a typed Vibeterm delivery).

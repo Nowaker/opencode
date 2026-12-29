@@ -33,6 +33,8 @@ export type Selected = {
   agent?: { name: string; label: string; short?: string; color: string }
   model?: { providerID: string; modelID: string; label: string; provider: string }
   variant?: string
+  // What the prompt named, dimmed, when no variant was picked. A queued submit never carries it.
+  defaultVariant?: string
   auto?: boolean
 }
 
@@ -61,16 +63,25 @@ export type Data = {
 
 // The agent, model and variant a queued submit was made with, compared with
 // what the full TUI resolves before the submit goes through.
-export function selection(entry: Selected | undefined) {
+export type Selection = {
+  agent: string
+  providerID: string
+  modelID: string
+  variant: string | undefined
+  // What the prompt named without a pick, so an Enter is not sent on another default than that. Compared, never sent.
+  defaultVariant?: string
+}
+
+export function selection(entry: Selected | undefined): Selection | undefined {
   if (!entry?.agent || !entry.model) return
   return {
     agent: entry.agent.name,
     providerID: entry.model.providerID,
     modelID: entry.model.modelID,
     variant: entry.variant,
+    defaultVariant: entry.defaultVariant,
   }
 }
-export type Selection = NonNullable<ReturnType<typeof selection>>
 
 const MAX_DIRECTORIES = 100
 const MAX_SESSIONS = 300
@@ -190,6 +201,7 @@ function selected(input: Record<string, unknown>): Selected {
       provider: text,
     }),
     variant: text(input.variant),
+    defaultVariant: text(input.defaultVariant),
     auto: typeof input.auto === "boolean" ? input.auto : undefined,
   }
 }

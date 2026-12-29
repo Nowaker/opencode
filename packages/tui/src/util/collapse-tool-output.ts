@@ -10,6 +10,18 @@ type ToolOutputPreview = {
   preview: { kind: "full" } | { kind: "clipped"; slices: SourceSlice[] }
 }
 
+/** How many lines of `output` its preview does not show whole. */
+export function hiddenLines(output: string, preview: ToolOutputPreview["preview"]) {
+  if (preview.kind === "full") return 0
+  const position = { at: 0 }
+  return output.split("\n").filter((line) => {
+    const start = position.at
+    const end = start + line.length
+    position.at = end + 1
+    return !preview.slices.some((slice) => slice.sourceStart <= start && slice.sourceStart + slice.length >= end)
+  }).length
+}
+
 export function toolOutputPreview(output: string, maxLines: number, maxChars: number, tail = false, head = 0) {
   if (maxLines === 0) return clipped("", [], output.length > 0)
   return previewOutput(output, { maxLines, maxChars, tail, head })

@@ -26,8 +26,8 @@ describe("instant startup cache", () => {
         theme: { text: "#eeeeee", success: "#4fd6be", textMuted: 128, border: "red" },
         shortcuts: { agents: "tab" },
         directories: {
-          "/good": { agent, model, variant: "high", auto: false, branch: "main", homeBottomRows: 4, at: 2 },
-          "/damaged": { agent: { name: "build" }, model: null, variant: 3, homeBottomRows: -1, at: 1 },
+          "/good": { agent, model, variant: "high", defaultVariant: "max", auto: false, branch: "main", homeBottomRows: 4, at: 2 },
+          "/damaged": { agent: { name: "build" }, model: null, variant: 3, defaultVariant: 3, homeBottomRows: -1, at: 1 },
           "/undated": { agent, model },
           "/scalar": "x",
         },
@@ -42,7 +42,7 @@ describe("instant startup cache", () => {
       version: 1,
       theme: { text: "#eeeeee", success: "#4fd6be" },
       directories: {
-        "/good": { agent, model, variant: "high", auto: false, branch: "main", homeBottomRows: 4, at: 2 },
+        "/good": { agent, model, variant: "high", defaultVariant: "max", auto: false, branch: "main", homeBottomRows: 4, at: 2 },
         "/damaged": { at: 1 },
       },
       sessions: {

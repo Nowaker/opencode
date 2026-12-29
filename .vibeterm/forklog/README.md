@@ -3,6 +3,7 @@
 This directory is the tracked source of truth for local OpenCode behavior on
 `dev-nowaker`. It answers two different questions through linked views:
 
+- [The model, agent and command lists of a folder are kept, whichever answer comes first](./features/2026-12-28-location-lists-kept.md)
 - [A session keeps its history when it moves between Meridian account pools](./features/2026-12-24-pool-move-keeps-history.md)
 - [`features/`](./features/) explains why each durable customization exists,
   where its stable seams live, and how its behavior changed over time.
@@ -36,6 +37,11 @@ carries every feature forward unchanged. That commit includes the full
 ## Active features
 
 - [A running plugin or MCP call spins, and a queued prompt names what it waits for](./features/2026-12-25-running-tool-visible.md)
+- [The saved context of a summary is one line until it is clicked](./features/2026-12-28-saved-context-folded.md)
+- [Two copy modes: as shown, or as if everything were expanded](./features/2026-12-27-tui-copy-modes.md)
+- [A tool call and its output are one box](./features/2026-12-27-tool-call-box.md)
+- [A chat.message hook can refuse one prompt, and the chat says why](./features/2026-12-11-chat-message-prompt-refusal.md)
+- [A failed turn says what went wrong](./features/2026-12-25-turn-error-card.md)
 - [A stored command or /compact waits until a step answers it](./features/2026-12-23-stored-tasks-wait.md)
 - [An agent or model picked by hand stays until a prompt is sent on it](./features/2026-12-24-hand-pick-stays.md)
 - [A very long session can be compacted](./features/2026-12-23-summary-request-fits.md)
@@ -54,6 +60,7 @@ carries every feature forward unchanged. That commit includes the full
 - [Canceled, held and interrupted turns keep their prompts in order](./features/2026-12-23-canceled-and-held-turns.md)
 - [A rejected permission ends the turn in a nearly full conversation](./features/2026-12-23-rejected-permission-ends-turn.md)
 - [Only a button unpauses, and a cut-off status message opens whole](./features/2026-12-23-status-row-messages.md)
+- [`key: value` text in the chat is colored as YAML](./features/2026-12-28-yaml-text.md)
 - [A running turn reads queued prompts on its own model](./features/2026-12-22-queued-prompt-match.md)
 - [A route lists one MCP server's tools as opencode holds them](./features/2026-12-22-mcp-tools-route.md)
 - [The file finder scans when searched, not on every file change](./features/2026-12-22-file-finder-on-demand.md)
@@ -83,6 +90,7 @@ carries every feature forward unchanged. That commit includes the full
 - [The TUI shows the prompt an automatic compaction continues with](./features/2026-12-18-compaction-continue-visible.md)
 - [An instance boot finds global sessions to adopt before taking the write lock](./features/2026-12-18-project-boot-write-lock.md)
 - [Guarded unpause refuses an archived session](./features/2026-12-17-unpause-refuses-archived.md)
+- [The prompt always names the variant it runs with](./features/2026-12-25-prompt-variant-always-shown.md)
 - [GPT turns requested as Sisyphus run as Hephaestus](./features/gpt-primary-agent.md)
 - [A history read fetches message and part JSON only for rows the caches lack](./features/2026-12-17-history-read-cost.md)
 - [Copied TUI text matches the screen, and a drag selects from any cell](./features/2026-12-17-tui-copy-fidelity.md)
@@ -174,18 +182,23 @@ carries every feature forward unchanged. That commit includes the full
 - [Pin the session title at the top of the sidebar](./features/2026-10-04-sidebar-pin-title.md)
 - [Compact sidebar Context display](./features/2026-10-04-sidebar-context-compact.md)
 - [Keep a scrolled-up reader's place in a long session](./features/2026-10-04-scroll-anchor.md)
+- [Subagent screen with the session prompt and sidebar, runtime and state badge](./features/2026-12-15-subagent-screen.md)
 - [Order, hide and drag session sidebar sections](./features/2026-10-04-sidebar-section-order.md)
+- [A short side bar floats over the chat](./features/2026-12-28-sidebar-float.md)
 - [Per-status MCP counts in the sidebar heading](./features/2026-10-04-sidebar-mcp-summary.md)
 - [Todo counts after the sidebar Todo heading](./features/2026-10-04-sidebar-todo-summary.md)
+- [Side bar headings select as text, and sections move by a grip or with ctrl](./features/2026-12-20-sidebar-heading-selection.md)
 - [Color context usage and cost by thresholds](./features/2026-10-04-sidebar-context-colors.md)
 - [Keep a completed todo list in the sidebar](./features/2026-10-05-sidebar-todo-completed.md)
+- [Buttons that filter the side bar's to-dos](./features/2026-12-28-sidebar-todo-buttons.md)
 - [Compact sidebar MCP rows without status text](./features/2026-10-04-sidebar-mcp-list.md)
 - [Navigate the transcript by prompt, landmark and block](./features/2026-10-05-tui-block-nav.md)
 - [Return to the scrolled-up position on messages_first](./features/2026-10-06-tui-home-return.md)
 - [Choose which transcript entries show timestamps](./features/2026-10-06-tui-part-timestamps.md)
-- [Show the provider and model id in message footers](./features/2026-10-06-tui-model-label.md)
+- [Show the provider and model id in message footers, the prompt and the model lists](./features/2026-10-06-tui-model-label.md)
 - [Instant home and session prompt and early input at startup](./features/2026-10-06-tui-instant-prompt.md)
 - [Show the session ID in the sidebar](./features/2026-10-06-sidebar-session-id.md)
+- [Oh My OpenAgent's version below OpenCode's in the side bar](./features/2026-12-28-sidebar-plugin-versions.md)
 - [Single-press session abort, /abort and immediate "aborting…" feedback](./features/2026-10-06-tui-session-abort.md)
 - [Show and load the messages a long session hides](./features/2026-10-06-tui-history-crop.md)
 - [Read and place the composer caret from a TUI plugin](./features/2026-10-06-tui-composer-caret.md)
@@ -235,6 +248,7 @@ carries every feature forward unchanged. That commit includes the full
 - [Let a plugin keep tool schemas behind the provider's tool search](./features/2026-11-07-tool-deferral-hook.md)
 - [Skip the doom_loop ask for provider-executed tool calls](./features/2026-11-09-doom-loop-provider-executed.md)
 - [Let a plugin take a click on the home footer's directory](./features/2026-11-09-home-directory-click.md)
+- [Short directories, and a branch that opens on its forge](./features/2026-12-28-short-paths.md)
 - [Tell the model about links, size, line endings and stale files](./features/2026-11-10-file-tool-metadata.md)
 - [Wait for an index.lock another process holds in the snapshot store](./features/2026-11-10-snapshot-index-lock.md)
 - [Choose when a running turn reads queued prompts](./features/2026-11-10-queued-prompt-timing.md)
@@ -244,7 +258,18 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Session records
 
+- [2026-12-28 the model lists search model and provider together](./sessions/2026-12-28-model-list-search.md) - `5e11b4903f` makes `/models` and the Next turn model list find words in any order, highlight them and follow `model_label`. Not installed yet.
+- [2026-12-28 a command sent to the background says so in its call](./sessions/2026-12-28-background-command-in-chat.md) - `6aafa9890d` and `bde3f82010` show the command's ID, a Stop button and how it ended. Not installed yet.
+- [2026-12-28 the saved context of a summary is one line until it is clicked](./sessions/2026-12-28-saved-context-folded.md) - `4ef8be75d5`, with `transcript.collapse_saved_context`. Not installed yet.
+- [2026-12-27 copy modes and the tool call box](./sessions/2026-12-27-copy-modes-tool-box.md) - `8f2c8726eb` copies what the screen shows, or collapsed parts in full with `copy_mode`; `7fd44e7a1c` and `09d5980f39` draw a tool call and its output as one box. Not landed when written.
+- [2026-12-28 a long prompt keeps the chat visible](./sessions/2026-12-28-long-prompt-keeps-chat.md) - `cd4432e8a8` keeps four rows of the chat above a prompt of any height where there is room, and the wheel scrolls a long prompt without moving the caret. Not installed yet.
+- [2026-12-28 the chat says why a prompt was not sent](./sessions/2026-12-28-refused-prompt-in-chat.md) - `719efa3b94` keeps the reason in the chat in the look of a failed turn (`d4830bb835`); `433a43f06e` lets a plugin refuse a prompt with its own message. Not installed yet.
+- [2026-12-11 a chat.message hook refuses one prompt](./sessions/2026-12-11-chat-message-prompt-refusal.md) - `5adb691d96`, here as `433a43f06e`.
+- [2026-12-25 a failed turn says what went wrong](./sessions/2026-12-25-turn-error-card.md) - the box of a failed turn shows a title and opens the stored error, and a TUI plugin can word it through `api.turnErrors`. Not installed yet.
+- [2026-12-28 a key for every option of the paste dialog](./sessions/2026-12-28-paste-dialog-keys.md) - `0369f5aad2`, `0624e7e1d7`. Not installed yet.
+- [2026-12-28 a prompt says how long it waited](./sessions/2026-12-28-chat-entry-times.md) - `aa38d3f5bd`. Not installed yet.
 - [2026-12-24 stored commands wait](./sessions/2026-12-24-stored-commands.md) - `6a99d6de60` runs commands and /compacts in the order they were typed, each once, and tells the person about one an older engine dropped. Reverted by `3efec95ac5`, because the model could run such a command twice; back with the fixes `f5e38ee502`, `d0f1d55cf2` and `0af06812b1`. Not installed yet.
+- [2026-12-28 a paused session shows its pause whatever project it is filed under](./sessions/2026-12-28-paused-footer-other-project.md) - `6abfc3989b` takes the pause from the open session itself when the status list does not name it; `b94bfa238c` shows times below the prompt on the viewer's clock. Not installed yet.
 - [2026-12-24 a person's pause wins, a hand pick stays, and the status row is safe to click](./sessions/2026-12-24-pauses-picks-status-row.md) - the reviewed work of three sessions put together, plus `ca7a9b5979`, which stops a clicked status message from crashing the TUI. Installed as `1.19.6-vt-1354-f5019b302d` on m4max, m1pro, m2pro and mini.
 - [2026-12-23 summary requests that fit the model](./sessions/2026-12-23-summary-request-fits.md) - `d90e338280` sizes a compaction's request for the model, repeats a refused one smaller and compacts a session before its history is too large to summarize; a 4.9 MB history becomes a request of 1.69 MB.
 - [2026-12-23 stored session events stop repeating the excluded todo texts](./sessions/2026-12-23-counted-todo-exclusions.md) - `b2c932fe8f` stores a count instead of Vibeterm's list of excluded todo texts in `session.updated` events; 20 updates of real coordinator sessions take 0.59 MB instead of 5.84 MB.
