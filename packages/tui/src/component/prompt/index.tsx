@@ -863,9 +863,9 @@ export function Prompt(props: PromptProps) {
       if (m.role !== "user") return false
       const once = m.promptOptions
       if (once && (once.agent !== undefined || once.model !== undefined || once.variant !== undefined)) return false
-      // Compaction and the continuation after it repeat the choice of the turn they interrupt; nobody makes it there.
+      // Compaction, the continuation after it and OMO's directives repeat an earlier turn's choice; nobody makes it there.
       const parts = sync.data.part[m.id] ?? []
-      if (parts.some((part) => part.type === "compaction") || AutomaticInput.continuesCompaction(parts)) return false
+      if (parts.some((part) => part.type === "compaction") || AutomaticInput.followsUp(parts)) return false
       // An OMO notice repeats what the session ran on some time ago. The server keeps it off a row it knows, too.
       if (sessionPick() && isDerivedInput(parts)) return false
       return parts.some((part) => part.type !== "text" || !part.ignored)

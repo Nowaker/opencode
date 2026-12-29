@@ -467,6 +467,25 @@ test("automatic compaction leaves a pick made by hand alone", async () => {
   })
 })
 
+test("a directive from OMO leaves a pick made by hand alone", async () => {
+  await withApp({ width: 100, turns: true, choices: true }, async (rig) => {
+    await rig.ready("second answer")
+    await byHand.agent(rig)
+    arrive(rig, "msg_0020", 300, "build", "model", undefined, false)
+    rig.emit({
+      id: "evt_part_directive",
+      type: "message.part.updated",
+      properties: {
+        sessionID,
+        part: { id: "prt_0020", sessionID, messageID: "msg_0020", type: "text", text: "Keep going\n<!-- OMO_INTERNAL_INITIATOR -->", synthetic: true, metadata: { compaction_continue: true } },
+        time: created,
+      },
+    })
+    await rig.until("the directive to sync", () => rig.api.state.part("msg_0020").length === 1)
+    expect(await send(rig, "after the directive")).toMatchObject({ agent: "plan", model: { modelID: "model" } })
+  })
+})
+
 test("automatic compaction does not take back a model bump", async () => {
   await withApp({ width: 100, turns: true, choices: true }, async (rig) => {
     await rig.ready("second answer")

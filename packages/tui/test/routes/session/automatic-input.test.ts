@@ -83,3 +83,40 @@ test("a continuation-only message files under compaction; other automatic messag
   const counts = TranscriptFilter.count([user], () => [auto("The following tool was executed by the user")])
   expect(counts.kinds).toMatchObject({ prompts: 0, machine_prompts: 1 })
 })
+
+const marker = "<!-- OMO_INTERNAL_INITIATOR -->"
+const legacy = (value: string) => auto(`${value}\n${marker}`, { metadata: { compaction_continue: true } })
+const tagged = (kind: unknown) => auto("Keep going", { metadata: { compaction_continue: true, omoDirective: { kind } } })
+const directive = (type: string) => `[SYSTEM DIRECTIVE: OH-MY-OPENCODE - ${type}]\n\nKeep going`
+
+test.each([
+  ["to-do reminder", "todo-continuation", directive("TODO CONTINUATION")],
+  ["work plan reminder", "boulder-continuation", directive("BOULDER CONTINUATION")],
+  ["work plan completion notice", "boulder-completion", '<system-reminder>\nBOULDER COMPLETE: plan "x" is fully checked.\n</system-reminder>'],
+  ["agent recovery after compaction", "compaction-recovery", "[restore checkpointed session agent configuration after compaction]"],
+  ["loop reminder", "ralph-loop", directive("RALPH LOOP 2/10")],
+  ["loop reminder", "ralph-loop", directive("ULTRAWORK LOOP VERIFICATION FAILED 2/10")],
+  ["model fallback retry", "runtime-fallback", "Do the work\n<!-- OMO_RUNTIME_FALLBACK_RETRY -->"],
+  ["model fallback retry", "runtime-fallback", "continue"],
+  ["goal reminder", "goal-continuation", "Continue working toward the active thread goal.\n\nThe objective"],
+])("OMO's %s names who and what, tagged or known only by its text", (what, kind, stored) => {
+  for (const part of [tagged(kind), legacy(stored), auto(`${stored}\n${marker}`)]) {
+    expect(AutomaticInput.segments([part])[0].sources).toEqual([`${what} from Oh My OpenAgent`])
+    expect(AutomaticInput.continuesCompaction([part])).toBe(false)
+    expect(AutomaticInput.followsUp([part])).toBe(true)
+    expect(AutomaticInput.followsUp([text("typed"), part])).toBe(false)
+    expect(TranscriptFilter.promptKind([part])).toBe("machine_prompts")
+  }
+})
+
+test("an OMO directive this version does not know still names OMO", () => {
+  for (const part of [tagged("continuation"), tagged("later-kind"), tagged(undefined), legacy("Something new")])
+    expect(AutomaticInput.segments([part])[0].sources).toEqual(["reminder from Oh My OpenAgent"])
+  const continuation = auto("Continue if you have next steps", { metadata: { compaction_continue: true } })
+  expect(AutomaticInput.segments([continuation])[0].sources).toEqual(["after compaction"])
+  expect(AutomaticInput.continuesCompaction([continuation, legacy("Something new")])).toBe(false)
+  // Its marker alone is on its background notices too, and in a file that quotes one.
+  const quoted = `<file>\n${directive("TODO CONTINUATION")}\n${marker}\n<!-- OMO_RUNTIME_FALLBACK_RETRY -->\n</file>`
+  for (const value of [`<system-reminder>\nTask done\n</system-reminder>\n${marker}`, quoted])
+    expect(AutomaticInput.segments([auto(value)])[0].sources).toEqual([])
+})

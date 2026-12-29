@@ -1,5 +1,6 @@
 export * as AutomaticInput from "./automatic-input"
 
+import { isCompactionContinuation, omoDirective, type OmoDirective } from "@opencode-ai/core/v1/derived-input"
 import { createSignal } from "solid-js"
 import type { Part, TextPart } from "@opencode-ai/sdk/v2"
 
@@ -22,9 +23,22 @@ export function automaticOnly(parts: readonly Part[]) {
   return parts.some(isAutomatic) && !parts.some((part) => part.type === "file" || (part.type === "text" && !part.synthetic))
 }
 
+const DIRECTIVES: Record<OmoDirective, string> = {
+  "todo-continuation": "to-do reminder",
+  "boulder-continuation": "work plan reminder",
+  "boulder-completion": "work plan completion notice",
+  "compaction-recovery": "agent recovery after compaction",
+  "goal-continuation": "goal reminder",
+  "ralph-loop": "loop reminder",
+  "runtime-fallback": "model fallback retry",
+  continuation: "reminder",
+}
+
 // What wrote an automatic part, from a marker its producer stored on it. A part without one is shown without a source.
 export function source(part: TextPart) {
-  if (part.metadata?.compaction_continue === true) return "after compaction"
+  const directive = omoDirective(part)
+  if (directive) return `${DIRECTIVES[directive]} from Oh My OpenAgent`
+  if (isCompactionContinuation(part)) return "after compaction"
   if (part.metadata?.backgroundTaskResult !== undefined) return "background task result"
 }
 
@@ -54,12 +68,17 @@ export function segments(parts: readonly Part[], lead?: string) {
 
 // A message only opencode wrote to resume the turn an automatic compaction interrupted. It shows with the compaction.
 export function continuesCompaction(parts: readonly Part[]) {
+  return holdsOnly(parts, isCompactionContinuation)
+}
+
+// A message only a compaction or OMO wrote to go on with earlier work, on the agent and model of that work.
+export function followsUp(parts: readonly Part[]) {
+  return holdsOnly(parts, (part) => isCompactionContinuation(part) || omoDirective(part) !== undefined)
+}
+
+function holdsOnly(parts: readonly Part[], accept: (part: TextPart) => boolean) {
   const automatic = parts.filter(isAutomatic)
-  return (
-    automatic.length > 0 &&
-    automatic.every((part) => part.metadata?.compaction_continue === true) &&
-    !parts.some((part) => part.type === "text" && !part.synthetic)
-  )
+  return automatic.length > 0 && automatic.every(accept) && !parts.some((part) => part.type === "text" && !part.synthetic)
 }
 
 export function typedText(parts: readonly Part[]) {
