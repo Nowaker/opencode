@@ -910,11 +910,11 @@ const layer = Layer.effect(
       // though the patch itself is computed later.
       const recordPatch = (start: SnapshotWork<string | undefined>) => {
         const id = PartID.ascending()
-        return (publication: SnapshotPublication) =>
+        return (publication: SnapshotPublication, captured?: Snapshot.Patch) =>
           Effect.gen(function* () {
             const from = yield* hashOf(start)
             if (!from || !publication.allowed) return
-            const patch = yield* snapshot.patch(from, ctx.sessionID)
+            const patch = captured ?? (yield* snapshot.patch(from, ctx.sessionID))
             if (!patch.files.length) return
             yield* publishSnapshot(publication, {
               id,
@@ -1321,12 +1321,13 @@ const layer = Layer.effect(
               ctx.sessionID,
               publish,
               (publication) => Effect.gen(function* () {
-                if (start) yield* awaitSnapshot(start)
+                const from = start ? yield* hashOf(start) : undefined
                 if (!publication.allowed) return
-                const completed = yield* snapshot.track(ctx.sessionID)
+                const end = from ? yield* snapshot.stepEnd(from, ctx.sessionID) : undefined
+                const completed = from ? (end ? end.hash : end) : yield* snapshot.track(ctx.sessionID)
                 if (completed) yield* publishSnapshot(publication, { ...finish, snapshot: completed })
                 if (!publication.allowed) return
-                if (patch) yield* patch(publication)
+                if (patch) yield* patch(publication, end ? end.patch : undefined)
                 if (!publication.allowed) return
                 yield* summarizeSnapshots
                 return completed

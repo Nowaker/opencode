@@ -192,19 +192,20 @@ const gatedSnapshot = LayerNode.make({
     Snapshot.Service,
     Effect.gen(function* () {
       const real = yield* Snapshot.Service
+      const gateCapture = <A>(capture: Effect.Effect<A>) => Effect.gen(function* () {
+        const gate = snapshotGate.current
+        if (gate) {
+          yield* Deferred.succeed(gate.reached, undefined)
+          yield* Deferred.await(gate.release)
+        }
+        const result = yield* capture
+        snapshotGate.completed++
+        return result
+      })
       return Snapshot.Service.of({
         ...real,
-        track: (sessionID) =>
-          Effect.gen(function* () {
-            const gate = snapshotGate.current
-            if (gate) {
-              yield* Deferred.succeed(gate.reached, undefined)
-              yield* Deferred.await(gate.release)
-            }
-            const hash = yield* real.track(sessionID)
-            snapshotGate.completed++
-            return hash
-          }),
+        track: (sessionID) => gateCapture(real.track(sessionID)),
+        stepEnd: (from, sessionID) => gateCapture(real.stepEnd(from, sessionID)),
       })
     }),
   ).pipe(Layer.provide(realSnapshot)),
