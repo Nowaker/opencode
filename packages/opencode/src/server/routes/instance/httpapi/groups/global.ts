@@ -33,6 +33,7 @@ const GlobalHealth = Schema.Struct({
   }),
   "inbox.admission.unpaused-guard.v1": Schema.optionalKey(Schema.Literal(true)),
   "session.unpause.archived-guard.v2": Schema.optionalKey(Schema.Literal(true)),
+  "session.pause.until.v1": Schema.optionalKey(Schema.Literal(true)),
 })
 
 const SyncEventSchemas = EventManifest.Latest.values()

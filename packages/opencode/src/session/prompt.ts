@@ -2348,6 +2348,7 @@ const layer = Layer.effect(
         state: "paused",
         source,
         ...(input.reason !== undefined && { reason: input.reason }),
+        ...(input.until !== undefined && { until: input.until }),
         ...(error && { error }),
       }
       // The run may have ended while this waited for the write lock, so what it still has to do is asked inside it.
@@ -5115,6 +5116,7 @@ export const PauseInput = Schema.Struct({
   sessionID: SessionID,
   source: Schema.optional(SessionPause.Source),
   reason: Schema.optional(Schema.String),
+  until: SessionPause.Info.fields.until,
   notice: Schema.optional(
     Schema.String.annotate({
       description: "Text of the user-only notice, used as given. opencode writes one when omitted.",

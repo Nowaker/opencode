@@ -79,6 +79,7 @@ export const globalHandlers = HttpApiBuilder.group(RootHttpApi, "global", (handl
         mcpTools: 1,
         "inbox.admission.unpaused-guard.v1": true,
         "session.unpause.archived-guard.v2": true,
+        "session.pause.until.v1": true,
       } as const
     })
 

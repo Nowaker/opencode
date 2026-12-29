@@ -64,6 +64,8 @@ export const Info = Schema.Struct({
   state: Schema.Literals(["pending", "paused"]),
   source: Source,
   reason: optional(Schema.String),
+  /** Epoch milliseconds. The caller's scheduler, not the engine, lifts this pause. */
+  until: optional(NonNegativeInt),
   stoppedAt: optional(NonNegativeInt),
   /** The pause cut a turn between two steps. `stoppedAt` alone only says that a loop stopped, also one with nothing to do. */
   cutTurn: optional(Schema.Boolean),

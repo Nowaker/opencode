@@ -87,13 +87,14 @@ export function byPerson(source: Source) {
  * `pause` handed to whoever set `by`: all that the stopped turn needs to go on stays, the refused step of a park and
  * the held prompts included. Only the refused route goes, as a prompt on another one must not lift this pause.
  */
-export function handOver(pause: Info, by: Pick<Info, "at" | "source" | "reason" | "root">): Info {
-  const { reason: _reason, root: _root, replaced: _replaced, error, ...rest } = pause
+export function handOver(pause: Info, by: Pick<Info, "at" | "source" | "reason" | "root" | "until">): Info {
+  const { reason: _reason, root: _root, replaced: _replaced, until: _until, error, ...rest } = pause
   return {
     ...rest,
     at: by.at,
     source: by.source,
     ...(by.reason !== undefined && { reason: by.reason }),
+    ...(by.until !== undefined && { until: by.until }),
     ...(by.root !== undefined && { root: by.root }),
     ...(error && { error: withoutRoute(error) }),
   }
