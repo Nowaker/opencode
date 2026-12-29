@@ -112,6 +112,8 @@ Damian, 2026-12-21: “of note is that ctrl+o -> spawn model shows read only now
 
 **Spawn** is on `session-spawn-model-default`. The current owner's catalog adds structured saved and resolved profiles and guarded writes with an owner epoch and revision; the row stays read-only with an older opencode-tools or an unavailable owner. Save and Inherit return to the selected Advanced row. Escape in a picker returns to its parent, keeping the unsaved choice until the editor itself is closed.
 
+Since 2026-12-29 the variant list says "auto-switch stays off" at "Model's default" for a ChatGPT model only: a Claude session without an effort can switch since `3c9f018351`, where it counts as medium.
+
 **Subtask** is split off (2026-12-25). Damian chose to pick per row, category or named agent, instead of one model for all, so the single Subtask editor and the `experimental.task.modelDefault.resolve` hook behind it are not released. They stay on `advanced-control-model-defaults-r3` (`8ee3cce551`), where the per-row version starts.
 
 **Subtask models per row** (`subtask-models-per-row`, from 2026-12-25). Version 2 of the call: it names a category or an agent and answers with a model and a variant, never an agent, because a pick doesn't change who does the work. Every tool that opts in gets it, not only `task`: OMO also starts agents from `call_omo_agent` and `look_at`. The rows come from OMO's `task` tool at run time, so no list is kept here. Version 1 was never released. The hook has a name of its own, `experimental.task.modelPick.resolve`: this engine never asks opencode-tools' version 1 hook (`experimental.task.modelDefault.resolve`), and an engine that still asks that one gets version 1's answer. OMO's half is with `ses_d66e99fd0ffe66DO4aM1bhMGhJ`.
