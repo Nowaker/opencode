@@ -162,6 +162,71 @@ it.instance(
 )
 
 it.instance(
+  "step-end patch matches the fresh patch and undo leaves later files alone",
+  withTrackedSnapshot(({ tmp, snapshot, before }) =>
+    Effect.gen(function* () {
+      const file = (name: string) => fwd(tmp.path, name)
+      yield* write(file(".gitignore"), "ignored.txt\n")
+      yield* write(file("ignored.txt"), "ignored")
+      yield* write(file("a.txt"), "edited")
+      yield* Effect.promise(() => fs.rename(file("b.txt"), file("żółta nazwa.txt")))
+      yield* write(file("added.txt"), "added")
+      yield* write(file("large.txt"), "x".repeat(1024 * 1024))
+      yield* write(file("huge.txt"), new Uint8Array(2 * 1024 * 1024 + 1))
+      const end = yield* snapshot.stepEnd(before)
+      if (!end || !end.patch) throw new Error("missing end patch")
+      const fresh = yield* snapshot.patch(before)
+      expect(fresh.files.toSorted()).toEqual(
+        [".gitignore", "a.txt", "added.txt", "b.txt", "large.txt", "żółta nazwa.txt"].map(file).toSorted(),
+      )
+
+      yield* write(file("between.txt"), "between steps")
+      const next = yield* snapshot.track()
+      if (!next) throw new Error("missing next start tree")
+      const patch = end.patch
+      expect(patch).toEqual(fresh)
+
+      yield* write(file("between.txt"), "edited in next step")
+      expect((yield* snapshot.patch(next)).files).toEqual([file("between.txt")])
+      expect((yield* snapshot.revert([patch])).kept).toEqual([])
+      expect(yield* readText(file("a.txt"))).toBe(tmp.extra.aContent)
+      expect(yield* readText(file("b.txt"))).toBe(tmp.extra.bContent)
+      expect(yield* exists(file("żółta nazwa.txt"))).toBe(false)
+      expect(yield* exists(file("added.txt"))).toBe(false)
+      expect(yield* exists(file("large.txt"))).toBe(false)
+      expect(yield* readText(file("ignored.txt"))).toBe("ignored")
+      expect(yield* exists(file("huge.txt"))).toBe(true)
+      expect(yield* readText(file("between.txt"))).toBe("edited in next step")
+    }),
+  ),
+  { git: true },
+)
+
+it.instance(
+  "step-end patch refuses ambiguous deletions when a dropped path still exists",
+  withTrackedSnapshot(({ tmp, snapshot, before }) =>
+    Effect.gen(function* () {
+      const file = fwd(tmp.path, "a.txt")
+      const exclude = fwd(tmp.path, ".git", "info", "exclude")
+      yield* write(exclude, "a.txt\n")
+      yield* snapshot.track()
+      // A newly unignored oversized file is not restaged into the index.
+      yield* write(file, new Uint8Array(2 * 1024 * 1024 + 1))
+      yield* write(exclude, "")
+      const end = yield* snapshot.stepEnd(before)
+      if (!end) throw new Error("missing end tree")
+      expect(end.patch).toBeUndefined()
+
+      yield* rm(file)
+      const deleted = yield* snapshot.stepEnd(before)
+      if (!deleted) throw new Error("missing deletion tree")
+      expect(deleted.patch?.files).toEqual([file])
+    }),
+  ),
+  { git: true },
+)
+
+it.instance(
   "revert in subdirectory",
   withTrackedSnapshot(({ tmp, snapshot, before }) =>
     Effect.gen(function* () {

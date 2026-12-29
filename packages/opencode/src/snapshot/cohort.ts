@@ -28,27 +28,29 @@ const permit = (): Permit => {
   }
 }
 
-type Track = {
+type Track<A> = {
   readonly scope: Scope.Scope
   readonly directory: string
   readonly worktree: string
-  readonly capture: (stats: CohortStats) => Effect.Effect<string>
+  readonly from?: string
+  readonly capture: (stats: CohortStats) => Effect.Effect<A>
 }
 
-type Cohort = {
+type Cohort<A> = {
   readonly directory: string
   readonly worktree: string
+  readonly from?: string
   readonly generation: number
   readonly waiters: Set<Ticket>
-  readonly done: Deferred.Deferred<Exit.Exit<string | undefined>>
+  readonly done: Deferred.Deferred<Exit.Exit<A | undefined>>
   joinCount: number
   settled: boolean
   owner?: Fiber.Fiber<void>
 }
 
-export function makeSnapshotStore() {
+export function makeSnapshotStore<A>() {
   const queue: Ticket[] = []
-  let pending: Cohort | undefined
+  let pending: Cohort<A> | undefined
 
   const enqueue = <T extends Ticket>(ticket: T) => {
     queue.push(ticket)
@@ -79,11 +81,11 @@ export function makeSnapshotStore() {
       (ticket) => Effect.sync(() => release(ticket)),
     )
 
-  const close = (cohort: Cohort) => {
+  const close = (cohort: Cohort<A>) => {
     if (pending === cohort) pending = undefined
   }
 
-  const start = (input: Track, cohort: Cohort) => {
+  const start = (input: Track<A>, cohort: Cohort<A>) => {
     const admitted = Deferred.makeUnsafe<{ readonly size: number; readonly before: WriterState }>()
     const ticket = enqueue({
       grant() {
@@ -128,7 +130,7 @@ export function makeSnapshotStore() {
     )
   }
 
-  const track = (input: Track) =>
+  const track = (input: Track<A>) =>
     Effect.uninterruptibleMask((restore) =>
       Effect.gen(function* () {
         const writer = snapshotWriters.current(input.worktree)
@@ -142,12 +144,14 @@ export function makeSnapshotStore() {
         const member = permit()
         const tail = pending
         const joined =
-          tail?.directory === input.directory && tail.worktree === input.worktree && tail.generation === writer.generation
-        const cohort: Cohort = joined
+          tail?.directory === input.directory && tail.worktree === input.worktree &&
+          tail.from === input.from && tail.generation === writer.generation
+        const cohort: Cohort<A> = joined
           ? tail
           : {
               directory: input.directory,
               worktree: input.worktree,
+              from: input.from,
               generation: writer.generation,
               waiters: new Set(),
               done: Deferred.makeUnsafe(),

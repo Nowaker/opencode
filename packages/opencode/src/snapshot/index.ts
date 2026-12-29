@@ -51,8 +51,13 @@ interface Added {
   readonly files: number
   readonly bytes: number
   readonly sizes: ReadonlyArray<readonly [string, number]>
+  readonly ignoredRemovals: readonly string[]
 }
-const nothingAdded: Added = { files: 0, bytes: 0, sizes: [] }
+
+export interface StepEnd {
+  readonly hash: string
+  readonly patch?: Patch
+}
 interface GitResult {
   readonly code: ChildProcessSpawner.ExitCode
   readonly stdout: Uint8Array
@@ -70,7 +75,9 @@ const lockDelayCap = 800
 const heldIndexLock = (result: GitResult) =>
   result.code !== 0 && /index\.lock': File exists/.test(result.stderr)
 
-type State = Omit<Interface, "init">
+type State = Omit<Interface, "init" | "track" | "stepEnd"> & {
+  readonly track: (sessionID?: string, from?: string) => Effect.Effect<StepEnd | "" | undefined>
+}
 
 export interface Undone {
   readonly kept: Kept[]
@@ -82,6 +89,7 @@ export interface Interface {
   readonly init: () => Effect.Effect<void>
   readonly cleanup: () => Effect.Effect<void>
   readonly track: (sessionID?: string) => Effect.Effect<string | undefined>
+  readonly stepEnd: (from: string, sessionID?: string) => Effect.Effect<StepEnd | "" | undefined>
   readonly patch: (hash: string, sessionID?: string) => Effect.Effect<Patch>
   /** Writes a snapshot back. `patches` are those undone since, so that only later edits are saved as overwritten. */
   readonly restore: (snapshot: string, patches?: Patch[], session?: Undo["session"]) => Effect.Effect<Undone>
@@ -108,13 +116,13 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
     const fs = yield* FSUtil.Service
     const appProcess = yield* AppProcess.Service
     const config = yield* Config.Service
-    const stores = new Map<string, ReturnType<typeof makeSnapshotStore>>()
+    const stores = new Map<string, ReturnType<typeof makeSnapshotStore<StepEnd | "">>>()
 
     const snapshotStore = (key: string) => {
       const hit = stores.get(key)
       if (hit) return hit
 
-      const next = makeSnapshotStore()
+      const next = makeSnapshotStore<StepEnd | "">()
       stores.set(key, next)
       return next
     }
@@ -475,7 +483,8 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
           const tracked = diff.text.split("\0").filter(Boolean)
           const untracked = other.text.split("\0").filter(Boolean)
           const candidates = Array.from(new Set([...tracked, ...untracked]))
-          if (!candidates.length) return nothingAdded
+          const ignoredRemovals = ignored.text.split("\0").filter(Boolean)
+          if (!candidates.length) return { files: 0, bytes: 0, sizes: [], ignoredRemovals } satisfies Added
 
           const stats = yield* Effect.all(
             candidates.map((item) =>
@@ -507,6 +516,7 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
             files: staged.length,
             bytes: stagedSizes.reduce((sum, item) => sum + item[1], 0),
             sizes: stagedSizes,
+            ignoredRemovals,
           } satisfies Added
         })
 
@@ -714,9 +724,9 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
           )
         })
 
-        const capture = (sessionID: string | undefined, started: bigint, stats: CohortStats) =>
+        const capture = (input: { sessionID?: string; started: bigint; from?: string }, stats: CohortStats) =>
           timedLocked(
-            { op: "track", sessionID, track: { started, stats } },
+            { op: "track", sessionID: input.sessionID, track: { started: input.started, stats } },
             Effect.gen(function* () {
               const existed = yield* exists(state.gitdir)
               yield* fs.ensureDir(state.gitdir).pipe(Effect.orDie)
@@ -737,24 +747,31 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
                 yield* Effect.logInfo("initialized")
               }
               const added = yield* add()
-              if (!added) return { value: "", receipt: { ok: false } }
+              if (!added) return { value: "", receipt: { ok: false } } satisfies { value: ""; receipt: { ok: boolean } }
               const result = yield* git(args(["write-tree"]), { cwd: state.directory })
               const hash = result.text.trim()
               const ok = result.code === 0 && hash !== ""
               yield* Effect.logInfo("tracking", { hash, cwd: state.directory, git: state.gitdir })
-              yield* guard("track", sessionID, added)
-              return { value: ok ? hash : "", receipt: { added, ok } }
+              yield* guard("track", input.sessionID, added)
+              const patch = ok && input.from
+                ? yield* patchFiles(input.from, hash, added.ignoredRemovals)
+                : undefined
+              return {
+                value: ok ? { hash, patch } : "",
+                receipt: { added, ok },
+              } satisfies { value: StepEnd | ""; receipt: { added: Added; ok: boolean } }
             }),
           )
 
-        const track = Effect.fnUntraced(function* (sessionID?: string) {
+        const track = Effect.fnUntraced(function* (sessionID?: string, from?: string) {
           if (!(yield* enabled())) return
           const started = yield* Clock.currentTimeNanos
           return yield* queue.track({
             scope,
             directory: state.directory,
             worktree: state.worktree,
-            capture: (stats) => capture(sessionID, started, stats),
+            from,
+            capture: (stats) => capture({ sessionID, started, from }, stats),
           })
         })
 
@@ -764,7 +781,7 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
             const file = fields[index + 1]
             if (index % 2 !== 0 || !file) return []
             const [before, after] = header.slice(1).split(" ", 2)
-            return [{ file, gitlink: before === "160000" || after === "160000" }]
+            return [{ file, deleted: after === "000000", gitlink: before === "160000" || after === "160000" }]
           })
         }
 
@@ -792,51 +809,63 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
             .map((entry) => entry.file)
         })
 
+        const patchFiles = Effect.fnUntraced(function* (hash: string, end?: string, ignoredRemovals?: readonly string[]) {
+          const result = yield* git(
+            [
+              ...quote,
+              ...args([
+                "diff",
+                ...(end === undefined ? ["--cached"] : []),
+                "--no-ext-diff",
+                ignoreSubmodules,
+                "--no-renames",
+                "--raw",
+                "-z",
+                hash,
+                ...(end === undefined ? [] : [end]),
+                "--",
+                ".",
+              ]),
+            ],
+            { cwd: state.directory },
+          )
+          if (result.code !== 0) {
+            yield* Effect.logWarning("failed to get diff", { hash, exitCode: result.code, stderr: result.stderr })
+            return
+          }
+          // Include the capture's exclusions even if the worktree rules changed while the tree was written.
+          const entries = rawDiffPaths(result.text).filter((entry) => !entry.gitlink)
+          const removed = new Set(ignoredRemovals)
+          const ignored = yield* ignore(entries.map((entry) => entry.file))
+          const included = entries.filter(({ file }) => !removed.has(file) && !ignored.has(file))
+          if (end !== undefined) {
+            for (const { file, deleted } of included) {
+              if (!deleted) continue
+              const absent = yield* Effect.promise(() =>
+                lstat(path.join(state.worktree, file)).then(
+                  () => false,
+                  (error) => error?.code === "ENOENT" || error?.code === "ENOTDIR",
+                ),
+              )
+              if (!absent) return
+            }
+          }
+          return {
+            hash,
+            files: included
+              // Elsewhere than on Windows a backslash is part of the name.
+              .map(({ file }) => path.join(state.worktree, file).replaceAll(path.sep, "/")),
+          }
+        })
+
         const patch = Effect.fnUntraced(function* (hash: string, sessionID?: string) {
           return yield* timedLocked(
             { op: "patch", sessionID },
             Effect.gen(function* () {
               const added = yield* add()
-              const empty = { value: { hash, files: [] }, receipt: { added, ok: false } }
-              if (!added) return empty
               yield* guard("patch", sessionID, added)
-              const result = yield* git(
-                [
-                  ...quote,
-                  ...args([
-                    "diff",
-                    "--cached",
-                    "--no-ext-diff",
-                    ignoreSubmodules,
-                    "--no-renames",
-                    "--raw",
-                    "-z",
-                    hash,
-                    "--",
-                    ".",
-                  ]),
-                ],
-                { cwd: state.directory },
-              )
-              if (result.code !== 0) {
-                yield* Effect.logWarning("failed to get diff", { hash, exitCode: result.code, stderr: result.stderr })
-                return empty
-              }
-              // Hide ignored-file removals from the user-facing patch output.
-              const files = rawDiffPaths(result.text)
-                .filter((entry) => !entry.gitlink)
-                .map((entry) => entry.file)
-              const ignored = yield* ignore(files)
-              return {
-                value: {
-                  hash,
-                  files: files
-                    .filter((item) => !ignored.has(item))
-                    // Elsewhere than on Windows a backslash is part of the name.
-                    .map((x) => path.join(state.worktree, x).replaceAll(path.sep, "/")),
-                },
-                receipt: { added, ok: true },
-              }
+              const result = added ? yield* patchFiles(hash) : undefined
+              return { value: result ?? { hash, files: [] }, receipt: { added, ok: result !== undefined } }
             }),
           )
         })
@@ -1226,8 +1255,12 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
       }),
       // Without a `snapshot.git` child the span is waiting for the store's queue or lock.
       track: Effect.fn("Snapshot.track")(function* (sessionID?: string) {
-        return yield* InstanceState.useEffect(state, (s) => s.track(sessionID))
+        const result = yield* InstanceState.useEffect(state, (s) => s.track(sessionID))
+        return result ? result.hash : result
       }, (work, sessionID) => work.pipe(Busy.track("snapshot.track", { session: sessionID, background: true }))),
+      stepEnd: Effect.fn("Snapshot.stepEnd")(function* (from: string, sessionID?: string) {
+        return yield* InstanceState.useEffect(state, (s) => s.track(sessionID, from))
+      }, (work, _from, sessionID) => work.pipe(Busy.track("snapshot.track", { session: sessionID, background: true }))),
       patch: Effect.fn("Snapshot.patch")(function* (hash: string, sessionID?: string) {
         return yield* InstanceState.useEffect(state, (s) => s.patch(hash, sessionID))
       }, (work, _hash, sessionID) => work.pipe(Busy.track("snapshot.patch", { session: sessionID, background: true }))),
