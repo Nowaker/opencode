@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `slash-typed-out`
 - First local commit: `3fd833b9ca`
-- Current local commit(s): `3fd833b9ca`
+- Current local commit(s): `3fd833b9ca` and the one that adds this line (its SHA is in the next forklog change)
 - Upstream base when introduced: `f5019b302d` (upstream `v1`)
 - Last checked against upstream: not checked
 - Upstream: none.
@@ -36,20 +36,25 @@ Damian, on the off switch for login codes, 2026-12-26 at 12:57Z:
 - A command of the server or project with that name comes first: picking its row in the popup leaves exactly `/name `. A TUI alias counts only once the server's commands are loaded. An Enter pressed while loading keeps the older order, the TUI's own name first.
 - The submit answers `false` after running a command, as `/cybersec` does. `true` would clear the dialog the command just opened.
 - A prompt with attachments is sent as before.
+- Until the server's commands are known, an Enter on text that names a TUI command waits for them, because the project may have one of that name: "Reading commands…" in the footer, at most 5 s. An edit, Escape or a dialog takes the Enter back. Without an answer nothing runs, nothing is sent and the text stays; the next Enter asks the server again. A row picked in the popup does not wait.
+- What the Enter made of the text holds through a dialog ("Send anyway", an archived session): a command registered or loaded since does not take the text over.
+- A command that uses the prompt up resets the priority and the other options chosen for it, `/cybersec` included.
+- An Enter counts only for the draft it was pressed on: of two fast ones, the second does not send what the command put in the prompt.
 
 ## Changes
 
 | Commit | Workday | Change | Stable seam |
 |---|---|---|---|
 | `3fd833b9ca` | 2026-12-26 | `submitInner` runs `ownCommand()` | `packages/tui/src/component/prompt/index.tsx` |
+| this one | 2026-12-29 | `commandNamesKnown()` waits for the server's commands; `decided` in `PromptSubmission`; `usePromptUp()`; `onSubmit` compares the draft | `packages/tui/src/component/prompt/index.tsx`, `packages/tui/src/layout.ts` |
 
 ## Verification
 
-- `prompt-slash-typed-out.test.tsx`: 10 pass; without the change to `src` 4 fail.
+- `prompt-slash-typed-out.test.tsx`: 18 pass; with `src` of `3fd833b9ca` the 8 new ones fail.
 - Neighbouring files, 0 fail: `prompt-startup-draft` 63, `instant/startup-draft` 9, `cybersec` 9, `prompt-admission-guard` 10, `prompt-execution-home` 14, `prompt-typing` 13, `prompt-undo` 3, `prompt-seal` 3. `tsgo --noEmit` in `packages/tui` clean.
-- The first version (`b79ebb5f3d`), in a real OpenCode under tmux with stores of its own and a stand-in model: `/stop-login-codes ` typed and pasted stopped the codes once each and sent nothing. The installed 1.19.6-vt-1398 sent both to the model and stopped nothing.
+- Every version (`b79ebb5f3d`, `3fd833b9ca` and this one), in a real OpenCode under tmux with stores of its own and a stand-in model: `/stop-login-codes`, picked in the popup by its whole name and by a part of it, typed with a space after it and pasted, stopped the codes once each and sent nothing. The installed 1.19.6-vt-1398 sent both to the model and stopped nothing.
 
 ## Timeline
 
 - 2026-12-26 [`ses_d54834531ffe9d0wGLrckjGqYw`](https://portal.vibeterm.nas.ts.nowaker.net/session/ses_d54834531ffe9d0wGLrckjGqYw) - initial build.
-- 2026-12-29 the same session - changes from the outside review [`ses_d44db86beffe6Ti9yjD6PMbowz`](https://portal.vibeterm.mini.ts.nowaker.net/session/ses_d44db86beffe6Ti9yjD6PMbowz): only a typed Enter, `false` after a command, the server's names first.
+- 2026-12-29 the same session - changes from the outside review [`ses_d44db86beffe6Ti9yjD6PMbowz`](https://portal.vibeterm.mini.ts.nowaker.net/session/ses_d44db86beffe6Ti9yjD6PMbowz): only a typed Enter, `false` after a command, the server's names first; then the wait for the server's commands, the first decision kept, the options reset, one Enter for one draft.

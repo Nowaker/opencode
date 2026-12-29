@@ -1,18 +1,22 @@
 import { expect, setDefaultTimeout, test } from "bun:test"
 import type { TuiPluginApi } from "@opencode-ai/plugin/tui"
+import { DefaultPromptPriority } from "../../src/component/prompt/prompt-options"
+import { StartupNotice } from "../../src/layout"
 import { wait, withPrompt, type PromptRig } from "../fixture/prompt-app"
 import { json } from "../fixture/tui-sdk"
 
 setDefaultTimeout(30_000)
 
-/** Records what the prompt sends, and answers with the project's own commands. */
+/** Records what the prompt sends, and answers with the project's own commands, once `list` lets it. */
 function server(...commands: string[]) {
   const sent: unknown[] = []
+  const list = { requests: 0, answer: async (_request: number): Promise<Response | void> => {} }
   return {
     sent,
+    list,
     fetch: async (url: URL, request: Request) => {
       if (url.pathname === "/command")
-        return json(commands.map((name) => ({ name, description: `Project ${name}`, template: "x", source: "command", hints: [] })))
+        return (await list.answer(++list.requests)) ?? json(commands.map((name) => ({ name, description: `Project ${name}`, template: "x", source: "command", hints: [] })))
       if (request.method !== "POST" || !url.pathname.startsWith("/session")) return
       sent.push(await request.json())
       return json({})
@@ -152,5 +156,134 @@ test("a project's command comes before an alias of the same name", async () => {
     await wait(() => sent.length > 0 || finished.length > 0)
     expect(sent).toMatchObject([{ command: "halt" }])
     expect(finished).toEqual([])
+  }, { fetch })
+})
+
+test("Enter waits for the project's commands, and the project's own one of that name runs", async () => {
+  const { sent, list, fetch } = server("stop-it")
+  const loaded = Promise.withResolvers<void>()
+  list.answer = () => loaded.promise
+  await withPrompt(async (rig) => {
+    const finished = stopCommand(rig.api)
+    await type(rig, "/stop-it ")
+    await rig.press("\r")
+    expect(await rig.settle()).toContain(StartupNotice.reading)
+    expect([sent, finished]).toEqual([[], []])
+    loaded.resolve()
+    await wait(() => sent.length > 0 || finished.length > 0)
+    expect(sent).toMatchObject([{ command: "stop-it" }])
+    expect(finished).toEqual([])
+    expect(await rig.settle()).not.toContain(StartupNotice.reading)
+  }, { fetch })
+})
+
+for (const [how, change, left] of [
+  ["an edit", "x", "/stop-it x"],
+  ["Escape", "\x1b", "/stop-it "],
+] as const)
+  test(`${how} takes back an Enter that waits for the project's commands`, async () => {
+    const { sent, list, fetch } = server("other")
+    const loaded = Promise.withResolvers<void>()
+    list.answer = () => loaded.promise
+    await withPrompt(async (rig) => {
+      const finished = stopCommand(rig.api)
+      await type(rig, "/stop-it ")
+      await rig.press("\r")
+      expect(await rig.settle()).toContain(StartupNotice.reading)
+      await rig.press(change)
+      await wait(() => !rig.frame().includes(StartupNotice.reading))
+      loaded.resolve()
+      await rig.settle()
+      expect([sent, finished]).toEqual([[], []])
+      expect(rig.text()).toBe(left)
+      if (how === "an edit") await rig.press("\x7f")
+      await rig.press("\r")
+      await wait(() => sent.length > 0 || finished.length > 0)
+      expect(finished).toEqual(["stop"])
+      expect(sent).toEqual([])
+    }, { fetch })
+  })
+
+for (const [how, first] of [
+  ["never answers", () => new Promise<void>(() => {})],
+  ["fails", async () => json({}, { status: 500 })],
+] as const)
+  test(`when the list of the project's commands ${how}, the text stays and the next Enter asks again`, async () => {
+    const { sent, list, fetch } = server("other")
+    list.answer = async (request) => (request === 1 ? first() : undefined)
+    await withPrompt(async (rig) => {
+      const finished = stopCommand(rig.api)
+      await wait(() => list.requests === 1)
+      list.answer = first
+      await type(rig, "/stop-it ")
+      await rig.press("\r")
+      const pressed = Date.now()
+      while (!(await rig.settle()).includes(StartupNotice.unread))
+        if (Date.now() - pressed > 10_000) throw new Error(`the wait never ended:\n${rig.frame()}`)
+      expect([sent, finished]).toEqual([[], []])
+      expect(rig.text()).toBe("/stop-it ")
+      list.answer = async () => {}
+      await rig.press("\r")
+      await wait(() => sent.length > 0 || finished.length > 0)
+      expect(finished).toEqual(["stop"])
+      expect(sent).toEqual([])
+      expect(await rig.settle()).not.toContain(StartupNotice.unread)
+    }, { fetch })
+  })
+
+test("Send anyway sends the text, also when a command of that name has come since", async () => {
+  const { sent, fetch } = server("other")
+  await withPrompt(async (rig) => {
+    await commandsLoaded(rig, "other")
+    const unregister = rig.api.prompt.registerAdmissionGuard?.({
+      check: (request) => (request.allowDuplicate ? { status: "allow" } : { status: "duplicate" }),
+      claim: () => ({ status: "allow" }),
+      release() {},
+    })
+    await type(rig, "/stop-it ")
+    await rig.press("\r")
+    await wait(() => rig.frame().includes("Send this prompt again?"))
+    const finished = stopCommand(rig.api)
+    await rig.press("\x1b[C")
+    await rig.press("\r")
+    await wait(() => sent.length > 0 || finished.length > 0)
+    expect(sent).toMatchObject([{ parts: [{ type: "text", text: "/stop-it " }] }])
+    expect(finished).toEqual([])
+    unregister?.()
+  }, { fetch })
+})
+
+test("the priority chosen for a prompt that ran as a command does not pass to the next one", async () => {
+  const { sent, fetch } = server("other")
+  await withPrompt(async (rig) => {
+    const finished = stopCommand(rig.api)
+    await commandsLoaded(rig, "other")
+    const chosen = { ...rig.api.prompt.snapshot(), correlationId: "chosen", text: "/stop-it ", promptOptions: { priority: "P0" as const } }
+    expect(rig.api.prompt.replace(chosen).status).toBe("accepted")
+    expect(await rig.settle()).toContain("P0")
+    await rig.press("\r")
+    await wait(() => finished.length > 0)
+    await type(rig, "next")
+    await rig.press("\r")
+    await wait(() => sent.length > 0)
+    expect(sent).toMatchObject([{ promptOptions: { priority: DefaultPromptPriority }, parts: [{ type: "text", text: "next" }] }])
+  }, { fetch })
+})
+
+test("a second fast Enter does not send the draft the command brought back", async () => {
+  const { sent, fetch } = server("other")
+  await withPrompt(async (rig) => {
+    await commandsLoaded(rig, "other")
+    await type(rig, "not yet")
+    rig.api.keymap.dispatchCommand("prompt.stash")
+    expect(rig.text()).toBe("")
+    const finished = stopCommand(rig.api, () => void rig.api.keymap.dispatchCommand("prompt.stash.pop"))
+    await type(rig, "/stop-it ")
+    await rig.press("\r\r")
+    await wait(() => finished.length > 0)
+    await rig.settle()
+    expect(finished).toEqual(["stop"])
+    expect(rig.text()).toBe("not yet")
+    expect(sent).toEqual([])
   }, { fetch })
 })

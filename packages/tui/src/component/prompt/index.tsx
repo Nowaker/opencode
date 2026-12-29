@@ -20,7 +20,7 @@ import type {
   TuiSessionOptionRow,
   TuiSessionOptions,
 } from "@opencode-ai/plugin/tui"
-import { batch, createContext, createEffect, createMemo, onMount, createSignal, onCleanup, on, untrack, useContext, Show, Switch, Match, For } from "solid-js"
+import { batch, createContext, createEffect, createMemo, createRoot, onMount, createSignal, onCleanup, on, untrack, useContext, Show, Switch, Match, For } from "solid-js"
 import { registerOpencodeSpinner } from "../register-spinner"
 import path from "path"
 import { fileURLToPath } from "url"
@@ -215,6 +215,11 @@ type PromptSubmission = {
    * typing observer has already recorded that ID.
    */
   readonly retry?: { readonly sessionID: string; readonly messageID: string; readonly recorded: boolean }
+  /**
+   * What the Enter made of the text, when a dialog came between it and the send. It stays that: a command that has
+   * loaded since does not take the text over.
+   */
+  readonly decided?: "text" | "command"
 }
 
 const money = new Intl.NumberFormat("en-US", {
@@ -279,6 +284,8 @@ function formatEditorContext(selection: EditorSelection) {
 
 // How long an Enter on slash text waits for the server's commands before the prompt says they did not load.
 const STARTUP_COMMANDS_MS = 15_000
+// The same for an Enter in a loaded TUI, where a person is waiting for the command.
+const TYPED_COMMANDS_MS = 5_000
 
 type Stash = { prompt: PromptInfo; cursor: number; startup?: StashedStartup }
 let stashed: Stash | undefined
@@ -294,7 +301,7 @@ type StashedStartup = {
 }
 type StartupNotice =
   | ({ type: "queued"; mountedEnter?: "early" | "settled" } & InstantSession.Queued)
-  | { type: "changed" | "options" | "commands" | "unknown" | "interrupted" | "elsewhere" | "unavailable" }
+  | { type: "changed" | "options" | "commands" | "unknown" | "interrupted" | "elsewhere" | "unavailable" | "reading" | "unread" }
 let undoDepth = PromptUndoDepthDefault
 // Shared by every prompt so that undo survives the remount after a route change, which is what
 // lets undo after a submit bring back what was sent.
@@ -2205,10 +2212,24 @@ export function Prompt(props: PromptProps) {
     }
   }
 
+  /** The prompt's text with every pasted block in place of its label. */
+  function submittedText() {
+    return expandTrackedPastedText(
+      store.prompt.input,
+      input.extmarks.getAllForTypeId(promptPartTypeId).flatMap((extmark) => {
+        const partIndex = store.extmarkToPartIndex.get(extmark.id)
+        const part = partIndex === undefined ? undefined : store.prompt.parts[partIndex]
+        if (part?.type !== "text") return []
+        return [{ start: extmark.start, end: extmark.end, text: part.text }]
+      }),
+    )
+  }
+
   async function submitInner(options: PromptSubmission, timeMs: number) {
-    const { expected, unarchive = false, initialSessionTitle, retry, startupGuard } = options
+    const { expected, unarchive = false, initialSessionTitle, retry, startupGuard, decided } = options
     if (startupGuard && !startupGuard()) return false
     workspace.clearNotice()
+    const unread = startupNotice()?.type === "unread"
     if (startupNotice() && startupNotice()?.type !== "queued") setStartupNotice(undefined)
 
     // IME: double-defer may fire before onContentChange flushes the last
@@ -2235,10 +2256,12 @@ export function Prompt(props: PromptProps) {
     // A command of the TUI left in the prompt with the popup closed, by a space after it or a paste, runs as if picked
     // there. Sent to the model it would start a turn and do nothing else. Only a person's Enter runs one: text that a
     // plugin, an HTTP event or `--prompt` submits is sent. Nothing was submitted, so a dialog it opened stays open.
-    const command = options.typed && !store.prompt.parts.length ? ownCommand(startupGuard !== undefined) : undefined
+    const typedAlone = options.typed && !decided && !store.prompt.parts.length
+    if (typedAlone && !startupGuard && sync.data.command_status !== "ready" && !(await commandNamesKnown(unread))) return false
+    const command = typedAlone ? ownCommand(startupGuard !== undefined) : undefined
     if (command) {
       if (startupGuard && refuseStartupCommand()) return false
-      clearPrompt()
+      usePromptUp()
       command.onSelect()
       return false
     }
@@ -2259,7 +2282,8 @@ export function Prompt(props: PromptProps) {
     const archive = archived()
     if (archive && !unarchive) {
       const expected = { input: store.prompt.input, parts: store.prompt.parts.length }
-      showArchived(archive, () => void submit({ ...options, expected, unarchive: true }))
+      const decided = options.decided ?? (isServerCommand(submittedText()) ? "command" : "text")
+      showArchived(archive, () => void submit({ ...options, expected, unarchive: true, decided }))
       return false
     }
     const workspaceID = workspaceSession?.workspaceID
@@ -2324,15 +2348,7 @@ export function Prompt(props: PromptProps) {
       if (finishMoveProgress) move.finishSubmit()
       return false
     }
-    const inputText = expandTrackedPastedText(
-      store.prompt.input,
-      input.extmarks.getAllForTypeId(promptPartTypeId).flatMap((extmark) => {
-        const partIndex = store.extmarkToPartIndex.get(extmark.id)
-        const part = partIndex === undefined ? undefined : store.prompt.parts[partIndex]
-        if (part?.type !== "text") return []
-        return [{ start: extmark.start, end: extmark.end, text: part.text }]
-      }),
-    )
+    const inputText = submittedText()
 
     // Filter out text parts (pasted content) since they're now expanded inline
     const nonTextParts = store.prompt.parts.filter((part) => part.type !== "text")
@@ -2359,7 +2375,7 @@ export function Prompt(props: PromptProps) {
         : []
 
     const messageID = retry?.messageID ?? Identifier.ascending("message")
-    const serverCommand = isServerCommand(inputText)
+    const serverCommand = decided ? decided === "command" : isServerCommand(inputText)
     const admissionRequest: TuiComposerAdmissionRequest | undefined =
       !options.skipDuplicateGuard && currentMode === "normal" && !serverCommand && admissionGuard.current
         ? {
@@ -2378,7 +2394,7 @@ export function Prompt(props: PromptProps) {
       const verdict = askAdmissionGuard("check", admissionRequest)
       if (verdict.status !== "allow") {
         if (finishMoveProgress) move.finishSubmit()
-        return refuseAdmission(verdict, { ...options, retry: { sessionID, messageID, recorded: false } }, retry !== undefined)
+        return refuseAdmission(verdict, { ...options, decided: "text", retry: { sessionID, messageID, recorded: false } }, retry !== undefined)
       }
     }
     if (currentMode !== "shell" && typingObservers.observed && !retry?.recorded) {
@@ -2444,7 +2460,7 @@ export function Prompt(props: PromptProps) {
         if (verdict.status !== "allow") {
           if (verdict.threw) releaseAdmission({ sessionID, messageID, reason: "not_dispatched" })
           if (finishMoveProgress) move.finishSubmit()
-          return refuseAdmission(verdict, { ...options, retry: { sessionID, messageID, recorded: true } }, retry !== undefined)
+          return refuseAdmission(verdict, { ...options, decided: "text", retry: { sessionID, messageID, recorded: true } }, retry !== undefined)
         }
       }
       move.startSubmit()
@@ -2756,7 +2772,7 @@ export function Prompt(props: PromptProps) {
       return false
     }
     if (command.type === "choose") {
-      clearPrompt()
+      usePromptUp()
       dialog.replace(() => <DialogCybersecSession sessionID={sessionID} />)
       return false
     }
@@ -2765,8 +2781,14 @@ export function Prompt(props: PromptProps) {
     const result = await saveCybersec(sdk, sessionID, command.preference)
     toast.show({ message: result.message, variant: result.variant })
     // A failed save keeps the command to retry; a draft edited while it saved is the user's, not the command's.
-    if (result.saved && store.prompt.input === draft) clearPrompt()
+    if (result.saved && store.prompt.input === draft) usePromptUp()
     return result.saved
+  }
+
+  /** A command took the prompt: the options chosen for it do not pass to the next one. */
+  function usePromptUp() {
+    clearPrompt()
+    setPromptOptions({})
   }
 
   function clearPrompt() {
@@ -3019,7 +3041,8 @@ export function Prompt(props: PromptProps) {
   // An Enter still waiting when this prompt closes or stops owning the draft is not carried out later: what took the
   // prompt away, such as a permission, may have changed what the person wants to say. The text says it was not sent.
   function interruptStartup() {
-    if (startupNotice()?.type === "queued" || (startupSubmission() !== undefined && store.prompt.input))
+    const waiting = startupNotice()?.type
+    if (waiting === "queued" || waiting === "reading" || (startupSubmission() !== undefined && store.prompt.input))
       setStartupNotice({ type: "interrupted" })
   }
 
@@ -3115,7 +3138,7 @@ export function Prompt(props: PromptProps) {
   // As on the instant screen, Escape takes back an Enter that is still waiting.
   useBindings(() => ({
     mode: OPENCODE_BASE_MODE,
-    enabled: startupNotice()?.type === "queued" && !disabled(),
+    enabled: (startupNotice()?.type === "queued" || startupNotice()?.type === "reading") && !disabled(),
     priority: 2,
     bindings: [{ key: "escape", desc: "Cancel the waiting Enter", group: "Prompt", cmd: () => setStartupNotice(undefined) }],
   }))
@@ -3139,6 +3162,39 @@ export function Prompt(props: PromptProps) {
     if (own || server || (!startup && sync.data.command_status !== "ready")) return own
     return slashes().find((item) => item.aliases?.includes(name))
   }
+  // Until the server's commands are known, one of them may have the name of the TUI's command that is the whole prompt.
+  // An Enter then waits for them, and does nothing once the text is edited or replaced, Escape takes it back or a dialog
+  // comes up. `again`: the last one gave up, so a request that never answered is made anew, as a failed one always is.
+  async function commandNamesKnown(again: boolean) {
+    const name = store.mode === "normal" ? store.prompt.input.trim() : ""
+    if (!slashes().some((item) => item.display === name || item.aliases?.includes(name))) return true
+    const pressed = { draftID: typing.draftID, mode: store.mode, sessionID: props.sessionID }
+    if (again || sync.data.command_status === "failed") void sync.loadCommands()
+    setStartupNotice({ type: "reading" })
+    // A root of its own: the prompt can unmount during the wait, which must still end.
+    await new Promise<void>((resolve) => createRoot((dispose) => {
+      const timer = setTimeout(() => setStartupNotice({ type: "unread" }), TYPED_COMMANDS_MS)
+      createEffect(() => {
+        if (startupNotice()?.type === "reading" && sync.data.command_status === "loading") return
+        clearTimeout(timer)
+        resolve()
+        queueMicrotask(dispose)
+      })
+    }))
+    if (startupNotice()?.type !== "reading") return false
+    if (sync.data.command_status !== "ready") {
+      setStartupNotice({ type: "unread" })
+      return false
+    }
+    if (input.isDestroyed || disabled() || dialog.stack.length > 0 || auto()?.visible ||
+      typing.draftID !== pressed.draftID || store.mode !== pressed.mode || props.sessionID !== pressed.sessionID ||
+      store.prompt.parts.length > 0) {
+      interruptStartup()
+      return false
+    }
+    setStartupNotice(undefined)
+    return true
+  }
   // The server's commands arrive after the prompt mounts; until then `/init` would go to the model as text. A command
   // of the TUI is known at once, but only by its own name.
   const startupNeedsCommands = createMemo(() => startupNotice()?.type === "queued" && startupReady() &&
@@ -3155,14 +3211,14 @@ export function Prompt(props: PromptProps) {
     <Show when={startupNotice()}>
       {(notice) => (
         <Show
-          when={notice().type === "queued"}
+          when={notice().type === "queued" || notice().type === "reading"}
           fallback={
             <StatusMessage title="Startup" text={TuiLayout.StartupNotice[notice().type]} fg={theme.error} />
           }
         >
           <box flexDirection="row" gap={1}>
             <Spinner color={theme.text} />
-            <StatusMessage title="Startup" text={TuiLayout.StartupNotice.queued} fg={theme.text} />
+            <StatusMessage title="Startup" text={TuiLayout.StartupNotice[notice().type]} fg={theme.text} />
           </box>
         </Show>
       )}
@@ -3454,11 +3510,14 @@ export function Prompt(props: PromptProps) {
               if (queueStartupEnter()) return
               // IME: double-defer so the last composed character (e.g. Korean
               // hangul) is flushed to plainText before we read it for submission.
+              // The Enter is for the draft it was pressed on: one before it may have run a command that put another here.
+              const draftID = typing.draftID
               void whilePending(async () => {
                 await Bun.sleep(0)
                 await Bun.sleep(0)
                 // Undo can fill an empty box during that wait.
                 if (enterHeld()) return
+                if (typing.draftID !== draftID) return
                 await submit({ typed: true })
               })
             }}
