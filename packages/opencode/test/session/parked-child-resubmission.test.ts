@@ -300,6 +300,46 @@ it.instance("recovery leaves a receipt whose owner still runs on this machine al
   })),
 )
 
+for (const engine of ["still runs", "is gone"] as const) {
+  it.instance(`an unpause starts no prompt a child held while the engine of its open receipt ${engine}`, () =>
+    withFixture((fixture) => Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const prompts = yield* SessionPrompt.Service
+      const pauses = yield* SessionPause.Service
+      const events = yield* EventV2Bridge.Service
+      const { child, handoff } = yield* lostBeforeDispatch(fixture, `held-${engine}`)
+      const session = yield* sessions.get(child.id)
+      const other = Bun.spawn(engine === "is gone" ? ["true"] : ["sleep", "30"])
+      yield* Effect.addFinalizer(() => Effect.sync(() => other.kill()))
+      const boot = Engine.bootOf(other.pid)
+      if (engine === "is gone") yield* Effect.promise(() => other.exited)
+      const owner = { owner: "another-engine", pid: other.pid, host: hostname(), machineId, startedAt: Date.now(), ...(boot && { boot }) }
+      yield* ParkedChildResubmission.write(sessions, session, (ParkedChildResubmission.receipts(session) ?? []).map((entry) =>
+        entry.messageID === handoff.messageID ? { ...entry, waiterOwner: owner } : entry))
+      const active = OwnerQuiescence.status().active
+      yield* prompts.pause({ sessionID: session.parentID!, source: { kind: "tui" } })
+      const held = yield* prompts.prompt({ sessionID: child.id, model: target, variant: target.variant, agent: "general",
+        parts: [{ type: "text", text: "Held meanwhile" }] })
+      expect((yield* pauses.get(child.id))?.held?.map(({ messageID }) => messageID)).toEqual([held.info.id])
+      const statuses: string[] = []
+      const off = yield* events.listen((event) => Effect.sync(() => {
+        if (event.type !== SessionStatus.Event.Status.type) return
+        const { sessionID, status } = Schema.decodeUnknownSync(SessionStatus.Event.Status.data)(event.data)
+        if (sessionID === child.id) statuses.push(status.type)
+      }))
+      yield* Effect.addFinalizer(() => off)
+      yield* prompts.unpause({ sessionID: session.parentID!, source: { kind: "tui" } })
+      yield* pollWithTimeout(Effect.sync(() => OwnerQuiescence.status().active <= active || undefined), "the unpause never settled")
+
+      expect(statuses).not.toContain("busy")
+      const receipt = ParkedChildResubmission.receipts(yield* sessions.get(child.id))?.find((entry) => entry.messageID === handoff.messageID)
+      expect(receipt?.state).toBe(engine === "is gone" ? "settled" : "pending")
+      expect((yield* pauses.get(child.id))?.recovery).toBe(engine === "is gone" ? "never-dispatched" : undefined)
+      expect(fixture.captured.filter(({ method }) => method === "POST").map(({ wire }) => wire)).toEqual(["openai"])
+    })),
+  )
+}
+
 test("an owner started in a worker records its process start, not the worker's", async () => {
   const elapsed = execFileSync("ps", ["-o", "etime=", "-p", String(process.pid)], { encoding: "utf8" }).trim().split(/[-:]/).map(Number)
   const seconds = elapsed.reduce((total, part, index) => total * (elapsed.length === 4 && index === 1 ? 24 : 60) + part, 0)

@@ -60,4 +60,5 @@ Two gaps the reviews of [canceled and held turns](./2026-12-23-canceled-and-held
 
 ## Current maintenance notes
 
+- Since `ee49305228` a summary is finished in the transaction that stores what follows it, and that one also closes the mark. An engine that dies before it leaves an unfinished summary, which the next run makes again, so `openSummary` and `reopenCompaction` find nothing that this engine wrote. They can still take a compaction that an older engine completed under the mark for a lost one, if nothing was stored after it.
 - Known gap: the summary written before the interruption is written a second time, which costs one more model call. An engine that does not know the mark and has nothing to store after its summary leaves no sign that it was settled, so that compaction runs once more. An engine whose process lives but whose project was closed between the summary and what follows it leaves the mark: only that process makes the compaction again. A host that changes its name makes its engines look gone. So do engines with one host name in separate process namespaces, such as containers, which cannot see each other's processes.

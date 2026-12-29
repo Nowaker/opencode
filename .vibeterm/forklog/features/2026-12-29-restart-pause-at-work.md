@@ -39,6 +39,8 @@ From the Meridian coordinator `ses_fe8a27c6effe6KEx3TRNvOLgUo`, 2026-12-29:
 - The sessions above are looked at once per run, as it starts, not at every step: a pause that lands later finds the run and is written to it.
 - A write that leaves `time_updated` alone looks like a stranger's to Vibeterm's continuation journal, which then never applies the claim waiting there. A session with `metadata.vibeterm.continuationAuthority` therefore gets a new time as before.
 - The pause above counts only if that session lives on this machine. The machine it lives on could not lift a copy taken here.
+- When OpenCode is killed while a step runs, the pause stays `pending`, and only an engine that is gone could have changed it. The record therefore names the engine (`runner`). A prompt held in such a subagent starts after the unpause only once that engine's process is gone. If it lives, it reads the prompt itself; if it isn't named, as in a record of an older engine, the prompt is left alone, as two engines could otherwise run it.
+- The record says when the engine started, by the boot on Linux, so a process number that went to another process does not keep the prompt waiting. An engine of another machine counts as gone only once this machine is the session's recorded home, because the move here has fenced it. Without a recorded home that cannot be told, and the prompt is left alone.
 - A new subagent's prompt is not held at admission. Its sender, often the parent's `task` call, would get the prompt back as the answer. The run starts and waits at its first step instead.
 
 ## Changes
@@ -47,6 +49,7 @@ From the Meridian coordinator `ses_fe8a27c6effe6KEx3TRNvOLgUo`, 2026-12-29:
 |---|---|---|---|
 | `e6f2e0ce61` | 2026-12-29 | One write per pause, and `touch: false` | `setPauseMetadata` in `packages/opencode/src/session/session.ts` |
 | `fix(session): a Meridian restart pauses only what is at work` | 2026-12-29 | Which subagents get the record, how others find it, what leaves no trace | `atWork`, `coveringHere`, `letGoOn`, `inheritPause`, `finishRelease` in `packages/opencode/src/session/prompt.ts`; `onlyAtWork`, `stoppedNothing`, `covering` in `packages/opencode/src/session/pause.ts` |
+| `fix(session): a prompt held in a subagent whose engine was killed is answered` | 2026-12-29 | A pending pause names the engine that runs the step | `runner` in `packages/schema/src/session-pause-event.ts`; `thisEngine`, `livesElsewhere`, `handOver`, `finishRelease` in `prompt.ts` |
 
 ## Verification
 
@@ -54,6 +57,7 @@ From the Meridian coordinator `ses_fe8a27c6effe6KEx3TRNvOLgUo`, 2026-12-29:
 - The new tests failed on the code before. One has a session with one running and 200 finished subagents: the 200 keep their session, message and part rows unchanged over a restart, and a subagent started meanwhile waits and is answered afterwards. Two write the pause as an older engine did and release it with this one. Five cover the outside review: a session with a continuation claim, a subagent deleted meanwhile, a session above that lives elsewhere, and an unpause of an idle subagent, without a pause of its own and with a person's.
 - "a takeover cut off before it reached the subagents" now gives its subagent a waiting prompt, as a restart no longer pauses an idle one.
 - `bun typecheck` in `packages/opencode`: clean.
+- Crash rounds with a real OpenCode, killed with SIGKILL (`ses_d4371ff31ffeUYbgpGh31bpmkB`): before the last commit the subagent's prompt was lost in 4 of 4 kills after both records were written, and in none of 2 between the two writes. The test for the killed engine in `pause.test.ts` failed on that code.
 - Not tried: a real Meridian restart with an installed build.
 
 ## Timeline

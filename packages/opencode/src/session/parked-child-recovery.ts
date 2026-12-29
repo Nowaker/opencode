@@ -87,21 +87,35 @@ function processStartedAt(pid: number) {
 
 // The process's own start, as another process reads it, or none when `ps` cannot say: a worker's
 // `performance.timeOrigin` is the worker's start, which would make this live owner look replaced. Read once, when first
-// needed: every opencode process loads this module, and few ever park a child. Whoever may name this engine under the write
+// needed: every opencode process loads this module, and few ever pause a session. Whoever may name this engine under the write
 // lock calls this before taking it.
 let readStart: { readonly at: number | undefined } | undefined
 export const ownStart = () => (readStart ??= { at: processStartedAt(process.pid) }).at
 
+type Owner = NonNullable<SessionPause.Info["waiter"]>
+
+/** By machine identity, or by hostname for an owner written before identities were recorded. */
+function onThisMachine(owner: Owner) {
+  const machineId = process.env.VIBETERM_MACHINE_ID?.trim()
+  return owner.machineId !== undefined ? machineId !== undefined && owner.machineId === machineId : owner.host === hostname()
+}
+
 /**
- * Whether the engine named in a receipt or pause is proven gone. Only an owner on this machine can be judged: by
- * machine identity, or by hostname for an owner written before identities were recorded. Its own process counts as
- * gone for the caller to check that no local loop or waiter still holds the session. An owner whose number is in use and
- * whose start cannot be compared may live: it is left alone until that process ends.
+ * Whether the engine a pause names is gone, so that nobody goes on with the step it ran or the turn it waited in. An
+ * engine that had this process's number is: only one runs in a process at a time. `movedHere` decides about one of
+ * another machine, whose process nobody can ask from here.
+ */
+export function pauseEngineGone(engine: Owner, movedHere: boolean) {
+  return onThisMachine(engine) ? engine.pid === process.pid || ownerGone(engine) : movedHere
+}
+
+/**
+ * Whether the engine named in a receipt or pause is proven gone. Only an owner on this machine can be judged. Its own
+ * process counts as gone for the caller to check that no local loop or waiter still holds the session. An owner whose
+ * number is in use and whose start cannot be compared may live: it is left alone until that process ends.
  */
 export function ownerGone(owner: SessionPause.Info["waiter"]) {
-  if (!owner) return false
-  const machineId = process.env.VIBETERM_MACHINE_ID?.trim()
-  if (owner.machineId !== undefined ? !machineId || owner.machineId !== machineId : owner.host !== hostname()) return false
+  if (!owner || !onThisMachine(owner)) return false
   const own = owner.pid === process.pid
   if (own && owner.owner === OwnerQuiescence.status().ownerID) return true
   if (!own) {

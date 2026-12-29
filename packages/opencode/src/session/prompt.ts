@@ -121,7 +121,7 @@ import { Engine } from "@/owner/engine"
 import { Runner } from "@/effect/runner"
 import { ParkedChildResubmission, type ParkedChildResubmissionInput, type ParkedChildResubmissionResult } from "./parked-child-resubmission"
 import { ParkedChildRecovery } from "./parked-child-recovery"
-import { writeExactOwner } from "./exact-owner-fence"
+import { currentFence, writeExactOwner } from "./exact-owner-fence"
 import { resolveResubmittedText } from "./resubmitted-text"
 import { BackgroundTask } from "./background-task"
 import type { ApprovedAction, ApprovedActionReceipt } from "@opencode-ai/plugin"
@@ -2611,13 +2611,14 @@ const layer = Layer.effect(
       if (freed && !(above && SessionPause.samePause(freed, above))) exempt.delete(session.id)
       else if (freed) return
       if (!above) return
+      ParkedChildRecovery.ownStart()
       yield* pauses.mutate({ sessionID: session.id }, (current) =>
         Effect.gen(function* () {
           // Read again under the write lock: a release that came first has already freed those it found holding the pause.
           const still = current ? undefined : yield* coveringHere(session.id)
           if (!still || !(yield* canInheritPauseChange(session.id))) return
-          const { held: _held, stoppedAt: _stoppedAt, cutTurn: _cutTurn, waiter: _waiter, replaced: _replaced, ...shared } = still
-          yield* pauses.write(session.id, { ...shared, state: pauseState(session.id) })
+          const { held: _held, stoppedAt: _stoppedAt, cutTurn: _cutTurn, waiter: _waiter, runner: _runner, replaced: _replaced, ...shared } = still
+          yield* pauses.write(session.id, { ...shared, ...pauseState(session.id) })
         }),
       ).pipe(Effect.catchTag("PauseChangedError", Effect.die))
     })
@@ -2625,11 +2626,31 @@ const layer = Layer.effect(
     // A run marks a pending pause as paused when it stops; one past its last look at the pause no longer does.
     const pauseState = (sessionID: SessionID) => {
       const run = runs.get(sessionID)
-      return run && !run.pauseRead ? ("pending" as const) : ("paused" as const)
+      return run && !run.pauseRead ? { state: "pending" as const, runner: ParkedChildRecovery.localOwner() } : { state: "paused" as const }
     }
-    // A loop that already stopped for the pause handed over does not stop again for its successor.
-    const handedState = (sessionID: SessionID, from: SessionPause.Info) =>
-      from.state === "paused" ? from.state : pauseState(sessionID)
+    /*
+     * Whether the engine a pending pause names as running its step is gone, asked before the write lock is taken: on macOS
+     * that starts `ps`, and a guarded release records this machine as the session's home under the lock. A runner of
+     * another machine is gone only once the recorded home is this one, as the move here has fenced it. Another runner than
+     * the one seen is judged when asked, and one of another machine then counts as still there.
+     */
+    const runnerJudge = Effect.fnUntraced(function* (sessionID: SessionID, pause: SessionPause.Info | undefined) {
+      const seen = pause?.runner
+      const home = seen && (yield* currentFence(db, sessionID, Date.now()).pipe(Effect.orDie)) !== undefined
+      const gone = seen && ParkedChildRecovery.pauseEngineGone(seen, home === true)
+      return (runner: NonNullable<SessionPause.Info["runner"]>) => seen && JSON.stringify(seen) === JSON.stringify(runner)
+        ? gone === true : ParkedChildRecovery.pauseEngineGone(runner, false)
+    })
+    type RunnerGone = Effect.Success<ReturnType<typeof runnerJudge>>
+
+    // A loop that already stopped for the pause handed over does not stop again for its successor. One that another engine
+    // still runs, or may run, stops for the successor as it would have for this one.
+    const succeedPause = (sessionID: SessionID, from: SessionPause.Info, by: Parameters<typeof SessionPause.handOver>[1],
+      gone: RunnerGone): SessionPause.Info => {
+      if (from.state === "paused" || (from.runner && !gone(from.runner))) return SessionPause.handOver(from, by)
+      const { runner: _, ...rest } = SessionPause.handOver(from, by)
+      return { ...rest, ...pauseState(sessionID) }
+    }
 
     /*
      * A person's pause takes over one a program set, which would otherwise end as soon as that program is done with it
@@ -2644,6 +2665,8 @@ const layer = Layer.effect(
         !SessionPause.byPerson(source) || SessionPause.byPerson(current.source) || ParkedChildRecovery.isRecovery(current)
       const existing = yield* pauses.get(input.sessionID)
       if (existing && stays(existing)) return { sessionID: input.sessionID, pause: existing, changed: false }
+      const gone = yield* runnerJudge(input.sessionID, existing)
+      ParkedChildRecovery.ownStart()
       // The run may have ended while this waited for the write lock, so what it still has to do is asked inside it.
       const { announce, ...result } = yield* pauses
         .mutate({ sessionID: input.sessionID }, (current): Effect.Effect<{
@@ -2655,8 +2678,7 @@ const layer = Layer.effect(
           const next = pauseRecord(input, error)
           const pause = current
             ? {
-                ...SessionPause.handOver(current, next),
-                state: handedState(input.sessionID, current),
+                ...succeedPause(input.sessionID, current, next, gone),
                 replaced: { at: current.at, source: current.source },
               }
             : next
@@ -2673,7 +2695,7 @@ const layer = Layer.effect(
     const pauseRecord = (input: PauseInput, error?: SessionPause.Refusal): SessionPause.Info => ({
       at: Date.now(),
       mode: "soft",
-      state: pauseState(input.sessionID),
+      ...pauseState(input.sessionID),
       source: sourceOf(input.source),
       ...(input.reason !== undefined && { reason: input.reason }),
       ...(input.until !== undefined && { until: input.until }),
@@ -2699,6 +2721,7 @@ const layer = Layer.effect(
           const run = runs.get(id)
           if (error && (!run || run.drained)) continue
           if (SessionPause.onlyAtWork(source) && !(yield* atWork(id))) continue
+          const gone = yield* runnerJudge(id, replaced && (yield* pauses.get(id)))
           yield* live.guard(
             id,
             pauses.mutate(expected, () =>
@@ -2714,8 +2737,8 @@ const layer = Layer.effect(
                 if (own && !follows) return
                 if (error && (!run || run.drained || runs.get(id) !== run)) return
                 yield* pauses.write(id, own
-                  ? { ...SessionPause.handOver(own, { ...next, root: input.sessionID }), state: handedState(id, own) }
-                  : { ...inherited, state: pauseState(id), root: input.sessionID })
+                  ? succeedPause(id, own, { ...next, root: input.sessionID }, gone)
+                  : { ...inherited, ...pauseState(id), root: input.sessionID })
               }),
             ),
           )
@@ -2930,13 +2953,14 @@ const layer = Layer.effect(
       lifted: SessionPause.Info | undefined,
       guarded: boolean,
     ) {
-      const released: { readonly sessionID: SessionID; readonly pause: SessionPause.Info }[] = []
+      const released: { readonly sessionID: SessionID; readonly pause: SessionPause.Info; readonly over: boolean }[] = []
       const newest = lifted ? undefined : (yield* pauses.inherited(sessionID))[0]
       const own = lifted ?? (newest && (yield* pauses.get(newest)))
       if (!own) return { released, skipped: 0 }
       ParkedChildRecovery.ownStart()
       // Answers whether the subagent is dealt with. One that cannot get the write lock must not keep the rest paused.
       const attempt = Effect.fnUntraced(function* (id: SessionID) {
+        const gone = yield* runnerJudge(id, yield* pauses.get(id))
         const release = pauses.mutate({ sessionID: id }, (current) =>
           Effect.gen(function* () {
             if (current?.root !== sessionID) return undefined
@@ -2970,7 +2994,10 @@ const layer = Layer.effect(
         ).pipe(Effect.catchTag("PauseChangedError", () => Effect.void))
         return yield* (guarded ? live.guard(id, release) : release).pipe(
           Effect.map((pause) => {
-            if (pause) released.push({ sessionID: id, pause })
+            // A step that a killed engine ran is over as well, though its pause still says "pending". One whose engine
+            // lives, or is not known, is not: that engine reads what the pause held.
+            if (pause) released.push({ sessionID: id, pause,
+              over: pause.state === "paused" || (pause.runner !== undefined && gone(pause.runner)) })
             return true
           }),
           Effect.catchCause((cause) =>
@@ -3023,9 +3050,9 @@ const layer = Layer.effect(
     // Wake readers only after the transaction committed, outside its inherited connection context.
     const finishRelease = Effect.fnUntraced(function* (input: UnpauseInput, root: SessionPause.Info | undefined) {
       const { released, skipped } = yield* releaseInherited(input.sessionID, root, hasPauseExpectation(input))
-      const cleared = [...(root ? [{ sessionID: input.sessionID, pause: root }] : []), ...released]
+      const cleared = [...(root ? [{ sessionID: input.sessionID, pause: root, over: false }] : []), ...released]
       const orphans: SessionID[] = []
-      for (const { sessionID, pause } of cleared) {
+      for (const { sessionID, pause, over } of cleared) {
         if (pause.held?.length) releasing.set(sessionID, [...(releasing.get(sessionID) ?? []), ...pause.held])
         const signal = waiting.get(sessionID)?.signal
         if (signal) yield* Deferred.succeed(signal, undefined)
@@ -3038,7 +3065,7 @@ const layer = Layer.effect(
           // An idle one whose prompt the pause held answers it now. Its sender got the prompt back and does not wait.
           // Any other is run by another process, or by nothing. The session itself is the caller's to run.
           const run = runs.get(sessionID)
-          if (pause.held?.length && pause.state === "paused" && pause.stoppedAt === undefined && (!run || run.drained) &&
+          if (pause.held?.length && over && pause.stoppedAt === undefined && (!run || run.drained) &&
               !reopening.has(sessionID) && !(yield* awaitsReceipt(sessionID)))
             yield* drive(sessionID, undefined, () => true, hasPauseExpectation(input)).pipe(
               Effect.ignore,
@@ -3094,7 +3121,9 @@ const layer = Layer.effect(
      * the task that launched it would have delivered it.
      */
     const orphaned = Effect.fnUntraced(function* (sessionID: SessionID, pause: SessionPause.Info, inherited: boolean) {
-      if (pause.stoppedAt === undefined || runs.has(sessionID) || Engine.processElsewhere(pause.waiter)) return false
+      if (pause.stoppedAt === undefined || runs.has(sessionID)) return false
+      // One of another machine is no reason to wait: this session is released here, so its home is no longer there.
+      if (pause.waiter && !ParkedChildRecovery.pauseEngineGone(pause.waiter, true)) return false
       if (inherited) return true
       return (yield* sessions.get(sessionID).pipe(Effect.orDie)).parentID !== undefined
     })
@@ -3364,11 +3393,12 @@ const layer = Layer.effect(
     ) {
       return yield* pauses
         .mutate({ sessionID, expectedPauseAt: pause.at, expectedPauseSource: pause.source }, (current) =>
-          current
-            ? pauses
-                .write(sessionID, { ...current, state: "paused", ...stopped })
-                .pipe(Effect.as(true))
-            : Effect.succeed(false),
+          Effect.gen(function* () {
+            if (!current) return false
+            const { runner: _, ...rest } = current
+            yield* pauses.write(sessionID, { ...rest, state: "paused", ...stopped })
+            return true
+          }),
         )
         .pipe(Effect.catchTag("PauseChangedError", () => Effect.succeed(false)))
     })
@@ -3455,6 +3485,7 @@ const layer = Layer.effect(
       // so the child stops for a relaunch, whatever pause was in place. A pause already in place (the user's, or one
       // inherited from the parent) keeps its source and takes the refusal's proof that the linked input was never sent,
       // so its unpause sends that input once.
+      ParkedChildRecovery.ownStart()
       const parked = yield* pauses.mutate({ sessionID }, (current) => Effect.gen(function* () {
         if (linked && !resubmissionEvidence) {
           const session = yield* sessions.get(sessionID).pipe(Effect.orDie)
