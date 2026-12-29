@@ -1,5 +1,6 @@
 import { expect, setDefaultTimeout, test } from "bun:test"
 import { TextAttributes } from "@opentui/core"
+import { json } from "../../fixture/tui-sdk"
 import { ENTER, rgb, sessionID, withApp, type Rig } from "../../fixture/apply-revert"
 import type { NextTurnProfile, NextTurnSource } from "../../../src/component/prompt/next-turn"
 import { contrast } from "../../../src/util/contrast"
@@ -75,7 +76,8 @@ function dialog(rig: Rig, picker: Picker) {
   const lines = rig.frame().split("\n")
   const top = lines.findIndex((line) => line.includes(picker))
   const left = lines[top].indexOf(picker) - 3
-  const right = lines[top].lastIndexOf("esc") + 3
+  // The footer reaches two columns further than the title.
+  const right = lines[top].lastIndexOf("esc") + 5
   return lines.slice(top).map((line) => line.slice(left, right).replace("●", " ").trim())
 }
 
@@ -323,4 +325,21 @@ test("Select model: Tab typed right behind the search keeps the footer's action 
     await rig.press(ENTER)
     await rig.until("the providers to connect", () => rig.frame().includes("Connect a provider"))
   })
+})
+
+test("Select model: the actions below the list keep whole words and a space before their key at any width", async () => {
+  const cybersecPreservation = () => json({ preference: "inherit", revision: 0 })
+  const footer = (rig: Rig) => {
+    const lines = dialog(rig, MAIN)
+    return lines.slice(lines.findIndex((line) => line.startsWith("Connect"))).slice(0, 3)
+  }
+  for (const [width, expected] of [
+    [60, ["Connect provider ctrl+a", "Favorite ctrl+f", "Cybersec: inherit ctrl+o"]],
+    [120, [expect.stringMatching(/^Connect provider ctrl\+a  Favorite ctrl\+f {3,}Cybersec: inherit ctrl\+o$/), "", ""]],
+  ] as const)
+    await withApp({ width, height: 60, providers, cybersecPreservation }, async (rig) => {
+      await open(rig, MAIN)
+      await rig.until("the session's preference", () => rig.frame().includes("inherit"))
+      expect(footer(rig)).toEqual([...expected])
+    })
 })

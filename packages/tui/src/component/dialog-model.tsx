@@ -239,6 +239,7 @@ export function DialogModel(props: {
       skipFilter={true}
       selectFirstMatch={true}
       keepRows={true}
+      stackActions={true}
       title={title()}
       current={props.current ?? local.model.current()}
     />

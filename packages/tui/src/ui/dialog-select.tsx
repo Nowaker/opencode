@@ -20,6 +20,7 @@ import { isClick } from "./click"
 import { dialogWidth, useDialog, type DialogContext } from "./dialog"
 import { Locale } from "../util/locale"
 import { getScrollAcceleration } from "../util/scroll"
+import { stringWidth } from "../util/tool-input"
 import { useTuiConfig } from "../config"
 import { formatKeyBindings, useBindings, useKeymapSelector } from "../keymap"
 import { DialogAlert } from "./dialog-alert"
@@ -45,6 +46,8 @@ export interface DialogSelectProps<T> {
   selectFirstMatch?: boolean
   /** Keeps the row of an option object that is still listed after the filter changed, instead of drawing it anew. */
   keepRows?: boolean
+  /** Puts the footer's actions below one another where they do not fit side by side, instead of squeezing them. */
+  stackActions?: boolean
   // Filter text and cursor row the dialog opens with, e.g. when returning to it. `current` still marks the
   // active value; the cursor is only where the user had browsed to.
   initialFilter?: string
@@ -571,6 +574,14 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
   const left = createMemo(() => visibleActions().filter((item) => item.side !== "right"))
   const right = createMemo(() => visibleActions().filter((item) => item.side === "right"))
 
+  // The footer is padded by 6 columns, with 2 between its actions and at least as many between its two sides.
+  const stacked = createMemo(() => {
+    if (!props.stackActions) return false
+    const actions = visibleActions()
+    const needed = actions.reduce((sum, item) => sum + stringWidth(`${item.title} ${item.label}`) + 2, 6 - 2)
+    return needed > dialogWidth(dialog.size, dimensions().width)
+  })
+
   // The one path for an action's key, its footer click, and Enter on a focused action.
   function triggerAction(item: Action) {
     if (props.locked || isActionDisabled(item)) return
@@ -804,12 +815,26 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
         </Show>
       </box>
       <Show when={props.footer || visibleActions().length} fallback={<box flexShrink={0} />}>
-        <box paddingRight={2} paddingLeft={4} flexDirection="row" justifyContent="space-between" flexShrink={0}>
-          <box flexDirection="row" gap={2}>
+        <box
+          paddingRight={2}
+          paddingLeft={4}
+          flexDirection={stacked() ? "column" : "row"}
+          justifyContent="space-between"
+          flexShrink={0}
+        >
+          <box
+            flexDirection={stacked() ? "column" : "row"}
+            alignItems={stacked() ? "flex-start" : "stretch"}
+            gap={stacked() ? 0 : 2}
+          >
             {props.footer}
             <For each={left()}>{(item) => <FooterAction item={item} />}</For>
           </box>
-          <box flexDirection="row" gap={2}>
+          <box
+            flexDirection={stacked() ? "column" : "row"}
+            alignItems={stacked() ? "flex-start" : "stretch"}
+            gap={stacked() ? 0 : 2}
+          >
             <For each={right()}>{(item) => <FooterAction item={item} />}</For>
           </box>
         </box>
