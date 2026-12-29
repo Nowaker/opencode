@@ -3735,6 +3735,13 @@ for (const [queued_prompts, name, override] of [
   )
 }
 
+const profileOf = Effect.fnUntraced(function* (sessionID: SessionID, text: string) {
+  const messages = yield* (yield* Session.Service).messages({ sessionID })
+  const asked = messages.find(({ info, parts }) =>
+    info.role === "user" && parts.some((part) => part.type === "text" && part.text === text))
+  return asked?.info.role === "user" ? [asked.info.agent, asked.info.model.modelID] : undefined
+})
+
 it.instance("canceled work is still taken up when a failed step left a selection for the prompt behind it", () =>
   Effect.gen(function* () {
     const { llm, sessionID, prompt, ask, wake, requests, continuations } = yield* canceledCompaction({})
@@ -3756,6 +3763,8 @@ it.instance("canceled work is still taken up when a failed step left a selection
     expect(occurrences(answered[0]!, goOn)).toBe(1)
     expect(answered[0]!.indexOf(goOn)).toBeLessThan(answered[0]!.indexOf("the person's prompt"))
     expect(yield* continuations).toHaveLength(1)
+    // Taking the canceled work up stores the prompt under a new ID.
+    expect(yield* profileOf(sessionID, "the person's prompt")).toEqual(["plan", ref.modelID])
   }),
   30_000,
 )
@@ -5669,6 +5678,29 @@ for (const [name, status, body] of [
     )
   }
 }
+
+it.instance("a prompt that a running compaction moves is answered on the agent an unpause chose for it", () =>
+  Effect.gen(function* () {
+    const { llm, chat, ask, messages } = yield* startLargeTurn()
+    const prompt = yield* SessionPrompt.Service
+    const gate = yield* Deferred.make<void>()
+    yield* llm.push(reply().tool("first", { value: "first" }).usage({ input: 95_000, output: 10 }))
+    yield* llm.push(reply().wait(deferredAsPromise(gate)).text("the summary").stop())
+    yield* llm.text("the answer")
+    const turn = yield* ask("do the work").pipe(Effect.forkChild)
+    yield* llm.wait(2)
+    yield* prompt.pause({ sessionID: chat.id })
+    const waiting = yield* ask("the waiting prompt")
+    yield* prompt.unpause({ sessionID: chat.id, selection: planSelection })
+    yield* Deferred.succeed(gate, undefined)
+    yield* Fiber.await(turn)
+
+    expect(yield* finalAnswer(messages, "the answer")).toMatchObject({ role: "assistant", agent: "plan" })
+    expect((yield* messages).some(({ info }) => info.id === waiting.info.id)).toBe(false)
+    expect(yield* profileOf(chat.id, "the waiting prompt")).toEqual(["plan", ref.modelID])
+  }),
+  30_000,
+)
 
 it.instance("a turn parked for want of an account after its compaction failed is answered after unpause", () =>
   Effect.gen(function* () {
