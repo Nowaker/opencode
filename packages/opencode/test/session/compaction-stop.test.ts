@@ -2,6 +2,7 @@ import { expect } from "bun:test"
 import { LLMEvent, Usage } from "@opencode-ai/llm"
 import { APICallError } from "ai"
 import { Effect, Layer, Stream } from "effect"
+import { Engine } from "@/owner/engine"
 import { SessionCompaction } from "@/session/compaction"
 import { Session } from "@/session/session"
 import { compactionStopCase, records } from "./compaction-stop.fixture"
@@ -39,7 +40,7 @@ it.live("stops within a single event chunk, closes the provider scope, and compl
     expect(out.seen).not.toContain("retry")
     expect(out.requests).toBe(1)
     expect(out.synthetic).toHaveLength(1)
-    expect(out.marks).toEqual([{ compaction_closed: true }])
+    expect(out.marks).toEqual([{ compaction_closed: true, compaction_finished_by: Engine.self() }])
     expect(out.filtered.some((message) => message.info.id === out.original.id)).toBe(false)
   })
 })
