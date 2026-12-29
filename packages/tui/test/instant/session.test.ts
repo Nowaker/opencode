@@ -171,7 +171,6 @@ describe("instant session", () => {
     expect(frame.targets.map((target) => target.command)).toEqual([
       "agent.list",
       "model.list",
-      "prompt.options",
       "agent.cycle",
       "command.palette.show",
     ])
