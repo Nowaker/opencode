@@ -2136,13 +2136,12 @@ export function Session(props: {
                   markTranscript(r)
                   const anchor = keepScrollAnchor(renderer, r)
                   if (tuiConfig.sidebar?.float)
-                    wrapBesideFloat(renderer, r, {
+                    wrapBesideFloat(renderer, r, anchor, {
                       rows: () =>
                         sidebarVisible() && sidebarFloats()
                           ? Math.min(sidebarRows() ?? 0, floatSpace()) + TuiLayout.Session.gap
                           : undefined,
                       columns: TuiLayout.Sidebar.width,
-                      placed: anchor.placed,
                     })
                   // The JSX scroll listener runs before OpenTUI applies the wheel delta.
                   const processMouseEvent = r.processMouseEvent.bind(r)

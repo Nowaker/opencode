@@ -1,4 +1,10 @@
-import { MacOSScrollAccel, type CliRenderer, type ScrollAcceleration, type ScrollBoxRenderable } from "@opentui/core"
+import {
+  MacOSScrollAccel,
+  type CliRenderer,
+  type Renderable,
+  type ScrollAcceleration,
+  type ScrollBoxRenderable,
+} from "@opentui/core"
 
 export type ScrollConfig = {
   scroll_acceleration?: { enabled?: boolean }
@@ -29,7 +35,7 @@ export function getScrollAcceleration(tuiConfig?: ScrollConfig): ScrollAccelerat
 // Keep the reader's place through reflow, including when the transcript swaps
 // a full block for a compact row with the same message/part ID.
 export function keepScrollAnchor(renderer: CliRenderer, scroll: ScrollBoxRenderable) {
-  let previous: { id: string; top: number; height: number }[] = []
+  let previous: { node: Renderable; id: string; top: number; height: number }[] = []
   let pending: { top: number; contentHeight: number; viewportHeight: number } | undefined
 
   const restore = () => {
@@ -43,7 +49,7 @@ export function keepScrollAnchor(renderer: CliRenderer, scroll: ScrollBoxRendera
   const measure = () => {
     previous = scroll.getChildren().map((child) => {
       const layout = child.getLayoutNode().getComputedLayout()
-      return { id: child.id, top: layout.top, height: layout.height }
+      return { node: child, id: child.id, top: layout.top, height: layout.height }
     })
   }
 
@@ -78,6 +84,12 @@ export function keepScrollAnchor(renderer: CliRenderer, scroll: ScrollBoxRendera
   scroll.content.on("resize", restore)
   scroll.viewport.on("resize", restore)
   scroll.once("destroyed", () => renderer.root.off("layout-changed", keep))
-  // For whoever changes the layout and sets the scroll position itself: takes the blocks where they are now.
-  return { placed: () => ((pending = undefined), measure()) }
+  // For whoever changes the layout and sets the scroll position itself.
+  return {
+    blocks: () => previous,
+    top: () => pending?.top ?? scroll.scrollTop,
+    placed: () => ((pending = undefined), measure()),
+  }
 }
+
+export type ScrollAnchor = ReturnType<typeof keepScrollAnchor>
