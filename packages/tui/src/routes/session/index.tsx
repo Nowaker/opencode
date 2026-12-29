@@ -4070,7 +4070,7 @@ function hasUnindexedToolText(part: ToolPart) {
   const display = toolDisplay(part.tool)
   const metadata = state.metadata
   if (display !== "generic" && state.status === "error" && state.error &&
-      !["QuestionRejectedError", "rejected permission", "specified a rule", "user dismissed"].some((label) => state.error.includes(label))) return true
+      !refusedCall(state.error)) return true
   if (display === "execute") return executeCalls(metadata?.toolCalls).length > 0 ||
     (state.status === "completed" && metadata?.error === true && !!state.output.trim())
   if (display === "apply_patch") return parseApplyPatchFiles(metadata?.files).length > 0
@@ -4090,7 +4090,10 @@ function GenericTool(props: ToolProps) {
   const call = useContext(toolCallScope)
   // Never red: in the transcript red means a failed tool call.
   const colors = createMemo(() => toolInputColors(theme))
-  const unfinished = createMemo(() => props.part.state.status === "pending" || props.part.state.status === "running")
+  const asksPermission = useAsksPermission(() => props.part)
+  const spins = createMemo(
+    () => (props.part.state.status === "pending" || props.part.state.status === "running") && !asksPermission(),
+  )
   const output = createMemo(() => props.output?.trim() ?? "")
   const [inputExpanded, setInputExpanded] = createSignal(false)
   const [outputExpanded, setOutputExpanded] = createSignal(false)
@@ -4277,7 +4280,7 @@ function GenericTool(props: ToolProps) {
               icon="⚙"
               pending="Writing command…"
               complete={true}
-              spinner={unfinished() && "icon"}
+              spinner={spins() && "icon"}
               part={props.part}
               footerBelow={input(props.input).includes("\n")}
               onClick={expandableOutput() ? toggleCall : undefined}
@@ -4302,7 +4305,7 @@ function GenericTool(props: ToolProps) {
           {(block) => (
             <BlockTool
               title={`# ${props.tool}`}
-              spinner={unfinished()}
+              spinner={spins()}
               part={props.part}
               hint={expandHint(
                 block().overflow || heldOutput(),
@@ -4626,14 +4629,17 @@ export function StyledOutput(props: {
 // the row looks the same once the call has finished, but for its icon.
 type InlineSpinner = boolean | "icon"
 
-// Whether the session is asking for permission to run this call right now.
+// Whether the call waits for permission, also while another request of the session is answered first. The engine marks a
+// call as running before it asks.
 function useAsksPermission(part: () => ToolPart) {
   const ctx = use()
   const sync = useSync()
-  return createMemo(() => {
-    const callID = sync.data.permission[ctx.sessionID]?.at(0)?.tool?.callID
-    return callID !== undefined && callID === part().callID
-  })
+  return createMemo(() => (sync.data.permission[ctx.sessionID] ?? []).some((request) => request.tool?.callID === part().callID))
+}
+
+// A call that never ran because it was refused, by the person or by a rule.
+function refusedCall(error: string | undefined) {
+  return ["QuestionRejectedError", "rejected permission", "specified a rule", "user dismissed"].some((label) => error?.includes(label))
 }
 
 function InlineTool(props: {
@@ -4654,22 +4660,21 @@ function InlineTool(props: {
 }) {
   const { theme } = useTheme()
   const ctx = use()
+  const sync = useSync()
   const renderer = useRenderer()
   const call = useContext(toolCallScope)
   const [hover, setHover] = createSignal(false)
   const [errorExpanded, setErrorExpanded] = createSignal(false)
 
-  const permission = useAsksPermission(() => props.part)
+  const permission = createMemo(() => {
+    const callID = sync.data.permission[ctx.sessionID]?.at(0)?.tool?.callID
+    if (!callID) return false
+    return callID === props.part.callID
+  })
 
   const error = createMemo(() => (props.part.state.status === "error" ? props.part.state.error : undefined))
 
-  const denied = createMemo(
-    () =>
-      error()?.includes("QuestionRejectedError") ||
-      error()?.includes("rejected permission") ||
-      error()?.includes("specified a rule") ||
-      error()?.includes("user dismissed"),
-  )
+  const denied = createMemo(() => refusedCall(error()))
 
   const failed = createMemo(() => Boolean(error() && !denied()))
   const errorKey = findBodyKey(props.part.messageID, { key: `${props.part.id}:error` }, "root")
@@ -5040,6 +5045,14 @@ function Shell(props: ToolProps) {
     return id ? { id, sessionID: props.part.sessionID, ended: told()?.() ?? backgroundCommand(props.part)?.ended } : undefined
   })
   const output = createMemo(() => stripAnsi(stringValue(props.metadata.output)?.trim() ?? ""))
+  // From the start of a run, before its first output, and for good: a call that fails there keeps its rows. One that
+  // waits for permission or was refused shows its whole command as text.
+  const boxed = createMemo(() => {
+    if (stringValue(props.metadata.output) !== undefined) return true
+    if (!stringValue(props.input.command)) return false
+    const state = props.part.state
+    return state.status === "running" ? !asksPermission() : state.status === "error" && !refusedCall(state.error)
+  })
   const [commandExpanded, setCommandExpanded] = createSignal(false)
   const [outputExpanded, setOutputExpanded] = createSignal(false)
   const searchOutput = () => ctx.find.revealed() === toolOutputRowID(props.part.id)
@@ -5096,10 +5109,10 @@ function Shell(props: ToolProps) {
     <ToolBoxProvider part={props.part} output={Boolean(output())} hint={collapsed().overflow} background={background()} sent={sent()}>
       <ToolCallDisclosure
         part={props.part}
-        copyText={() => [summary.text(), `$ ${command()}`, stringValue(props.metadata.output) === undefined ? "" : toolErrorText(props.part), !drawnBelow() && sent() ? backgroundCommandText(sent()!) : ""].filter(Boolean).join("\n\n")}
+        copyText={() => [summary.text(), `$ ${command()}`, boxed() ? toolErrorText(props.part) : "", !drawnBelow() && sent() ? backgroundCommandText(sent()!) : ""].filter(Boolean).join("\n\n")}
       >
         <Show
-          when={stringValue(props.metadata.output) !== undefined || (isRunning() && command() && !asksPermission())}
+          when={boxed()}
           fallback={
             <InlineTool icon="$" pending="Writing command…" complete={stringValue(props.input.command)} part={props.part} findRef={inlineRef}>
               {stringValue(props.input.command)}

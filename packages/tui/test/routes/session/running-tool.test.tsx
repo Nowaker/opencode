@@ -107,6 +107,39 @@ test("a call whose input is shown as a block spins in its title", async () => {
   })
 })
 
+test.each([
+  { drawn: "as one line", tool_input: undefined, still: "⚙ second_brain_find" },
+  { drawn: "as a block", tool_input: { collapse: { generic: 5 } }, still: "# second_brain_find" },
+])("a call drawn $drawn does not spin while it waits for permission, first or behind another request", async ({ tool_input, still }) => {
+  await withApp({ width: 100, height: 60, config: { ...config, ...(tool_input ? { tool_input } : {}) } }, async (rig) => {
+    await rig.ready("second answer")
+    prompt(rig, "msg_0010", ago(30), "start work")
+    busy(rig)
+    step(rig, "msg_0011", "msg_0010", ago(29))
+    // The engine marks a call as running before it asks.
+    call(rig, "msg_0011", "other_tool", { status: "running", input: { key: "value" }, time: { start: ago(20) } })
+    call(rig, "msg_0011", "second_brain_find", { status: "running", input: { query: "needle" }, time: { start: ago(20) } })
+    await rig.until("both spinners", () => spins(rig, "other_tool") && spins(rig, "second_brain_find"))
+    const ask = (requestID: string, tool: string) =>
+      rig.emit({
+        id: `evt_${requestID}`,
+        type: "permission.asked",
+        properties: { id: requestID, sessionID, permission: tool, patterns: ["*"], metadata: {}, always: [], tool: { messageID: "msg_0011", callID: `prt_msg_0011_${tool}` } },
+      })
+    const reply = (requestID: string) =>
+      rig.emit({ id: `evt_${requestID}_reply`, type: "permission.replied", properties: { sessionID, requestID, reply: "once" } })
+    ask("per_1", "other_tool")
+    ask("per_2", "second_brain_find")
+    await rig.until("no spinner behind another request", () => row(rig, "second_brain_find").includes(still))
+    expect(spins(rig, "other_tool")).toBe(false)
+    reply("per_1")
+    await rig.until("a spinner on the call that may run", () => spins(rig, "other_tool"))
+    expect(row(rig, "second_brain_find")).toContain(still)
+    reply("per_2")
+    await rig.until("a spinner once it may run too", () => spins(rig, "second_brain_find"))
+  })
+})
+
 test("a queued prompt names the call it waits for", async () => {
   await withApp({ width: 120, config }, async (rig) => {
     await rig.ready("second answer")

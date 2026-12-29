@@ -18,7 +18,7 @@ Damian, passed on by the forks coordinator at 2026-12-26T00:40Z:
 
 ## Goals
 
-- A call to a tool without its own renderer shows the bash call's spinner until it has finished, inline and as a block, and nothing on its row moves when it finishes.
+- A call to a tool without its own renderer shows the bash call's spinner until it has finished, inline and as a block, and nothing on the inline row moves when it finishes. A call that waits for permission does not spin, also behind another request.
 - A prompt queued for five seconds says what runs in front of it: `waits for second_brain_find, 1m 12s`, with `+2` for further calls. A subagent and a compaction are named the same way.
 
 ## Non-goals
@@ -37,6 +37,7 @@ Damian, passed on by the forks coordinator at 2026-12-26T00:40Z:
 | Commit | Workday | Change | Stable seam |
 |---|---|---|---|
 | `fdef87999a` | 2026-12-25 | spinner on running generic calls; the queued footer names the running work; `tui.mdx` | `turnWork`, `queueWait` (`packages/tui/src/routes/session/prompt-delivery.ts`); `GenericTool`, `InlineToolRow`'s `spinner="icon"`, `BlockTool`'s `spinner` and `UserMessage`'s `waits` (`index.tsx`) |
+| the commit that added this row | 2026-12-29 | after an outside review: no spinner on a call that waits for permission | `useAsksPermission` (`index.tsx`) |
 
 ## Verification
 
@@ -45,8 +46,14 @@ Damian, passed on by the forks coordinator at 2026-12-26T00:40Z:
 
 ## Timeline
 
-- 2026-12-25 [`ses_d8364b730ffe2xuuSleKn2rg0g`](https://portal.vibeterm.mini.ts.nowaker.net/session/ses_d8364b730ffe2xuuSleKn2rg0g) - initial build.
+- 2026-12-25 [`ses_d8364b730ffe2xuuSleKn2rg0g`](https://portal.vibeterm.mini.ts.nowaker.net/session/ses_d8364b730ffe2xuuSleKn2rg0g) - initial build; corrected on 2026-12-29 after an outside review.
+
+## Follow-ups
+
+- A call that a killed OpenCode left as running spins for as long as the chat is open, also in an idle session. bash and task did that before. Spinning only in the newest step of a busy session would cure all of them.
+- In a block, the running title and the finished one are two texts, so a selection on it ends with the call. With timestamps off, **[ actions ]** can wrap a long name in a narrow chat.
+- In a narrow chat the `waits for` text can wrap, so the queued prompt gains a row after five seconds.
 
 ## Current maintenance notes
 
-- A new way to draw a running tool call keeps its spinner until `state.status` leaves `pending` and `running`.
+- A new way to draw a running tool call keeps its spinner until `state.status` leaves `pending` and `running`, but for the time `useAsksPermission` says it waits for permission.

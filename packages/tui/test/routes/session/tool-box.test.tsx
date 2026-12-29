@@ -630,6 +630,46 @@ describe.each([80, 200])("a long running command at %i columns", (width) => {
     })
   })
 
+  test("shows the whole command while its request waits behind another", async () => {
+    await withApp({ width, height: 60, config: five }, async (rig) => {
+      const first = tool(0, "bash", { command: "make first" }, { status: "running" })
+      const second = tool(1, "bash", { command: script }, { status: "running" })
+      await turn(rig, [first, second], "Click to expand")
+      const ask = (id: string, call: ToolPart) =>
+        rig.emit({
+          id: `evt_${id}`,
+          type: "permission.asked",
+          properties: { id, sessionID, permission: "bash", patterns: ["*"], metadata: {}, always: [], tool: { messageID, callID: call.callID } },
+        })
+      ask("per_1", first)
+      ask("per_2", second)
+      // The chat stays at its end, where the last rows of a whole command are.
+      await rig.until("the whole second command", () => rig.frame().includes("python3 x.py") && !rig.frame().includes("Click to expand"))
+      for (const requestID of ["per_1", "per_2"])
+        rig.emit({ id: `evt_${requestID}_reply`, type: "permission.replied", properties: { sessionID, requestID, reply: "once" } })
+      await rig.until("the fold again", () => rig.frame().includes("Click to expand") && !rig.frame().includes("python3 x.py"))
+    })
+  })
+
+  test("keeps its rows when it fails before its first output", async () => {
+    await withApp({ width, height: 60, config: five }, async (rig) => {
+      await turn(rig, [tool(0, "bash", { command: script }, { status: "running" })], "Click to expand")
+      const live = preview(rig)
+      send(rig, tool(0, "bash", { command: script }, { status: "error", error: "Tool execution aborted" }))
+      await rig.until("the error", () => rig.frame().includes("Tool execution aborted"))
+      // The hint's row has [ actions ] once the call has ended.
+      expect(preview(rig).slice(0, -1)).toEqual(live.slice(0, -1).map((row) => row.replace(spinner, "$")))
+    })
+  })
+
+  test("is one line of text again when it was refused", async () => {
+    await withApp({ width, height: 60, config: five }, async (rig) => {
+      await turn(rig, [tool(0, "bash", { command: script }, { status: "running" })], "Click to expand")
+      send(rig, tool(0, "bash", { command: script }, { status: "error", error: "The user rejected permission to use this specific tool call." }))
+      await rig.until("the whole command", () => rig.frame().includes("python3 x.py") && !rig.frame().includes("Click to expand"))
+    })
+  })
+
   test.each([false, true])("leaves the wheel to the chat, find open: %p", async (find) => {
     await withApp({ width, height: 30, config: five }, async (rig) => {
       const live = (output: string) => bash(1, output, { status: "running", metadata: { output } }, script)
