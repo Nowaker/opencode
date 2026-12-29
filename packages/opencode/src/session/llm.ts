@@ -423,7 +423,7 @@ const live: Layer.Layer<
           topK: prepared.params.topK,
           providerOptions: ProviderTransform.providerOptions(input.model, prepared.params.options),
           activeTools: prepared.activeTools,
-          tools: prepared.tools,
+          tools: untilStopped(prepared.tools, input.abort),
           toolChoice: input.toolChoice,
           maxOutputTokens: prepared.params.maxOutputTokens,
           abortSignal: input.abort,
@@ -491,6 +491,27 @@ const live: Layer.Layer<
     return Service.of({ stream })
   }),
 )
+
+/**
+ * The AI SDK takes no result once its step was stopped, and throws an error nobody can catch when a second call still
+ * settles then. So such a call never settles for it.
+ */
+function untilStopped(tools: Record<string, Tool>, signal: AbortSignal): Record<string, Tool> {
+  return Object.fromEntries(
+    Object.entries(tools).map(([name, item]) => {
+      const execute = item.execute
+      if (!execute) return [name, item]
+      const guarded: NonNullable<Tool["execute"]> = (args, options) =>
+        new Promise((resolve, reject) => {
+          Promise.resolve(execute(args, options)).then(
+            (result) => signal.aborted || resolve(result),
+            (error: unknown) => signal.aborted || reject(error),
+          )
+        })
+      return [name, { ...item, execute: guarded }]
+    }),
+  )
+}
 
 export const hasToolCalls = LLMRequestPrep.hasToolCalls
 
