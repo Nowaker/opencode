@@ -992,6 +992,7 @@ export class Session extends HeyApiClient {
       sessionID: string
       directory?: string
       workspace?: string
+      calls?: Array<string>
     },
     options?: Options<never, ThrowOnError>,
   ) {
@@ -1003,6 +1004,7 @@ export class Session extends HeyApiClient {
             { in: "path", key: "sessionID" },
             { in: "query", key: "directory" },
             { in: "query", key: "workspace" },
+            { in: "body", key: "calls" },
           ],
         },
       ],
@@ -1015,6 +1017,11 @@ export class Session extends HeyApiClient {
       url: "/experimental/session/{sessionID}/background/stop",
       ...options,
       ...params,
+      headers: {
+        "Content-Type": "application/json",
+        ...options?.headers,
+        ...params.headers,
+      },
     })
   }
 }

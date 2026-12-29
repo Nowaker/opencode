@@ -2616,7 +2616,7 @@ export type BackgroundCallStopped = {
    */
   leftByStop: boolean
   /**
-   * False when the call was told to stop and has not ended after 10 seconds
+   * True for a command whose process is gone and for a call that had ended by itself. Otherwise the call was only told to stop: a command had not ended after 10 seconds, and another tool can ignore it
    */
   ended: boolean
 }
@@ -9019,7 +9019,9 @@ export type ExperimentalSessionBackgroundResponse =
   ExperimentalSessionBackgroundResponses[keyof ExperimentalSessionBackgroundResponses]
 
 export type ExperimentalSessionStopLeftData = {
-  body?: never
+  body?: {
+    calls?: Array<string>
+  }
   path: {
     sessionID: string
   }
@@ -9042,7 +9044,7 @@ export type ExperimentalSessionStopLeftError =
 
 export type ExperimentalSessionStopLeftResponses = {
   /**
-   * Every call it was to stop, and whether it has ended
+   * Every call it told to stop, and whether it has ended for certain
    */
   200: Array<BackgroundCallStopped>
 }

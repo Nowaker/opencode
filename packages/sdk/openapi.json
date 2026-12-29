@@ -2476,7 +2476,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Every call it was to stop, and whether it has ended",
+            "description": "Every call it told to stop, and whether it has ended for certain",
             "content": {
               "application/json": {
                 "schema": {
@@ -2484,7 +2484,7 @@
                   "items": {
                     "$ref": "#/components/schemas/BackgroundCallStopped"
                   },
-                  "description": "Every call it was to stop, and whether it has ended"
+                  "description": "Every call it told to stop, and whether it has ended for certain"
                 }
               }
             }
@@ -2509,6 +2509,24 @@
         },
         "description": "Stop the calls that moved to the background by themselves during the turn a person then stopped (`leftByStop`). Work somebody put in the background on purpose goes on, and once another turn has begun nothing is stopped.",
         "summary": "Stop what a stopped turn left running",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "calls": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        },
         "x-codeSamples": [
           {
             "lang": "js",
@@ -26929,7 +26947,7 @@
           },
           "ended": {
             "type": "boolean",
-            "description": "False when the call was told to stop and has not ended after 10 seconds"
+            "description": "True for a command whose process is gone and for a call that had ended by itself. Otherwise the call was only told to stop: a command had not ended after 10 seconds, and another tool can ignore it"
           }
         },
         "required": ["id", "tool", "command", "leftByStop", "ended"],
