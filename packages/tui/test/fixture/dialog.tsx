@@ -16,7 +16,7 @@ import { createTuiResolvedConfig } from "./tui-runtime"
  */
 export async function mountDialog(
   setup: (dialog: DialogContext) => () => JSX.Element,
-  size = { width: 100, height: 40 },
+  size: { width: number; height: number; maxFps?: number } = { width: 100, height: 40 },
   back?: (dialog: DialogContext) => void,
 ) {
   const tmp = await tmpdir()

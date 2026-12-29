@@ -1,5 +1,6 @@
 /** @jsxImportSource @opentui/solid */
 import { expect, setDefaultTimeout, test } from "bun:test"
+import type { DialogContext } from "../../src/ui/dialog"
 import { mountDialog } from "../fixture/dialog"
 
 setDefaultTimeout(30_000)
@@ -29,6 +30,26 @@ test("a grouped list one line high shows the selected row, not the heading over 
   await rig.press("up")
   await rig.press("up")
   await shows("apple")
+})
+
+test("a list that opens right after a frame, so before its own first one, shows the selected row too", async () => {
+  const { DialogSelect } = await import("../../src/ui/dialog-select")
+  let dialog!: DialogContext
+  // One frame a second: the pass that scrolls to the selected row always comes before the list's first layout.
+  await using app = await mountDialog(
+    (context) => {
+      dialog = context
+      return () => <text>first</text>
+    },
+    { width: 60, height: 12, maxFps: 1 },
+  )
+  await app.rig.until("the first dialog", () => app.rig.frame().includes("first"))
+  dialog.replace(() => (
+    <DialogSelect<string> title="Low" options={[{ title: "apple", value: "apple", category: "Fruit" }]} />
+  ))
+  // Set after the list's own timer, so it fires after it.
+  await new Promise((resolve) => setTimeout(resolve, 1))
+  await app.rig.until("apple", () => app.rig.frame().includes("apple") && !app.rig.frame().includes("Fruit"))
 })
 
 test.each([

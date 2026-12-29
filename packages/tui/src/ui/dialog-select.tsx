@@ -427,8 +427,13 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
     if (option) props.onMove?.(option)
   }
 
-  function scrollToSelection(center: boolean) {
+  function scrollToSelection(center: boolean, drawn = false) {
     if (!scroll || scroll.isDestroyed) return
+    // Rows have no place before the first layout, which can come after the pass that opens the list.
+    if (scroll.height === 0 && !drawn) {
+      requestAnimationFrame(() => requestAnimationFrame(() => scrollToSelection(center, true)))
+      return
+    }
     let remaining = store.selected
     let index = 0
     // Locate the row by position because a unique renderable ID cannot currently be ensured.
