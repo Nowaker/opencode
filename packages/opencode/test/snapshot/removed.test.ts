@@ -126,7 +126,7 @@ test("a record cannot name files outside its folder or the project", async () =>
   expect(result.map((item) => [item.result, item.error])).toEqual(
     result.map(() => ["failed", "the record names a file outside the project"]),
   )
-  expect(await fs.readdir(tmp.path)).toEqual(["project", "secret"])
+  expect((await fs.readdir(tmp.path)).toSorted()).toEqual(["project", "secret"])
   expect(await fs.readdir(dir)).toEqual([])
 })
 
