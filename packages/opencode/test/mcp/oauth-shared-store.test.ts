@@ -4,12 +4,38 @@ import type { FetchLike } from "@modelcontextprotocol/sdk/shared/transport.js"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { Effect } from "effect"
 import { McpAuth } from "../../src/mcp/auth"
-import { McpOAuthProvider } from "../../src/mcp/oauth-provider"
+import { McpOAuthPendingProvider, McpOAuthProvider } from "../../src/mcp/oauth-provider"
 import { testEffect } from "../lib/effect"
 
 const it = testEffect(LayerNode.compile(LayerNode.group([McpAuth.node])))
 const mcpUrl = "https://context.example/mcp"
 const sseUrl = "https://context.example/sse"
+
+for (const mode of ["direct", "pending"] as const) {
+  it.live(`${mode} OAuth credentials retain their issuer after storage`, () =>
+    Effect.gen(function* () {
+      const store = yield* McpAuth.Service
+      const name = crypto.randomUUID()
+      const callbacks = { onRedirect: () => {} }
+      const pending = mode === "pending" ? new McpOAuthPendingProvider(name, mcpUrl, {}, callbacks, store) : undefined
+      const writer = pending ?? new McpOAuthProvider(name, mcpUrl, {}, callbacks, store)
+      const issuer = "https://login.example/tenant"
+
+      yield* Effect.promise(() => writer.saveClientInformation({ client_id: "registered-client", issuer }))
+      yield* Effect.promise(() =>
+        writer.saveTokens({ access_token: "access", refresh_token: "refresh", token_type: "Bearer", issuer }),
+      )
+      if (pending) yield* Effect.promise(() => pending.commit())
+
+      const reader = new McpOAuthProvider(name, mcpUrl, {}, callbacks, store)
+      expect(yield* Effect.promise(() => reader.clientInformation())).toMatchObject({
+        client_id: "registered-client",
+        issuer,
+      })
+      expect(yield* Effect.promise(() => reader.tokens())).toMatchObject({ access_token: "access", issuer })
+    }),
+  )
+}
 
 // Refresh tokens are bound to the client they were issued to and are single-use, as on oauth-dh-ldap.
 function endpoint() {
