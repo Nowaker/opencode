@@ -76,6 +76,8 @@ type SnapshotSkip = {
 
 export interface ProcessOptions {
   readonly draft?: boolean
+  /** The caller runs the step on another provider when this one fails for good before the step did anything. */
+  readonly elsewhere?: boolean
   readonly dropped?: Effect.Effect<boolean>
 }
 
@@ -91,6 +93,8 @@ export interface Handle {
   readonly tierRefusedBeforeInference: boolean
   readonly hasEffects: boolean
   readonly dispatchBlocked: boolean
+  /** With `elsewhere`: the provider could not be reached, or failed, until the retries ran out, and nothing came of the step. */
+  readonly unavailable?: boolean
   /** Whether a tool was called. `hasEffects` says so too, but also of text and reasoning. */
   readonly toolCalled: boolean
   /**
@@ -306,6 +310,8 @@ const layer = Layer.effect(
       let overflow: string | undefined
       let hasEffects = false
       let dispatchBlocked = false
+      let elsewhere = false
+      let unavailable = false
       let routeRefusal: MeridianRouting.Refusal | undefined
       let tierRefusedBeforeInference = false
       let attempts = 0
@@ -1523,6 +1529,11 @@ const layer = Layer.effect(
           ctx.retry = retry
           return
         }
+        // Only what is worth a retry at all: anything else would fail there too, or is an answer.
+        if (elsewhere && !hasEffects && SessionRetry.next({ attempt: 1, cause: e, provider: input.model.providerID, parse })) {
+          unavailable = true
+          return
+        }
         ctx.assistantMessage.error = error
         if (!replacement) {
           yield* events.publish(Session.Event.Error, { sessionID: ctx.sessionID, error })
@@ -1636,6 +1647,8 @@ const layer = Layer.effect(
           messageID: input.assistantMessage.id,
         })
         draft = options?.draft === true
+        elsewhere = options?.elsewhere === true
+        unavailable = false
         overflow = undefined
         ctx.needsCompaction = false
         ctx.refusal = undefined
@@ -1810,7 +1823,7 @@ const layer = Layer.effect(
             })),
           )
 
-          if (ctx.refusal || dispatchBlocked) return "stop"
+          if (ctx.refusal || dispatchBlocked || unavailable) return "stop"
           // A rejection ends the turn. A compaction would go on with it afterwards, and the next prompt gets one anyway.
           if (ctx.blocked) return "stop"
           if (ctx.needsCompaction) return "compact"
@@ -1843,6 +1856,9 @@ const layer = Layer.effect(
         },
         get dispatchBlocked() {
           return dispatchBlocked
+        },
+        get unavailable() {
+          return unavailable
         },
         get toolCalled() {
           return toolCalled

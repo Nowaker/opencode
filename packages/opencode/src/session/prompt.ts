@@ -3427,6 +3427,18 @@ const layer = Layer.effect(
         const session = yield* sessions.requireExecutionHome(sessionID)
         const previousIdle = AutoSwitch.begin(sessionID)
         let declinedReturn = false
+        // Once the other side cannot go on, a session that left its own early is back on it for the rest of the turn.
+        let declinedEarly = false
+        // At most one switch each way in a run, early ones and those a refusal forced counted together: once it left or
+        // came home it does not leave early again, and a refusal at home does not send it back to the side it was on
+        // early, on whatever route and whether or not anything was sent there, nor to one that could not take an early
+        // move. Only a return the policy asked for and a departure it withdrew leave that way open. A later run may still switch when its own side turns out to be spent.
+        let mayLeaveEarly = true
+        let earlySide: ReturnType<typeof MeridianRouting.routeProvider>
+        const wasThereEarly = ({ target }: AutoSwitchSchema.Episode) => {
+          mayLeaveEarly = false
+          earlySide = MeridianRouting.routeProvider(target.providerID)
+        }
         // After a compaction failed, how full the conversation must be for another one on the same model. Another model
         // has its own limit. The first step of a run takes it from what an earlier run stored: without that, a session
         // whose compaction always fails would send all its requests again at every wake. An unpause does try again.
@@ -3451,7 +3463,7 @@ const layer = Layer.effect(
           const stepSession = yield* sessions.requireExecutionHome(sessionID)
           const chosen = chosenProfile(stepSession)
           // Read from the session itself: what it sends must not depend on whether this engine may switch it.
-          const hasSwitched = !!AutoSwitch.stored(stepSession).episode
+          let hasSwitched = !!AutoSwitch.stored(stepSession).episode
           yield* status.set(sessionID, { type: "busy" })
           yield* Effect.logInfo("loop", { "session.id": sessionID, step })
 
@@ -3644,6 +3656,7 @@ const layer = Layer.effect(
             switchState?.policy?.enabled &&
             settledAlternate &&
             !settledAlternate.returnPending &&
+            !(settledAlternate.early && declinedEarly) &&
             AutoSwitch.same(settledAlternate.source, preferredRoute) &&
             AutoSwitch.same(switchState.source, preferredRoute) &&
             switchState.policy.alternates.some((route) => AutoSwitch.sameCandidate(route, settledAlternate.target))
@@ -3652,22 +3665,28 @@ const layer = Layer.effect(
           // A one-turn profile on another route than the session's runs on its own: the standing alternate is the
           // session's, so that turn neither takes it nor ends it.
           const detached = MessageV2.isOneTurn(lastUser) && !AutoSwitch.same(switchState?.source ?? null, preferredRoute)
-          if (
-            switchState &&
-            settledAlternate &&
-            !sticky &&
-            !detached &&
-            !(yield* AutoSwitch.save(sessions, switchState, {
-              episode: { ...settledAlternate, state: "returned", returnPending: false },
-            }))
-          )
-            continue
+          if (switchState && settledAlternate && !sticky && !detached) {
+            if (settledAlternate.early) wasThereEarly(settledAlternate)
+            if (!(yield* AutoSwitch.save(sessions, switchState, { episode: AutoSwitch.returned(settledAlternate) }))) continue
+          }
+          // What says that no cache holds the history: a summary that was made, or that no request was ever sent. A
+          // compaction that failed left the history as it was.
+          const summarized = lastCounted?.summary === true && !lastCounted.error && lastCounted.finish !== "error"
+          let facts: AutoSwitch.EarlyFacts | undefined
+          const earlyFacts = () => {
+            if (facts) return facts
+            const lastRequestAt = unwithdrawn.reduce<number | undefined>(
+              (latest, { info }) => info.role === "assistant" ? Math.max(latest ?? 0, info.time.created) : latest, undefined)
+            return facts = { compacted: summarized || lastRequestAt === undefined, ...(lastRequestAt !== undefined && { lastRequestAt }) }
+          }
           const admitted = previousIdle !== undefined ? msgs.find((msg) => msg.info.id === lastUser.id) : undefined
           const acceptedAt = admitted ? AutoSwitchAdmission.acceptedAt(admitted) : undefined
           const newSubmission = previousIdle !== undefined && acceptedAt !== undefined && acceptedAt > previousIdle
-          const returnRoute = sticky && !sticky.returnCooldown && switchState && !declinedReturn && step === 1 && newSubmission &&
+          const mayReturn = sticky && !sticky.returnCooldown && switchState && !declinedReturn && step === 1 && newSubmission &&
             lastAssistant?.parentID !== lastUser.id && tasks.every((task) => task.type === "compaction") &&
-            AutoSwitch.returnEnabled(switchState) ? sticky : undefined
+            AutoSwitch.returnEnabled(switchState)
+          const earlyReturn = switchState && mayReturn && sticky?.early ? yield* AutoSwitch.earlyMove(switchState, "return", earlyFacts()) : undefined
+          const returnRoute = mayReturn && (!sticky?.early || earlyReturn) ? sticky : undefined
           const returnModel = returnRoute ? yield* provider.getModel(lastUser.model.providerID, lastUser.model.modelID).pipe(Effect.option) : undefined
           const preferredProvider = MeridianRouting.routeProvider(preferredRoute.providerID)
           const returnPreservation = returnRoute && switchState && CybersecPreservation.stored(switchState.session)
@@ -3684,7 +3703,7 @@ const layer = Layer.effect(
           const returning = returnFreshUntil !== undefined && returnRoute && switchState && returnPreservation ?
             { episode: returnRoute, revision: switchState.revision, policyRevision: switchState.policy?.policyRevision,
               preservationRevision: preferredRoute.providerID === "anthropic" ? returnPreservation.revision : undefined,
-              validUntil: returnFreshUntil } : undefined
+              validUntil: Math.min(returnFreshUntil, earlyReturn?.validUntil ?? Infinity) } : undefined
           const latestInputIsCurrent = Effect.fnUntraced(function* () {
             if (runs.get(sessionID) !== run || run?.resume || (yield* pauses.get(sessionID))) return false
             if ((yield* permission.list()).some((request) => request.sessionID === sessionID)) return false
@@ -3701,13 +3720,81 @@ const layer = Layer.effect(
               (returning.preservationRevision !== undefined &&
                 CybersecPreservation.stored(fresh.session).revision !== returning.preservationRevision) ||
               !AutoSwitch.same(fresh.source, preferredRoute)) return false
+            const early = returning.episode.early ? yield* AutoSwitch.earlyMove(fresh, "return", earlyFacts()) : undefined
+            if (returning.episode.early && !early) return false
+            const validUntil = Math.min(returning.validUntil, early?.validUntil ?? Infinity)
+            mayLeaveEarly = false
             return yield* AutoSwitch.save(sessions, fresh, {
-              episode: { ...returning.episode, state: "returned", returnPending: false, autoReturnedTurnID: lastUser.id },
-              valid: () => latestInputIsCurrent().pipe(Effect.map((valid) => valid && Date.now() <= returning.validUntil)),
+              episode: { ...AutoSwitch.returned(returning.episode), autoReturnedTurnID: lastUser.id },
+              valid: () => latestInputIsCurrent().pipe(Effect.map((valid) => valid && Date.now() <= validUntil)),
             })
           })
+          const alternateFor = Effect.fnUntraced(function* (candidate: AutoSwitchSchema.Route, sourceAgent: Agent.Info) {
+            if (!AutoSwitch.eligiblePair(preferredRoute, candidate)) return undefined
+            const targetProvider = MeridianRouting.routeProvider(candidate.providerID)
+            const target = yield* provider
+              .getModel(ProviderV2.ID.make(candidate.providerID), ModelV2.ID.make(candidate.modelID))
+              .pipe(Effect.option)
+            const candidates = candidate.agent === sourceAgent.name ? [sourceAgent] :
+              (yield* agents.list()).filter((item) => !item.hidden && item.mode === "primary" &&
+                AutoSwitch.sameCandidate(candidate, { ...candidate, agent: item.name }))
+            const targetAgent = candidates.length === 1 ? candidates[0] : undefined
+            if (!targetAgent || target._tag === "None" || !targetProvider) return undefined
+            const route = { ...candidate, agent: targetAgent.name }
+            if (target.value.api.id !== route.modelID ||
+              !MeridianRouting.supports({ provider: targetProvider, model: target.value, variant: route.variant }) ||
+              (route.agent !== preferredRoute.agent && lastUser.system) ||
+              !(yield* AutoSwitch.authorizeAgent({
+                sessionID, source: preferredRoute, target: route, sourceAgent, targetAgent, plugin,
+              }))) return undefined
+            return { route, targetAgent, target: target.value, targetProvider }
+          })
+          // Between turns, or right behind a compaction, a session may leave a side that is only low. It is recorded only
+          // as its first request there goes out, so whoever takes over a run that stopped before asks again.
+          let leaving: { readonly episode: AutoSwitchSchema.Episode; readonly validUntil: number } | undefined
+          if (switchState?.policy?.enabled && switchState.policy.when === "low" && plannedAlternate && !sticky && !detached && mayLeaveEarly &&
+            (step === 1 || summarized) && tasks.length === 0 && lastAssistant?.parentID !== lastUser.id &&
+            (!episode || episode.turnID < lastUser.id)) {
+            const early = yield* AutoSwitch.earlyMove(switchState, "leave", earlyFacts())
+            const homeAgent = early && (yield* agents.get(preferredRoute.agent))
+            if (early && homeAgent) for (const candidate of switchState.policy.alternates) {
+              const alternate = yield* alternateFor(candidate, homeAgent)
+              if (!alternate) continue
+              const freshUntil = yield* MeridianRouting.probe({
+                provider: alternate.targetProvider,
+                model: alternate.target,
+                configuredBase: (yield* provider.getProvider(alternate.target.providerID)).options.baseURL,
+                variant: alternate.route.variant,
+                cybersecPreservation: CybersecPreservation.stored(switchState.session).preference,
+              })
+              if (freshUntil === undefined) continue
+              leaving = {
+                episode: { sessionId: sessionID, source: preferredRoute, target: alternate.route, turnID: lastUser.id, step,
+                  state: "active", returnPending: false, at: Date.now(), early: true },
+                validUntil: Math.min(freshUntil, early.validUntil),
+              }
+              sticky = leaving.episode
+              hasSwitched = true
+              yield* Effect.logInfo("auto-switch leaves early", { sessionID, cause: early.cause, target: alternate.route })
+              break
+            }
+          }
+          // The side it left still takes work, so whatever keeps the other one from going on sends the session home
+          // instead of parking it or ending its turn.
+          // A departure withdrawn before its first request says nothing against that side; one it could not take does.
+          let withdrawn = false
+          const goHome = (ran = false) => {
+            declinedEarly = true
+            mayLeaveEarly = false
+            if (sticky?.early && !withdrawn) wasThereEarly(sticky)
+            if (!ran) step--
+          }
           const effectiveRoute = (returning ? preferredRoute : sticky?.target) ?? preferredRoute
           if (sticky && !returning && effectiveRoute.agent !== preferredRoute.agent && lastUser.system) {
+            if (sticky.early) {
+              goHome()
+              continue
+            }
             if (switchState) AutoSwitch.noteBlocked(sessionID, switchState.revision, "unsafe-step")
             yield* pause({ sessionID, source: { kind: "api", client: "auto-switch" }, reason: SessionPause.switchParkReason("the other provider cannot keep the original system instructions") })
             break
@@ -3749,6 +3836,10 @@ const layer = Layer.effect(
           if (Exit.isFailure(resolved)) {
             const err = Cause.squash(resolved.cause)
             if (!Provider.ModelNotFoundError.isInstance(err)) return yield* Effect.die(err)
+            if (sticky?.early && !returning) {
+              goHome()
+              continue
+            }
             const error = modelNotFound(err)
             yield* events.publish(Session.Event.Error, { sessionID, error })
             yield* endWithError(lastUser.id, error)
@@ -3768,6 +3859,10 @@ const layer = Layer.effect(
               // The history is compacted at home, so the session has to be back before that starts.
               if (!(yield* recordReturn())) declinedReturn = true
               step--
+              continue
+            }
+            if (sticky?.early) {
+              goHome()
               continue
             }
             if (sticky) {
@@ -3978,6 +4073,10 @@ const layer = Layer.effect(
                 providerID: lastUser.model.providerID,
               },
             })
+            if (sticky?.early && !returning) {
+              goHome()
+              continue
+            }
             if (sticky) {
               yield* pause({
                 sessionID,
@@ -3997,6 +4096,10 @@ const layer = Layer.effect(
           }
 
           const selectedAgent = yield* agents.get(effectiveRoute.agent)
+          if (!selectedAgent && sticky?.early && !returning) {
+            goHome()
+            continue
+          }
           if (!selectedAgent) {
             const available = (yield* agents.list()).filter((a) => !a.hidden).map((a) => a.name)
             const hint = available.length ? ` Available agents: ${available.join(", ")}` : ""
@@ -4018,6 +4121,7 @@ const layer = Layer.effect(
             readonly beforeDispatch?: () => Effect.Effect<boolean>
             readonly replacement?: boolean
             readonly preferredReturn?: boolean
+            readonly elsewhere?: boolean
           }) {
             const model = input.model
             const sourceAgent = originalAgent ?? selectedAgent
@@ -4241,8 +4345,9 @@ const layer = Layer.effect(
                         return false
                       })
                   : undefined,
-              })
+              }, { elsewhere: input.elsewhere })
               if (handle.dispatchBlocked) return "blocked" as const
+              if (handle.unavailable) return "unavailable" as const
 
               // The answer is complete, whatever became of the stream after it.
               if (structured !== undefined) {
@@ -4280,7 +4385,7 @@ const layer = Layer.effect(
 
               if (result === "stop") return "break" as const
               if (result === "compact") {
-                if (input.projectHistory) return "break" as const
+                if (input.projectHistory) return "full" as const
                 if (handle.message.finish && !mayCompact(handle.message.tokens, handle.message)) return "continue" as const
                 yield* compactionDebug({
                   event: "assistant_result_compact",
@@ -4312,6 +4417,8 @@ const layer = Layer.effect(
 
           if (switchState) AutoSwitch.clearBlocked(sessionID)
           const stickyAtDispatch = sticky
+          // A retry of the same request finds the revision the recorded early move left behind.
+          let expectedRevision = switchState?.revision
           nextInput = undefined
           if (released && releasedInput.get(sessionID) === released) {
             releasedInput.delete(sessionID)
@@ -4324,6 +4431,7 @@ const layer = Layer.effect(
             // Back on its own route, the session is an ordinary one again.
             projectHistory: !!sticky && !returning,
             preferredReturn: !!returning,
+            elsewhere: !!sticky?.early && !returning,
             beforeDispatch: returning ? recordReturn : stickyAtDispatch
               ? () =>
                   Effect.gen(function* () {
@@ -4342,13 +4450,25 @@ const layer = Layer.effect(
                       return false
                     const fresh = yield* inspectSwitch()
                     if (
-                      fresh?.revision !== switchState?.revision ||
+                      fresh?.revision !== expectedRevision ||
                       fresh?.policy?.policyRevision !== switchState?.policy?.policyRevision
                     )
                       return false
+                    if (leaving && !earlySide) {
+                      // Asked once more right before the first request there: a figure, a pick or a rule may have changed.
+                      const early = fresh && (yield* AutoSwitch.earlyMove(fresh, "leave", earlyFacts()))
+                      if (!fresh || !early) return false
+                      const validUntil = Math.min(leaving.validUntil, early.validUntil)
+                      if (!(yield* AutoSwitch.save(sessions, fresh, {
+                        episode: leaving.episode,
+                        valid: () => latestInputIsCurrent().pipe(Effect.map((valid) => valid && Date.now() <= validUntil)),
+                      }))) return false
+                      expectedRevision = fresh.revision + 1
+                    }
+                    if (stickyAtDispatch.early) wasThereEarly(stickyAtDispatch)
                     AutoSwitch.markServing(stickyAtDispatch)
                     return true
-                  })
+                  }).pipe(Effect.tap((goes) => Effect.sync(() => { withdrawn = !goes })))
               : undefined,
           }).pipe(Effect.ensuring(Effect.sync(() => AutoSwitch.stopServing(sessionID))))
           if (returning && outcome === "blocked") {
@@ -4357,15 +4477,19 @@ const layer = Layer.effect(
             step--
             continue
           }
-          if (returning) {
+          if (returning || leaving) {
             switchState = yield* inspectSwitch()
             episode = switchState?.episode
-            sticky = undefined
           }
+          if (returning) sticky = undefined
           if (sticky) yield* AutoSwitch.finishBoundary(sessions, sticky, lastUser.promptOptions)
           if (outcome === "blocked") {
             if (switchState) AutoSwitch.noteBlocked(sessionID, switchState.revision, "route-ineligible")
             yield* sessions.removeMessage({ sessionID, messageID: handle.message.id })
+            if (sticky?.early) {
+              goHome()
+              continue
+            }
             if (sticky && (yield* latestInputIsCurrent())) {
               const current = yield* inspectSwitch()
               if (
@@ -4382,6 +4506,21 @@ const layer = Layer.effect(
               })
             }
             break
+          }
+          if (outcome === "unavailable") {
+            yield* sessions.removeMessage({ sessionID, messageID: handle.message.id })
+            goHome()
+            continue
+          }
+          const refusedForSize = SessionV1.ContextOverflowError.isInstance(handle.message.error)
+          if (outcome === "full" || (outcome === "break" && refusedForSize)) {
+            // The history does not fit there, or no longer. A step that ran is kept, and its turn goes on at home, which
+            // can compact; one that was refused goes again there, unless it already did something.
+            const ran = !!handle.message.finish && !refusedForSize
+            if (!sticky?.early || (!ran && (handle.hasEffects || handle.toolCalled))) break
+            if (!ran) yield* sessions.removeMessage({ sessionID, messageID: handle.message.id })
+            goHome(ran)
+            continue
           }
           if (outcome === "break") break
           failures = handle.retry?.attempt ?? 0
@@ -4421,9 +4560,15 @@ const layer = Layer.effect(
               nextInput = lastUser.id
               continue
             }
+            if (sticky?.early && !handle.hasEffects && !handle.toolCalled && !sourceRequestChanged && (yield* latestInputIsCurrent())) {
+              yield* sessions.removeMessage({ sessionID, messageID: handle.message.id })
+              goHome()
+              continue
+            }
+            const backThere = earlySide !== undefined && earlySide !== preferredProvider
             let blockedReason: AutoSwitch.BlockedReason = handle.hasEffects || sourceRequestChanged
               ? "unsafe-step"
-              : !handle.routeRefusal && !handle.tierRefusedBeforeInference ? "stale-evidence" : episode?.turnID === lastUser.id || sticky ? "attempted" : "route-ineligible"
+              : !handle.routeRefusal && !handle.tierRefusedBeforeInference ? "stale-evidence" : episode?.turnID === lastUser.id || sticky || backThere ? "attempted" : "route-ineligible"
             let alternateProjectionReason: AutoSwitchTranscript.BlockReason | undefined
             let fencePredicate: AutoSwitch.FencePredicate | undefined
             const sourceEffort = preferredProvider && MeridianRouting.wireEffort({ provider: preferredProvider, model, variant: preferredRoute.variant })
@@ -4435,6 +4580,7 @@ const layer = Layer.effect(
             let gate = !exactSource ? "source-wire" : !plannedAlternate ? "policy-candidate" : "source-admission"
             if (
               !sticky &&
+              !backThere &&
               !sourceRequestChanged &&
               exactSource &&
               switchState?.policy?.enabled &&
@@ -4444,38 +4590,11 @@ const layer = Layer.effect(
             ) {
               gate = "target-catalog-or-agent"
               for (const candidate of switchState.policy.alternates) {
-              if (!AutoSwitch.eligiblePair(preferredRoute, candidate)) continue
-              const targetProvider = MeridianRouting.routeProvider(candidate.providerID)
-              const target =
-                candidate &&
-                (yield* provider
-                  .getModel(ProviderV2.ID.make(candidate.providerID), ModelV2.ID.make(candidate.modelID))
-                  .pipe(Effect.option))
-              const candidates = candidate.agent === selectedAgent.name ? [selectedAgent] :
-                (yield* agents.list()).filter((item) => !item.hidden && item.mode === "primary" &&
-                  AutoSwitch.sameCandidate(candidate, { ...candidate, agent: item.name }))
-              const targetAgent = candidates.length === 1 ? candidates[0] : undefined
-              const route = candidate && targetAgent ? { ...candidate, agent: targetAgent.name } : undefined
-              if (
-                route &&
-                targetAgent &&
-                target &&
-                target._tag === "Some" &&
-                targetProvider &&
-                target.value.api.id === route.modelID &&
-                MeridianRouting.supports({ provider: targetProvider, model: target.value, variant: route.variant }) &&
-                (route.agent === preferredRoute.agent || !lastUser.system) &&
-                (yield* AutoSwitch.authorizeAgent({
-                  sessionID,
-                  source: preferredRoute,
-                  target: route,
-                  sourceAgent: selectedAgent,
-                  targetAgent,
-                  plugin,
-                }))
-              ) {
+              const alternate = yield* alternateFor(candidate, selectedAgent)
+              if (alternate) {
+                const { route, targetAgent, target, targetProvider } = alternate
                 gate = "target-availability"
-                const plainClaude = target.value.providerID === "anthropic"
+                const plainClaude = target.providerID === "anthropic"
                 const probeSession = plainClaude
                   ? Option.getOrUndefined(yield* sessions.get(sessionID).pipe(Effect.option))
                   : switchState.session
@@ -4483,8 +4602,8 @@ const layer = Layer.effect(
                 const preservation = CybersecPreservation.stored(probeSession)
                 const freshUntil = yield* MeridianRouting.probe({
                   provider: targetProvider,
-                  model: target.value,
-                  configuredBase: (yield* provider.getProvider(target.value.providerID)).options.baseURL,
+                  model: target,
+                  configuredBase: (yield* provider.getProvider(target.providerID)).options.baseURL,
                   variant: route.variant,
                   cybersecPreservation: preservation.preference,
                 })
@@ -4509,7 +4628,7 @@ const layer = Layer.effect(
                   }
                   const attempt = yield* runAttempt({
                     agent: targetAgent,
-                    model: target.value,
+                    model: target,
                     route,
                     projectHistory: true,
                     replacement: true,
@@ -4547,6 +4666,7 @@ const layer = Layer.effect(
                         })
                         if (saved) {
                           claimed = true
+                          mayLeaveEarly = false
                           AutoSwitch.markServing(claim)
                         } else {
                           fencePredicate ??= "claim-state-or-revision"
@@ -4580,7 +4700,7 @@ const layer = Layer.effect(
                       })
                       if (session.parentID) nextInput = lastUser.id
                     }
-                    if (attempt.outcome === "break") break turnLoop
+                    if (attempt.outcome === "break" || attempt.outcome === "full") break turnLoop
                     continue turnLoop
                   }
                 }
