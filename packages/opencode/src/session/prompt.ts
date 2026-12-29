@@ -4768,7 +4768,9 @@ const layer = Layer.effect(
               )
                 continue
             }
-            if (!(yield* pauses.get(sessionID)) && !run?.resume) {
+            // An unpause with a selection came in while the request was put together, and the turn goes on as it says.
+            if (run.resume) continue
+            if (!(yield* pauses.get(sessionID))) {
               yield* pause({
                 sessionID,
                 source: { kind: "api", client: "auto-switch" },

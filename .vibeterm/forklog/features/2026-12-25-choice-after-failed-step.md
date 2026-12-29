@@ -44,6 +44,7 @@ Found while building this request of 2026-12-25, in `ses_d53094934ffelXtLzkvjBJn
 | `4853b704c3` | 2026-12-29 | A run that has just begun takes over a choice whose pause names no work | `needsResume` in `clearPause` and `releaseGuarded`, `src/session/prompt.ts` |
 | "keep the choice of a moved prompt", the commit that adds this row | 2026-12-29 | A prompt stored under a new ID keeps the choice made for it | `storedNow` in `src/session/prompt.ts` |
 | "a waiting prompt keeps its choice", the commit that adds this row | 2026-12-29 | Every end of a run hands an unread choice on, and the choice goes to the newest unanswered prompt it was meant for | `leaveSelection` and `meantIn` in `src/session/prompt.ts` |
+| "read a choice that blocked a request", the commit that adds this row | 2026-12-29 | A switched session whose next request was held back by an unpause with a choice goes on as chosen, instead of stopping in the middle of its turn | the `blocked` outcome in `src/session/prompt.ts` |
 
 ## Verification
 
@@ -53,6 +54,7 @@ Found while building this request of 2026-12-25, in `ses_d53094934ffelXtLzkvjBJn
 - Outside review of `4853b704c3` by `ses_d3f17933affe6G8dyOmqH8wS3T` - clear.
 - The two tests of a moved prompt - red on the merge `de0e95f096`, green with the change after it.
 - The five tests of a later prompt and of a rejected permission - red on `d946b1799e`, green with the change after it.
+- The two tests in `test/session/auto-switch-v1-matrix.test.ts` of a choice made while a request is put together - red without the change: the turn stopped after its tool calls, unanswered and not paused.
 - Manual surface: none yet.
 
 ## Timeline
