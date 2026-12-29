@@ -18,7 +18,7 @@ export function omoIdleScenarios(test: (name: string, run: () => void | Promise<
     const slot = OwnerQuiescence.openOmoIdleSlot()
     const startup = slot.participant.reserve()
     if (startup.kind !== "admitted") throw new Error(startup.kind)
-    deepStrictEqual(owner.acquireOmoIdle(), { status: "busy", active: 1, reason: "1 OMO start in progress" })
+    deepStrictEqual(owner.acquireOmoIdle(), { status: "busy", active: 1, reason: "1 OMO operation" })
     startup.hold[Symbol.dispose]()
     deepStrictEqual(owner.acquireOmoIdle(), { status: "unknown", reason: "plugins are still loading" })
     const registration = slot.participant.register(() => idle)
