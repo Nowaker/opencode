@@ -44,6 +44,7 @@ export const InstancePaths = {
   dispose: "/instance/dispose",
   path: "/path",
   vcs: "/vcs",
+  vcsBranchPage: "/vcs/branch-page",
   vcsStatus: "/vcs/status",
   vcsDiff: "/vcs/diff",
   vcsDiffRaw: "/vcs/diff/raw",
@@ -89,6 +90,17 @@ export const InstanceApi = HttpApi.make("instance")
             summary: "Get VCS info",
             description:
               "Retrieve version control system (VCS) information for the current project, such as git branch.",
+          }),
+        ),
+        HttpApiEndpoint.get("vcsBranchPage", InstancePaths.vcsBranchPage, {
+          query: WorkspaceRoutingQuery,
+          success: described(Vcs.BranchPageInfo, "VCS branch page"),
+        }).annotateMerge(
+          OpenApi.annotations({
+            identifier: "vcs.branchPage",
+            summary: "Get the branch's web page",
+            description:
+              "Retrieve the web page of the current branch on the forge its remote points to, such as GitLab or GitHub.",
           }),
         ),
         HttpApiEndpoint.get("vcsStatus", InstancePaths.vcsStatus, {

@@ -33,8 +33,8 @@ When the terminal reports that OpenCode has lost focus, spinner updates and cont
 
 The prompt clears as soon as you press Enter. In the transcript, a **SUBMITTING** preview stands in for the prompt until its stored message and text are available. If submission takes longer than a moment, the status line below the prompt shows **Submitting prompt**.
 
-- **The server rejects it.** The TUI shows **Failed to send prompt** and puts your text and attachments back in the prompt, ready to send again. If you have typed something new in the meantime, the rejected prompt goes above it, separated by a `--` line, and the cursor stays where it was in your new text. If your new text already contains the rejected prompt, nothing changes. The status line keeps a note of what happened until you send another prompt.
-- **The outcome is unknown.** When the connection drops or a proxy answers with a gateway error, the server may still have received the prompt. The TUI checks by looking the message up, and keeps checking every 5 seconds for two minutes. Until it is found, the transcript marks it **UNCONFIRMED** and the status line shows **Prompt may not have been received**. Click **Resend** beside it, or run **Resend unconfirmed prompt** from the command palette, to send it again. To edit it before sending, run **Restore unconfirmed prompt** instead.
+- **The server rejects it.** The TUI shows **Failed to send prompt** and puts your text and attachments back in the prompt, ready to send again. If you have typed something new in the meantime, the rejected prompt goes above it, separated by a `--` line, and the cursor stays where it was in your new text. A slash command or a `!command` that was not sent goes below your new text instead, as you typed it. What stands in the prompt then is one message: <kbd>enter</kbd> sends it and runs nothing. Several that come back at once keep the order you sent them in. If your new text already contains the rejected prompt, nothing changes. The status line keeps a note of what happened until you send another prompt. The transcript keeps the reason for longer: a [**Not sent** box](#prompts-that-were-not-sent) where the prompt would have been.
+- **The outcome is unknown.** When the connection drops or a proxy answers instead of the server, the server may still have received the prompt. The TUI checks by looking the message up, and keeps checking every 5 seconds for two minutes. Until it is found, the transcript marks it **UNCONFIRMED** and the status line shows **Prompt may not have been received**. Click **Resend** beside it, or run **Resend unconfirmed prompt** from the command palette, to send it again. To edit it before sending, run **Restore unconfirmed prompt** instead.
 - **The server accepted it, but the transcript has not caught up.** If live updates were missed, the preview reads **ACCEPTED** and the status line shows **Prompt accepted · syncing transcript**. OpenCode retries only the read, up to 24 attempts, with five seconds between attempts. The preview gives way to the stored row when its message and text are available. If the stored row is already in hidden history, load that history to see it. If readback runs out of attempts, the preview reads **ACCEPTED · TRANSCRIPT NOT LOADED** and automatic reads stop. Reopen the session in a fresh TUI to read it again; don't resend an accepted prompt. Deleting the session clears any remaining preview.
 
 A resend looks the message up first and reuses the same message ID, so a prompt that did arrive is never stored or answered twice. The server treats a prompt whose message ID it already has as the same prompt: it waits for the first send if that is still in progress, and otherwise returns the reply it already has instead of starting another turn, even when that turn failed or was interrupted.
@@ -134,6 +134,8 @@ Start a message with `!` to run a shell command.
 
 The output of the command is added to the conversation as a tool result.
 
+A Bash command that goes to the background, because you clicked **Send to background**, because it reached its timeout or because the agent asked for it, ends its tool call at once and runs on. The call's box then says **Sent to the background** with the command's ID and a **Stop** button. Once the session is told how the command ended, that stands there instead of the button. A fork shows the line as well, but the command belongs to the session that ran it, so **Stop** in the fork says so and leaves it running. A stop from here is published like any other end of a command, so a plugin that tells the agent when its commands end tells it of this one too.
+
 ---
 
 ## Clickable elements
@@ -145,17 +147,18 @@ These parts of the screen act when you click them. Where a keybind or slash comm
 | A pasted-text placeholder, such as `[Pasted ~12 lines]` | In the prompt | Opens the pasted text to read and edit. See [Paste summary](#paste-summary) |
 | Agent name | Below the prompt | Opens the agent picker (`/agents`) |
 | Model and provider | Below the prompt | Opens the model picker (`/models`) |
-| Variant | Below the prompt, when one is selected | Opens the variant picker (`/variants`) |
+| Variant | Below the prompt, for a model that has variants | Opens the variant picker (`/variants`) |
 | `tab agents` | Below the prompt | Switches to the next agent, like `tab` |
 | `ctrl+p commands` | Below the prompt | Opens the command palette |
 | `esc interrupt` | Below the prompt, while the agent works | Like pressing `esc`: the first click asks for a second, and a second click within 5 seconds interrupts the agent |
-| A status message cut off with `…` | Below the prompt: why the session is paused, a retry error, what happened to a prompt you sent | Opens the whole message to read, select or copy (<kbd>enter</kbd> or **Copy**). A message shown whole takes no clicks |
+| A status message cut off with `…` | Below the prompt: why the session is paused, a retry error, what happened to a prompt you sent | Opens the whole message to read, select or copy (<kbd>enter</kbd> or **Copy**). A message shown whole takes no clicks. A time in it is on your clock, and copies as written |
 | **/unpause** button | Below the prompt, while the session is paused | Unpauses the session (`/unpause`). The rest of the line never does |
 | **Resend** button | Below the prompt, while it is unknown whether a prompt was received | Sends the prompt again |
 | Token, context and cost usage | Below the prompt, and the Context section of the session sidebar | Opens the status dialog (`/status`) |
 | Directory | Below the prompt, the session sidebar footer, the home screen footer | Copies the directory's path. On the home screen footer, a plugin can take the click instead (see below) |
 | Model in a message footer | After `▣` and the agent below an answer | Opens the model picker with the model that turn ran on highlighted |
 | Vibeterm section | The top of a delivered prompt | Opens or closes the full delivery record; a right click copies the blocks. Never opens the message actions. See [Delivery provenance](#delivery-provenance) |
+| **details**, **copy** and the request ID | In the box of a [failed turn](#failed-turns) | Opens the complete error, copies it, copies the ID |
 | Apply revert | The revert card at the end of the transcript, after `/undo` | Makes the revert permanent. See [Apply revert](#apply-revert). The rest of the card asks to redo |
 | Session title | Top of the session sidebar | Renames the session (`/rename`) |
 | Session ID | Below the session title in the sidebar | Copies the ID |
@@ -511,7 +514,7 @@ Undo last message and keep every file as it is. Nothing is snapshotted, so a lat
 
 ### unpause
 
-Unpause the session: the tool calls the pause kept run in order, asking for permission as usual, and the session carries on as if it had never stopped. Messages that arrived while it was paused are answered after them. Sending a message from the prompt also unpauses: the kept calls run first, then your message.
+Unpause the session: the tool calls the pause kept run in order, asking for permission as usual, and the session carries on as if it had never stopped. Messages that arrived while it was paused are answered after them. Sending a message from the prompt also unpauses: the kept calls run first, then your message. A subagent paused with its parent is the exception: there <kbd>enter</kbd> sends nothing and keeps the text until the subagent or its parent is unpaused.
 
 With the mouse, click the **/unpause** button below the prompt. Clicking anything else on that line does not unpause.
 
@@ -688,8 +691,11 @@ No key is shared between the prompt and conversation scrolling, so each one does
 - `diff_style` - Controls diff rendering. `"auto"` adapts to terminal width, `"stacked"` always shows a single-column layout.
 - `vibeterm_color` - The left bar of the [Vibeterm section](#delivery-provenance) a delivered prompt starts with: `"#rrggbb"`, or an ANSI color number from 0 to 255, which your terminal's own palette draws. Defaults to `13`, bright magenta, the color of `VIBETERM` in Vibeterm's top bar. Vibeterm sets it from its brand color.
 - `busy_indicator` - The animation left of `esc interrupt` while a turn runs, in the TUI and in `opencode run`. `"scanner"` (default) slides a bar left and right; `"spinner"` turns a single cell, like the other busy notices such as **Submitting prompt**. The scanner holds still for most of its cycle, so on a lagging host many of its frames look the same. Every spinner frame draws a different glyph, so you can still tell the turn is alive.
+- `copy_mode` - What copying selected text takes from collapsed parts of the transcript: `"shown"` (default) or `"expanded"`. See [Copying collapsed parts](#copying-collapsed-parts).
 - `footer` - Chooses which details message footers and other transcript entries show: agent, model, variant, time, duration, total and message ID. See [Footer](#footer).
 - `agent_display` - How agent names show in the prompt's row, assistant footers and notices: full, shortened (`Sisyphus - ultraworker` as `Sisyphus`) or hidden, with or without a square in the agent's colour. See [Agent names](#agent-names).
+- `path_display.roots` - Directories that hold your projects, such as `["~/projects"]`. The row under the prompt, the sidebar and the home screen then show a directory inside one by its path below it: `~/projects/group/app` as `group/app`. The deepest root wins. Any other directory shows in full, with your home directory as `~`. A click still copies the whole path. None by default.
+- `path_display.open_branch` - A click on the branch after the directory, in the sidebar and on the home screen, opens the branch on GitLab, GitHub or wherever its remote is, instead of copying the directory (default: `false`). A message says so when there is no page to open: the remote does not have the branch yet, its host looks like a name from your SSH config, or the checkout is on another branch by now. A host without an ending such as `.com` counts as such a name; an SSH alias that has one is taken for the web host.
 - `datetime_format` - How times and dates are written. See [Date and time format](#date-and-time-format).
 - `tool_output.collapse` - How much of a tool's output shows before **Click to expand**. See [Tool output](#tool-output).
 - `prompt.min_height`, `prompt.max_height`, `prompt.max_width` - How tall the prompt starts, how tall it grows before it scrolls, and how wide the home screen prompt is. See [Prompt size](#prompt-size).
@@ -697,13 +703,15 @@ No key is shared between the prompt and conversation scrolling, so each one does
 - `prompt.paste_summary` - When a paste is replaced by a placeholder such as `[Pasted ~12 lines]`, and what the placeholder says. See [Paste summary](#paste-summary).
 - `prompt.paste_mode` - What pasting text does: `"direct"` (default) puts it in the prompt; `"dialog"` opens the paste dialog first. See [Paste dialog](#paste-dialog).
 - `prompt.undo_depth` - How many steps of prompt edits undo can take back. Defaults to `500`. See [Undo in the prompt](#undo-in-the-prompt).
+- `prompt.runtime`, `prompt.state_badge` - How long the session has worked, such as `1m 28s total`, before its context and cost below the prompt, and a **FINISHED** or **IDLE** badge in place of the project path once it is idle. Both default to `false`. See [Subagent screen](#subagent-screen).
+- `subagent.prompt`, `subagent.sidebar`, `subagent.order` - Give a subagent's screen the session prompt and sidebar, and the order its previous and next keys walk in. See [Subagent screen](#subagent-screen).
 - `prompt.history_scope` - Which prompts <kbd>up</kbd> and <kbd>down</kbd> recall in a session: `"global"` (default) or `"session"`. See [Prompt history](#prompt-history).
 - `prompt.lists` - Markdown list editing in the prompt: newline continues a list, backspace takes back a marker the prompt added, and <kbd>tab</kbd> and <kbd>shift+tab</kbd> nest, unindent and indent selected lines. Defaults to `true`; `false` leaves a newline plain (a code fence still closes) and <kbd>tab</kbd> to agent cycling everywhere. See [Lists and code blocks in the prompt](#lists-and-code-blocks-in-the-prompt).
 - `prompt.indent_width` - Spaces one <kbd>tab</kbd> or <kbd>shift+tab</kbd> indents or unindents by in the prompt. Defaults to `2`.
 - `prompt.default_priority` - The priority a prompt starts with in its **Advanced options**: `"P0"`, `"P1"` (default), `"P2"` or `"P3"`. Vibeterm sets it from its `prompts.defaultPriority` setting. See [Advanced options](#advanced-options).
-- `prompt.options_summary` - When the prompt shows its one-line summary of the advanced options under the agent and model: `"changed"` (default) only while an option differs from its default, `"always"` also when none does, `"never"` not at all. <kbd>ctrl+o</kbd> opens the options either way. See [Advanced options](#advanced-options).
+- `prompt.options_summary` - When the prompt's agent and model line ends with **Advanced** and the options changed from their defaults: `"changed"` (default) only while an option differs from its default, `"always"` also when none does, `"never"` not at all. <kbd>ctrl+o</kbd> opens the options either way. See [Advanced options](#advanced-options).
 - `input.line_discard` - What <kbd>ctrl+u</kbd> (`input_delete_to_line_start`) deletes in the prompt and every other text field: `"bash"` (default) deletes from the cursor back to the start of its line, as bash does; `"zsh"` deletes the whole line wherever the cursor is, as zsh does. In a multi-line prompt it is the cursor's line, never the rest of the prompt; on a line that is already empty, or with the cursor at its start under `"bash"`, it joins the line to the one above. <kbd>ctrl+k</kbd> (`input_delete_to_line_end`) and `input_delete_line` are unchanged, and `input_undo` brings the text back.
-- `model_label` - How message footers and the prompt name a model: `"name"` (default) shows its display name, such as `Claude Sonnet 4.5`; `"id"` shows `providerID/modelID`, such as `anthropic/claude-sonnet-4-5`.
+- `model_label` - How message footers, the prompt and the model lists name a model: `"name"` (default) shows its display name, such as `Claude Sonnet 4.5`; `"id"` shows `providerID/modelID`, such as `anthropic/claude-sonnet-4-5`.
 - `turn_timing`, `footer_variant`, `timestamps` - Older settings that `footer` replaces; they keep working. See [Older footer settings](#older-footer-settings).
 - `cursor` - Controls the terminal cursor in TUI input fields. `style` defaults to `"block"`, can be `"underline"`, `"line"`, or `"default"`; `blinking` defaults to `true`. When `style` is `"default"`, the terminal default cursor is restored, so `blinking` has no effect.
 - `sidebar.context` - Controls the sidebar Context block. `"expanded"` (default) shows tokens, percent used, and cost on separate lines; `"compact"` fits them on one line, abbreviating as the sidebar narrows. Click the block's arrow or run "Compact sidebar context" from the command palette to switch at runtime. See [Settings with a toggle](#settings-with-a-toggle).
@@ -712,8 +720,11 @@ No key is shared between the prompt and conversation scrolling, so each one does
 - `usage.cost_thresholds` - Dollar thresholds for the session cost in the sidebar and the prompt footer, colored the same way: above the first uses the warning color, above the last the error color. Unset by default, so cost stays muted. For example, `[5, 20]` shows the cost in the warning color above $5 and in the error color above $20.
 - `sidebar.mcp_summary` - Controls the summary next to the sidebar MCP heading. `"default"` shows `(N active, M errors)` while the list is collapsed; `"collapsed"` shows a colored status dot and count per status (connected, failed, needs client ID, needs auth, disabled) while collapsed; `"always"` shows those counts whether the list is collapsed or expanded; `"never"` shows no summary.
 - `sidebar.mcp_list` - Controls the MCP server rows in the session sidebar. `"descriptive"` (default) shows the status dot, the server name and its status text (`Connected`, `Disabled`, the failure reason, and so on); `"compact"` shows only the status dot and the server name, leaving the dot color to carry the status. `/status` still lists every server with its full status.
+- `sidebar.mcp_access` - Grey the dot of an MCP server whose tools the session's agent and permissions deny, and read `No access` in place of `Connected` (default: `false`). A subagent such as the built-in `explore`, which denies every tool but its own, shows each server this way. That takes a rule that denies all tools (`*`) or all of the server's (`github_*`), and no later rule that may allow one of them; a server whose tools are denied one by one stays `Connected`.
 - `sidebar.todo_summary` - Shows todo counts after the sidebar Todo heading: `"never"` (default), `"collapsed"` (only while the list is collapsed; lists of two or fewer items never collapse), or `"always"`. `sidebar.todo_summary_style` picks the format: `"progress"` (default) is completed+in progress/total, e.g. `10+1/12`; `"icons"` is a count per status, e.g. `✓10 •1 ○1`.
 - `sidebar.todo_completed` - What the sidebar Todo section does once every item is completed: `"hide"` (default) removes it, `"collapsed"` keeps the heading and collapses the list (lists of two or fewer items never collapse), `"show"` keeps the list open.
+- `sidebar.todo_filter` - Show the buttons `[ ] [•] [✓]` at the right of the sidebar Todo heading (default: `false`). A click on one hides or shows the open, current or completed todos: a green button's todos are shown, a red one's hidden. The counts still cover every todo. What you hide is remembered for every session; without the buttons, every todo shows. A collapsed list, or one of two or fewer items, has no buttons.
+- `sidebar.plugin_versions` - Plugins whose checkout's version shows below OpenCode's at the bottom of the sidebar, for example `["OhMyOpenAgent"]`. Write each name the way it should read; case and punctuation do not matter for finding the plugin among the ones in `opencode.json`. It reads the checkout on disk: a plugin configured by its directory shows the version in its `package.json`, one from npm shows nothing. For a git checkout it also says how far that is ahead of the release: `5.1.90-vt-348-51654f5` is 348 commits on top of 5.1.90, which is commit `51654f5`. None by default.
 - `revert.files` - Whether `/undo`, its keybind and the first Revert action in [message actions](#message-actions) also revert the file changes the reverted messages made (default: `false`). The other choice is always one row down in message actions, or `/undo-messages` and `/undo-files`, which you can bind with `messages_undo_keep_files` and `messages_undo_with_files`.
 - `message_actions.prompt_button` - Open a prompt's [message actions](#message-actions) from an **[ actions ]** button in its footer instead of by clicking anywhere on the prompt (default: `true`).
 - `mouse` - Enable or disable mouse capture in the TUI (default: `true`). When disabled, the terminal's native mouse selection/scrolling behavior is preserved.
@@ -723,13 +734,15 @@ No key is shared between the prompt and conversation scrolling, so each one does
 - `transcript.max_messages` - How many of a session's most recent messages the TUI keeps loaded (default: `100`). Older messages are hidden behind a divider: a rule with the hidden count and `load all`, `load 50 above` and `load 100 above` above it, and `load 50 below` and `load 100 below` under it. "Above" fills the gap from its older edge, "below" from its newer edge; a page as big as the gap is left out, since `load all` does the same. Loading every message costs about 10 ms and 0.5 MB of memory per message, so `load all` reads `load all (slow)` from 300 hidden messages and `load all (slow / memory heavy)` from 500. The same actions are in the command palette, `/load-hidden` loads all of them, and the `messages_hidden_*` keybinds are unbound by default.
 - `transcript.bound_offscreen_history` - Release a session's history from memory once nothing on screen shows it, every message in it has finished, and the server reports the session idle. Nothing is deleted: opening the session again reads its most recent messages from the server, and messages loaded with `load all` are hidden again. A session you are viewing, one with a turn running, a pending permission or question, or a failed history read stays in memory. Default: `false`. When unset, the environment variable `VIBETERM_BOUND_OFFSCREEN_HISTORY=1` turns it on; Vibeterm sets it for the TUIs it launches. An explicit `true` or `false` here overrides the variable.
 - `transcript.keep_first_prompt` - Keep the session's first prompt at the top, above the divider, when older messages are hidden (default: `true`).
+- `transcript.collapse_saved_context` - Vibeterm ends a compaction summary with a record of the session for the model: prompts, messages between sessions, commits. The transcript shows it as one line, `▸ Saved context`; click it to open or close it. Find in chat looks into it and opens it on a match. `false` shows it open. This changes only what is drawn: the model reads it either way (default: `true`).
 - `transcript.show` - Legacy display defaults for the [Chat visibility](#transcript-filter) categories it supports. Chat visibility reads these defaults but does not write them.
 - `attention` - Configures TUI desktop notifications and sounds. Disabled by default.
 - `syntax` - Controls syntax highlighting in tool calls. [Learn more](#syntax-highlighting).
 - `sidebar.order` - Session sidebar sections in display order, for example `["todo", "context"]`. Built-in sections are `context`, `mcp`, `lsp`, `todo`, and `files`; plugin sections use their plugin id. Sections you do not list follow in their default order. The session title always stays first.
 - `sidebar.hidden` - Session sidebar sections to hide, using the same names as `sidebar.order`.
+- `sidebar.float` - On a terminal wide enough for the sidebar, let one whose content ends above the prompt lie over the top right corner of the transcript, so the transcript and the prompt have the whole width (default: `false`). It covers the ends of long lines beside it until they scroll below it. A longer prompt makes it scroll its content; a sidebar with too much content for that place takes its column again, which redraws the transcript at the narrower width.
 
-You can also drag a sidebar section by its header to a new place with the mouse. **Reset sidebar order** in the command palette drops a dragged order. See [Settings with a toggle](#settings-with-a-toggle).
+To reorder a sidebar section, drag the `⠿` grip at the right of its heading, or hold Ctrl while dragging anywhere on the heading. Dragging the heading without Ctrl selects text. Clicking it still toggles sections that can collapse. **Reset sidebar order** in the command palette drops a dragged order. See [Settings with a toggle](#settings-with-a-toggle).
 
 - `startup` - Controls what happens while OpenCode starts. See [Startup](#startup).
 
@@ -738,7 +751,7 @@ You can also drag a sidebar section by its header to a new place with the mouse.
 Several settings can also be flipped while OpenCode runs, from the command palette, a slash command, a click or a drag. tui.json and the toggle never fight over the same setting:
 
 - **Set in tui.json**, the setting decides on every start. The toggle lasts until OpenCode exits, and a toast says so. Toggling back to the tui.json value clears it.
-- **Left unset**, the toggle is remembered across restarts, in `kv.json` in OpenCode's state directory. **Show generic tool output** is the exception: it always lasts until OpenCode exits. To show that output on every start, set `tool_output.collapse.generic`.
+- **Left unset**, the toggle is remembered across restarts, in `kv.json` in OpenCode's state directory. **Show generic tool output** is the exception: it always lasts until OpenCode exits. To show that output on every start, set `tool_output.collapse.generic`. **Switch copy mode** lasts until OpenCode exits too.
 
 | Setting | Toggle |
 | --- | --- |
@@ -746,10 +759,11 @@ Several settings can also be flipped while OpenCode runs, from the command palet
 | `sidebar.context` | Click the Context arrow, or **Compact sidebar context** / **Expand sidebar context** |
 | `sidebar.pin_title` | `/pin-title` |
 | `sidebar.session_id` | `/session-id` |
-| `sidebar.order` | Drag a section header; **Reset sidebar order** |
+| `sidebar.order` | Drag a section grip or Ctrl-drag its heading; **Reset sidebar order** |
 | `keep_scroll_on_submit` | `/keep-scroll` |
 | `footer.time`, `footer.duration`, `timestamps`, `turn_timing` | `/timestamps`, `/turn-times`, `/turn-durations` |
 | `tool_output.collapse.generic` | **Show generic tool output** / **Hide generic tool output** |
+| `copy_mode` | **Switch copy mode** |
 
 A toggle remembered on one run never overrides a value you set in tui.json later.
 
@@ -825,11 +839,11 @@ Wait for **Saved to …**: the TUI needs the bridge to confirm the save. If a sa
 | Key          | Shows                                                                                    | Applies to                                                                  | Default            |
 | ------------ | ---------------------------------------------------------------------------------------- | --------------------------------------------------------------------------- | ------------------ |
 | `agent`      | The agent that ran the turn                                                              | `assistant`                                                                 | `"all"`            |
-| `model`      | The model the turn ran on, named per `model_label`                                       | `assistant`                                                                 | `"all"`            |
+| `model`      | The model the turn ran on, named per `model_label`                                       | `assistant`, `error`                                                        | `"all"`            |
 | `variant`    | The variant the turn ran with, such as its reasoning effort (`high`), after the model    | `assistant`                                                                 | `"none"`           |
 | `machine`    | The Vibeterm machine that wrote the message, as `@mini`, after the variant               | `user`, `assistant`                                                         | `"assistant"`      |
 | `time`       | When the entry happened                                                                  | `user`, `assistant`, `text`, `reasoning`, `tool`, `error`, `compaction`     | see below          |
-| `duration`   | How long the entry took                                                                  | `assistant`, `reasoning`, `tool`                                            | `"reasoning"`      |
+| `duration`   | How long the entry took                                                                  | `user`, `assistant`, `reasoning`, `tool`                                    | `"reasoning"`      |
 | `total`      | Time from your prompt to the end of the turn                                             | `assistant`, final message of a turn only                                   | `"all"`            |
 | `message_id` | The message ID (`msg_...`), which you can click or select to copy                        | `user`, `assistant`, `tool`                                                 | `"none"`           |
 
@@ -840,7 +854,7 @@ Wait for **Saved to …**: the TUI needs the bridge to confirm the save. If a sa
 | `text`       | Below an assistant text block, when it finished               |
 | `reasoning`  | In the thinking block header                                  |
 | `tool`       | Every tool call, plugin and MCP tools included                |
-| `error`      | In the error box of a failed turn                             |
+| `error`      | In the box of a failed turn                                   |
 | `compaction` | In the compaction divider, when compaction started            |
 
 A type a key does not apply to has no effect, so `"all"` and `"important"` select only the entries listed under _Applies to_. A turn's last message always has a footer; `time`, `duration` and `message_id` also give its earlier messages, such as tool-call steps, a footer once they finish. A time from today shows the time of day; an older one shows the date, then the time, written per [`datetime_format`](#date-and-time-format). On a tool call, `time`, `duration` and `message_id` follow the call on one line, `· 9:16 PM · 1.5s · msg_...`; a call drawn as a block, or one whose arguments span lines, puts them on its own last line so a long command or prompt cannot push them out of sight. A block that ends in a hint keeps them on that line: `Click to expand · 9:16 PM · 1.5s`.
@@ -851,7 +865,7 @@ Each message ID appears once. A tool call belongs to its assistant message, so t
 
 While a tool call runs, its footer shows when it started and a stopwatch that ticks every second in whole seconds: `16:25:29 · 37s`, `16:25:29 · 2m 5s`. Once it finishes, the footer shows when it finished and how long it ran, with tenths of a second up to 11 minutes: `4.8s`, `2m 5.3s`, then `11m 0s`. One clock drives every running call, and it stops when none is running.
 
-A prompt's `time` shows when it was sent and, once the model read it, when the step that read it began: `16:25:29 · turn started 16:25:31`, or `16:25:29 · read mid-turn 16:27:04` for one a running turn took in. While it waits, the footer shows its badge and the time it was sent: `QUEUED 16:25:29`. A prompt that ran on another agent, model or variant than it asked for shows both first, the one it asked for crossed out, and its left border takes the color of the agent that ran. The second time leaves out the date when it is the same day.
+A prompt's `time` shows when it was sent and, once the model read it, when the step that read it began: `16:25:29 · turn started 16:25:31`, or `16:25:29 · read mid-turn 16:27:04` for one a running turn took in. With `duration` on `user` it also says how long the prompt waited until a turn or step took it, from 10 seconds up: `read mid-turn 16:27:04 after 1m 35s`. While it waits, the footer shows its badge and the time it was sent: `QUEUED 16:25:29`. A prompt still on its way to the server shows it too: `SUBMITTING 16:25:29`, and so does the note that a turn used the next-turn override. A prompt that ran on another agent, model or variant than it asked for shows both first, the one it asked for crossed out, and its left border takes the color of the agent that ran. The second time leaves out the date when it is the same day.
 
 A prompt's footer sits one blank line below the prompt's text, unless the text already ends with a blank line or file chips sit between them.
 
@@ -867,6 +881,29 @@ A prompt's footer sits one blank line below the prompt's text, unless the text a
 ```
 
 The `/timestamps`, `/turn-times` and `/turn-durations` commands flip prompt times, turn times and turn durations, as described in [Settings with a toggle](#settings-with-a-toggle).
+
+### Failed turns
+
+When a turn ends with an error, a box in the transcript says what went wrong: the error's first sentence, then the time and the model it ran on, which [`footer.time` and `footer.model`](#footer) can hide. Click **details** for the complete error as OpenCode stored it, with everything the provider sent along. Beside it, **copy** copies all of that, and a click on the request ID, where there is one, copies the ID. Find in chat searches the complete error too, and opens the details on a match inside them.
+
+A TUI plugin can word these boxes with `api.turnErrors.register({ describe, act })`:
+
+- `describe(input, change)` gets the error with its session, message, provider and model IDs, and `newest`: whether the turn is the session's last one with nothing after it. It returns a `title`, a `details` function that gives the complete error, and optionally a `next` line, a `requestID` and `actions`. OpenCode asks once per box and again when one of those inputs or the stored error changes, never on a repaint. It calls `details` once, when somebody first opens, copies or searches the error.
+- To change the words later, such as for a countdown to the next try, call `change` with a new answer, until `input.signal` aborts.
+- `actions` are labels shown before **details**; a click hands the action's ID to `act`.
+
+The error toast shows the same title.
+
+### Prompts that were not sent
+
+When the server certainly did not store a prompt or a slash command, the same kind of box stands in the transcript where it would have been. It starts with **Not sent:** and says where your text went: back in the prompt, above anything you typed since.
+
+- A prompt refused on purpose, by a [plugin](/docs/plugins#refuse-a-prompt) or by OpenCode itself, shows the message written for you. Past 4,000 characters it is cut, and says so.
+- An error the server did not expect, after which the prompt is not in the session, shows a title and opens the error with **details**, as a failed turn does: its message, and the reference that finds it in the server log. `api.turnErrors` words it too: `describe` gets it without a `messageID`, and `newest` is `false`.
+
+When it isn't certain, there is no such box. A prompt whose answer was lost, or that a proxy gave up on, reads **UNCONFIRMED** (see [above](#when-a-prompt-fails-to-send)). When the message is found in the session, only not with the text you sent because a plugin replaced it, it reads **ALREADY STORED**: there is nothing to resend, and **Restore text** below the prompt brings your text back. A slash command or `!` command has no such check: its text comes back to the prompt with the note **It isn't known whether this was sent**, so look before you send it again.
+
+The TUI keeps the last 20 of these boxes until it exits; they are not stored with the session. The **Errors** choice of Chat visibility and `footer.time` apply to them.
 
 ### Agent names
 
@@ -948,7 +985,9 @@ A time written with its timezone in what the agent, a tool, a question or a noti
 
 ### Tool output
 
-`tool_output.collapse` sets how many lines of a tool block's output show before **Click to expand**. Clicking the block expands it to the full output, and clicking again collapses it.
+`tool_output.collapse` sets how many lines of a tool block's output show before **Click to expand**. Clicking the output expands it in full, and clicking again collapses it.
+
+A tool call and its output are one box. Each part has its own **Click to expand**: a click on the output opens the output, a click on the call opens both. The time, the duration and **[ actions ]** stand once, at the end of the box. When [Chat visibility](#transcript-filter) hides one of the two, a label such as **▸ Tool call: bash** or **▸ Tool output** takes its place in the box, and a click on it shows it.
 
 ```json title="tui.json"
 {
@@ -1052,6 +1091,32 @@ code: const rows = [...document.querySelectorAll('table.identifiers tr')]…
 
 Unset, plugin and MCP input follows `syntax.tool_input`: one row per value with no row limit, and whole when `tool_output.collapse` is `"never"` for the tool.
 
+### Copying collapsed parts
+
+`copy_mode` sets what a copy made in the TUI (by dragging, copy on select or `ctrl+c`) takes from collapsed parts:
+
+```json title="tui.json"
+{
+  "$schema": "https://opencode.ai/tui.json",
+  "copy_mode": "expanded"
+}
+```
+
+- `"shown"` (default) copies what the screen shows, hints such as **Click to expand** included. Lines a collapsed part hides, and the ends of lines cut off at its edge, stay out. When a copy passes hidden lines, the toast says how many it left out: `Copied to clipboard without 12 hidden lines`.
+- `"expanded"` copies as if every collapsed part were open, without the hints; the time beside a hint stays. That goes for commands, tool input and output, written files, diffs, thoughts, Vibeterm sections, automatic input and the entries [Chat visibility](#transcript-filter) keeps to one line. What is copied is what you would see after opening the part, with three exceptions listed below. A part is copied in full when everything the screen shows of it is selected, also when the selection starts at its first character. A part of which only some is selected is copied as shown, and keeps its hint. The two sides of a diff are one part.
+
+An expanded copy differs from the opened view in three places:
+
+- Answers and thoughts kept to one line copy their Markdown with its markers, which the opened view hides.
+- A tool call drawn as one line, while Chat visibility keeps it to a label, copies without its icon and time.
+- A subagent task kept to one line copies without its number of tool calls and duration until its messages have been loaded, which happens when you open it.
+
+Both modes are about the transcript. Text you select in a dialog, the sidebar or the prompt is copied whole.
+
+In either mode a diff's line numbers and signs are not part of a copy. Neither is the file preview that a click on a read or search call opens, as long as nothing on screen stands for it. When the transcript shows a closed **▸ File preview** or **▸ Tool output** label for it, that label is a collapsed part like any other: an expanded copy that takes in the label has the file's text.
+
+**Switch copy mode** in the command palette changes the mode of this TUI until it exits, and its title says which one is on.
+
 ### Syntax highlighting
 
 Tool calls are colored by language, and your own messages can be colored as markdown. Each part can be turned on or off under `syntax`:
@@ -1065,6 +1130,7 @@ Tool calls are colored by language, and your own messages can be colored as mark
     "tool_input": false,
     "file_output": false,
     "user_messages": false,
+    "yaml_text": false,
     "answer_colors": false
   }
 }
@@ -1077,6 +1143,7 @@ Tool calls are colored by language, and your own messages can be colored as mark
 - `tool_output` - Color plugin and MCP tool output, by tool name. Keys are tool names or globs (`*` matches any run of characters, `?` one); values are a language id such as `json`, `yaml` or `markdown`, `auto`, `json-as-yaml`, or `none`. An exact name wins over any glob, and the glob with the most literal characters wins over the others. `auto` colors output that is a JSON object or array and leaves anything else plain. `json-as-yaml` recognizes JSON the same way and draws it as YAML rows, in the same layout and colors as a tool's input block; other output stays plain text. See [JSON output as YAML](#json-output-as-yaml). Output over 100,000 characters stays plain. Unset by default, which leaves all output plain. Colored output wraps exactly as the plain text does.
 - `file_output` - Color tool output that shows the contents of files in each file's language. Defaults to `false`. See [File contents in tool output](#file-contents-in-tool-output).
 - `user_messages` - Color the markdown in the messages you submitted: headings of every level, numbered and bulleted lists, `` `inline code` ``, fenced code blocks in their language, bold, italics, links, `>` quotes and tables. Defaults to `false`. Only colors change: every character shows as you typed it, markers such as `#` and backticks are dimmed rather than hidden, and the message wraps exactly as it does plain. Markdown that people usually write by accident stays plain: a line followed by `---` or `===` is not a heading, four leading spaces are not a code block, a quote covers only the lines that start with `>`, and `*` inside a word, as in `2*3*4`, is not emphasis. Messages over 100,000 characters stay plain.
+- `yaml_text` - Color YAML in the text of your messages and of the answers the way a tool input block is colored: two or more lines of `key: value` in a row, together with the nested lines among and after them. Defaults to `false`. A name before the colon has at most four words. Fenced code blocks and lists such as `- name: text` keep their own colors, as do links, inline code and bold text inside a value. Only colors change, and copying gives the same as without it. A text block with more than 200 such lines stays plain.
 - `answer_colors` - Draw colors in the model's answers. A color is written as a markdown link whose address is the color: `[failed](color:red)`. The names are `red`, `green`, `yellow`, `blue`, `purple` and `gray`, drawn in the theme's own shades, and any `#rrggbb` works too. It works in paragraphs, headings, lists and tables. Copying from the screen gives the word; copying the message as markdown and exporting give the text as written. Defaults to `false`, which draws the word plain, as does an address that is not a color and a `#rrggbb` that could not be read on the theme's background. The model has to be told about the syntax, for example in `AGENTS.md`.
 - `blocks` - Draw blocks in your submitted messages with a formatter instead of as markdown. Each entry has an `open` and a `close` line and a `format`. A block runs from a line that is exactly `open` to the next line that is exactly `close`, surrounding spaces aside; an `open` line with no `close` after it is ordinary text. In `open`, `*` matches a run of non-space characters, and each `*` in `close` stands for what it matched, so one rule covers a family of blocks that each close by name. `format` is `yaml`, which colors `key: value` lines the way a tool input block is colored (keys, values by type, `#` comments and the `open` and `close` lines muted), or any other language id, such as `json` or `sql`, colored by that grammar. Blocks are drawn whether or not `user_messages` is on, and like it they change only colors. Unset by default. A TUI plugin adds blocks with `api.blocks.register({ open, close, format })`; the ones in `tui.json` are tried first.
 
@@ -1173,7 +1240,7 @@ A command run through `sudo`, `env`, `timeout`, `ssh`, `docker exec` or `kubectl
 
 ### Prompt size
 
-The prompt starts `prompt.min_height` rows tall, grows with what you type up to `prompt.max_height` rows, and scrolls after that. The home screen prompt uses `home.prompt_min_height` and `home.prompt_max_height` instead where they are set; see [Home screen](#home-screen). It never grows past the screen: on the home screen the logo keeps one row above it, and in a session the transcript gives up its rows. `prompt.max_width` caps the home screen prompt's width; the session prompt always spans the transcript.
+The prompt starts `prompt.min_height` rows tall, grows with what you type up to `prompt.max_height` rows, and scrolls after that. The home screen prompt uses `home.prompt_min_height` and `home.prompt_max_height` instead where they are set; see [Home screen](#home-screen). It never grows past the screen: on the home screen the logo keeps one row above it, and in a session, whatever `max_height` says, it keeps four rows of the chat where there is room, and always one row to type in. `prompt.max_width` caps the home screen prompt's width; the session prompt always spans the transcript.
 
 ```json title="tui.json"
 {
@@ -1189,7 +1256,9 @@ The prompt starts `prompt.min_height` rows tall, grows with what you type up to 
 - `max_height` - Rows the prompt grows to before it scrolls. Defaults to a third of the terminal height, and at least `6`.
 - `max_width` - Columns the home screen prompt is at most. Defaults to `75`. `"auto"` scales it with the terminal: 70% of its width, and at least `75`.
 
-Each also takes a percentage from `"1%"` to `"100%"`. A height percentage is of the rows the prompt can have once everything else on the screen has the room it always keeps: the footer, the logo and the row above it, and the prompt's own padding, agent and status rows. `"100%"` lets the prompt fill all of that. A width percentage is of the home screen's width inside its margins.
+Each also takes a percentage from `"1%"` to `"100%"`. A height percentage is of the rows the prompt can have once everything else on the screen has the room it always keeps: the footer, the logo and the row above it, and the prompt's own padding, agent and status rows. `"100%"` lets the home screen prompt fill all of that; in a session the four rows of the chat stay where there is room. A width percentage is of the home screen's width inside its margins.
+
+The arrow keys and the mouse wheel scroll a prompt taller than its rows. The wheel leaves the caret where it was. The cursor can be hidden until the next key, which brings it back into view, or until its row is back.
 
 ### Home screen
 
@@ -1208,6 +1277,26 @@ Each also takes a percentage from `"1%"` to `"100%"`. A height percentage is of 
 - `tips` - Show a tip on the home screen. Defaults to `true`. Set here, it decides on every start, and the **Hide tips** / **Show tips** command lasts until OpenCode exits. Left unset, that command is remembered.
 - `prompt_min_height`, `prompt_max_height` - How tall the home screen prompt starts and how tall it grows, the same way `prompt.min_height` and `prompt.max_height` size the session prompt. Each defaults to its `prompt.*` counterpart, so set these to give the home screen a taller prompt than a session, such as `"prompt_min_height": "35%"`.
 - `prompt_position` - Where the prompt sits. `"middle"` (default) centers it. `"top"` puts it at the top, so it grows down as you type; `"bottom"` puts it on the footer, so it grows up. The logo stays directly above the prompt. The tip sits below the prompt, except with `"bottom"`, where it moves above the logo so nothing sits between the prompt and the footer.
+
+### Subagent screen
+
+By default a subagent's screen (<kbd>ctrl+x</kbd> <kbd>down</kbd>) shows its transcript under a header row with its context, cost and the parent, previous and next keys, and has no prompt or sidebar. These settings make it work like its parent's screen:
+
+```json title="tui.json"
+{
+  "subagent": { "prompt": true, "sidebar": true, "order": "activity" },
+  "prompt": { "runtime": true, "state_badge": true },
+  "sidebar": { "mcp_access": true }
+}
+```
+
+- `subagent.prompt` - The subagent gets the session prompt in place of its header row: you can send it prompts, switch its agent or model, and interrupt it with <kbd>esc</kbd>. While it is paused with its parent, <kbd>enter</kbd> sends nothing and keeps the text, and the line below the prompt says "Paused with its parent. /unpause to send." The row under the prompt starts with `Subagent 1 of 3`, and its context, cost and parent, previous and next keys show below the prompt where the session's own do. While the prompt is empty, the arrow keys go to the parent and the other subagents; once it has text, they move the cursor in it. A row too narrow for every key leaves out the previous and next keys first. Defaults to `false`.
+- `subagent.sidebar` - Show the session sidebar on a subagent's screen, the same sidebar as its parent's. Defaults to `false`.
+- `subagent.order` - The order the previous and next keys walk a parent's subagents in, and that `Subagent 1 of 3` counts. `"created"` (default) goes from oldest to newest, and <kbd>ctrl+x</kbd> <kbd>down</kbd> opens the newest. `"activity"` puts the running subagents first, oldest to newest, then the finished ones, most recently active first, and <kbd>ctrl+x</kbd> <kbd>down</kbd> opens the newest running one, or the most recently active one when none runs.
+- `prompt.runtime` - Below the prompt, before the context and cost, how long the session has worked: `1m 28s total`. It counts each turn from its prompt to its last step and leaves out the time the session sat idle between turns, so a session prompted again goes on from its previous total. It ticks while a turn runs. Defaults to `false`.
+- `prompt.state_badge` - Once the session is idle, a badge below the prompt where the project path was, which the sidebar also shows: green **FINISHED** when its last turn completed, grey **IDLE** when it was interrupted, failed or never ran. While a turn runs, that place shows `esc interrupt` as before. Defaults to `false`.
+
+`prompt.runtime` and `prompt.state_badge` apply to every session screen, a subagent's and its parent's.
 
 ### Paste summary
 
@@ -1247,22 +1336,22 @@ With `prompt.paste_mode` set to `"dialog"`, pasting text opens a dialog before a
 }
 ```
 
-The options are on the left. The paste as it will go in is on the right, in the prompt's own editor, and it changes as you pick options:
+The options are on the left, each with its key. The paste as it will go in is on the right, in the prompt's own editor, and it changes as you pick options:
 
-- **insert inline** - puts the text itself in the prompt. Off, it goes in as a placeholder such as `[Pasted ~12 lines]`, however short it is; the title shows which.
-- **wrap with \`\`\`** - a code block. Its fence is longer than any run of backticks in the text.
-- **wrap with \`** - inline code. Greyed out for text of more than one line. It and the code block exclude each other.
-- **quote with >** - a Markdown quote on every line, outside the code block.
-- **trim whitespace** - removes trailing whitespace from each line and blank lines at the start and the end. Leading whitespace is indentation and stays.
-- **normalize indents** - removes the indentation every non-blank line shares. Tabs and spaces are compared character for character, so a tab is never counted as some number of spaces.
-- **remove indents** - removes all leading spaces and tabs from every line, shared or not. While it is on, normalize indents is greyed out: there is no indentation left for it to remove.
-- **collapse blank lines** - leaves at most one blank line in a row.
-- **join into one line** - makes the paste one line. Blank lines are dropped, and the other lines are joined with a single space, without the trailing whitespace before each break or the indentation after it; spaces inside a line, and at the start and end of the paste, stay. A Windows line ending (`\r\n`) counts as one break. While it is on, collapse blank lines is greyed out, and inline code is no longer greyed out for a multi-line paste.
-- **strip ANSI escapes** - removes terminal colors and other escape sequences, as in copied command output.
+- **insert inline** (<kbd>i</kbd>) - puts the text itself in the prompt. Off, it goes in as a placeholder such as `[Pasted ~12 lines]`, however short it is; the title shows which.
+- **wrap with \`\`\`** (<kbd>\`</kbd> three times) - a code block. Its fence is longer than any run of backticks in the text.
+- **wrap with \`** (<kbd>\`</kbd> once) - inline code. Greyed out for text of more than one line. It and the code block exclude each other.
+- **quote with >** (<kbd>></kbd> or <kbd>.</kbd>) - a Markdown quote on every line, outside the code block.
+- **trim whitespace** (<kbd>space</kbd>) - removes trailing whitespace from each line and blank lines at the start and the end. Leading whitespace is indentation and stays.
+- **normalize indents** (<kbd>n</kbd>) - removes the indentation every non-blank line shares. Tabs and spaces are compared character for character, so a tab is never counted as some number of spaces.
+- **remove indents** (<kbd>r</kbd>) - removes all leading spaces and tabs from every line, shared or not. While it is on, normalize indents is greyed out: there is no indentation left for it to remove.
+- **collapse blank lines** (<kbd>b</kbd>) - leaves at most one blank line in a row.
+- **join into one line** (<kbd>o</kbd>) - makes the paste one line. Blank lines are dropped, and the other lines are joined with a single space, without the trailing whitespace before each break or the indentation after it; spaces inside a line, and at the start and end of the paste, stay. A Windows line ending (`\r\n`) counts as one break. While it is on, collapse blank lines is greyed out, and inline code is no longer greyed out for a multi-line paste.
+- **strip ANSI escapes** (<kbd>e</kbd>) - removes terminal colors and other escape sequences, as in copied command output.
 
 The cleanups run before the wraps and the quote, so a wrap goes around the cleaned-up text, and join into one line comes after the other cleanups, so a code block or inline code goes around the joined line.
 
-<kbd>up</kbd> and <kbd>down</kbd> select an option, <kbd>space</kbd> or a click toggles it, <kbd>enter</kbd> pastes and <kbd>esc</kbd> cancels. The options you pick are kept for the next paste, also after a restart. <kbd>right</kbd> or <kbd>tab</kbd> moves from the options to the editor, where you can change the text by hand: <kbd>space</kbd> and the arrow keys work as usual there, <kbd>enter</kbd> still pastes, and <kbd>tab</kbd> goes back to the options (<kbd>shift+tab</kbd> also switches either way). Until you type or delete text in the editor, every option undoes itself: turning it off gives back what it changed, and with every option off the editor holds the paste exactly as it came. Moving the caret or the focus is not an edit. After an edit, turning a cleanup off no longer restores what the edit replaced; the wraps can still be turned on and off.
+An option's key, or a click on it, turns it on or off. Backticks count as one press after another while no more than 0.8 seconds pass between them; another option's key, or going to the editor, ends the count. The same presses take a wrap back. <kbd>enter</kbd> pastes and <kbd>esc</kbd> cancels. Where the screen is too short for all options, <kbd>up</kbd> and <kbd>down</kbd> scroll them. A terminal too narrow for the options and the editor side by side shows one of them, the one you are in. The options you pick are kept for the next paste, also after a restart. <kbd>right</kbd> or <kbd>tab</kbd> moves from the options to the editor, where you can change the text by hand: letters, <kbd>space</kbd> and the arrow keys work as usual there, <kbd>enter</kbd> still pastes, and <kbd>tab</kbd> goes back to the options (<kbd>shift+tab</kbd> also switches either way). Until you type or delete text in the editor, every option undoes itself: turning it off gives back what it changed, and with every option off the editor holds the paste exactly as it came. Moving the caret or the focus is not an edit. After an edit, turning a cleanup off no longer restores what the edit replaced; the wraps can still be turned on and off.
 
 Undo right after a paste takes it back and opens the dialog again with the same text and options, without reading the clipboard again, which may hold something else by then. A click on a placeholder from the dialog opens it with the options it was pasted with.
 
@@ -1326,7 +1415,7 @@ Prompts submitted with an OpenCode version older than this setting were not reco
 
 ### Advanced options
 
-<kbd>ctrl+o</kbd> (`prompt_options`), the command palette's **Advanced options** (`/prompt-options`), or a click on the summary under the agent and model opens the prompt's advanced options, on the home screen and in a session. Each row says what the option is set to; <kbd>enter</kbd> or a click opens its choices and comes back to the list.
+<kbd>ctrl+o</kbd> (`prompt_options`), the command palette's **Advanced options** (`/prompt-options`), or a click on **Advanced** at the right end of the agent and model line opens the prompt's advanced options, on the home screen and in a session. Each row says what the option is set to; <kbd>enter</kbd> or a click opens its choices and comes back to the list. <kbd>esc</kbd> goes one step back, to the list as you left it, and closes the options from the list itself; <kbd>ctrl+c</kbd> closes them from anywhere, and so does opening another session. With copy on select turned off (`OPENCODE_EXPERIMENTAL_DISABLE_COPY_ON_SELECT`, as on Windows by default) and text selected, the first <kbd>esc</kbd> only clears the selection and the first <kbd>ctrl+c</kbd> only copies it. Behind a choice that follows something else, such as **Inherit**, a dimmed text can say what it comes to now and why (`Off · rule: [coordinator] title`), where a plugin provides it. On the home screen it goes by the folder the session will start in; for a new worktree, which has no folder yet, Auto-switch says nothing there.
 
 **This prompt** holds the choices for the next prompt you send. They go with it, as its `promptOptions`, and then return to their defaults:
 
@@ -1337,7 +1426,7 @@ Prompts submitted with an OpenCode version older than this setting were not reco
 
 **Next turn**, the first row under **This session**, sets an agent, model and variant for the session's next turn only. It shows `Session's choice` when nothing is set, else the override and `until used`, such as `Plan · test/other max · until used`; its screen picks each part or clears it. The engine that owns the session keeps the override, so the row appears only when that engine offers it. The next prompt you send, or a Vibeterm delivery that names no agent or model of its own, runs on it once; the session keeps its own agent and model, and the turn after that goes back to them. A prompt with its own agent, model or variant leaves the override for later, and so do queued notes, OMO and bash notices and Vibeterm's own notifications. While it waits, a notice at the bottom of the transcript names it; once a turn uses it, a notice above that turn says so.
 
-The summary names each choice that differs from its default, the session's own after the prompt's, such as `▸ Advanced: P0 · auto-switch off · session priority low (ctrl+o)`, and a pending next-turn override as `next turn Plan · test/other max`; `prompt.options_summary` decides when it shows. A Vibeterm composer that hands a draft to OpenCode can preset the prompt's choices with the draft.
+**Advanced** names each choice that differs from its default, the session's own after the prompt's, such as `≡ Advanced P0 · auto-switch off · session priority low ctrl+o`, and a pending next-turn override as `next turn Plan · test/other max`; `prompt.options_summary` decides when it shows. In a narrow terminal the list of changes shortens first, then the word **Advanced** goes, then the key; the agent, model and variant always stay. A Vibeterm composer that hands a draft to OpenCode can preset the prompt's choices with the draft.
 
 ```json title="tui.json"
 {

@@ -20,13 +20,13 @@ import type {
   TuiSessionOptionRow,
   TuiSessionOptions,
 } from "@opencode-ai/plugin/tui"
-import { batch, createEffect, createMemo, onMount, createSignal, onCleanup, on, untrack, Show, Switch, Match, For } from "solid-js"
+import { batch, createContext, createEffect, createMemo, onMount, createSignal, onCleanup, on, untrack, useContext, Show, Switch, Match, For } from "solid-js"
 import { registerOpencodeSpinner } from "../register-spinner"
 import path from "path"
 import { fileURLToPath } from "url"
 import { useLocal, type SessionPick } from "../../context/local"
 import { Flag } from "@opencode-ai/core/flag/flag"
-import { tint, useTheme } from "../../context/theme"
+import { selectedForeground, tint, useTheme } from "../../context/theme"
 import { useTuiPaths, useTuiTerminalEnvironment } from "../../context/runtime"
 import { useClipboard } from "../../context/clipboard"
 import { Spinner } from "../spinner"
@@ -46,8 +46,8 @@ import { expandPastedTextPlaceholders, expandTrackedPastedText, freePlaceholder 
 import { pasteLabel, pasteSummary } from "../../prompt/paste"
 import { copyPromptParts, createPromptUndo, PromptUndoDepthDefault, type PromptUndoState } from "../../prompt/undo"
 import { usePromptStash } from "../../prompt/stash"
-import { usePromptAdmission } from "../../prompt/admission"
-import { mergeFailedPrompt } from "../../prompt/merge"
+import { serverAnswer, usePromptAdmission, type FailedRun, type Refusal, type ServerAnswer } from "../../prompt/admission"
+import { mergeFailedPrompt, type FailedPromptPlace } from "../../prompt/merge"
 import { Identifier } from "@opencode-ai/core/id/id"
 import { DialogStash } from "../dialog-stash"
 import { DialogPaste } from "../dialog-paste"
@@ -63,15 +63,20 @@ import type {
   SubtaskPartInput,
   TextPartInput,
   UserMessage,
+  SessionStatus,
 } from "@opencode-ai/sdk/v2"
 import { Locale } from "../../util/locale"
 import { AgentDisplay } from "../../util/agent-display"
+import { displayPath } from "../../runtime"
 import { errorMessage } from "../../util/error"
 import { formatDuration } from "../../util/format"
 import { formatStage } from "../../prompt/stage"
+import { secondTicker } from "../../util/ticker"
+import { sessionOutcome } from "../../util/session"
 import { usageColors } from "../../util/usage-color"
 import { busyIndicator } from "../../ui/spinner"
 import { useDialog } from "../../ui/dialog"
+import { useSessionDialog } from "../../ui/session-dialog"
 import { DialogProvider as DialogProviderConnect } from "../dialog-provider"
 import { DialogConfirm } from "../../ui/dialog-confirm"
 import { useToast } from "../../ui/toast"
@@ -89,6 +94,7 @@ import type { SessionArchive } from "@opencode-ai/schema/session-archive"
 import { useArgs } from "../../context/args"
 import { OPENCODE_BASE_MODE, useBindings, useCommandShortcut, useCommandSlashes, useLeaderActive, useOpencodeKeymap } from "../../keymap"
 import { useTuiConfig } from "../../config"
+import { AdvancedLine } from "./advanced-line"
 import { StatusButton, StatusMessage } from "./status-message"
 import { usePromptWorkspace } from "./workspace"
 import { usePromptMove } from "./move"
@@ -97,7 +103,6 @@ import {
   DefaultPromptPriority,
   changedPromptOptions,
   changedSessionOptions,
-  optionsSummary,
   promptOptionsRequest,
   readPromptOptions,
   showsOptionsSummary,
@@ -129,6 +134,16 @@ import { discardLine } from "../../util/line-discard"
 
 registerOpencodeSpinner()
 
+/**
+ * Rows the whole prompt may take on the screen that shows it; the text area never grows past what is left of them.
+ * Offered to whatever stands in the prompt's place, because a plugin can draw its own there through `api.ui.Prompt`.
+ */
+export const PromptSpace = createContext<() => number | undefined>(() => undefined)
+
+// A subagent's place among its parent's subagents, shown before its agent with the parent/previous/next keys. The
+// session's screen provides it rather than passing it, so a plugin that puts a prompt of its own there has it too.
+export const SubagentPlace = createContext<() => { index: number; total: number } | undefined>(() => undefined)
+
 export type PromptProps = {
   sessionID?: string
   visible?: boolean
@@ -139,8 +154,6 @@ export type PromptProps = {
   hint?: JSX.Element
   right?: JSX.Element
   showPlaceholder?: boolean
-  // Rows the whole prompt may take on screen; the text area never grows past what is left of them.
-  space?: number
   placeholders?: {
     normal?: string[]
     shell?: string[]
@@ -217,11 +230,14 @@ type SentKind = {
   readonly kind: "prompt" | "command" | "shell"
   /** Exactly as sent, IDs included. */
   readonly parts: readonly (TextPartInput | FilePartInput | AgentPartInput | SubtaskPartInput)[]
+  readonly sessionID: string
+  readonly created: number
 }
 /** Where a refused draft went, as the notice says it. */
 const givenBack = {
   restored: "restored to the prompt",
   merged: "added above your new text",
+  below: "added below the text in the prompt",
   present: "already in the prompt",
 }
 const ABORT_TIMEOUT_MS = 15_000
@@ -291,6 +307,7 @@ const pasteOrigins = new Map<string, PasteOrigin>()
 let lastPaste: { input: string; origin: PasteOrigin } | undefined
 
 export function Prompt(props: PromptProps) {
+  const subagent = useContext(SubagentPlace)
   let input: PromptTextareaRenderable
   let anchor: BoxRenderable
   const [inputTarget, setInputTarget] = createSignal<TextareaRenderable | undefined>()
@@ -309,8 +326,17 @@ export function Prompt(props: PromptProps) {
   const sync = useSync()
   const tuiConfig = useTuiConfig()
   const dialog = useDialog()
+  const sessionDialog = useSessionDialog()
   const toast = useToast()
-  const status = createMemo(() => sync.data.session_status?.[props.sessionID ?? ""] ?? { type: "idle" })
+  const status = createMemo((): SessionStatus => sync.session.reported(props.sessionID ?? "") ?? { type: "idle" })
+  const paused = createMemo(() => status().paused)
+  // A subagent under the very pause its parent is under. Sending would lift it here only, so Enter keeps the text until
+  // either is unpaused. A pause of its own, or one its parent has left behind, ends with the next prompt as in any session.
+  const pausedWithParent = createMemo(() => {
+    const own = paused()
+    const above = own?.root ? sync.session.reported(own.root)?.paused : undefined
+    return own !== undefined && above?.at === own.at
+  })
   // What the running turn is doing, beside the spinner; its clock ticks only while a stage is shown.
   const stage = createMemo(() => {
     const value = status()
@@ -332,6 +358,9 @@ export function Prompt(props: PromptProps) {
   const agentShortcut = useCommandShortcut("agent.cycle")
   const paletteShortcut = useCommandShortcut("command.palette.show")
   const slashes = useCommandSlashes()
+  const parentShortcut = useCommandShortcut("session.parent")
+  const previousShortcut = useCommandShortcut("session.child.previous")
+  const nextShortcut = useCommandShortcut("session.child.next")
   const renderer = useRenderer()
   const exit = useExit()
   const composerSeal = useComposerSeal()
@@ -394,6 +423,7 @@ export function Prompt(props: PromptProps) {
   })
   const currentProviderLabel = createMemo(() => local.model.parsed().provider)
   const hasRightContent = createMemo(() => Boolean(props.right))
+  const [rightWidth, setRightWidth] = createSignal(0)
 
   function promptModelWarning() {
     toast.show({
@@ -444,9 +474,11 @@ export function Prompt(props: PromptProps) {
   }
 
   // The session's own advanced options, from a host's options source (Vibeterm registers one). Read when the
-  // session changes, when the modal opens and after a write, never on a keypress.
+  // session or a new one's folder changes, when the modal opens and after a write, never on a keypress.
   const pluginRuntime = usePluginRuntime()
   const [sessionOptions, setSessionOptions] = createSignal<TuiSessionOptions>()
+  // Where a session started here would run, as the submit decides it; undefined while that worktree does not exist yet.
+  const newSessionDirectory = () => (move.pendingNew() ? undefined : (move.directory() ?? location()?.directory ?? paths.cwd))
   let optionsRead = 0
   function readSessionOptions() {
     const source = pluginRuntime.sessionOptions()
@@ -456,6 +488,7 @@ export function Prompt(props: PromptProps) {
     const target = props.sessionID
       ? { sessionID: props.sessionID }
       : {
+          ...(source.supportsHomeDirectory ? { directory: newSessionDirectory() } : {}),
           agent: local.agent.current()?.name,
           model: model ? `${model.providerID}/${model.modelID}` : undefined,
           variant: local.model.variant.current(),
@@ -465,12 +498,21 @@ export function Prompt(props: PromptProps) {
       () => read === optionsRead && setSessionOptions(undefined),
     )
   }
-  createEffect(on([() => props.sessionID, () => pluginRuntime.sessionOptions()], readSessionOptions))
+  createEffect(
+    on([() => props.sessionID, () => pluginRuntime.sessionOptions(), createMemo(() => !props.sessionID && newSessionDirectory())], () => {
+      if (!props.sessionID) setSessionOptions(undefined)
+      readSessionOptions()
+    }),
+  )
   createEffect(on(() => autoSwitch.state.status?.revision, () => props.sessionID && readSessionOptions(), { defer: true }))
   // The modal's session rows: the host's, completed with this engine's own auto-switch state.
   const modalOptions = createMemo(() => {
     const sessionID = props.sessionID
-    if (!sessionID) return sessionOptions()
+    if (!sessionID) {
+      const options = sessionOptions()
+      // Rules on its folder decide a new session's auto-switch, so nothing is said of it before that folder exists.
+      return options && move.pendingNew() ? { ...options, rows: options.rows.filter((row) => row.key !== "prompt.autoSwitch") } : options
+    }
     const view = autoSwitch.view()
     return withEngineSessionRows(sessionOptions(), {
       sessionID,
@@ -498,8 +540,13 @@ export function Prompt(props: PromptProps) {
     ...changedNextTurn(nextTurnState(), (agent) => local.agent.label(agent, "notices") ?? "agent changed"),
     ...(props.sessionID ? changedSessionOptions(modalOptions()) : []),
   ])
-  const summary = createMemo(() => optionsSummary(changedOptions(), promptOptionsKey()))
-  const showSummary = createMemo(() => showsOptionsSummary(tuiConfig.prompt?.options_summary, changedOptions()))
+  const showAdvanced = createMemo(() => showsOptionsSummary(tuiConfig.prompt?.options_summary, changedOptions()))
+  // A save can be refused after another session was opened, so it then says whose it was.
+  function refusal(sessionID: string, error: unknown) {
+    const message = errorMessage(error)
+    if (route.data.type === "session" && route.data.sessionID === sessionID) return message
+    return `${sync.session.get(sessionID)?.title ?? sessionID}: ${message}`
+  }
   function chooseSessionOption(row: TuiSessionOptionRow, value: string) {
     const sessionID = props.sessionID
     if (!sessionID) return
@@ -514,14 +561,14 @@ export function Prompt(props: PromptProps) {
       (options) => {
         if (options) setSessionOptions(options)
       },
-      (error) => toast.show({ message: errorMessage(error), variant: "error", duration: 5000 }),
+      (error) => toast.show({ message: refusal(sessionID, error), variant: "error", duration: 5000 }),
     )
   }
   function openAdvancedOptions() {
     readSessionOptions()
     const sessionID = props.sessionID
     if (sessionID) sdk.nextTurn.refresh(sessionID)
-    dialog.replace(() => (
+    sessionDialog.replace(() => (
       <DialogAdvancedOptions
         options={promptOptions}
         defaultPriority={defaultPriority}
@@ -534,7 +581,10 @@ export function Prompt(props: PromptProps) {
             ? {
                 state: nextTurnState,
                 row: nextTurnRow,
-                write: (profile: NextTurnProfile | null) => sdk.nextTurn.write(sessionID, profile),
+                write: (profile: NextTurnProfile | null) =>
+                  sdk.nextTurn.write(sessionID, profile).catch((error: unknown) => {
+                    throw new Error(refusal(sessionID, error))
+                  }),
               }
             : undefined
         }
@@ -595,6 +645,58 @@ export function Prompt(props: PromptProps) {
       colors: usageColors(theme, tuiConfig.usage, pct, cost),
     }
   })
+
+  // The server's total as of its reply, plus the time since while a turn runs.
+  const [runtimeRead, setRuntimeRead] = createSignal<{ sessionID: string; ms: number; at: number }>()
+  createEffect(
+    on(
+      () => [tuiConfig.prompt?.runtime && props.sessionID, status().type] as const,
+      ([sessionID]) => {
+        if (!sessionID) return setRuntimeRead(undefined)
+        // A reply that arrives after a later status or session asked again is out of date.
+        const asked = { stale: false }
+        onCleanup(() => (asked.stale = true))
+        void sdk.client.session.runtime({ sessionID }).then((result) => {
+          if (asked.stale) return
+          setRuntimeRead(result.data ? { sessionID, ms: result.data.ms, at: Date.now() } : undefined)
+        })
+      },
+    ),
+  )
+  const runtime = createMemo(() => {
+    const read = runtimeRead()
+    if (!read || read.sessionID !== props.sessionID) return
+    const running = status().type === "idle" ? 0 : Math.max(0, secondTicker.watch() - read.at)
+    const text = formatDuration(Math.floor((read.ms + running) / 1000))
+    return text ? `${text} total` : undefined
+  })
+  const [statusWidth, setStatusWidth] = createSignal(0)
+  const pausedAbove = "Paused with its parent. /unpause to send."
+  const usageWidth = createMemo(() =>
+    Bun.stringWidth([runtime(), usage()?.context, usage()?.cost].filter(Boolean).join(" · ")),
+  )
+  // The keys after the usage. A subagent's and the runtime need more room than the row always has, so there
+  // the keys that no longer fit are left out: the siblings' first, then commands, the parent's last.
+  const statusKeys = createMemo(() => {
+    const commands = { command: "command.palette.show", shortcut: paletteShortcut(), label: "commands" }
+    if (!subagent() && !runtime()) return [commands]
+    const parent = { command: "session.parent", shortcut: parentShortcut(), label: "parent" }
+    const previous = { command: "session.child.previous", shortcut: previousShortcut(), label: "prev" }
+    const next = { command: "session.child.next", shortcut: nextShortcut(), label: "next" }
+    // Why Enter does not send goes before the keys.
+    const state = pausedWithParent() ? Bun.stringWidth(`    /unpause   ${pausedAbove} `) : 0
+    const room =
+      statusWidth() - Math.max(TuiLayout.Prompt.stateMinWidth, state) - TuiLayout.Prompt.statusGap - usageWidth()
+    const needed = (keys: (typeof commands)[]) =>
+      keys.reduce((sum, key) => sum + TuiLayout.Prompt.statusGap + Bun.stringWidth(`${key.shortcut} ${key.label}`), 0)
+    const choices = subagent() ? [[parent, previous, next, commands], [parent, commands], [parent]] : [[commands]]
+    return choices.find((keys) => needed(keys) <= room) ?? []
+  })
+  const outcome = createMemo(() =>
+    props.sessionID && tuiConfig.prompt?.state_badge
+      ? sessionOutcome(sync.data.message[props.sessionID] ?? [])
+      : undefined,
+  )
 
   const [store, setStore] = createStore<{
     prompt: PromptInfo
@@ -684,7 +786,6 @@ export function Prompt(props: PromptProps) {
     })
   }
 
-  const paused = createMemo(() => status().paused)
   const approvedRunning = createMemo(
     () => !!props.sessionID && sdk.approvedAction?.get(props.sessionID)?.phase === "running",
   )
@@ -1587,10 +1688,16 @@ export function Prompt(props: PromptProps) {
           <box flexDirection="row" gap={TuiLayout.Prompt.statusGap}>
             <StatusMessage
               title="Prompt delivery"
-              text={`Prompt may not have been received: ${entry().error ?? "no response"}`}
+              text={
+                entry().stored
+                  ? `This message is already in the session: ${entry().error ?? "no response"}`
+                  : `Prompt may not have been received: ${entry().error ?? "no response"}`
+              }
               fg={theme.warning}
             />
-            <StatusButton label="Resend" onPress={resendUnconfirmed} />
+            <Show when={entry().stored} fallback={<StatusButton label="Resend" onPress={resendUnconfirmed} />}>
+              <StatusButton label="Restore text" onPress={restoreUnconfirmed} />
+            </Show>
           </box>
         )}
       </Match>
@@ -1618,9 +1725,12 @@ export function Prompt(props: PromptProps) {
     </Switch>
   )
 
-  // A draft the server turned down comes back to the composer, in its own mode when the composer is empty. Text
-  // typed there since stays, below the draft, with the caret on the same character it was on.
-  function giveBack(draft: PromptInfo): keyof typeof givenBack {
+  const isServerCommand = (text: string) =>
+    text.startsWith("/") && sync.data.command.some((x) => x.name === text.split("\n")[0].split(" ")[0].slice(1))
+
+  // A draft the server turned down comes back to the composer, in its own mode when the composer is empty. Text typed
+  // there since stays, with the caret on the same character it was on, and Enter then sends both as a message.
+  function giveBack(draft: PromptInfo, place: FailedPromptPlace = "above"): keyof typeof givenBack {
     // Not sent after all, so a pick made by hand holds again, unless a change was followed since.
     const sent = adopted.sent
     if (sent && sent.draftID === draft.draftID && sent.sessionID === adopted.sessionID && sent.as === adopted.pick)
@@ -1635,12 +1745,13 @@ export function Prompt(props: PromptProps) {
       return "restored"
     }
     syncExtmarksWithPromptParts()
-    const merged = mergeFailedPrompt(draft, { ...store.prompt, input: input.plainText })
+    const merged = mergeFailedPrompt(draft, { ...store.prompt, input: input.plainText, mode: store.mode }, place, isServerCommand)
     if (!merged) return "present"
     const caret = readCaret()
     typing.replace(undefined, "merged_rejected_draft")
     input.setText(merged.prompt.input)
-    setStore("prompt", merged.prompt)
+    setStore("prompt", { input: merged.prompt.input, parts: merged.prompt.parts })
+    setStore("mode", "normal")
     restoreExtmarksFromParts(merged.prompt.parts)
     placeCaret({
       offset: merged.caret(caret.offset),
@@ -1648,14 +1759,29 @@ export function Prompt(props: PromptProps) {
         ? { selection: { start: merged.caret(caret.selection.start), end: merged.caret(caret.selection.end) } }
         : {}),
     })
-    return "merged"
+    return place === "above" ? "merged" : "below"
+  }
+
+  // Several drafts at once come back in the order they were sent. A command or shell line goes below what the person
+  // typed: above it, Enter would run it with that text as part of it.
+  function giveBackAll(drafts: readonly { created: number; runs: boolean; give(place: FailedPromptPlace): void }[]) {
+    const sent = drafts.toSorted((a, b) => a.created - b.created)
+    if (!input.plainText && store.prompt.parts.length === 0) return sent.forEach((draft) => draft.give("below"))
+    sent.filter((draft) => !draft.runs).toReversed().forEach((draft) => draft.give("above"))
+    sent.filter((draft) => draft.runs).forEach((draft) => draft.give("below"))
+  }
+
+  // The toast and the note below the prompt go away; the chat keeps the reason.
+  function keepRefusal(sent: Pick<SentKind, "messageID" | "sessionID" | "created">, answer: ServerAnswer | undefined, returned: Refusal["returned"]) {
+    if (answer) admission.refuse({ ...answer, messageID: sent.messageID, sessionID: sent.sessionID, created: sent.created, returned })
   }
 
   // The engine refused the prompt because this copy is not the session's execution home. Only a person who typed it
   // is told where the session runs and how to move it here; anything else gets the engine's own message.
   // Plugins hear of a typed refusal only once its draft is back, so the composer they see already holds it.
-  function refuseDivergence(refusal: ExecutionHomeDivergence, draft: PromptInfo, sent: SentKind) {
-    const restored = giveBack(draft)
+  function refuseDivergence(refusal: ExecutionHomeDivergence, draft: PromptInfo, sent: SentKind, answer: ServerAnswer | undefined, place: FailedPromptPlace) {
+    const restored = giveBack(draft, place)
+    keepRefusal(sent, answer, restored)
     const where = givenBack[restored]
     const notice = sent.typed ? divergenceNotice(refusal, where) : `Not sent (${refusal.message}) - ${where}`
     setUnsent(notice)
@@ -1667,7 +1793,7 @@ export function Prompt(props: PromptProps) {
       kind: sent.kind,
       parts: structuredClone(sent.parts),
       draft: structuredClone(draft),
-      restored,
+      restored: restored === "below" ? "merged" : restored,
     })
   }
 
@@ -1683,9 +1809,9 @@ export function Prompt(props: PromptProps) {
     }} />)
   }
 
-  function recoverArchived(details: SessionArchive.Details, draft: PromptInfo, send: () => void) {
+  function recoverArchived(details: SessionArchive.Details, draft: PromptInfo, send: () => void, place: FailedPromptPlace) {
     const newer = structuredClone(unwrap({ ...store.prompt, input: input.plainText, mode: store.mode, draftID: typing.draftID }))
-    giveBack(draft)
+    giveBack(draft, place)
     const restored = JSON.stringify({ input: input.plainText, parts: unwrap(store.prompt.parts) })
     showArchived(details, () => {
       if (JSON.stringify({ input: input.plainText, parts: unwrap(store.prompt.parts) }) === restored) {
@@ -1700,19 +1826,34 @@ export function Prompt(props: PromptProps) {
     }, true)
   }
 
-  function sendAction(send: (unarchive: boolean) => Promise<{ error?: unknown }>, draft: PromptInfo, unarchive: boolean, sent: SentKind) {
+  // The failure goes to the prompt that shows the session by then, which need not be this one.
+  function sendRun(send: (unarchive: boolean) => Promise<{ error?: unknown; response?: Response }>, unarchive: boolean, run: Omit<FailedRun, "error" | "status" | "unarchive">) {
+    const fail = (error: unknown, status?: number) =>
+      admission.failRun({ ...run, error, status, unarchive: () => sendRun(send, true, run) })
     void send(unarchive).then((result) => {
-      if (!result.error) return
-      const archive = archiveError(result.error)
-      if (archive) return recoverArchived(archive, draft, () => sendAction(send, draft, true, sent))
-      const divergence = executionHomeDivergence(result.error)
-      if (divergence) return refuseDivergence(divergence, draft, sent)
-      const notice = `Not sent (${errorMessage(result.error)}) - ${givenBack[giveBack(draft)]}`
-      toast.show({ title: "Failed to send prompt", message: notice, variant: "error" })
-    }).catch((error: unknown) => {
-      const notice = `Not sent (${errorMessage(error)}) - ${givenBack[giveBack(draft)]}`
-      toast.show({ title: "Failed to send prompt", message: notice, variant: "error" })
-    })
+      if (result.error) fail(result.error, result.response?.status)
+    }, fail)
+  }
+
+  function runFailed(run: FailedRun, place: FailedPromptPlace) {
+    const answer = serverAnswer(run.error, run.status)
+    const archive = answer && archiveError(run.error)
+    if (archive) return recoverArchived(archive, run.draft, run.unarchive, place)
+    const divergence = answer && executionHomeDivergence(run.error)
+    if (divergence) return refuseDivergence(divergence, run.draft, run, answer, place)
+    // The answer comes when the run is over, and no lookup follows it. So unless the server refused it beforehand it may
+    // have run, and the text comes back without a word that it did not.
+    if (!answer?.refused) {
+      const notice = `It isn't known whether this was sent (${errorMessage(run.error)}) - ${givenBack[giveBack(run.draft, place)]}`
+      setUnsent(notice)
+      toast.show({ title: "Outcome unknown", message: notice, variant: "warning" })
+      return
+    }
+    const returned = giveBack(run.draft, place)
+    keepRefusal(run, answer, returned)
+    const notice = `Not sent (${errorMessage(run.error)}) - ${givenBack[returned]}`
+    setUnsent(notice)
+    toast.show({ title: "Failed to send prompt", message: notice, variant: "error" })
   }
 
   // The guard gets a frozen copy; a throw, or an answer that is not a verdict (such as a Promise), is "unavailable".
@@ -1772,46 +1913,20 @@ export function Prompt(props: PromptProps) {
     return false
   }
 
-  createEffect(() => {
-    const rejected = admissions().filter((entry) => entry.state === "rejected")
-    untrack(() =>
-      rejected.forEach((entry) => {
-        if (!input || input.isDestroyed) return
-        const error = entry.error ?? "unknown error"
-        const archive = entry.archive
-        const body = structuredClone(unwrap(entry.body))
-        const claim = entry.claim && !entry.partial ? structuredClone(unwrap(entry.claim)) : undefined
-        // A store proxy cannot be structured-cloned, and the refusal reaches plugins as a clone.
-        const divergence = entry.divergence && structuredClone(unwrap(entry.divergence))
-        const draft = admission.release(entry.messageID)
-        if (!draft) return
-        if (claim) releaseAdmission({ sessionID: claim.sessionID, messageID: claim.messageID, reason: "rejected" })
-        if (archive) return recoverArchived(archive, draft, () => {
-          const verdict = claim ? askAdmissionGuard("claim", claim) : { status: "allow" as const }
-          if (claim && verdict.status !== "allow") {
-            if ("threw" in verdict) releaseAdmission({ sessionID: claim.sessionID, messageID: claim.messageID, reason: "not_dispatched" })
-            const reason = verdict.status === "duplicate" ? "already sent" : (verdict.detail ?? "duplicate check unavailable")
-            toast.show({ title: "Failed to send prompt", message: `Not sent (${reason}) - ${givenBack[giveBack(draft)]}`, variant: "error" })
-            return
-          }
-          admission.submit({
-            messageID: entry.messageID, sessionID: entry.sessionID, textPartID: entry.textPartID,
-            prompt: draft, body: { ...body, unarchive: true }, claim, typed: entry.typed,
-          })
-        })
-        if (divergence)
-          return refuseDivergence(divergence, draft, {
-            typed: entry.typed === true, messageID: entry.messageID, kind: "prompt", parts: body.parts ?? [],
-          })
-        const notice = `Not sent (${error}) - ${givenBack[giveBack(draft)]}`
-        setUnsent(notice)
-        toast.show({ title: "Failed to send prompt", message: notice, variant: "error" })
-      }),
-    )
-  })
-
   function resendUnconfirmed() {
     unconfirmed().forEach((entry) => void admission.resend(entry.messageID))
+  }
+
+  function restoreUnconfirmed() {
+    giveBackAll(unconfirmed().map((entry) => ({
+      created: entry.time.created,
+      runs: false,
+      give(place) {
+        const received = entry.stored ? "Message is already in the session" : "Prompt may already have been received"
+        const draft = admission.release(entry.messageID)
+        if (draft) setUnsent(`${received} - ${givenBack[giveBack(draft, place)]}`)
+      },
+    })))
   }
 
   const stashCommands = createMemo(() =>
@@ -1820,7 +1935,7 @@ export function Prompt(props: PromptProps) {
         title: "Resend unconfirmed prompt",
         name: "prompt.unconfirmed.resend",
         category: "Prompt",
-        enabled: unconfirmed().length > 0,
+        enabled: unconfirmed().some((entry) => !entry.stored),
         run: () => {
           resendUnconfirmed()
           dialog.clear()
@@ -1832,10 +1947,7 @@ export function Prompt(props: PromptProps) {
         category: "Prompt",
         enabled: unconfirmed().length > 0,
         run: () => {
-          unconfirmed().forEach((entry) => {
-            const draft = admission.release(entry.messageID)
-            if (draft) setUnsent(`Prompt may already have been received - ${givenBack[giveBack(draft)]}`)
-          })
+          restoreUnconfirmed()
           dialog.clear()
         },
       },
@@ -2057,6 +2169,24 @@ export function Prompt(props: PromptProps) {
     }
   })
 
+  // opencode binds the parent and previous/next keys to plain arrows, for a screen without a prompt. Here an empty
+  // prompt leaves the arrows to them, as the row below it says, and one with text keeps them for editing it.
+  useBindings(() => ({
+    target: inputTarget,
+    priority: 1,
+    enabled: inputTarget() !== undefined && !!subagent() && store.prompt.input === "",
+    bindings: ["session.parent", "session.child.previous", "session.child.next"].flatMap((command) =>
+      tuiConfig.keybinds.get(command),
+    ),
+  }))
+  useBindings(() => ({
+    target: inputTarget,
+    enabled: inputTarget() !== undefined && !!subagent() && store.prompt.input !== "" && !auto()?.visible,
+    bindings: ["input.move.left", "input.move.right", "input.move.up", "input.move.down"].flatMap((command) =>
+      tuiConfig.keybinds.get(command),
+    ),
+  }))
+
   let submitting = false
   async function submit(options: PromptSubmission = {}) {
     // Prevent overlapping invocations (e.g. a double-pressed Enter, or the
@@ -2108,6 +2238,7 @@ export function Prompt(props: PromptProps) {
       void exit()
       return true
     }
+    if (pausedWithParent()) return false
     const selectedModel = local.model.current()
     if (!selectedModel) {
       void promptModelWarning()
@@ -2218,9 +2349,7 @@ export function Prompt(props: PromptProps) {
         : []
 
     const messageID = retry?.messageID ?? Identifier.ascending("message")
-    const serverCommand =
-      inputText.startsWith("/") &&
-      sync.data.command.some((x) => x.name === inputText.split("\n")[0].split(" ")[0].slice(1))
+    const serverCommand = isServerCommand(inputText)
     const admissionRequest: TuiComposerAdmissionRequest | undefined =
       !options.skipDuplicateGuard && currentMode === "normal" && !serverCommand && admissionGuard.current
         ? {
@@ -2264,7 +2393,7 @@ export function Prompt(props: PromptProps) {
 
     if (store.mode === "shell") {
       move.startSubmit()
-      sendAction((unarchive) => sdk.client.session.shell({
+      sendRun((unarchive) => sdk.client.session.shell({
         sessionID,
         messageID,
         agent: agent.name,
@@ -2274,7 +2403,7 @@ export function Prompt(props: PromptProps) {
         },
         command: inputText,
         unarchive,
-      }), draft, unarchive, { typed: options.typed === true, messageID, kind: "shell", parts: [] })
+      }), unarchive, { draft, typed: options.typed === true, messageID, sessionID, created: timeMs, kind: "shell", parts: [] })
       setStore("mode", "normal")
     } else if (serverCommand) {
       move.startSubmit()
@@ -2286,7 +2415,7 @@ export function Prompt(props: PromptProps) {
       const args = firstLineArgs.join(" ") + (restOfInput ? "\n" + restOfInput : "")
       const fileParts = nonTextParts.filter((x) => x.type === "file")
 
-      sendAction((unarchive) => sdk.client.session.command({
+      sendRun((unarchive) => sdk.client.session.command({
         sessionID,
         messageID,
         command: command.slice(1),
@@ -2297,7 +2426,7 @@ export function Prompt(props: PromptProps) {
         parts: fileParts,
         unpause: true,
         unarchive,
-      }), draft, unarchive, { typed: options.typed === true, messageID, kind: "command", parts: fileParts })
+      }), unarchive, { draft, typed: options.typed === true, messageID, sessionID, created: timeMs, kind: "command", parts: fileParts })
     } else {
       // The claim is the last step before admission, with no await between, so nothing it allowed is left unsent.
       if (admissionRequest) {
@@ -2658,12 +2787,7 @@ export function Prompt(props: PromptProps) {
     return local.agent.color(agent.name)
   })
 
-  const showVariant = createMemo(() => {
-    const variants = local.model.variant.list()
-    if (variants.length === 0) return false
-    const current = local.model.variant.current()
-    return !!current
-  })
+  const shownVariant = createMemo(() => local.model.variant.shown())
 
   // Enter pressed on the instant startup prompt submits once the TUI has
   // resolved the agent, model and variant, and only if they are the ones the
@@ -2829,6 +2953,59 @@ export function Prompt(props: PromptProps) {
     })
   })
 
+  // This gives text back, so it comes after the mount above: that brings the text typed on another screen, and only
+  // into an empty prompt.
+  createEffect(() => {
+    if (!props.sessionID || !input || input.isDestroyed) return
+    const rejected = admissions().filter((entry) => entry.state === "rejected")
+    const failed = admission.takeFailedRuns(props.sessionID)
+    untrack(() =>
+      giveBackAll([
+        ...rejected.map((entry) => ({
+          created: entry.time.created, runs: false, give: (place: FailedPromptPlace) => promptRejected(entry, place),
+        })),
+        ...failed.map((run) => ({ created: run.created, runs: true, give: (place: FailedPromptPlace) => runFailed(run, place) })),
+      ]),
+    )
+  })
+
+  function promptRejected(entry: ReturnType<typeof admissions>[number], place: FailedPromptPlace) {
+    const error = entry.error ?? "unknown error"
+    const archive = entry.archive
+    const body = structuredClone(unwrap(entry.body))
+    const claim = entry.claim ? structuredClone(unwrap(entry.claim)) : undefined
+    // A store proxy cannot be structured-cloned, and the refusal reaches plugins as a clone.
+    const divergence = entry.divergence && structuredClone(unwrap(entry.divergence))
+    const { messageID, sessionID } = entry
+    const created = entry.time.created
+    const answer = entry.answer && structuredClone(unwrap(entry.answer))
+    const draft = admission.release(entry.messageID)
+    if (!draft) return
+    if (claim) releaseAdmission({ sessionID: claim.sessionID, messageID: claim.messageID, reason: "rejected" })
+    if (archive) return recoverArchived(archive, draft, () => {
+      const verdict = claim ? askAdmissionGuard("claim", claim) : { status: "allow" as const }
+      if (claim && verdict.status !== "allow") {
+        if ("threw" in verdict) releaseAdmission({ sessionID: claim.sessionID, messageID: claim.messageID, reason: "not_dispatched" })
+        const reason = verdict.status === "duplicate" ? "already sent" : (verdict.detail ?? "duplicate check unavailable")
+        toast.show({ title: "Failed to send prompt", message: `Not sent (${reason}) - ${givenBack[giveBack(draft)]}`, variant: "error" })
+        return
+      }
+      admission.submit({
+        messageID: entry.messageID, sessionID: entry.sessionID, textPartID: entry.textPartID,
+        prompt: draft, body: { ...body, unarchive: true }, claim, typed: entry.typed,
+      })
+    }, place)
+    if (divergence)
+      return refuseDivergence(divergence, draft, {
+        typed: entry.typed === true, messageID, sessionID, created, kind: "prompt", parts: body.parts ?? [],
+      }, answer, place)
+    const returned = giveBack(draft, place)
+    keepRefusal({ messageID, sessionID, created }, answer, returned)
+    const notice = `Not sent (${error}) - ${givenBack[returned]}`
+    setUnsent(notice)
+    toast.show({ title: "Failed to send prompt", message: notice, variant: "error" })
+  }
+
   // An Enter still waiting when this prompt closes or stops owning the draft is not carried out later: what took the
   // prompt away, such as a permission, may have changed what the person wants to say. The text says it was not sent.
   function interruptStartup() {
@@ -2984,9 +3161,14 @@ export function Prompt(props: PromptProps) {
       agent: agent.name,
       providerID: model.providerID,
       modelID: model.modelID,
-      variant: showVariant() ? local.model.variant.current() : undefined,
+      variant: local.model.variant.current(),
+      defaultVariant: shownVariant()?.picked === false ? shownVariant()?.name : undefined,
     }
   })
+  // What the instant screen named without a pick. A cache from before that was recorded named none.
+  function sameDefaultVariant(cached: InstantCache.Selection, current: InstantCache.Selection) {
+    return cached.defaultVariant === undefined || cached.defaultVariant === current.defaultVariant
+  }
   function sameStartupSelection(expected: InstantCache.Selection, current: ReturnType<typeof startupSelection>) {
     return current !== undefined && current.agent === expected.agent && current.providerID === expected.providerID &&
       current.modelID === expected.modelID && current.variant === expected.variant
@@ -3052,7 +3234,7 @@ export function Prompt(props: PromptProps) {
       (explicit.model.providerID !== cached.providerID || explicit.model.modelID !== cached.modelID))
     const cachedMatches = cached ? (explicit?.agent !== undefined || current.agent === cached.agent) &&
       (otherModel || explicit?.model !== undefined || (current.providerID === cached.providerID && current.modelID === cached.modelID)) &&
-      (otherModel || explicit?.variant !== undefined || current.variant === cached.variant) : !!request
+      (otherModel || explicit?.variant !== undefined || (current.variant === cached.variant && sameDefaultVariant(cached, current))) : !!request
     const same = cachedMatches && (notice.mountedEnter === "settled" ||
       (!startupPickUnknown() && profileReady && (!request?.profile || (!!appliedProfile && matches(appliedProfile)))))
     if (!same || !optionsReady) {
@@ -3127,6 +3309,7 @@ export function Prompt(props: PromptProps) {
         provider: currentProviderLabel(),
       },
       variant: selection.variant,
+      defaultVariant: selection.defaultVariant,
       auto: local.permission.mode === "auto",
     }
     const session = props.sessionID ? sync.session.get(props.sessionID) : undefined
@@ -3153,7 +3336,7 @@ export function Prompt(props: PromptProps) {
               entry: {
                 ...selected,
                 title: session.title,
-                child: !!session.parentID,
+                child: !!session.parentID && !tuiConfig.subagent?.sidebar,
                 usage: used ? [used.context, used.cost].filter(Boolean).join(" · ") : undefined,
               },
             }
@@ -3171,7 +3354,7 @@ export function Prompt(props: PromptProps) {
   }
   const modelMetaAlpha = createFadeIn(() => !!local.agent.current() && store.mode === "normal", animationsEnabled)
   const variantMetaAlpha = createFadeIn(
-    () => !!local.agent.current() && store.mode === "normal" && showVariant(),
+    () => !!local.agent.current() && store.mode === "normal" && !!shownVariant(),
     animationsEnabled,
   )
   const borderHighlight = createMemo(() => tint(theme.border, highlight(), agentMetaAlpha()))
@@ -3195,21 +3378,24 @@ export function Prompt(props: PromptProps) {
   })
   // Rows the prompt takes around its text area, measured once it is laid out: the status row can
   // wrap. Sizes change one renderable at a time during a layout pass, so it reads them after it.
-  const [chrome, setChrome] = createSignal(TuiLayout.promptChromeRows(1, TuiLayout.optionsSummaryRows(showSummary())))
+  const [chrome, setChrome] = createSignal(TuiLayout.promptChromeRows(1))
   const measureChrome = () =>
     queueMicrotask(() => {
       if (!anchor || !input || anchor.isDestroyed || input.isDestroyed || props.visible === false) return
       setChrome(anchor.height - input.height)
     })
   // The home prompt (no session) takes the home.prompt_* heights, falling back to prompt.*.
-  const rows = createMemo(() =>
-    TuiLayout.promptRows({
+  const offered = useContext(PromptSpace)
+  const rows = createMemo(() => {
+    const space = offered()
+    return TuiLayout.promptRows({
       min: (props.sessionID ? undefined : tuiConfig.home?.prompt_min_height) ?? tuiConfig.prompt?.min_height,
       max: (props.sessionID ? undefined : tuiConfig.home?.prompt_max_height) ?? tuiConfig.prompt?.max_height,
       terminalHeight: dimensions().height,
-      space: props.space === undefined ? undefined : props.space - chrome(),
-    }),
-  )
+      space: space === undefined ? undefined : space - chrome(),
+      keep: props.sessionID ? TuiLayout.Session.transcriptMinRows : 0,
+    })
+  })
   // A click on a paste placeholder opens its text; the press has already put the caret there.
   const pasteClick = onClick(() => {
     if (!disabled()) openPaste()
@@ -3374,15 +3560,29 @@ export function Prompt(props: PromptProps) {
             flexShrink={0}
             paddingTop={TuiLayout.Prompt.metaPaddingTop}
             gap={TuiLayout.Prompt.metaGap}
-            justifyContent="space-between"
           >
-            <box flexDirection="row" gap={1}>
+            <box flexDirection="row" gap={1} flexGrow={1} flexShrink={1} minWidth={0} overflow="hidden">
               <Show when={local.agent.current()} fallback={<box height={1} />}>
                 {(agent) => (
                   <>
+                    <Show when={subagent()}>
+                      {(place) => (
+                        <>
+                          <text fg={fadeColor(theme.text, agentMetaAlpha())}>
+                            Subagent{" "}
+                            <span style={{ fg: fadeColor(theme.textMuted, agentMetaAlpha()) }}>
+                              {place().index} of {place().total}
+                            </span>
+                          </text>
+                          <text fg={fadeColor(theme.textMuted, agentMetaAlpha())}>·</text>
+                        </>
+                      )}
+                    </Show>
                     <Show when={agentMeta(agent().name)}>
                       {(text) => (
                         <text
+                          wrapMode="none"
+                          flexShrink={0}
                           fg={fadeColor(highlight(), agentMetaAlpha())}
                           {...onClick(() => keymap.dispatchCommand("agent.list"))}
                         >
@@ -3391,31 +3591,41 @@ export function Prompt(props: PromptProps) {
                       )}
                     </Show>
                     <Show when={store.mode === "normal" && local.permission.mode === "auto"}>
-                      <text fg={fadeColor(theme.textMuted, agentMetaAlpha())}>auto</text>
+                      <text wrapMode="none" flexShrink={0} fg={fadeColor(theme.textMuted, agentMetaAlpha())}>auto</text>
                     </Show>
                     <Show when={store.mode === "normal"}>
                       <box flexDirection="row" gap={1}>
                         <Show when={agentMeta(agent().name) || local.permission.mode === "auto"}>
-                          <text fg={fadeColor(theme.textMuted, modelMetaAlpha())}>·</text>
+                          <text flexShrink={0} fg={fadeColor(theme.textMuted, modelMetaAlpha())}>·</text>
                         </Show>
-                        <box flexDirection="row" gap={1} {...onClick(() => keymap.dispatchCommand("model.list"))}>
+                        <box flexDirection="row" gap={1} flexShrink={0} {...onClick(() => keymap.dispatchCommand("model.list"))}>
                           <text
+                            wrapMode="none"
                             flexShrink={0}
                             fg={fadeColor(leader() ? theme.textMuted : theme.text, modelMetaAlpha())}
                           >
                             {currentModelID() ?? local.model.parsed().model}
                           </text>
                           <Show when={!currentModelID()}>
-                            <text flexShrink={0} fg={fadeColor(theme.textMuted, modelMetaAlpha())}>{currentProviderLabel()}</text>
+                            <text wrapMode="none" flexShrink={0} fg={fadeColor(theme.textMuted, modelMetaAlpha())}>{currentProviderLabel()}</text>
                           </Show>
                         </box>
-                        <Show when={showVariant()}>
-                          <text fg={fadeColor(theme.textMuted, variantMetaAlpha())}>·</text>
-                          <text {...onClick(() => keymap.dispatchCommand("variant.list"))}>
-                            <span style={{ fg: fadeColor(theme.warning, variantMetaAlpha()), bold: true }}>
-                              {local.model.variant.current()}
-                            </span>
-                          </text>
+                        <Show when={shownVariant()}>
+                          {(variant) => (
+                            <>
+                              <text flexShrink={0} fg={fadeColor(theme.textMuted, variantMetaAlpha())}>·</text>
+                              <text wrapMode="none" flexShrink={0} {...onClick(() => keymap.dispatchCommand("variant.list"))}>
+                                <span
+                                  style={{
+                                    fg: fadeColor(variant().picked ? theme.warning : theme.textMuted, variantMetaAlpha()),
+                                    bold: variant().picked,
+                                  }}
+                                >
+                                  {variant().name}
+                                </span>
+                              </text>
+                            </>
+                          )}
                         </Show>
                         <Show when={props.sessionID ? autoSwitch.view().notice : undefined}>
                           {(notice) => (
@@ -3432,20 +3642,29 @@ export function Prompt(props: PromptProps) {
               <text fg={theme.warning}>archived</text>
             </Show>
             <Show when={hasRightContent()}>
-              <box flexDirection="row" gap={1} alignItems="center">
+              <box
+                flexDirection="row"
+                gap={1}
+                alignItems="center"
+                // A plugin slot that draws nothing takes no gap either.
+                marginLeft={rightWidth() ? 0 : -TuiLayout.Prompt.metaGap}
+                onSizeChange={function () {
+                  // `width` reads 1 for an empty box; the layout knows it is 0.
+                  setRightWidth(this.getLayoutNode().getComputedLayout().width)
+                }}
+              >
                 {props.right}
               </box>
             </Show>
+            <Show when={store.mode === "normal" && showAdvanced()}>
+              <AdvancedLine
+                changed={changedOptions()}
+                shortcut={promptOptionsKey()}
+                fade={(color) => fadeColor(color, modelMetaAlpha())}
+                onOpen={openAdvancedOptions}
+              />
+            </Show>
           </box>
-          <Show when={store.mode === "normal" && showSummary()}>
-            <box flexDirection="row" flexShrink={0} overflow="hidden">
-              <text wrapMode="none" {...onClick(openAdvancedOptions)}>
-                <span style={{ fg: fadeColor(theme.text, modelMetaAlpha()) }}>{summary().lead}</span>
-                <span style={{ fg: fadeColor(theme.warning, modelMetaAlpha()) }}>{summary().changed}</span>
-                <span style={{ fg: fadeColor(theme.textMuted, modelMetaAlpha()) }}>{summary().hint}</span>
-              </text>
-            </box>
-          </Show>
           <Show when={props.sessionID && store.mode === "normal" ? autoSwitch.view().active : undefined}>
             {(active) => (
               <box flexDirection="column" flexShrink={0}>
@@ -3481,7 +3700,14 @@ export function Prompt(props: PromptProps) {
             )}
           </Show>
         </PromptFrame>
-        <box width="100%" flexDirection="row" justifyContent="space-between">
+        <box
+          width="100%"
+          flexDirection="row"
+          justifyContent="space-between"
+          onSizeChange={function () {
+            setStatusWidth(this.width)
+          }}
+        >
           <Switch>
             <Match when={sealed()}>
               <box paddingLeft={3} flexGrow={1} flexShrink={1}>
@@ -3563,9 +3789,14 @@ export function Prompt(props: PromptProps) {
                       setStageWidth(this.width)
                     }}
                   >
-                    <text fg={theme.textMuted} wrapMode="none">
-                      {stageText()}
-                    </text>
+                    <Show
+                      when={!pausedWithParent()}
+                      fallback={<StatusMessage title="Session paused" text={pausedAbove} fg={theme.warning} />}
+                    >
+                      <text fg={theme.textMuted} wrapMode="none">
+                        {stageText()}
+                      </text>
+                    </Show>
                   </box>
                 </Show>
                 {/* Only a notice gives way here; the interrupt hint stays whole beside a stage or a retry error. */}
@@ -3601,7 +3832,9 @@ export function Prompt(props: PromptProps) {
             </Match>
             <Match when={paused()}>
               <box flexDirection="row" gap={TuiLayout.Prompt.statusGap} paddingLeft={3} flexShrink={0}>
-                <text fg={theme.warning}>paused</text>
+                <Show when={!pausedWithParent()}>
+                  <text fg={theme.warning}>paused</text>
+                </Show>
                 <StatusButton label="/unpause" onPress={() => pauseAction("unpause")} />
               </box>
               {/* Only the message gives way, down to its ellipsis. /discard drops work, so it is named here but only typed. */}
@@ -3615,7 +3848,11 @@ export function Prompt(props: PromptProps) {
               >
                 <StatusMessage
                   title="Session paused"
-                  text={[pauseTools().deferred > 0 && `${pauseTools().deferred} deferred, /discard`, paused()?.reason]
+                  text={[
+                    pausedWithParent() && pausedAbove,
+                    pauseTools().deferred > 0 && `${pauseTools().deferred} deferred, /discard`,
+                    paused()?.reason,
+                  ]
                     .filter(Boolean)
                     .join(" · ")}
                   fg={paused()?.error ? theme.error : theme.textMuted}
@@ -3688,6 +3925,20 @@ export function Prompt(props: PromptProps) {
                 <text fg={theme.accent}>(new working copy)</text>
               </box>
             </Match>
+            <Match when={!props.hint && outcome()}>
+              {(state) => {
+                const color = () => (state() === "finished" ? theme.success : theme.textMuted)
+                return (
+                  <box marginLeft={TuiLayout.Prompt.statusInset}>
+                    <text>
+                      <span style={{ bg: color(), fg: selectedForeground(theme, color()), bold: true }}>
+                        {state() === "finished" ? " FINISHED " : " IDLE "}
+                      </span>
+                    </text>
+                  </box>
+                )
+              }}
+            </Match>
             <Match when={true}>
               {props.hint ?? (
                 <Show when={props.sessionID} fallback={<text />}>
@@ -3696,7 +3947,7 @@ export function Prompt(props: PromptProps) {
                       fg={theme.textMuted}
                       {...onClick(() => copyText(clipboard, toast.show, location()?.directory ?? paths.cwd))}
                     >
-                      {location()?.directory ?? paths.cwd}
+                      {displayPath(location()?.directory ?? paths.cwd, paths.home, tuiConfig.path_display?.roots)}
                     </text>
                   </box>
                 </Show>
@@ -3736,6 +3987,7 @@ export function Prompt(props: PromptProps) {
                           wrapMode="none"
                           {...onClick(() => keymap.dispatchCommand("opencode.status"))}
                         >
+                          {runtime() ? `${runtime()} · ` : ""}
                           <span style={{ fg: item().colors.context }}>{item().context}</span>
                           {item().cost ? " · " : ""}
                           <span style={{ fg: item().colors.cost }}>{item().cost ?? ""}</span>
@@ -3743,14 +3995,19 @@ export function Prompt(props: PromptProps) {
                       )}
                     </Match>
                     <Match when={true}>
+                      <Show when={runtime()}>{(text) => <text fg={theme.textMuted}>{text()}</text>}</Show>
                       <text fg={theme.text} {...onClick(() => keymap.dispatchCommand("agent.cycle"))}>
                         {agentShortcut()} <span style={{ fg: theme.textMuted }}>agents</span>
                       </text>
                     </Match>
                   </Switch>
-                  <text fg={theme.text} {...onClick(() => keymap.dispatchCommand("command.palette.show"))}>
-                    {paletteShortcut()} <span style={{ fg: theme.textMuted }}>commands</span>
-                  </text>
+                  <For each={statusKeys()}>
+                    {(key) => (
+                      <text fg={theme.text} wrapMode="none" {...onClick(() => keymap.dispatchCommand(key.command))}>
+                        {key.shortcut} <span style={{ fg: theme.textMuted }}>{key.label}</span>
+                      </text>
+                    )}
+                  </For>
                 </Match>
                 <Match when={store.mode === "shell"}>
                   <text fg={theme.text}>

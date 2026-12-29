@@ -112,7 +112,7 @@ const settings: [string, { syntax?: { tool_output: Record<string, string>; file_
 for (const [name, syntax] of settings)
   test(`with ${name}, tool data keeps its times and tool prose shows them on the viewer's clock`, async () => {
     const config = { tool_output: { collapse: { generic: "never" as const } }, ...syntax }
-    await withApp({ width: 160, config }, async (rig) => {
+    await withApp({ width: 160, height: 60, config }, async (rig) => {
       await rig.ready("second answer")
       answer(rig)
       tool(rig, 0, "probe_json", `{"deployed": "${json}"}`)

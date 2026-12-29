@@ -10,7 +10,7 @@ import { useTerminalDimensions } from "@opentui/solid"
 import { useCommandShortcut, useOpencodeKeymap } from "../../keymap"
 import { isClick } from "../../ui/click"
 
-export function SubagentFooter() {
+export function SubagentFooter(props: { index: number; total: number }) {
   const route = useRouteData("session")
   const sync = useSync()
   const local = useLocal()
@@ -18,20 +18,10 @@ export function SubagentFooter() {
   const session = createMemo(() => sync.session.get(route.sessionID))
 
   const subagentInfo = createMemo(() => {
-    const s = session()
-    if (!s) return { label: "Subagent", index: 0, total: 0 }
     // The task tool titles a child `<description> (@<agent> subagent)`, and agent names may hold spaces.
-    const agentMatch = s.title.match(/\(@(.+) subagent\)$/)
+    const agentMatch = session()?.title.match(/\(@(.+) subagent\)$/)
     const label = (agentMatch && local.agent.label(agentMatch[1], "notices")) || "Subagent"
-
-    if (!s.parentID) return { label, index: 0, total: 0 }
-
-    const siblings = sync.data.session
-      .filter((x) => x.parentID === s.parentID)
-      .toSorted((a, b) => a.time.created - b.time.created)
-    const index = siblings.findIndex((x) => x.id === s.id)
-
-    return { label, index: index + 1, total: siblings.length }
+    return { label, index: props.index, total: props.total }
   })
 
   const usage = createMemo(() => {

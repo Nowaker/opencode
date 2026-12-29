@@ -47,9 +47,18 @@ export const BusyIndicator = Schema.Literals(["scanner", "spinner"]).annotate({
     "the turn is alive on a host too lagged to draw the scanner's frames",
   ].join(" "),
 })
+export const CopyMode = Schema.Literals(["shown", "expanded"]).annotate({
+  description: [
+    "What copying selected text takes from collapsed parts: 'shown' (default) copies exactly what the screen shows,",
+    "hints such as 'Click to expand' included, 'expanded' copies as if everything were expanded, without the hints.",
+    "A selection that starts or ends inside a collapsed part copies that part as shown. 'Switch copy mode' in the",
+    "command palette changes it until the TUI exits",
+  ].join(" "),
+})
+export type CopyMode = Schema.Schema.Type<typeof CopyMode>
 export const ModelLabel = Schema.Literals(["name", "id"]).annotate({
   description:
-    "How message footers and the prompt label a model: 'name' (default) shows its display name, 'id' shows providerID/modelID, e.g. anthropic/claude-sonnet-4-5",
+    "How message footers, the prompt and the model lists label a model: 'name' (default) shows its display name, 'id' shows providerID/modelID, e.g. anthropic/claude-sonnet-4-5",
 })
 export const Syntax = Schema.Struct({
   bash: Schema.optional(Schema.Boolean).annotate({
@@ -78,6 +87,10 @@ export const Syntax = Schema.Struct({
   user_messages: Schema.optional(Schema.Boolean).annotate({
     description:
       "Color the markdown in your submitted messages: headings, numbered and bulleted lists, `inline code`, fenced code blocks in their language, emphasis, links, quotes and tables. The text is shown exactly as typed and wraps as it does plain (default: false)",
+  }),
+  yaml_text: Schema.optional(Schema.Boolean).annotate({
+    description:
+      "Color YAML in the text of prompts and answers like a tool input block: two or more lines of 'key: value' in a row, with the nested lines among them. Code blocks, lists, inline code and bold text keep their own colors, and copying gives the same as before. A text block with more than 200 such lines stays plain (default: false)",
   }),
   answer_colors: Schema.optional(Schema.Boolean).annotate({
     description:
@@ -167,11 +180,27 @@ export const Sidebar = Schema.Struct({
   hidden: Schema.optional(Schema.Array(Schema.String)).annotate({
     description: "Sidebar sections to hide, by name (context, mcp, lsp, todo, files) or plugin id",
   }),
+  float: Schema.optional(Schema.Boolean).annotate({
+    description:
+      "Beside a wide enough transcript, let a session sidebar whose content ends above the prompt lie over the transcript's top right corner instead of taking a column, so the transcript and the prompt have the whole width (default: false). A longer sidebar takes its column again",
+  }),
   mcp_summary: Schema.optional(SidebarMcpSummary),
   mcp_list: Schema.optional(SidebarMcpList),
+  mcp_access: Schema.optional(Schema.Boolean).annotate({
+    description:
+      "Grey the dot of an MCP server whose tools the session's agent and permissions deny, such as in a subagent started without MCP access, and read 'No access' in place of 'Connected' (default: false)",
+  }),
   todo_summary: Schema.optional(SidebarTodoSummary),
   todo_summary_style: Schema.optional(SidebarTodoSummaryStyle),
   todo_completed: Schema.optional(SidebarTodoCompleted),
+  todo_filter: Schema.optional(Schema.Boolean).annotate({
+    description:
+      "Show the buttons [ ] [•] [✓] at the right of the sidebar Todo heading, which show (green) or hide (red) the open, current and completed todos (default: false). What they hide is remembered",
+  }),
+  plugin_versions: Schema.optional(Schema.Array(Schema.String)).annotate({
+    description:
+      "Plugins whose checkout's version shows below OpenCode's at the bottom of the sidebar, written as they should read, such as 'OhMyOpenAgent' for a plugin configured from the directory oh-my-openagent (default: none). A plugin from npm, or one that is not configured, shows nothing",
+  }),
 }).annotate({ description: "Session sidebar settings" })
 export type Sidebar = Schema.Schema.Type<typeof Sidebar>
 
@@ -256,7 +285,7 @@ const footerElement = (description: string) =>
 export const Footer = Schema.Struct({
   agent: footerElement("The agent that ran a turn, in assistant footers. Applies to: assistant. Default: all."),
   model: footerElement(
-    "The model a turn ran on, in assistant footers; model_label picks its name or id. Applies to: assistant. Default: all.",
+    "The model a turn ran on, in assistant footers and in the box of a failed turn; model_label picks its name or id. Applies to: assistant, error. Default: all.",
   ),
   variant: footerElement(
     "The variant a turn ran with, such as its reasoning effort ('high'), after the model; turns without a variant show nothing. Applies to: assistant. Default: none, or all with the legacy footer_variant: true.",
@@ -272,12 +301,13 @@ export const Footer = Schema.Struct({
       "error (turn failed, in its error box),",
       "compaction (compaction started, in its divider).",
       "Default: the legacy timestamps list when set; otherwise prompts and turns follow /timestamps and /turn-times",
-      "(turn_timing.time for turns) and the other types are hidden.",
+      "(turn_timing.time for turns), a failed turn shows its time, and the other types are hidden.",
     ].join(" "),
   ),
   duration: footerElement(
     [
-      "How long an entry took. Applies to: assistant (the turn's own message), reasoning (the thinking block),",
+      "How long an entry took. Applies to: user (how long a prompt waited until a turn or step took it, from 10 seconds up),",
+      "assistant (the turn's own message), reasoning (the thinking block),",
       "tool (every tool call: while it runs, a stopwatch in whole seconds; once finished, tenths of a second up to 11 minutes).",
       "Default: reasoning; turns follow /turn-durations (turn_timing.duration); tool calls when the legacy",
       "timestamps list includes 'tool'.",
@@ -377,6 +407,7 @@ export function footerSelections(
         : pick([
             saved.timestamps === true && "user",
             (config.turn_timing?.time ?? saved.turnTime) === true && "assistant",
+            "error",
           ]),
     ),
     duration: element(
@@ -650,6 +681,12 @@ export const Transcript = Schema.Struct({
   keep_first_prompt: Schema.optional(Schema.Boolean).annotate({
     description: "Keep the session's first prompt at the top when older messages are hidden (default: true)",
   }),
+  collapse_saved_context: Schema.optional(Schema.Boolean).annotate({
+    description: [
+      "Show the saved context Vibeterm adds to a compaction summary as one line that a click opens; false shows it open.",
+      "Display only: the model reads it either way (default: true)",
+    ].join(" "),
+  }),
 }).annotate({ description: "Session transcript loading" })
 
 export const RevertFilesDefault = false
@@ -728,7 +765,7 @@ export const Prompt = Schema.Struct({
     description: [
       "Rows the prompt's text area grows to before it scrolls (default: a third of the terminal height, at least 6).",
       "A percentage such as '80%' is of the rows the prompt can have on screen after everything else's.",
-      "The prompt never grows past the screen",
+      "The prompt never grows past the screen. A session keeps four rows of the chat where there is room, and always one row to type in",
     ].join(" "),
   }),
   max_width: Schema.optional(Schema.Union([PromptSize, Schema.Literal("auto")])).annotate({
@@ -775,12 +812,45 @@ export const Prompt = Schema.Struct({
   }),
   options_summary: Schema.optional(Schema.Literals(["always", "changed", "never"])).annotate({
     description: [
-      "When the prompt shows its one-line summary of the advanced options under the agent and model, which a click",
-      "or prompt_options (ctrl+o) opens: 'changed' (default) only while an option differs from its default,",
+      "When the prompt's agent and model line ends with Advanced and the options changed from their defaults, which",
+      "a click or prompt_options (ctrl+o) opens: 'changed' (default) only while an option differs from its default,",
       "'always' also when none does, 'never' not at all; prompt_options opens the options either way.",
     ].join(" "),
   }),
+  runtime: Schema.optional(Schema.Boolean).annotate({
+    description: [
+      "Show how long the session has worked, such as '1m 28s total', before its context and cost below the prompt",
+      "(default: false). It counts every turn from its prompt to its last step, ticks while a turn runs,",
+      "and leaves out the time the session sat idle between turns",
+    ].join(" "),
+  }),
+  state_badge: Schema.optional(Schema.Boolean).annotate({
+    description: [
+      "Below the prompt of an idle session, show a FINISHED badge when its last turn completed or IDLE when it",
+      "was interrupted, failed or never ran, in place of the project path, which the sidebar also shows (default: false)",
+    ].join(" "),
+  }),
 }).annotate({ description: "Prompt settings" })
+
+export const Subagent = Schema.Struct({
+  prompt: Schema.optional(Schema.Boolean).annotate({
+    description: [
+      "Give a subagent's screen the session prompt, to send it prompts, switch its agent or model and interrupt it,",
+      "in place of its header row: its context, cost and parent/previous/next shortcuts then show below the prompt,",
+      "and 'Subagent 1 of 3' before its agent (default: false)",
+    ].join(" "),
+  }),
+  sidebar: Schema.optional(Schema.Boolean).annotate({
+    description: "Show the session sidebar on a subagent's screen as on its parent's (default: false)",
+  }),
+  order: Schema.optional(Schema.Literals(["created", "activity"])).annotate({
+    description: [
+      "The order the subagent previous/next keys walk a parent's subagents in: 'created' (default), oldest to newest;",
+      "'activity' the running ones first, oldest to newest, then the finished ones by last activity, most recent",
+      "first. Under 'activity' the first-subagent key opens the newest running one",
+    ].join(" "),
+  }),
+}).annotate({ description: "Subagent screen settings" })
 
 export const Input = Schema.Struct({
   line_discard: Schema.optional(Schema.Literals(["bash", "zsh"])).annotate({
@@ -830,6 +900,17 @@ export const Startup = Schema.Struct({
       "Capture keys typed while opencode starts and put them in the prompt once it appears; Enter is dropped (default: true)",
   }),
 }).annotate({ description: "Startup settings" })
+
+export const PathDisplay = Schema.Struct({
+  roots: Schema.optional(Schema.Array(Schema.String)).annotate({
+    description:
+      "Directories that hold your projects, such as '~/projects'. The prompt, the sidebar and the home screen show a directory inside one by its path below it, such as 'group/app' for ~/projects/group/app; the deepest one wins. Any other directory shows in full, with your home directory as ~ (default: none)",
+  }),
+  open_branch: Schema.optional(Schema.Boolean).annotate({
+    description:
+      "A click on the branch after the directory in the sidebar and on the home screen opens it on GitLab, GitHub or wherever its remote is, instead of copying the directory (default: false)",
+  }),
+}).annotate({ description: "How directories show in the prompt, the sidebar and the home screen" })
 
 const AgentDisplayName = (where: string, fallback: string) =>
   Schema.optional(Schema.Literals(["full", "shortened", "none"])).annotate({
@@ -888,6 +969,7 @@ export const Info = Schema.Struct({
   leader_timeout: Schema.optional(LeaderTimeout),
   attention: Schema.optional(Attention),
   prompt: Schema.optional(Prompt),
+  subagent: Schema.optional(Subagent),
   input: Schema.optional(Input),
   home: Schema.optional(Home),
   startup: Schema.optional(Startup),
@@ -896,6 +978,7 @@ export const Info = Schema.Struct({
   diff_style: Schema.optional(DiffStyle),
   busy_indicator: Schema.optional(BusyIndicator),
   vibeterm_color: Schema.optional(VibetermColor),
+  copy_mode: Schema.optional(CopyMode),
   keep_scroll_on_submit: Schema.optional(Schema.Boolean).annotate({
     description:
       "Keep the session scroll position when a prompt is submitted instead of jumping to the bottom (default: false). Set here, it decides on every start and /keep-scroll lasts until the TUI exits; unset, /keep-scroll is remembered",
@@ -909,6 +992,7 @@ export const Info = Schema.Struct({
   }),
   footer: Schema.optional(Footer),
   agent_display: Schema.optional(AgentDisplay),
+  path_display: Schema.optional(PathDisplay),
   datetime_format: Schema.optional(DateTimeFormat),
   tool_output: Schema.optional(ToolOutput),
   tool_input: Schema.optional(ToolInput),

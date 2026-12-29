@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
-import type { SessionStatus } from "@opencode-ai/sdk/v2"
-import { createHistoryResidency } from "../../src/context/history-residency"
+import type { Part, SessionStatus } from "@opencode-ai/sdk/v2"
+import { createHistoryResidency, settledPart } from "../../src/context/history-residency"
 
 const route = { directory: "/project" }
 // Runs every microtask and promise reaction queued so far.
@@ -57,4 +57,17 @@ test("dispose cancels a pending retry, and a retry that runs anyway asks nothing
   await settle()
   expect(state.asked()).toBe(1)
   expect(state.dropped).toEqual([])
+})
+
+test.each([
+  ["text", undefined, true],
+  ["text", null, true],
+  ["text", { start: 1 }, false],
+  ["text", { start: 1, end: null }, false],
+  ["text", { start: 1, end: 2 }, true],
+  ["reasoning", null, false],
+  ["reasoning", { start: 1, end: null }, false],
+  ["reasoning", { start: 1, end: 2 }, true],
+])("a %s part with time %j is settled: %p", (type, time, settled) => {
+  expect(settledPart({ id: "prt_a", sessionID: "ses_a", messageID: "msg_a", type, text: "", time } as unknown as Part)).toBe(settled)
 })

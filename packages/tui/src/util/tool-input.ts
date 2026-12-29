@@ -122,6 +122,16 @@ export function formatToolInput(input: unknown, width?: number, maxRows?: number
   return { rows: rows.slice(0, maxRows), overflow: true }
 }
 
+/** `rows` as plain text, the way they are drawn. */
+export function toolInputText(rows: readonly ToolInputRow[]) {
+  return rows.map((row) => row.map((segment) => segment.text).join("")).join("\n")
+}
+
+/** How many of `full`'s rows the collapsed `rows` do not show whole. */
+export function hiddenRows(full: readonly ToolInputRow[], rows: readonly ToolInputRow[]) {
+  return full.length - rows.filter((row) => row.at(-1)?.kind !== "fold").length
+}
+
 // `text` cut to at most `room` columns, its last column a `…` when anything was cut.
 export function truncate(text: string, room: number) {
   if (stringWidth(text) <= room) return text

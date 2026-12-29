@@ -38,6 +38,7 @@
 
 - `packages/tui`: `test/util/answer-color.test.ts` checks the five hues in every built-in theme, dark and light; `test/routes/session/answer-colors.test.tsx` runs the whole app on text, a heading, a list and a table, with copying and Find. With the Find, copy, `test/ui` and `test/util` tests 537 pass. `bun typecheck` clean.
 - Manual surface, from source on the NAS in a throwaway tmux at 120 and 60 columns, on and off, and in the solarized theme.
+- 2026-12-29, merged with `dev-nowaker` `3220680687`: `linkColor` now sits in `SpeechText`, so a summary's saved context has the colors too; contrast is measured by the `contrast` that landed meanwhile. A colored word inside a `key: value` line keeps its color, with a test in `yaml-text.test.tsx`.
 
 ## Timeline
 

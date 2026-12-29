@@ -8,6 +8,7 @@ import { EventV2Bridge } from "@/event-v2-bridge"
 import { EventV2 } from "@opencode-ai/core/event"
 import { VcsEvent } from "@opencode-ai/schema/vcs-event"
 import { snapshotWriters } from "@/snapshot/writers"
+import { BranchPage } from "./branch-page"
 
 const PATCH_CONTEXT_LINES = 2_147_483_647
 const MAX_PATCH_BYTES = 10_000_000
@@ -244,6 +245,18 @@ export const Info = Schema.Struct({
 }).annotate({ identifier: "VcsInfo" })
 export type Info = Schema.Schema.Type<typeof Info>
 
+export const BranchPageInfo = Schema.Struct({
+  branch: Schema.optional(Schema.String),
+  remote: Schema.optional(Schema.String).annotate({ description: "Name of the remote the branch belongs to" }),
+  url: Schema.optional(Schema.String).annotate({
+    description: "The branch's page on GitLab, GitHub or another forge; absent when its remote does not have it",
+  }),
+  alias: Schema.optional(Schema.String).annotate({
+    description: "The remote's host when it looks like an SSH alias, which names no web address; there is no url then",
+  }),
+}).annotate({ identifier: "VcsBranchPage" })
+export type BranchPageInfo = Schema.Schema.Type<typeof BranchPageInfo>
+
 export const FileDiff = Schema.Struct({
   file: Schema.String,
   // Mirrors Snapshot.FileDiff (see #26574). The current producer always
@@ -283,6 +296,7 @@ export interface Interface {
   readonly init: () => Effect.Effect<void>
   readonly branch: () => Effect.Effect<string | undefined>
   readonly defaultBranch: () => Effect.Effect<string | undefined>
+  readonly branchPage: () => Effect.Effect<BranchPageInfo>
   readonly status: () => Effect.Effect<FileStatus[]>
   readonly diff: (mode: Mode, options?: DiffOptions) => Effect.Effect<FileDiff[]>
   readonly diffRaw: () => Effect.Effect<string>
@@ -345,6 +359,16 @@ const layer: Layer.Layer<Service, never, Git.Service | EventV2Bridge.Service> = 
       }),
       defaultBranch: Effect.fn("Vcs.defaultBranch")(function* () {
         return yield* InstanceState.use(state, (x) => x.root?.name)
+      }),
+      branchPage: Effect.fn("Vcs.branchPage")(function* () {
+        const ctx = yield* InstanceState.context
+        if (ctx.project.vcs !== "git") return {}
+        const branch = yield* git.branch(ctx.directory)
+        if (!branch) return {}
+        const remote = yield* git.branchRemote(ctx.directory, branch)
+        if (!remote) return { branch }
+        const page = BranchPage.find(remote.url, branch)
+        return { branch, remote: remote.name, ...(remote.pushed || page.alias ? page : {}) }
       }),
       status: Effect.fn("Vcs.status")(function* () {
         const ctx = yield* InstanceState.context

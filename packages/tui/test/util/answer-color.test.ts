@@ -2,7 +2,7 @@ import { expect, test } from "bun:test"
 import { RGBA } from "@opentui/core"
 import { DEFAULT_THEMES, resolveTheme } from "../../src/theme"
 import { answerColor } from "../../src/theme/answer-color"
-import { contrastRatio } from "../../src/util/contrast"
+import { contrast } from "../../src/util/contrast"
 
 const names = ["red", "green", "yellow", "blue", "purple"]
 const themes = Object.entries(DEFAULT_THEMES).flatMap(([name, theme]) =>
@@ -15,7 +15,7 @@ test("every named color can be read, and told from the others, in every theme", 
     const colors = names.map((name) => answerColor(`color:${name}`, theme, true)!)
     return [
       ...colors.flatMap((color, index) =>
-        theme.background.a > 0 && contrastRatio(color, theme.background) < 3 ? [`${title}: ${names[index]}`] : [],
+        theme.background.a > 0 && contrast(color, theme.background) < 3 ? [`${title}: ${names[index]}`] : [],
       ),
       ...(new Set(colors.map(String)).size < names.length ? [`${title}: two names look the same`] : []),
     ]

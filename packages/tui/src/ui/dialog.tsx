@@ -8,10 +8,19 @@ import { useToast } from "./toast"
 import { Flag } from "@opencode-ai/core/flag/flag"
 import { useBindings, useOpencodeModeStack } from "../keymap"
 import { useClipboard } from "../context/clipboard"
+import { useTuiConfig } from "../config"
+import { copiedMessage, copyMode, selectedText } from "./collapsed-copy"
+
+type DialogSize = "medium" | "large" | "xlarge"
+
+const WIDTH = { medium: 60, large: 88, xlarge: 116 } as const
+
+/** The columns a dialog of `size` has on a terminal `columns` wide. */
+export const dialogWidth = (size: DialogSize, columns: number) => Math.min(WIDTH[size], columns - 2)
 
 export function Dialog(
   props: ParentProps<{
-    size?: "medium" | "large" | "xlarge"
+    size?: DialogSize
     onClose: () => void
   }>,
 ) {
@@ -20,11 +29,6 @@ export function Dialog(
   const renderer = useRenderer()
 
   let dismiss = false
-  const width = () => {
-    if (props.size === "xlarge") return 116
-    if (props.size === "large") return 88
-    return 60
-  }
 
   return (
     <box
@@ -57,8 +61,7 @@ export function Dialog(
           dismiss = false
           e.stopPropagation()
         }}
-        width={width()}
-        maxWidth={dimensions().width - 2}
+        width={dialogWidth(props.size ?? "medium", dimensions().width)}
         backgroundColor={theme.backgroundPanel}
         paddingTop={1}
       >
@@ -73,8 +76,9 @@ function init() {
     stack: [] as {
       element: JSX.Element
       onClose?: () => void
+      back?: () => void
     }[],
-    size: "medium" as "medium" | "large" | "xlarge",
+    size: "medium" as DialogSize,
   })
 
   const renderer = useRenderer()
@@ -104,6 +108,18 @@ function init() {
     }, 1)
   }
 
+  function clear(options?: { readonly restoreFocus?: boolean }) {
+    if (options?.restoreFocus === false) focus = null
+    for (const item of store.stack) {
+      if (item.onClose) item.onClose()
+    }
+    batch(() => {
+      setStore("size", "medium")
+      setStore("stack", [])
+    })
+    if (options?.restoreFocus !== false) refocus()
+  }
+
   useBindings(() => ({
     enabled: store.stack.length > 0 && !renderer.getSelection()?.getSelectedText(),
     bindings: [
@@ -116,6 +132,7 @@ function init() {
             renderer.clearSelection()
           }
           const current = store.stack.at(-1)
+          if (current?.back) return current.back()
           current?.onClose?.()
           setStore("stack", store.stack.slice(0, -1))
           refocus()
@@ -139,18 +156,15 @@ function init() {
   }))
 
   return {
-    clear(options?: { readonly restoreFocus?: boolean }) {
-      if (options?.restoreFocus === false) focus = null
-      for (const item of store.stack) {
-        if (item.onClose) item.onClose()
-      }
-      batch(() => {
-        setStore("size", "medium")
-        setStore("stack", [])
-      })
-      if (options?.restoreFocus !== false) refocus()
+    clear,
+    /** One step back: to the dialog the shown one was opened from, if it named one, else closed. */
+    back() {
+      const step = store.stack.at(-1)?.back
+      if (step) return step()
+      clear()
     },
-    replace(input: any, onClose?: () => void) {
+    /** `back` opens the dialog this one was opened from; Escape then goes there instead of closing. */
+    replace(input: any, onClose?: () => void, back?: () => void) {
       if (store.stack.length === 0) {
         focus = renderer.currentFocusedRenderable
         focus?.blur()
@@ -163,6 +177,7 @@ function init() {
         {
           element: input,
           onClose,
+          back,
         },
       ])
     },
@@ -172,7 +187,7 @@ function init() {
     get size() {
       return store.size
     },
-    setSize(size: "medium" | "large" | "xlarge") {
+    setSize(size: DialogSize) {
       setStore("size", size)
     },
   }
@@ -187,12 +202,15 @@ export function DialogProvider(props: ParentProps) {
   const renderer = useRenderer()
   const toast = useToast()
   const clipboard = useClipboard()
+  const tuiConfig = useTuiConfig()
 
   function copySelection() {
-    const text = renderer.getSelection()?.getSelectedText()
-    if (!text || !clipboard.write) return false
+    const selection = renderer.getSelection()
+    if (!selection || !clipboard.write) return false
+    const { text, hiddenLines } = selectedText(selection, copyMode(tuiConfig))
+    if (!text) return false
     void clipboard.write(text).then(
-      () => toast.show({ message: "Copied to clipboard", variant: "info" }),
+      () => toast.show({ message: copiedMessage(hiddenLines), variant: "info" }),
       (error) => toast.error(error),
     )
     renderer.clearSelection()

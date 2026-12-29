@@ -1,6 +1,6 @@
 import { RGBA } from "@opentui/core"
 import type { Theme } from "."
-import { contrastRatio, luminance } from "../util/contrast"
+import { contrast, luminance } from "../util/contrast"
 import { colorHue } from "./tool-code"
 
 // Colors in an answer: a markdown link whose address is a color, `[failed](color:red)`. Anything that draws the text
@@ -46,10 +46,10 @@ function named(name: (typeof names)[keyof typeof names], theme: Theme) {
   const [dark, light] = [RGBA.fromHex(name.dark), RGBA.fromHex(name.light)]
   // Behind a transparent background, light text means a dark terminal.
   if (theme.background.a === 0) return luminance(theme.text) > 0.18 ? dark : light
-  return contrastRatio(dark, theme.background) >= contrastRatio(light, theme.background) ? dark : light
+  return contrast(dark, theme.background) >= contrast(light, theme.background) ? dark : light
 }
 
 // A transparent background is the terminal's, which is not known.
 function isReadable(color: RGBA, theme: Theme) {
-  return theme.background.a === 0 || contrastRatio(color, theme.background) >= readable
+  return theme.background.a === 0 || contrast(color, theme.background) >= readable
 }

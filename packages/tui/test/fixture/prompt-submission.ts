@@ -125,6 +125,8 @@ export async function whileRunning(
     session?: () => Response | Promise<Response>
     /** A second agent, `deep`, that brings a model of its own, `other`. */
     secondAgent?: boolean
+    /** The variant `build` is pinned to with its model, which then has `high` and `max`. */
+    pinned?: string
     /** Answers `GET /command`, the server's own commands; none without it. */
     commands?: () => Response | Promise<Response>
     /** Receives the body of each server command the TUI runs. */
@@ -196,7 +198,7 @@ export async function whileRunning(
     if (url.pathname === `/session/${sessionID}/todo` || url.pathname === `/session/${sessionID}/diff`) return json([])
     if (url.pathname === "/agent")
       return json([
-        { name: "build", mode: "primary", permission: [], options: {}, hidden: false },
+        { name: "build", mode: "primary", permission: [], options: {}, hidden: false, ...(options.pinned ? { model, variant: options.pinned } : {}) },
         ...(options.secondAgent
           ? [{ name: "deep", mode: "primary", permission: [], options: {}, hidden: false, model: { providerID: model.providerID, modelID: "other" } }]
           : []),
@@ -211,7 +213,7 @@ export async function whileRunning(
             env: [],
             options: {},
             models: {
-              [model.modelID]: { id: model.modelID, name: "Model", providerID: model.providerID },
+              [model.modelID]: { id: model.modelID, name: "Model", providerID: model.providerID, ...(options.pinned ? { variants: { high: {}, max: {} } } : {}) },
               ...(options.secondAgent ? { other: { id: "other", name: "Other", providerID: model.providerID } } : {}),
             },
           },

@@ -81,6 +81,16 @@ test("a submitted prompt shows once as SUBMITTING until its stored text part rep
   })
 })
 
+test("a prompt on its way says when it was sent, as footer.time selects", async () => {
+  const datetime_format = { time: "HH:mm:ss" }
+  for (const [time, line] of [["user", /SUBMITTING +\d\d:\d\d:\d\d\b/], ["assistant", /SUBMITTING *$/m]] as const)
+    await whileRunning({ config: { datetime_format, footer: { time } } }, async (rig) => {
+      rig.submit("alpha timed prompt")
+      await rig.post()
+      expect(await rig.show()).toMatch(line)
+    })
+})
+
 test("a rejected prompt leaves the transcript and comes back to the composer above newer typing", async () => {
   const text = "gamma rejected prompt"
   await whileRunning({}, async (rig) => {
@@ -126,6 +136,28 @@ test("a prompt that may not have been received shows once as UNCONFIRMED", async
     expect(footer(frame)).toContain("may not have")
     expect(frame).not.toContain("SUBMITTING")
     expect(occurrences(frame, text)).toBe(1)
+    expect(rig.prompts).toHaveLength(1)
+  })
+})
+
+test("a 408 while the prompt is still being accepted refuses nothing, and the prompt then shows as stored", async () => {
+  const text = "delta slow prompt"
+  await whileRunning({}, async (rig) => {
+    rig.submit(text)
+    const post = await rig.post()
+    await post.answer(json({ _tag: "Timeout", message: "Request Timeout" }, { status: 408 }))
+    await (await rig.read()).answer(notFound())
+    const waiting = await rig.show()
+    expect(waiting).toContain("UNCONFIRMED")
+    expect(waiting).not.toContain("Not sent")
+    expect(rig.api.prompt.read().input).toBe("")
+
+    await rig.advance(READBACK_RETRY_MS)
+    await (await rig.read()).answer(json(stored(post.sent)))
+    const drawn = await rig.show()
+    expect(drawn).not.toContain("UNCONFIRMED")
+    expect(drawn).not.toContain("Not sent")
+    expect(occurrences(drawn, text)).toBe(1)
     expect(rig.prompts).toHaveLength(1)
   })
 })
