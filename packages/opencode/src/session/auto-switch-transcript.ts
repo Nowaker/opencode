@@ -2,7 +2,6 @@ import type { SessionV1 } from "@opencode-ai/core/v1/session"
 import { asSchema, type ModelMessage, type Tool } from "ai"
 import type { Provider } from "@/provider/provider"
 import { isRecord } from "@/util/record"
-import { inlineImage, inlineImageTokenReserve } from "./auto-switch-image"
 import { MeridianRouting } from "@/provider/meridian-routing"
 import { upstreamProvider } from "@/provider/meridian-endpoints"
 import { MessageV2 } from "./message-v2"
@@ -22,7 +21,7 @@ type ProjectionInput = {
   readonly model: Pick<Provider.Model, "providerID"> & {
     readonly api: Pick<Provider.Model["api"], "npm">
     readonly capabilities: {
-      readonly input: Pick<Provider.Model["capabilities"]["input"], "text"> & { readonly image?: boolean }
+      readonly input: Pick<Provider.Model["capabilities"]["input"], "text"> & { readonly image?: boolean; readonly pdf?: boolean }
       readonly output: Pick<Provider.Model["capabilities"]["output"], "text">
       readonly toolcall: boolean
     }
@@ -44,14 +43,17 @@ type BudgetInput = {
 const blocked = (reason: BlockReason): Blocked => ({ kind: "blocked", reason })
 const toolName = /^[A-Za-z0-9_-]{1,64}$/
 
-/** What a session that has switched sends, at home and away: all it holds but what the respective other provider thought. */
+/**
+ * What a session that has switched sends, at home and away: all it holds but what the respective other provider
+ * thought, and its searches for tools, which only loaded definitions there.
+ */
 export function withoutForeignReasoning(messages: SessionV1.WithParts[], model: ProjectionInput["model"]) {
   const destination = MeridianRouting.routeProvider(model.providerID)
   if (!destination) return messages
   return messages.map((message) => {
     const origin = message.info.role === "assistant" && MeridianRouting.routeProvider(message.info.providerID)
     if (!origin || origin === destination) return message
-    return { ...message, parts: message.parts.filter((part) => part.type !== "reasoning") }
+    return { ...message, parts: message.parts.filter((part) => part.type !== "reasoning" && !isToolSearch(part)) }
   })
 }
 
@@ -100,10 +102,14 @@ export function cannotCross(input: ProjectionInput): BlockReason | undefined {
   if (input.model.api.npm !== "@ai-sdk/anthropic" && input.model.api.npm !== "@ai-sdk/openai") return "unsafe-history"
   if (!capabilities.input.text || !capabilities.output.text) return "unsupported-output"
 
+  const destination = MeridianRouting.routeProvider(input.model.providerID)
+  const takes = (mime: string) => mime.startsWith("image/") ? !!capabilities.input.image
+    : mime === "application/pdf" ? !!capabilities.input.pdf : !/^(audio|video)\//.test(mime)
   for (const message of MessageV2.withoutFailedCompactions(input.messages)) {
     const info = message.info
+    // A step that provider made itself goes back to it as it was.
+    const own = info.role === "assistant" && !!destination && MeridianRouting.routeProvider(info.providerID) === destination
     const assistant = info.role === "assistant" ? info : undefined
-    const settled = assistant?.time.completed !== undefined
     if (info.role === "user" && info.format?.type === "json_schema") return "unsupported-output"
     if (assistant?.structured !== undefined) return "unsupported-output"
 
@@ -112,30 +118,31 @@ export function cannotCross(input: ProjectionInput): BlockReason | undefined {
       switch (part.type) {
         case "text":
           if ((!assistant && part.ignored) || part.text === "") continue
-          if (assistant && !settled) return "unsafe-history"
           if (hasEvidence(part.metadata?.openai?.annotations) || hasEvidence(part.metadata?.anthropic?.citations)) {
             return "unsafe-history"
           }
           continue
         case "tool": {
           if (!assistant) return "unsafe-history"
+          if (own) continue
+          if (isToolSearch(part)) continue
           const caller: unknown = part.metadata?.anthropic?.caller?.type
           if (
             part.metadata?.providerExecuted ||
-            part.tool === "tool_search" ||
             (caller != null && caller !== "direct")
           ) {
             return "hosted-tool"
           }
-          if (!capabilities.toolcall || !toolName.test(part.tool) || part.metadata?.openai?.namespace != null) {
+          if (!capabilities.toolcall || !toolName.test(part.tool)) {
             return "unsupported-tool"
           }
           if (typeof part.callID !== "string" || !part.callID || seen.has(part.callID)) return "incomplete-tool"
           seen.add(part.callID)
           // A call that failed or was interrupted is over and stays so. One that is pending or running has no outcome yet.
-          if (!settled || (part.state.status !== "completed" && part.state.status !== "error")) return "incomplete-tool"
+          if (part.state.status !== "completed" && part.state.status !== "error") return "incomplete-tool"
           if (!isRecord(part.state.input) || !isPortableJson(part.state.input)) return "incomplete-tool"
-          if (part.state.status === "completed" && part.state.attachments?.length) return "unsupported-media"
+          if (part.state.status === "completed" && !part.state.time.compacted &&
+            part.state.attachments?.some((attachment) => !takes(attachment.mime))) return "unsupported-media"
           continue
         }
         case "reasoning":
@@ -143,17 +150,15 @@ export function cannotCross(input: ProjectionInput): BlockReason | undefined {
         case "patch":
         case "snapshot":
         case "retry":
-          if (!settled) return "unsafe-history"
           continue
         case "file":
-          if (assistant || !capabilities.input.image || !inlineImage(part)) return "unsupported-media"
+          if (!assistant && !takes(part.mime)) return "unsupported-media"
           continue
         case "step-start":
         case "compaction":
-          continue
         case "agent":
         case "subtask":
-          return "unsafe-history"
+          continue
         default:
           return unknownPart(part)
       }
@@ -165,6 +170,8 @@ export function cannotCross(input: ProjectionInput): BlockReason | undefined {
 // for 1.7 bytes or more, GPT for 3.4 or more (2026-12-23); these leave some margin. An estimate too low costs one refused request, one too high
 // keeps the session from switching.
 const bytesPerToken = { claude: 1.5, gpt: 3 }
+// A picture costs by its size on screen, not by the bytes it is sent as. A PDF costs by its pages, so its bytes count.
+const PICTURE_TOKENS = 4096
 
 // Budget the prepared request, not the old provider's recorded tokens: the two count the same text differently.
 export async function checkBudget(input: BudgetInput): Promise<Blocked | { readonly kind: "fits" }> {
@@ -191,29 +198,37 @@ export async function checkBudget(input: BudgetInput): Promise<Blocked | { reado
     options?.conversation != null ||
     options?.truncation === "auto" ||
     options?.contextManagement != null ||
-    options?.systemMessageMode === "remove" ||
-    (isRecord(options?.thinking) && options.thinking.type === "enabled")
+    options?.systemMessageMode === "remove"
   ) {
     return blocked("unsafe-history")
   }
 
   try {
     const density = input.model.api.npm === "@ai-sdk/anthropic" ? bytesPerToken.claude : bytesPerToken.gpt
-    const tokens = (value: unknown) => Buffer.byteLength(JSON.stringify(value)) / density
+    const tokens = (value: unknown) => {
+      let pictures = 0
+      const text = JSON.stringify(value, function (this: unknown, key, item: unknown) {
+        if ((key !== "data" && key !== "image") || !isPicture(this)) return item
+        pictures++
+        return ""
+      })
+      return Buffer.byteLength(text) / density + pictures * PICTURE_TOKENS
+    }
     let remaining = capacity - 1024 - tokens(input.system) - tokens(options ?? {})
     for (const message of input.messages) {
       const parts = typeof message.content === "string" ? [message.content] : message.content
       for (const part of parts) {
-        remaining -= typeof part !== "string" && isImage(part) ? inlineImageTokenReserve : tokens(part)
+        remaining -= tokens(part)
       }
       if (remaining < 0) return blocked("context-budget")
     }
     for (const [name, tool] of Object.entries(input.tools)) {
-      if (tool.type === "provider" || Object.values(tool.providerOptions ?? {}).some((value) => value.deferLoading)) {
-        return blocked("hosted-tool")
-      }
+      // The other provider's own tool search comes with it, as when a person picks that model.
+      if (tool.type === "provider") continue
       if (!input.model.capabilities.toolcall || !toolName.test(name)) return blocked("unsupported-tool")
-      const schema = await asSchema(tool.inputSchema).jsonSchema
+      // The schema of a deferred tool stays out of the context until the model searches for it.
+      const deferred = Object.values(tool.providerOptions ?? {}).some((value) => value.deferLoading)
+      const schema = deferred ? undefined : await asSchema(tool.inputSchema).jsonSchema
       remaining -= tokens({ name, description: tool.description, schema, options: tool.providerOptions })
       if (remaining < 0) return blocked("context-budget")
     }
@@ -228,8 +243,14 @@ function unknownPart(_part: never): BlockReason {
   return "unsafe-history"
 }
 
-function isImage(part: { readonly type: string; readonly mediaType?: string }) {
-  return part.type === "image" || (part.type === "file" && !!part.mediaType?.startsWith("image/"))
+// The prepared request holds a picture as an image or file part, or inside the output of a tool.
+function isPicture(part: unknown) {
+  if (!isRecord(part)) return false
+  return part.type === "image" || (typeof part.mediaType === "string" && part.mediaType.startsWith("image/"))
+}
+
+function isToolSearch(part: SessionV1.Part) {
+  return part.type === "tool" && part.tool === "tool_search" && !!part.metadata?.providerExecuted
 }
 
 function hasEvidence(value: unknown) {

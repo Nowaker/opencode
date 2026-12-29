@@ -231,7 +231,7 @@ test("a finished summary crosses as it is, a failed one is left out", async () =
 const file = { ...base(user.id, "file"), type: "file", mime: "image/png", url: "data:image/png;base64,AA==" } as const
 
 test.each([
-  ["user media", [{ info: user, parts: [...question.parts, file] }], "unsupported-media"],
+  ["user media the model cannot take", [{ info: user, parts: [...question.parts, file] }], "unsupported-media"],
   [
     "structured output",
     [{ ...question, info: { ...user, format: { type: "json_schema", schema: {}, retryCount: 2 } } }],
@@ -245,11 +245,33 @@ test.each([
   ["hosted", { ...call, metadata: { providerExecuted: true } }, "hosted-tool"],
   ["running", { ...call, state: { status: "running", input: {}, time: { start: 2 } } }, "incomplete-tool"],
   ["pending", { ...call, state: { status: "pending", input: {}, raw: "" } }, "incomplete-tool"],
-  ["attached media", { ...call, state: { ...call.state, attachments: [file] } }, "unsupported-media"],
+  ["attached media the model cannot take", { ...call, state: { ...call.state, attachments: [file] } }, "unsupported-media"],
   ["lost input", { ...call, state: { ...call.state, input: { filePath: undefined } } }, "incomplete-tool"],
 ] satisfies [string, SessionV1.ToolPart, string][])("blocks a %s tool record", (_, part, reason) => {
   const messages = [question, { info: assistant, parts: [part] }]
   expect<string | undefined>(AutoSwitchTranscript.cannotCross({ messages, model: target })).toBe(reason)
+})
+
+const seeing = (model: typeof target) => ({ ...model, capabilities: { ...model.capabilities, input: { ...model.capabilities.input, image: true, pdf: true } } })
+const photo = { ...file, mime: "image/jpeg", url: "data:image/jpeg;base64,/9j/AAAA" } as const
+
+test.each([target, claudeTarget])("$providerID gets the pictures a person sent and a tool returned", async (model) => {
+  const shot = { ...call, state: { ...call.state, attachments: [photo] } }
+  const messages = [{ info: user, parts: [...question.parts, photo] }, { info: assistant, parts: [shot] }, { info: nextUser, parts: [nextPrompt] }]
+  const [first, , result] = await sent(messages, seeing(model))
+  expect(first?.content).toMatchObject([{ type: "text" }, { type: "file", mediaType: "image/jpeg" }])
+  expect(result?.content).toMatchObject([{ output: { type: "content", value: [{ type: "text", text: call.state.output }, { mediaType: "image/jpeg" }] } }])
+})
+
+test("a search that only loaded tools stays with the provider that ran it, and what it ran itself goes back to it", async () => {
+  const search = { ...call, ...base(gptAssistant.id, "search"), tool: "tool_search", callID: "gpt_search", metadata: { providerExecuted: true } }
+  const searched = { ...gptStep, parts: [search, ...gptStep.parts] }
+  const messages = [...history, searched, { info: nextUser, parts: [nextPrompt] }]
+  expect(JSON.stringify(await sent(messages, claudeTarget))).not.toContain("tool_search")
+  const web = { ...search, tool: "web_search" }
+  const hosted = [...history, { ...gptStep, parts: [web, ...gptStep.parts] }]
+  expect(AutoSwitchTranscript.cannotCross({ messages: hosted, model: claudeTarget })).toBe("hosted-tool")
+  expect(AutoSwitchTranscript.cannotCross({ messages: hosted, model: target })).toBeUndefined()
 })
 
 const failedState = { status: "error", input: call.state.input, time: call.state.time } as const
@@ -346,7 +368,7 @@ test("blocks a failed step that still has a running call", () => {
   expect(AutoSwitchTranscript.cannotCross({ messages: afterFailure(failure("APIError"), [call, running]), model: target })).toBe("incomplete-tool")
 })
 
-test("blocks unfinished visible text even if a step marker follows it", () => {
+test("carries the text of a step that a killed engine left unfinished", async () => {
   const messages: SessionV1.WithParts[] = [
     question,
     {
@@ -358,7 +380,7 @@ test("blocks unfinished visible text even if a step marker follows it", () => {
     },
     { info: nextUser, parts: [nextPrompt] },
   ]
-  expect(AutoSwitchTranscript.cannotCross({ messages, model: target })).toBe("unsafe-history")
+  expect(await sent(messages, target)).toMatchObject([{ role: "user" }, { role: "assistant", content: [{ text: "Partial answer." }] }, { role: "user" }])
 })
 
 test("a Claude pool that never switches by itself misses the other provider's steps too", () => {

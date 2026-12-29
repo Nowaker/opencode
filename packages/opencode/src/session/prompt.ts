@@ -4346,7 +4346,7 @@ const layer = Layer.effect(
                 autoSwitch: routeContext,
                 preferredReturn: input.preferredReturn ? true : undefined,
                 replayHistory: AutoSwitchTranscript.claudeMissesStep(requestMessages, model),
-                withoutManualThinking: hasSwitched && AutoSwitchTranscript.continuesForeignCalls(requestMessages, model),
+                withoutManualThinking: (hasSwitched || input.projectHistory) && AutoSwitchTranscript.continuesForeignCalls(requestMessages, model),
                 retries: input.replacement || input.preferredReturn ? 0 : undefined,
                 validateRequest: input.projectHistory
                   ? (request) =>
