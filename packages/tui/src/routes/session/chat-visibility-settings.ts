@@ -47,7 +47,7 @@ export type ChatVisibilitySave = {
   readonly requestId: string
   readonly changes: Leaves
 }
-type Unavailable = { readonly status: "unavailable"; readonly reason: string }
+type Unavailable = { readonly status: "unavailable"; readonly reason: string; readonly machine?: string }
 export type ChatVisibilityReadResult =
   | { readonly status: "ok"; readonly fields: Fields; readonly scopes: Readonly<Record<ChatVisibilityScope, Scope>> }
   | Unavailable
@@ -63,6 +63,8 @@ const booleanFieldSet = new Set<string>(booleanFields)
 const scopeSet = new Set<string>(chatVisibilityScopes)
 const outputLimit = 1024 * 1024
 const timeoutMs = 2000
+// A save can go to another machine over ssh.
+const saveTimeoutMs = 15_000
 
 function object(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
@@ -134,8 +136,8 @@ function parseScope(value: unknown): Scope | undefined {
   }
 }
 
-function unavailable(reason: string): Unavailable {
-  return { status: "unavailable", reason }
+function unavailable(reason: string, machine?: unknown): Unavailable {
+  return { status: "unavailable", reason, ...(typeof machine === "string" && machine ? { machine } : {}) }
 }
 
 type Transport =
@@ -145,7 +147,7 @@ type Transport =
       readonly reason: string
     }
 
-function invoke(input: string): Promise<Transport> {
+function invoke(input: string, limitMs = timeoutMs): Promise<Transport> {
   if (Buffer.byteLength(input) > 128 * 1024)
     return Promise.resolve({ status: "not-started", reason: "invalid_request" })
   const override = process.env.VIBETERM_CHAT_VISIBILITY_COMMAND
@@ -158,7 +160,7 @@ function invoke(input: string): Promise<Transport> {
         "PATH HOME USERPROFILE SystemRoot TMPDIR TMP TEMP XDG_DATA_HOME XDG_CONFIG_HOME XDG_STATE_HOME XDG_RUNTIME_DIR " +
         "OPENCODE_DB OPENCODE_TOOLS_DATA_DIR OPENCODE_PLUGINS_DATA_DIR VIBETERM_HOST_SHARED_DIR VIBETERM_SETTINGS " +
         "VIBETERM_SHARED_SETTINGS VIBETERM_SYNCED_SETTINGS VIBETERM_FAILOVER_EPOCH VIBETERM_SYSTEMD VIBETERM_PROFILE_ID " +
-        "VIBETERM_OPENCODE_ENGINE VIBETERM_OPENCODE_V1_DATABASE"
+        "VIBETERM_OPENCODE_ENGINE VIBETERM_OPENCODE_V1_DATABASE SSH_AUTH_SOCK"
       )
         .split(" ")
         .map((key) => [key, process.env[key]]),
@@ -178,7 +180,7 @@ function invoke(input: string): Promise<Transport> {
       child.stdin.destroy()
       child.stdout.destroy()
     }
-    const timer = setTimeout(() => stop("timeout"), timeoutMs)
+    const timer = setTimeout(() => stop("timeout"), limitMs)
     child.on("spawn", () => {
       started = true
     })
@@ -232,7 +234,10 @@ export async function readChatVisibilitySettings(sessionId: string): Promise<Cha
 }
 
 // After an uncertain result, retry the same request without changing its ID or leaves.
-export async function saveChatVisibilitySettings(request: ChatVisibilitySave): Promise<ChatVisibilitySaveResult> {
+export async function saveChatVisibilitySettings(
+  request: ChatVisibilitySave,
+  limitMs = saveTimeoutMs,
+): Promise<ChatVisibilitySaveResult> {
   if (
     !sessionIdPattern.test(request.sessionId) ||
     !requestIdPattern.test(request.requestId) ||
@@ -255,6 +260,7 @@ export async function saveChatVisibilitySettings(request: ChatVisibilitySave): P
       requestId,
       changes: request.changes,
     }),
+    limitMs,
   )
   const uncertain = (reason: string): ChatVisibilitySaveResult => ({ status: "uncertain", reason, requestId })
   if (result.status === "not-started") return unavailable(result.reason)
@@ -272,6 +278,6 @@ export async function saveChatVisibilitySettings(request: ChatVisibilitySave): P
     return { status: "conflict", fields: reply.fields }
   }
   if (reply.status === "unavailable" && typeof reply.reason === "string" && reply.reason)
-    return reply.reason === "unknown_outcome" ? uncertain(reply.reason) : unavailable(reply.reason)
+    return reply.reason === "unknown_outcome" ? uncertain(reply.reason) : unavailable(reply.reason, reply.machine)
   return uncertain("invalid_response")
 }

@@ -807,11 +807,13 @@ If a setting has no saved value, Chat visibility starts from the existing TUI de
 }
 ```
 
-Saving is optional and separate from the local view. The version 1 Vibeterm settings bridge supports verified standalone installs with a local v1 session. It is not a fleet rollout: settings masters and companions cannot save through it, and v2 is not supported. If the bridge or a scope is unavailable, temporary changes still work.
+Saving is optional and separate from the local view. The version 1 Vibeterm settings bridge supports a local v1 session, on a standalone install and on machines that share their Vibeterm settings; v2 is not supported. If the bridge or a scope is unavailable, temporary changes still work. Opening the dialog reads the saved settings again.
 
-Choose **Save to Session**, **Save to Project**, **Save to Category**, or **Save to Global** from the available rows. Session is this session; Project is its verified catalog project; Category is its nearest configured workspace group; Global is the standalone install's default, not a fleet-wide change. The save writes only changed fields. Each field uses the most specific saved value: Session, then Project, then Category, then Global. A more specific value can therefore still win after a broader save.
+Choose **Save to Session**, **Save to Project**, **Save to Category**, or **Save to Global** from the available rows. Session is this session; Project is its verified catalog project; Category is its nearest configured workspace group; Global is the default for every session. On machines that share settings, Project, Category and Global apply on all of them, and Session is saved on the machine the session lives on. The save writes only changed fields. Each field uses the most specific saved value: Session, then Project, then Category, then Global. A more specific value can therefore still win after a broader save.
 
 Wait for **Saved to …**: the TUI needs the bridge to confirm the save. If a save is not confirmed, **Retry … save** retries the same request rather than making a second change. If any field you tried to save changed at that scope in the meantime, none of that conflicting save was applied; the TUI keeps your edits and rereads settings so you can review and explicitly save again. If the reread fails, choose **Refresh settings** first.
+
+Saving for machines that share settings can take up to 15 seconds, and the dialog stays usable meanwhile. If the settings master can't be reached, nothing is saved: the dialog names that machine and keeps your changes, so you can save again.
 
 ### Footer
 

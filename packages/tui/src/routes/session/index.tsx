@@ -521,6 +521,7 @@ export function Session(props: {
     const sessionID = route.sessionID
     const current = props.chatVisibility.session(sessionID)
     const save = props.chatVisibility.save
+    save.reread()
     const content = () => (
       <DialogTranscriptFilter
         sessionID={sessionID}

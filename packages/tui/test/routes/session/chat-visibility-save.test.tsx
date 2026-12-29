@@ -77,6 +77,34 @@ function rig(refresh?: (id: string) => Promise<ChatVisibilityReadResult>) {
   return { ...controller, action, acknowledged, setChanges, setRead, setSession }
 }
 
+/** What the two status lines under the list show. */
+async function controls(directory: string, controller: ReturnType<typeof createChatVisibilitySaveController>) {
+  await Bun.write(path.join(directory, "kv.json"), "{}")
+  const ready = Promise.withResolvers<void>()
+  function Slot() {
+    onMount(() => ready.resolve())
+    return <ChatVisibilitySaveControls controller={controller} />
+  }
+  const app = await testRender(() => (
+    <TestTuiContexts paths={{ state: directory }}>
+      <TuiConfigProvider config={createTuiResolvedConfig()}>
+        <KVProvider>
+          <ThemeProvider mode="dark" source={{ discover: async () => ({}) }}>
+            <Slot />
+          </ThemeProvider>
+        </KVProvider>
+      </TuiConfigProvider>
+    </TestTuiContexts>
+  ), { width: 54, height: 2 })
+  try {
+    await ready.promise
+    await app.renderOnce()
+    return app.captureCharFrame()
+  } finally {
+    app.renderer.destroy()
+  }
+}
+
 test("the first click saves only edited leaves at the selected scope's revisions", async () => {
   await fixture(`
     if (input.op === "read") reply(settings)
@@ -225,6 +253,42 @@ test("a late receipt for another session stays there, and a failed saved refresh
   })
 })
 
+test("a save the settings master can't be reached for names it, keeps the edits and can be tried again at once", async () => {
+  await fixture(`
+    if (input.op === "read") reply(settings)
+    if (input.op === "save") reply(previous.length === 0
+      ? { status: "unavailable", reason: "master_unreachable", machine: "m4max" }
+      : { status: "saved", requestId: input.requestId })
+  `, async (directory) => {
+    const view = rig()
+    await view.action("Save to Global")()
+    expect(view.acknowledged).toHaveLength(0)
+    const frame = await controls(directory, view)
+    expect(frame).toContain("Global was not saved.")
+    expect(frame).toContain("m4max can't be reached. Try again.")
+    await view.action("Save to Global")()
+    expect(view.state()?.outcome?.status).toBe("saved")
+    expect(view.acknowledged).toEqual([{ thinking: null, "tools.only.safe": false }])
+  })
+})
+
+test("a refusal names the machine a session lives on, and opening the dialog reads again without interrupting a save", async () => {
+  await fixture(`if (input.op === "save") reply({ status: "unavailable", reason: "session_elsewhere", machine: "mini" })`, async (directory) => {
+    const reads: string[] = []
+    const view = rig(async (id) => {
+      reads.push(id)
+      return resolved
+    })
+    view.reread()
+    expect(reads).toEqual([first])
+    const saving = view.action("Save to Session")()
+    view.reread()
+    expect(reads).toEqual([first])
+    await saving
+    expect(await controls(directory, view)).toContain("This session lives on mini. Save it there.")
+  })
+})
+
 test("only supported scopes offer save actions, and an incompatible peer keeps the view usable", async () => {
   await fixture(`reply({ version: 2 })`, async (directory) => {
     const view = rig()
@@ -234,32 +298,9 @@ test("only supported scopes offer save actions, and an incompatible peer keeps t
     view.setRead(await readChatVisibilitySettings(first))
     expect(view.actions().map((item) => item.label)).toEqual(["Refresh settings"])
 
-    await Bun.write(path.join(directory, "kv.json"), "{}")
-    const ready = Promise.withResolvers<void>()
-    function Slot() {
-      onMount(() => ready.resolve())
-      return <ChatVisibilitySaveControls controller={view} />
-    }
-    const app = await testRender(() => (
-      <TestTuiContexts paths={{ state: directory }}>
-        <TuiConfigProvider config={createTuiResolvedConfig()}>
-          <KVProvider>
-            <ThemeProvider mode="dark" source={{ discover: async () => ({}) }}>
-              <Slot />
-            </ThemeProvider>
-          </KVProvider>
-        </TuiConfigProvider>
-      </TestTuiContexts>
-    ), { width: 54, height: 2 })
-    try {
-      await ready.promise
-      await app.renderOnce()
-      const frame = app.captureCharFrame()
-      expect(frame).toMatch(/saving unavailable/i)
-      expect(frame).toMatch(/incompatible.*version/i)
-      expect(await Bun.file(path.join(directory, "requests.json")).exists()).toBe(false)
-    } finally {
-      app.renderer.destroy()
-    }
+    const frame = await controls(directory, view)
+    expect(frame).toMatch(/saving unavailable/i)
+    expect(frame).toMatch(/incompatible.*version/i)
+    expect(await Bun.file(path.join(directory, "requests.json")).exists()).toBe(false)
   })
 })

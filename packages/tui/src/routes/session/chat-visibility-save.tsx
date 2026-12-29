@@ -19,7 +19,7 @@ type Snapshot = {
 type Attempt = { readonly request: ChatVisibilitySave; readonly snapshot: Snapshot }
 type Outcome =
   | { readonly status: "saving" | "conflict"; readonly scope: ChatVisibilityScope }
-  | { readonly status: "unavailable"; readonly scope: ChatVisibilityScope; readonly reason: string }
+  | { readonly status: "unavailable"; readonly scope: ChatVisibilityScope; readonly reason: string; readonly machine?: string }
   | { readonly status: "uncertain"; readonly attempt: Attempt; readonly reason: string }
   | { readonly status: "saved"; readonly scope: ChatVisibilityScope; readonly snapshot?: Snapshot }
 type State = { readonly outcome?: Outcome; readonly refresh?: "pending" | "failed" | "ok" }
@@ -79,7 +79,7 @@ export function createChatVisibilitySaveController(options: {
         // A refusal of the retry alone does not settle the first attempt.
         update(id, { outcome: retrying
           ? { status: "uncertain", attempt, reason: result.reason }
-          : { status: "unavailable", scope, reason: result.reason } })
+          : { status: "unavailable", scope, reason: result.reason, machine: result.machine } })
         return
       case "uncertain":
         update(id, { outcome: { status: "uncertain", attempt, reason: result.reason } })
@@ -119,7 +119,7 @@ export function createChatVisibilitySaveController(options: {
       },
     }
     if (read.status === "unavailable" || current?.refresh === "failed" ||
-        (outcome?.status === "unavailable" && current?.refresh !== "ok")) return [refreshAction]
+        (outcome?.status === "unavailable" && outcome.reason !== "master_unreachable" && current?.refresh !== "ok")) return [refreshAction]
 
     return chatVisibilityScopes.flatMap((scope): Action[] => {
       const target = read.scopes[scope]
@@ -147,11 +147,24 @@ export function createChatVisibilitySaveController(options: {
     })
   }
 
-  return { state, actions, read: options.read, dirty }
+  // Another session or machine may have saved since the settings were read.
+  function reread() {
+    const id = options.sessionId()
+    const current = state()
+    if (current?.outcome?.status === "saving" || current?.refresh === "pending") return
+    void options.refresh(id)
+  }
+
+  return { state, actions, read: options.read, dirty, reread }
 }
 
-function reasonText(reason: string) {
+function reasonText(reason: string, machine?: string) {
   switch (reason) {
+    case "session_elsewhere": return `This session lives on ${machine ?? "another machine"}. Save it there.`
+    case "session_home_unverified": return "This session is being moved. Save again later."
+    case "capacity_exhausted": return "There is no room for more saved choices."
+    case "scope_changed": return "Its settings changed. Refresh them, then save again."
+    case "master_unreachable": return `${machine ?? "The settings master"} can't be reached. Try again.`
     case "command_unavailable": return "Vibeterm Tools capability not installed."
     case "unsupported_version": return "Incompatible Vibeterm Tools version."
     case "invalid_command": return "Vibeterm Tools command is misconfigured."
@@ -169,6 +182,7 @@ function unavailableScopes(read: ChatVisibilityReadResult | undefined) {
     const target = read.scopes[scope]
     if (!("reason" in target)) return []
     const why = target.reason === "no_verified_catalog_project" ? "not verified"
+      : target.reason === "directory_not_on_master" ? "not shared"
       : target.reason === "no_enclosing_workspace_category" ? "no match" : "not writable"
     return [`${labels[scope]}: ${why}`]
   })
@@ -192,7 +206,7 @@ export function ChatVisibilitySaveControls(props: { readonly controller: ReturnT
         outcome.reason === "unknown_outcome" ? "Retry to check the original request." : reasonText(outcome.reason)]
       case "unavailable":
         if (current?.refresh !== "ok") return [`${labels[outcome.scope]} was not saved.`, current?.refresh === "pending" ? "Refreshing settings…"
-          : reasonText(outcome.reason)]
+          : reasonText(outcome.reason, outcome.machine)]
         break
       case undefined: break
       default: outcome satisfies never

@@ -67,6 +67,17 @@ test("an absent PATH capability leaves visibility defaults available to the call
   })
 })
 
+test("a save has longer than a read, and a refusal names the machine that can't be reached", async () => {
+  const slow = `
+const input = JSON.parse(await Bun.stdin.text());
+setTimeout(() => console.log(JSON.stringify({ version: 1, status: "unavailable", reason: "master_unreachable", machine: "m4max" })), 2_300);
+`
+  await fixture(slow, async () => {
+    expect(await saveChatVisibilitySettings(request)).toEqual({ status: "unavailable", reason: "master_unreachable", machine: "m4max" })
+    expect(await readChatVisibilitySettings(sessionId)).toEqual({ status: "unavailable", reason: "timeout" })
+  })
+}, 15_000)
+
 test("a relative override does not fall back to a working PATH capability", async () => {
   await fixture(readScript, async () => {
     process.env.VIBETERM_CHAT_VISIBILITY_COMMAND = "vibeterm-chat-visibility"
@@ -168,6 +179,6 @@ test.each([
   ],
 ])("a save with %s remains uncertain and retains the retry ID", async (_name, script, reason) => {
   await fixture(`${saveScript} ${script}`, async () => {
-    expect(await saveChatVisibilitySettings(request)).toEqual({ status: "uncertain", reason, requestId: "save-1" })
+    expect(await saveChatVisibilitySettings(request, 2_000)).toEqual({ status: "uncertain", reason, requestId: "save-1" })
   })
 })
