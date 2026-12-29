@@ -52,6 +52,8 @@ export interface Interface {
   readonly unrevert: (input: { sessionID: SessionID }) => Effect.Effect<Session.Info, Session.BusyError | MessageHistoryState.Error>
   readonly apply: (input: { sessionID: SessionID }) => Effect.Effect<Session.Info, Session.BusyError | MessageHistoryState.Error>
   readonly cleanup: (session: Session.Info) => Effect.Effect<void, MessageHistoryState.Error>
+  /** Lets a pending revert stand beside a message about to be stored that starts no turn. The revert does not take it. */
+  readonly keep: (session: Session.Info, messageID: MessageID) => Effect.Effect<void>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/SessionRevert") {}
@@ -87,10 +89,12 @@ const layer = Layer.effect(
       session: Session.Info,
       rev: NonNullable<Session.Info["revert"]>,
     ) {
-      const kept = session.revert?.snapshot
-        ? { ...rev, snapshot: session.revert.snapshot, diff: session.revert.diff }
-        : rev
-      yield* sessions.setRevert({ sessionID: session.id, revert: kept, summary: session.summary })
+      const { snapshot, diff, kept } = session.revert ?? {}
+      yield* sessions.setRevert({
+        sessionID: session.id,
+        revert: { ...rev, ...(snapshot && { snapshot, diff }), kept },
+        summary: session.summary,
+      })
       return yield* sessions.get(session.id).pipe(Effect.orDie)
     })
 
@@ -239,7 +243,7 @@ const layer = Layer.effect(
       }
       yield* sessions.setRevert({
         sessionID: input.sessionID,
-        revert: rev,
+        revert: { ...rev, kept: session.revert?.kept },
         summary:
           diffs === undefined
             ? undefined
@@ -327,7 +331,9 @@ const layer = Layer.effect(
           Effect.option,
         ),
       )
-      const remove = target ? [...(session.revert.partID ? [] : [target]), ...(yield* newerThan(sessionID, messageID))] : []
+      const kept = new Set(session.revert.kept)
+      const newer = target ? (yield* newerThan(sessionID, messageID)).filter((msg) => !kept.has(msg.info.id)) : []
+      const remove = target ? [...(session.revert.partID ? [] : [target]), ...newer] : []
       for (const msg of remove) {
         yield* sessions.removeMessage({ sessionID, messageID: msg.info.id })
       }
@@ -345,6 +351,15 @@ const layer = Layer.effect(
       yield* sessions.clearRevert(sessionID)
     })
 
+    const keep: Interface["keep"] = Effect.fn("SessionRevert.keep")(function* (session, messageID) {
+      if (!session.revert) return
+      yield* sessions.setRevert({
+        sessionID: session.id,
+        revert: { ...session.revert, kept: [...(session.revert.kept ?? []), messageID] },
+        summary: session.summary,
+      })
+    })
+
     const apply = Effect.fn("SessionRevert.apply")(function* (input: { sessionID: SessionID }) {
       yield* state.assertNotBusy(input.sessionID)
       yield* cleanup(yield* sessions.get(input.sessionID).pipe(Effect.orDie))
@@ -356,6 +371,7 @@ const layer = Layer.effect(
       unrevert: (input) => withWritableHistory(input.sessionID, unrevert(input)),
       apply: (input) => withWritableHistory(input.sessionID, apply(input)),
       cleanup: (session) => withWritableHistory(session.id, cleanup(session)),
+      keep,
     })
   }),
 )
