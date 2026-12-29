@@ -113,6 +113,12 @@ export function outcome(result: SessionV1.WithParts): { state: "completed" | "er
     return { state: "error", text: "Stopped after its conversation was compacted, before it was finished" }
   const failed = result.parts.findLast((item) => item.type === "tool" && item.state.status === "error")
   if (failed?.type === "tool" && failed.state.status === "error") return { state: "error", text: failed.state.error }
+  // A pause or an API abort between two steps leaves no mark on the step, but its turn was not over.
+  if (
+    result.info.role === "assistant" && result.info.structured === undefined &&
+    ["tool-calls", "unknown"].includes(result.info.finish ?? "")
+  )
+    return { state: "error", text: "Stopped before it was finished" }
   return { state: "completed", text: result.parts.findLast((item) => item.type === "text")?.text ?? "" }
 }
 

@@ -21,6 +21,8 @@ const PolicyDecision = Schema.Struct({
   alternates: Schema.Array(AutoSwitchSchema.Route),
   policyRevision: Schema.String,
   returnEnabled: Schema.optionalKey(Schema.Boolean),
+  /** The strategy; only with "low" may the session leave its side early. */
+  when: Schema.optionalKey(Schema.String),
 })
 
 type PolicyInput = {
@@ -38,6 +40,19 @@ type PolicyInput = {
 }
 
 type PolicyReader = (input: PolicyInput) => unknown
+export type EarlyFacts = {
+  /** No prompt cache holds the history: it was just compacted, or nothing was ever sent. */
+  readonly compacted: boolean
+  /** When the session's last request started. */
+  readonly lastRequestAt?: number
+}
+type EarlyInput = PolicyInput & EarlyFacts & {
+  readonly move: "leave" | "return"
+  /** When the session last came home from another provider. */
+  readonly returnedAt?: number
+}
+type EarlyReader = (input: EarlyInput) => unknown
+const EarlyMove = Schema.Struct({ cause: Schema.String, validUntil: Schema.Number })
 
 const policyModule = process.env.VIBETERM_AUTO_SWITCH_POLICY_MODULE
 const startupPolicy = async (input: PolicyInput) => {
@@ -46,6 +61,14 @@ const startupPolicy = async (input: PolicyInput) => {
   return mod.readAutoSwitchPolicy?.(input)
 }
 
+const startupEarly = async (input: EarlyInput) => {
+  if (!policyModule || !path.isAbsolute(policyModule)) return undefined
+  const mod: { readonly readAutoSwitchEarlyMove?: EarlyReader } = await import(pathToFileURL(policyModule).href)
+  return mod.readAutoSwitchEarlyMove?.(input)
+}
+
+/** Whether a session moves before a turn although neither side is out; a policy module without it never says so. */
+export const EarlyPolicy = Context.Reference<EarlyReader>("AutoSwitch.EarlyPolicy", { defaultValue: () => startupEarly })
 export const Policy = Context.Reference<PolicyReader>("AutoSwitch.Policy", { defaultValue: () => startupPolicy })
 export const Providers = Context.Reference<Provider.Interface | undefined>("AutoSwitch.Providers", { defaultValue: () => undefined })
 
@@ -164,7 +187,7 @@ export function same(left: AutoSwitchSchema.Route | null, right: AutoSwitchSchem
 export function eligiblePair(source: AutoSwitchSchema.Route, target: AutoSwitchSchema.Route) {
   const from = MeridianRouting.routeProvider(source.providerID)
   const to = MeridianRouting.routeProvider(target.providerID)
-  return !!from && !!to && from !== to && !!source.variant && !!target.variant
+  return !!from && !!to && from !== to && (from === "claude" || !!source.variant) && !!target.variant
 }
 
 function identity(name: string) {
@@ -207,7 +230,8 @@ export const authorizeAgent = Effect.fnUntraced(function* (input: {
   if (!eligiblePair(input.source, input.target)) return false
   if (input.source.agent === input.target.agent) {
     if (["sisyphus", "hephaestus"].includes(identity(input.source.agent))) return false
-    return !input.sourceAgent.model || (
+    // The model of a subtask is its caller's choice, not its agent's, so it says nothing about what the agent is made for.
+    return input.sourceAgent.mode === "subagent" || !input.sourceAgent.model || (
       input.sourceAgent.model.providerID === input.source.providerID && input.sourceAgent.model.modelID === input.source.modelID &&
       (!input.sourceAgent.variant || input.sourceAgent.variant === input.source.variant)
     )
@@ -225,11 +249,8 @@ export const authorizeAgent = Effect.fnUntraced(function* (input: {
     input.targetAgent.model.modelID !== input.target.modelID ||
     input.targetAgent.variant !== input.target.variant ||
     input.sourceAgent.model?.providerID !== input.source.providerID ||
-    input.sourceAgent.model.modelID !== input.source.modelID ||
-    // Hephaestus is registered at one variant, but a session runs Sol at another through a variant override, and the
-    // reverse route is offered from medium and high as well (policy 6172ea38d). Sisyphus still lands exactly on its
-    // registered target, and a forward swap still starts from Sisyphus's registered variant.
-    (!toClaude && input.sourceAgent.variant !== input.source.variant)
+    // The effort a session runs at is its own choice, so it may leave from any; it lands exactly on the registered one.
+    input.sourceAgent.model.modelID !== input.source.modelID
   )
     return false
   const hooks = (yield* input.plugin.list()).flatMap((entry) => entry["experimental.chat.autoSwitch.prepare"] ?? [])
@@ -287,32 +308,40 @@ export const inspect = Effect.fnUntraced(function* (
       const variants = Object.keys(model.variants ?? {}).filter((variant) => MeridianRouting.supports({ provider, model, variant }))
       return [{ providerID: model.providerID, modelID: model.id, variants }]
     })) : undefined
-  const decision = yield* Effect.tryPromise(() =>
-    Promise.resolve(
-      policy({
-        sessionID,
-        title: session.title,
-        projectDirectory: session.directory,
-        parentID: session.parentID ?? null,
-        agent: source?.agent ?? session.agent ?? "",
-        source,
-        phase2Capability: "reverse-routing-v1",
-        preference: options?.autoSwitch ?? state.preference,
-        returnPreference: effectiveReturnPreference,
-        catalog,
-        pins: {
-          provider: !!source && /(?:^|[-_])(?:pinned|cybersec)(?:[-_]|$)/i.test(source.providerID),
-          account: !!source && /(?:^|[-_])(?:pinned|account)(?:[-_]|$)/i.test(source.providerID),
-          security: !!source && /(?:^|[-_])cybersec(?:[-_]|$)/i.test(`${source.providerID}-${source.agent}`),
-        },
-      }),
-    ),
-  ).pipe(Effect.option)
+  const input: PolicyInput = {
+    sessionID,
+    title: session.title,
+    projectDirectory: session.directory,
+    parentID: session.parentID ?? null,
+    agent: source?.agent ?? session.agent ?? "",
+    source: source && !source.variant && MeridianRouting.routeProvider(source.providerID) === "claude"
+      ? { ...source, variant: MeridianRouting.CLAUDE_DEFAULT_EFFORT }
+      : source,
+    phase2Capability: "reverse-routing-v1",
+    preference: options?.autoSwitch ?? state.preference,
+    returnPreference: effectiveReturnPreference,
+    catalog,
+    pins: {
+      provider: !!source && /(?:^|[-_])(?:pinned|cybersec)(?:[-_]|$)/i.test(source.providerID),
+      account: !!source && /(?:^|[-_])(?:pinned|account)(?:[-_]|$)/i.test(source.providerID),
+      security: !!source && /(?:^|[-_])cybersec(?:[-_]|$)/i.test(`${source.providerID}-${source.agent}`),
+    },
+  }
+  const decision = yield* Effect.tryPromise(() => Promise.resolve(policy(input))).pipe(Effect.option)
   const parsed = decision._tag === "Some" ? Schema.decodeUnknownOption(PolicyDecision)(decision.value) : undefined
-  return { session, source, ...state, effectiveReturnPreference, policy: parsed?._tag === "Some" ? parsed.value : undefined }
+  return { session, source, input, ...state, effectiveReturnPreference, policy: parsed?._tag === "Some" ? parsed.value : undefined }
 })
 
 type Inspection = NonNullable<Effect.Success<ReturnType<typeof inspect>>>
+
+/** Until when the session may move now, or undefined when it stays; also when the policy fails or says nothing readable. */
+export const earlyMove = Effect.fnUntraced(function* (current: Inspection, move: EarlyInput["move"], facts: EarlyFacts) {
+  const policy = yield* EarlyPolicy
+  const input = { ...current.input, ...facts, move, returnedAt: current.episode?.returnedAt }
+  const answer = yield* Effect.tryPromise(() => Promise.resolve(policy(input))).pipe(Effect.option)
+  const parsed = answer._tag === "Some" ? Schema.decodeUnknownOption(EarlyMove)(answer.value) : undefined
+  return parsed?._tag === "Some" && parsed.value.validUntil > Date.now() ? parsed.value : undefined
+})
 
 export function returnEnabled(current: Pick<Inspection, "policy" | "effectiveReturnPreference">) {
   return current.effectiveReturnPreference === "inherit"
@@ -362,7 +391,8 @@ export const read = Effect.fnUntraced(function* (sessions: Session.Interface, se
   const current = yield* inspect(sessions, sessionID)
   const idle = idleSince.get(sessionID)
   if (idle === undefined || !current?.policy?.enabled || !returnEnabled(current) || !current.source ||
-    current.episode?.state !== "active" || current.episode.returnPending || current.episode.returnCooldown ||
+    // Its own side was never out, so finding it available says nothing about a return.
+    current.episode?.state !== "active" || current.episode.early || current.episode.returnPending || current.episode.returnCooldown ||
     !same(current.episode.source, current.source)) {
     return status(sessionID, current)
   }
@@ -385,6 +415,11 @@ export const read = Effect.fnUntraced(function* (sessions: Session.Interface, se
       CybersecPreservation.stored(latest.session).revision === preservation.revision) &&
     same(latest?.source ?? null, current.source))
 })
+
+/** The episode of a session that is back on its own route. */
+export function returned(episode: AutoSwitchSchema.Episode): AutoSwitchSchema.Episode {
+  return { ...episode, state: "returned", returnPending: false, returnedAt: Date.now() }
+}
 
 export function save(
   sessions: Session.Interface,
@@ -417,7 +452,7 @@ export function save(
 export const settle = Effect.fnUntraced(function* (
   sessions: Session.Interface,
   claim: AutoSwitchSchema.Episode,
-  failed: boolean,
+  result: "active" | "failed" | "returned",
   options?: SessionV1.PromptOptions,
 ) {
   for (let retry = 0; retry < 3; retry++) {
@@ -426,11 +461,8 @@ export const settle = Effect.fnUntraced(function* (
     if (!current || episode?.state !== "claimed" || episode.at !== claim.at) return
     if (
       yield* save(sessions, current, {
-        episode: {
-          ...episode,
-          state: episode.returnPending ? "returned" : failed ? "failed" : "active",
-          returnPending: false,
-        },
+        episode: episode.returnPending || result === "returned" ? returned(episode)
+          : { ...episode, state: result, returnPending: false },
       })
     )
       return
@@ -444,7 +476,7 @@ export const finishBoundary = Effect.fnUntraced(function* (
 ) {
   const current = yield* inspect(sessions, active.sessionId, options)
   if (!current?.episode?.returnPending || current.episode.at !== active.at) return
-  yield* save(sessions, current, { episode: { ...current.episode, state: "returned", returnPending: false } })
+  yield* save(sessions, current, { episode: returned(current.episode) })
 })
 
 export const mutate = Effect.fnUntraced(function* (
@@ -468,7 +500,7 @@ export const mutate = Effect.fnUntraced(function* (
     returnPreference: input.action === "set-return-preference" ? input.preference : undefined,
     episode:
       returns && episode && (episode.state === "active" || episode.state === "failed" || inFlight)
-        ? { ...episode, state: inFlight ? episode.state : "returned", returnPending: inFlight }
+        ? inFlight ? { ...episode, returnPending: true } : returned(episode)
         : episode,
   }))
   return { statusCode: saved ? (200 as const) : (409 as const), status: yield* read(sessions, sessionID) }

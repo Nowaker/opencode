@@ -53,7 +53,26 @@ test("a reverse swap from another model than Hephaestus registers is refused", a
   expect(await authorize(sol("high"), opus("high"), "gpt-6.2-other")).toBe(false)
 })
 
-test("a forward swap still needs the source at Sisyphus's registered variant", async () => {
-  expect(await authorize(opus("high"), sol("xhigh"))).toBe(true)
-  expect(await authorize(opus("medium"), sol("xhigh"))).toBe(false)
+test.each([null, "low", "medium", "high", "max"])("a forward swap may start from Sisyphus's registered model at effort %s", async (variant) => {
+  expect(await authorize({ ...opus("high"), variant }, sol("xhigh"))).toBe(true)
+  expect(await authorize({ ...opus("high"), variant }, sol("medium"))).toBe(false)
+  expect(await authorize({ ...opus("high"), variant }, sol("xhigh"), "claude-opus-5-6")).toBe(false)
+})
+
+// Whoever starts a subtask picks its model, so it often is another one than its agent registers.
+test.each([
+  ["a subtask", "subagent", "claude-opus-5-5", true],
+  ["a subtask on its agent's own model", "subagent", "claude-sonnet-5-5", true],
+  ["a main agent", "primary", "claude-opus-5-5", false],
+  ["a main agent on its own model", "primary", "claude-sonnet-5-5", true],
+] as const)("%s keeps its agent on the other side: %s on %s, %s", async (_, mode, modelID, allowed) => {
+  const junior = { ...registered("Sisyphus-Junior", "anthropic", "claude-sonnet-5-5", "high"), mode }
+  expect(await Effect.runPromise(AutoSwitch.authorizeAgent({
+    sessionID: SessionID.make("ses_authorize"),
+    source: { ...opus("high"), agent: junior.name, modelID },
+    target: { ...sol("high"), agent: junior.name },
+    sourceAgent: junior,
+    targetAgent: junior,
+    plugin,
+  }))).toBe(allowed)
 })

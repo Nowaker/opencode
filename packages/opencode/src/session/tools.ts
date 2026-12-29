@@ -78,8 +78,9 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
   ])
   const exposed = (id: string) => {
     if (!blanket) return true
-    // These tools can dispatch under a different agent or build their own catalog outside this ceiling.
-    if (id === "task" || id === "execute" || id === "plan_exit") return false
+    // These build their own catalog outside this ceiling, or change the agent. A subtask doesn't: its power comes from
+    // its own agent, at home as well, so it takes only that both agents and the session may start one.
+    if (id === "execute" || id === "plan_exit") return false
     return blanket.every((rules) => !Permission.disabled([id], rules).has(id))
   }
   const run = yield* EffectBridge.make()
