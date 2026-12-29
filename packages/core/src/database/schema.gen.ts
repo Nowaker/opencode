@@ -244,9 +244,6 @@ export default {
       yield* tx.run(
         `CREATE INDEX \`message_session_time_created_id_idx\` ON \`message\` (\`session_id\`,\`time_created\`,\`id\`);`,
       )
-      yield* tx.run(
-        `CREATE INDEX \`message_moved_prompt_session_idx\` ON \`message\` (\`session_id\`) WHERE json_type("message"."data", '$.movedFrom') = 'array';`,
-      )
       yield* tx.run(`CREATE INDEX \`part_message_id_id_idx\` ON \`part\` (\`message_id\`,\`id\`);`)
       yield* tx.run(`CREATE INDEX \`part_session_idx\` ON \`part\` (\`session_id\`);`)
       yield* tx.run(
