@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { expandTrackedPastedText, freePlaceholder, stripPromptPartIDs } from "../../src/prompt/part"
+import { expandPastedTextPlaceholders, expandTrackedPastedText, freePlaceholder, placeParts, stripPromptPartIDs } from "../../src/prompt/part"
 
 describe("prompt part", () => {
   test("strips persisted IDs from reused parts", () => {
@@ -56,5 +56,34 @@ describe("prompt part", () => {
         },
       ]),
     ).toBe(`keep ${marker} then alpha\nbeta\ngamma tail`)
+  })
+})
+
+describe("a prompt edited in another editor", () => {
+  const file = (value: string, start: number) => ({
+    type: "file" as const, mime: "text/plain", url: `file:///${value}`,
+    source: { type: "file" as const, path: value, text: { value, start, end: start + value.length } },
+  })
+  const agent = (name: string, start: number) => ({
+    type: "agent" as const, name, source: { value: `@${name}`, start, end: start + name.length + 1 },
+  })
+  const spans = (parts: ReturnType<typeof placeParts>) =>
+    parts.map((part) => (part.type === "agent" ? part.source : part.type === "file" ? part.source?.text : undefined))
+
+  test("keeps files and agents on their labels, counted in display cells", () => {
+    expect(spans(placeParts([file("@a.ts", 0), agent("explore", 6)], "看看 @explore\n@a.ts"))).toEqual([
+      { value: "@a.ts", start: 14, end: 19 },
+      { value: "@explore", start: 5, end: 13 },
+    ])
+  })
+
+  test("drops a part whose label is gone, and takes no other label for it", () => {
+    expect(spans(placeParts([file("@a.ts", 0), file("@a.tsx", 6)], "only @a.tsx"))).toEqual([{ value: "@a.tsx", start: 5, end: 11 }])
+    expect(placeParts([file("[Image 1]", 0), file("[Image 1]", 10)], "[Image 1]")).toHaveLength(1)
+  })
+
+  test("a pasted text is put in as it is", () => {
+    const paste = { type: "text", text: "costs $& and $1", source: { text: { value: "[Pasted ~3 lines]", start: 0, end: 17 } } }
+    expect(expandPastedTextPlaceholders("[Pasted ~3 lines]!", [paste])).toBe("costs $& and $1!")
   })
 })
