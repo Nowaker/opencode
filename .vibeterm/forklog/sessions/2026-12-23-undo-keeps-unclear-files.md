@@ -7,9 +7,9 @@
 - Agent/platform: `anthropic/claude-opus-5-6` / macOS
 - Repository: `vibeterm/opencode`
 - Integration branch: `dev-nowaker`
-- Development branch(es): `undo-symlinked-paths`, `undo-hidden-files`, `undo-recover-followups`
+- Development branch(es): `undo-symlinked-paths`, `undo-hidden-files`, `undo-recover-followups`, `undo-leftovers`, `undo-recover-followups-2`
 - Upstream base: `f5019b302d`
-- Source result commit(s): `e44fcbc0ae`, `943c64ae7f`, `dc3a2cc9de`, `24169c9510`, `6c5e40a399`, `083ea97de1`, `12652186af`, `288022d5bd`, `f8d61ccbe7`, `4dcdd42013`, `754604138a`
+- Source result commit(s): `e44fcbc0ae`, `943c64ae7f`, `dc3a2cc9de`, `24169c9510`, `6c5e40a399`, `083ea97de1`, `12652186af`, `288022d5bd`, `f8d61ccbe7`, `4dcdd42013`, `754604138a`, `a45e824fe1`, `ebf07ae791`, `dbbb362908`, `067b5ad442`, `31ea35753b`, `33d1eab1f0`, `1ed17073eb`, `296fd29955`, `3120e231d5`, `429a82d995`
 - Forklog commit: this file's introducing commit
 
 ## User requests
@@ -126,6 +126,22 @@ Checks of `754604138a` on mini, 2026-12-24:
 | `ses_d70fb513bffeqXIsRGELYGzlR6` | 43 of 43 | 43 of 43 | 43 of 43 | yes | 2 of 2 |
 | `ses_d62dc5dbcffe4NT1yWubfKxJjy` | 191 of 191 | 191 of 191 | 191 of 191 | yes | 40 of 40 |
 
+Checks of `a45e824fe1` to `429a82d995` on the NAS (Linux), 2026-12-29:
+
+- `bun run typecheck` in `packages/opencode`: clean.
+- The new tests of each of the first five commits failed without its change.
+- Whole files: `revert-compact.test.ts` 74 pass, `snapshot.test.ts` 133 pass, 3 skip and 1 fail, `removed.test.ts` 14 pass and 1 fail, `gitlinks`, `track-cohorts`, `async-snapshot`, `snapshot-tool-race`, `recover`, the help snapshots, `httpapi-session` and the TUI's two revert tests all pass.
+  - The failure in `snapshot.test.ts` is the test that `c201357864` fixes, which is not in this base.
+  - The one in `removed.test.ts` expected `readdir` to sort. It is fixed on this branch.
+- Through a running opencode with scratch data and a stand-in for the model: undo, a change by hand, redo.
+
+| Case | Installed `1.19.6-vt-1569-f5019b302d` | This branch |
+|---|---|---|
+| Edit to a part that a git filter drops | overwritten, no copy, no message | saved, named in the message |
+| Content of the undone version gone from the store | the file is deleted, no message | the file stays, redo says so |
+| Session in a subfolder, another folder edited meanwhile | the other folder is set back, with a copy | untouched |
+| `opencode recover --delete` | not there | deletes by id, `--project` leaves one under a minute old |
+
 ## Build and install
 
 - Build command: not run
@@ -142,9 +158,19 @@ Checks of `754604138a` on mini, 2026-12-24:
 - `f8d61ccbe7` - expiry in two steps
 - `4dcdd42013` - save what redo and undo overwrite
 - `754604138a` - limit and show the space of the copies
+- `a45e824fe1` - Redo saves an edit that git's filters leave out
+- `ebf07ae791` - A redo that does not finish says so and stays open; a file whose earlier content is gone stays
+- `dbbb362908` - Redo stays inside the session's folder
+- `067b5ad442` - Redo compares with the undone part only
+- `31ea35753b` - `opencode recover --delete`
+- `33d1eab1f0` - A failed undo snapshot no longer blocks the next undo
+- `1ed17073eb` - Keep a link that somebody put in place of a folder
+- `296fd29955` - Say when a file is still missing or became a folder
+- `3120e231d5` - Leave the content of ignored files out of the undo diff
+- `429a82d995` - Keep a file that was once too large for a snapshot
 - Required trailer: `AI-Session-ID: ses_d6592fd18ffelC1AL9Kxpn221f`
 
 ## Unknowns and blocked verification
 
-- Not run on Linux or Windows.
+- Not run on Windows, nor on a disk that is really full.
 - The nested worktree case was tested through the snapshot service in both folders, not through the move command.
