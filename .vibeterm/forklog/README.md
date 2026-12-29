@@ -194,7 +194,7 @@ carries every feature forward unchanged. That commit includes the full
 - [Navigate the transcript by prompt, landmark and block](./features/2026-10-05-tui-block-nav.md)
 - [Return to the scrolled-up position on messages_first](./features/2026-10-06-tui-home-return.md)
 - [Choose which transcript entries show timestamps](./features/2026-10-06-tui-part-timestamps.md)
-- [Show the provider and model id in message footers](./features/2026-10-06-tui-model-label.md)
+- [Show the provider and model id in message footers, the prompt and the model lists](./features/2026-10-06-tui-model-label.md)
 - [Instant home and session prompt and early input at startup](./features/2026-10-06-tui-instant-prompt.md)
 - [Show the session ID in the sidebar](./features/2026-10-06-sidebar-session-id.md)
 - [Oh My OpenAgent's version below OpenCode's in the side bar](./features/2026-12-28-sidebar-plugin-versions.md)
@@ -257,6 +257,7 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Session records
 
+- [2026-12-28 the model lists search model and provider together](./sessions/2026-12-28-model-list-search.md) - `5e11b4903f` makes `/models` and the Next turn model list find words in any order, highlight them and follow `model_label`. Not installed yet.
 - [2026-12-28 a command sent to the background says so in its call](./sessions/2026-12-28-background-command-in-chat.md) - `6aafa9890d` and `bde3f82010` show the command's ID, a Stop button and how it ended. Not installed yet.
 - [2026-12-28 the saved context of a summary is one line until it is clicked](./sessions/2026-12-28-saved-context-folded.md) - `4ef8be75d5`, with `transcript.collapse_saved_context`. Not installed yet.
 - [2026-12-27 copy modes and the tool call box](./sessions/2026-12-27-copy-modes-tool-box.md) - `8f2c8726eb` copies what the screen shows, or collapsed parts in full with `copy_mode`; `7fd44e7a1c` and `09d5980f39` draw a tool call and its output as one box. Not landed when written.

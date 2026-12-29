@@ -86,6 +86,10 @@ export async function withApp(
     turns?: boolean
     /** A second primary agent, `plan`, and a second model, `other`, with variants, to choose between. */
     choices?: boolean
+    /** Providers the server lists after `test`, to search and tell apart in a model list. */
+    providers?: readonly { id: string; name: string; models: readonly { id: string; name: string; release_date: string }[] }[]
+    /** Models the user had marked as favorites before the TUI started. */
+    favorites?: readonly { providerID: string; modelID: string }[]
     /** Agents and models, by name or ID, the server no longer lists; read on every request, so a test can add to it. */
     gone?: string[]
     /** The session behind `forkID` is a subagent of this one, whose screen has no prompt. */
@@ -118,6 +122,7 @@ export async function withApp(
 ) {
   await using tmp = await tmpdir()
   await Bun.write(`${tmp.path}/kv.json`, JSON.stringify(options.mode ? { theme_mode_lock: options.mode } : {}))
+  if (options.favorites) await Bun.write(`${tmp.path}/model.json`, JSON.stringify({ favorite: options.favorites }))
   const setup = await createTestRenderer({ width: options.width, height: options.height ?? 40, useThread: false, autoFocus: false })
   const core = await import("@opentui/core")
   mock.module("@opentui/core", () => ({
@@ -194,6 +199,14 @@ export async function withApp(
                 : {}),
             },
           },
+          ...(options.providers ?? []).map((provider) => ({
+            id: provider.id,
+            name: provider.name,
+            source: "config",
+            env: [],
+            options: {},
+            models: Object.fromEntries(provider.models.map((item) => [item.id, { ...item, providerID: provider.id }])),
+          })),
         ],
         default: { [model.providerID]: model.modelID },
       })

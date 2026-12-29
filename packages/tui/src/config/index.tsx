@@ -58,7 +58,7 @@ export const CopyMode = Schema.Literals(["shown", "expanded"]).annotate({
 export type CopyMode = Schema.Schema.Type<typeof CopyMode>
 export const ModelLabel = Schema.Literals(["name", "id"]).annotate({
   description:
-    "How message footers and the prompt label a model: 'name' (default) shows its display name, 'id' shows providerID/modelID, e.g. anthropic/claude-sonnet-4-5",
+    "How message footers, the prompt and the model lists label a model: 'name' (default) shows its display name, 'id' shows providerID/modelID, e.g. anthropic/claude-sonnet-4-5",
 })
 export const Syntax = Schema.Struct({
   bash: Schema.optional(Schema.Boolean).annotate({
