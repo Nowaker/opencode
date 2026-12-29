@@ -2,7 +2,6 @@ import { ConfigV1 } from "@opencode-ai/core/v1/config/config"
 import { OwnerQuiescence } from "@/owner/quiescence"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { Database } from "@opencode-ai/core/database/database"
-import { DatabaseTransaction } from "@opencode-ai/core/database/transaction"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { Global } from "@opencode-ai/core/global"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
@@ -10340,13 +10339,11 @@ it.instance("a compaction an older engine completed stays completed, though its 
     yield* store.disposeDirectory(directory, "exit")
     yield* Fiber.await(turn)
     expect(yield* open).toHaveLength(1)
-    // The older engine went on with the conversation and knew nothing of the mark.
-    const queued = (yield* sessions.messages({ sessionID })).findLast((msg) => msg.info.role === "user")!
-    yield* sessions.createMessage({
-      id: MessageID.ascending(), sessionID, role: "assistant", parentID: queued.info.id, finish: "stop",
-      mode: "build", agent: "build", modelID: ref.modelID, providerID: ref.providerID, cost: 0,
-      path: { cwd: "/", root: "/" }, tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
-      time: { created: Date.now(), completed: Date.now() },
+    // The older engine finished the summary, knew nothing of the mark and stored nothing after it.
+    const lost = (yield* sessions.messages({ sessionID })).find(({ info }) => info.role === "assistant" && info.summary)
+    if (lost?.info.role !== "assistant") throw new Error("expected the summary")
+    yield* sessions.updateMessage({
+      ...lost.info, finish: "stop", time: { ...lost.info.time, completed: lost.info.time.created },
     })
     for (const text of ["the answer", "unexpected extra response"]) yield* llm.text(text)
     yield* prompt.prompt(typedInput(sessionID, "the new prompt"))
@@ -10354,15 +10351,16 @@ it.instance("a compaction an older engine completed stays completed, though its 
     const sent = yield* requests
     expect(sent).toHaveLength(1)
     expect(sent[0]).toContain("the lost summary")
+    expect(sent[0]).toContain("the new prompt")
     expect(sent[0]).not.toContain("do the work")
   }),
   30_000,
 )
 
-for (const [name, engine, remade] of [
-  ["leaves a compaction alone whose engine lives", "lives", false],
-  ["leaves a compaction alone whose engine may live", "may live", false],
-  ["makes a compaction again whose engine died and left its process number to a new process", "gone", true],
+for (const [name, engine] of [
+  ["writes its own summary beside the unfinished one of an engine that lives", "lives"],
+  ["writes its own summary beside the unfinished one of an engine that may live", "may live"],
+  ["makes a compaction again whose engine died and left its process number to a new process", "gone"],
 ] as const) {
   it.instance(`a run ${name}`, () =>
     Effect.gen(function* () {
@@ -10377,9 +10375,13 @@ for (const [name, engine, remade] of [
       if (engine === "may live") yield* failingPs
       for (const text of ["the summary", "the work goes on"]) yield* llm.text(text)
       yield* prompt.loop({ sessionID })
-      expect(yield* sent).toHaveLength(remade ? 2 : 0)
-      expect((yield* summaries)[0]).toEqual(["the lost summary", remade ? "MessageAbortedError" : undefined, remade ? undefined : "stop", true])
-      expect(yield* open).toHaveLength(remade ? 0 : 1)
+      const gone = engine === "gone"
+      expect(yield* sent).toHaveLength(2)
+      expect(yield* summaries).toEqual([
+        ["the lost summary", gone ? "MessageAbortedError" : undefined, undefined, gone],
+        ["the summary", undefined, "stop", true],
+      ])
+      expect((yield* open).map((part) => part.id)).toEqual(gone ? [] : [mark.id])
     }),
     30_000,
   )
@@ -10404,38 +10406,6 @@ it.instance("a compaction made again without the message it was to cut at emptie
     expect(yield* sessions.getPart({ sessionID, messageID: note.messageID, partID: note.id })).toMatchObject({ text: "" })
     expect(yield* sent).toHaveLength(2)
     expect((yield* sent).join()).not.toContain("held back by the lost one")
-  }),
-  30_000,
-)
-
-it.instance("a compaction another engine goes on from while this one waits for the database is not made again", () =>
-  Effect.gen(function* () {
-    const store = yield* InstanceStore.Service
-    const { directory } = yield* TestInstance
-    const { prompt, sessions, sessionID, turn, sent, summaries } = yield* summaryWithoutBoundary(Effect.never)
-    yield* store.disposeDirectory(directory, "exit")
-    yield* Fiber.await(turn)
-    const queued = (yield* sessions.messages({ sessionID })).findLast((msg) => msg.info.role === "user")!
-    const requireHome = sessions.requireExecutionHome
-    let steps = 0
-    const home = spyOn(sessions, "requireExecutionHome").mockImplementation((id) => Effect.gen(function* () {
-      // Outside a transaction this runs at once. Inside one, the check has just got the write lock.
-      let locked = true
-      yield* DatabaseTransaction.afterCommit(Effect.sync(() => { locked = false }))
-      if (locked && steps++ === 0) yield* sessions.updateMessage({
-        id: MessageID.ascending(), sessionID, role: "assistant", parentID: queued.info.id, finish: "stop",
-        mode: "build", agent: "build", modelID: ref.modelID, providerID: ref.providerID, cost: 0,
-        path: { cwd: "/", root: "/" }, tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
-        time: { created: Date.now(), completed: Date.now() },
-      })
-      return yield* requireHome(id)
-    }))
-    yield* Effect.addFinalizer(() => Effect.sync(() => home.mockRestore()))
-    yield* prompt.loop({ sessionID })
-
-    expect(steps).toBeGreaterThan(0)
-    expect(yield* sent).toEqual([])
-    expect(yield* summaries).toEqual([["the lost summary", undefined, "stop", true]])
   }),
   30_000,
 )
@@ -10491,23 +10461,27 @@ it.instance("a plugin that fails after a summary does not keep the queued prompt
   30_000,
 )
 
-it.instance("a continuation that cannot be stored does not have the conversation summarized again", () =>
+it.instance("when a continuation cannot be stored, the next run summarizes again and answers the queued prompt once", () =>
   Effect.gen(function* () {
     const sessions = yield* Session.Service
     const updatePart = sessions.updatePart
-    const { llm, prompt, sessionID, turn, sent: requests, open } = yield* summaryWithoutBoundary(Effect.gen(function* () {
+    const { llm, prompt, sessionID, turn, sent: requests, open, summaries } = yield* summaryWithoutBoundary(Effect.gen(function* () {
       const broken = spyOn(sessions, "updatePart").mockImplementationOnce(() => Effect.die(new Error("disk full")))
       broken.mockImplementation(updatePart)
     }))
     expect(Exit.isSuccess(yield* Fiber.await(turn))).toBe(false)
     expect(yield* open).toEqual([])
-    for (const text of ["the answer", "unexpected extra response"]) yield* llm.text(text)
+    for (const text of ["the summary", "the answer", "unexpected extra response"]) yield* llm.text(text)
     yield* prompt.prompt(typedInput(sessionID, "the new prompt"))
 
     const sent = yield* requests
-    expect(sent).toHaveLength(1)
-    expect(sent[0]).toContain("the lost summary")
-    expect(sent[0]).toContain("the new prompt")
+    expect(sent).toHaveLength(2)
+    expect(sent[0]).not.toContain("the queued prompt")
+    for (const body of sent) expect(body).not.toContain("the lost summary")
+    expect(sent[1]).toContain("the summary")
+    expect(occurrences(sent[1]!, "the queued prompt")).toBe(1)
+    expect(occurrences(sent[1]!, "the new prompt")).toBe(1)
+    expect(yield* summaries).toEqual([["the lost summary", "MessageAbortedError", undefined, true], ["the summary", undefined, "stop", true]])
   }),
   30_000,
 )

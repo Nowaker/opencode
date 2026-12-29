@@ -36,7 +36,6 @@ import {
   isLinkedContinuation,
   isQueuedInput,
   isRequeueable,
-  openSummary,
   owedContinuation,
   pendingCompactions,
   recoveredHistory,
@@ -117,7 +116,6 @@ import { NotFoundError } from "@/storage/storage"
 import { SessionTools } from "./tools"
 import { LLMEvent } from "@opencode-ai/llm"
 import { OwnerQuiescence } from "@/owner/quiescence"
-import { Engine } from "@/owner/engine"
 import { Runner } from "@/effect/runner"
 import { ParkedChildResubmission, type ParkedChildResubmissionInput, type ParkedChildResubmissionResult } from "./parked-child-resubmission"
 import { ParkedChildRecovery } from "./parked-child-recovery"
@@ -4242,20 +4240,6 @@ const layer = Layer.effect(
         Busy.track("retry.wait", { session: sessionID, detail: `attempt ${attempt}` }),
       )
 
-    // The engine that wrote this summary died before it stored what follows it. Cut off, the summary leaves its request
-    // pending, so the compaction runs once more and leaves out the same prompts. The history was read before the write lock,
-    // so another run or machine may have gone on since.
-    const reopenCompaction = Effect.fnUntraced(function* (sessionID: SessionID, marks: readonly PartID[]) {
-      yield* DatabaseTransaction.batch(db, Effect.gen(function* () {
-        yield* sessions.requireExecutionHome(sessionID)
-        const open = openSummary(yield* MessageV2.filterCompactedEffect(sessionID).pipe(
-          Effect.provideService(Database.Service, database),
-        ))
-        if (!open || open.marks.some(({ part }) => !marks.includes(part.id))) return
-        yield* sessions.updateMessage(MessageV2.cutOffSummary(open.summary))
-      })).pipe(Effect.catchTag("SqlError", Effect.die))
-    })
-
     const runLoop = Effect.fn("SessionPrompt.run")(
       function* (sessionID: SessionID, run: Run) {
         const takesUp = takingUp.get(sessionID)
@@ -4409,14 +4393,6 @@ const layer = Layer.effect(
           const rule = queueRule(yield* config.get())
           const paused = yield* pauses.get(sessionID)
           if (resume !== run?.resume || released !== releasedInput.get(sessionID)) continue
-          // An engine that lives still stores what follows its summary. Beside one that may live this run goes on, and each
-          // step asks again until one is answered: from then on the compaction counts as settled (`openSummary`).
-          const open = openSummary(storedHistory)
-          if (open && !(yield* Effect.filter(open.marks, ({ engine }) =>
-            Engine.livesElsewhere(engine).pipe(Effect.map((lives) => lives !== false)))).length) {
-            yield* reopenCompaction(sessionID, open.marks.map(({ part }) => part.id))
-            continue
-          }
           const unwithdrawn = storedHistory.filter((msg) => !run.withdrawn.has(msg.info.id))
           // A subtask command whose step a killed engine left running may have done its work, so it never runs again. A run
           // finishes the subtask it starts before it reads history again, so one still running here is not this run's: its

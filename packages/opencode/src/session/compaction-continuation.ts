@@ -125,21 +125,6 @@ export function openParts(msg: SessionV1.WithParts) {
     ? [{ part, engine: part.metadata.compaction_open }] : [])
 }
 
-/**
- * A finished summary whose request is still open, with that request. An engine that does not know the mark leaves it on
- * a compaction it completed, so a step or a continuation after the summary says that this one is settled.
- */
-export function openSummary(messages: SessionV1.WithParts[]) {
-  for (const request of messages) {
-    const marks = openParts(request)
-    if (!marks.length) continue
-    const summary = messages.map((msg) => msg.info).find((info): info is SessionV1.Assistant =>
-      info.role === "assistant" && !!info.summary && !!info.finish && !info.error && info.parentID === request.info.id)
-    if (summary && !messages.some((msg) => compareMessageTime(msg.info, summary) > 0 &&
-      (msg.info.role === "assistant" || continuationPart(msg)))) return { request, summary, marks }
-  }
-}
-
 type Debt = {
   /** The canceled compaction's request, or the continuation it had already written. */
   readonly info: SessionV1.User
