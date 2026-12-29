@@ -11,7 +11,7 @@ import * as Selection from "../../src/util/selection"
 import { setViewerTimeZone } from "../../src/util/viewer-time-zone"
 
 // The viewer sits in Chicago; it is 06:00 CST on 2026-11-29 (12:00 UTC) and the message was written
-// at 05:58 UTC, so a bare `05:57Z` is 23:57 the evening before on the viewer's clock.
+// at 05:58 UTC, so a bare `05:57Z` is 23:57 on the viewer's clock, with no date of its own.
 const now = Date.parse("2026-11-29T12:00:00Z")
 const createdAt = Date.parse("2026-11-29T05:58:00Z")
 const format = { date: "YYYY-MM-DD", time: "HH:mm" }
@@ -92,8 +92,8 @@ function rowOf(frame: string, needle: string) {
 test("assistant markdown shows written times on the viewer's clock and leaves code as written", async () => {
   const { app, frame } = await mountMarkdown()
   try {
-    expect(rowOf(frame, "Deploy").row).toBe("Deploy at 2026-11-28 23:57, done 2026-11-28 23:57. Later 07:00 CST.")
-    expect(rowOf(frame, "Keep").row).toBe("Keep 05:57Z and log (https://e.com/05:57Z) then 2026-11-28 23:57.")
+    expect(rowOf(frame, "Deploy").row).toBe("Deploy at 2026-11-28 23:57, done 23:57 CST. Later 07:00 CST.")
+    expect(rowOf(frame, "Keep").row).toBe("Keep 05:57Z and log (https://e.com/05:57Z) then 23:57 CST.")
     expect(frame).toContain("run 05:57Z")
   } finally {
     app.renderer.destroy()
@@ -111,7 +111,7 @@ test("a copy made in the TUI gives back the times as written, whole, across bloc
     expect(app.renderer.getSelection()?.getSelectedText()).toBe(
       "Deploy at 2026-11-29T05:57Z, done 05:57Z. Later 2026-11-29T13:00Z.",
     )
-    expect(Selection.copy(app.renderer, toast, clipboard)).toBe(true)
+    expect(Selection.copy(app.renderer, toast, clipboard, "shown")).toBe(true)
     expect(copied).toEqual(["Deploy at 2026-11-29T05:57Z, done 05:57Z. Later 2026-11-29T13:00Z."])
 
     // Ends inside the first converted time: the time is copied whole, never a piece of its label.
@@ -138,7 +138,7 @@ test("a click on a converted time says what was written", async () => {
   try {
     const later = rowOf(frame, "07:00 CST")
     await app.mockMouse.click(later.x + 2, later.y, undefined, { delayMs: 0 })
-    const done = rowOf(frame, "done 2026")
+    const done = rowOf(frame, "done 23:57")
     await app.mockMouse.click(done.x + "done ".length, done.y, undefined, { delayMs: 0 })
     const code = rowOf(frame, "run 05:57Z")
     await app.mockMouse.click(code.x + 5, code.y, undefined, { delayMs: 0 })
@@ -146,12 +146,16 @@ test("a click on a converted time says what was written", async () => {
       ["2026-11-29T13:00Z", Date.parse("2026-11-29T13:00:00Z"), false],
       ["05:57Z", fixture, true],
     ])
+    expect(describe(clicked[0], now, format).split("\n")).toEqual([
+      "Written: 2026-11-29T13:00Z",
+      "UTC: 2026-11-29T13:00:00.000Z",
+      "Your time: 2026-11-29 07:00 CST (America/Chicago)",
+      "Relative: in 1 hour",
+    ])
     expect(describe(clicked[1], now, format).split("\n")).toEqual([
       "Written: 05:57Z",
-      "UTC: 2026-11-29T05:57:00.000Z",
-      "Your time: 2026-11-28 23:57 CST (America/Chicago)",
-      "Relative: 6 hours ago",
-      "Date: not written; taken from the message's UTC date",
+      "Your time: 23:57 CST (America/Chicago)",
+      "Date: not written",
     ])
   } finally {
     app.renderer.destroy()
@@ -177,7 +181,7 @@ test("a streamed block converts as it grows and a new viewer zone redraws it", a
   }
   const app = await testRender(() => <View />, { width: 60, height: 8 })
   try {
-    await frameWhen(app, (frame) => frame.includes("Started 2026-11-28 23:57"))
+    await frameWhen(app, (frame) => frame.includes("Started 23:57 CST"))
     setContent("Started 05:57Z\n\n- item one\n- ends 2026-11-29T13:00Z")
     await frameWhen(app, (frame) => frame.includes("ends 07:00 CST"))
     setViewerTimeZone("Asia/Tokyo")
@@ -190,17 +194,17 @@ test("a streamed block converts as it grows and a new viewer zone redraws it", a
 
 test("plain text keeps each written time behind identical labels", async () => {
   const text = "A 05:57Z B 2026-11-28T23:57-06:00 C"
-  expect(localizeText(text, createdAt, format).text).toBe("A 2026-11-28 23:57 B 2026-11-28 23:57 C")
+  expect(localizeText(text, createdAt, format).text).toBe("A 23:57 CST B 2026-11-28 23:57 C")
   const app = await testRender(() => <LocalizedText text={text} createdAt={createdAt} format={format} />, {
     width: 60,
     height: 3,
   })
   try {
     await app.renderOnce()
-    const { y } = rowOf(app.captureCharFrame(), "A 2026")
-    await app.mockMouse.drag(2, y, 18, y, undefined, { delayMs: 0 })
+    const { y } = rowOf(app.captureCharFrame(), "A 23:57")
+    await app.mockMouse.drag(2, y, 11, y, undefined, { delayMs: 0 })
     expect(app.renderer.getSelection()?.getSelectedText()).toBe("05:57Z")
-    await app.mockMouse.drag(21, y, 37, y, undefined, { delayMs: 0 })
+    await app.mockMouse.drag(14, y, 30, y, undefined, { delayMs: 0 })
     expect(app.renderer.getSelection()?.getSelectedText()).toBe("2026-11-28T23:57-06:00")
   } finally {
     app.renderer.destroy()
@@ -243,8 +247,8 @@ test("written seconds and fractions show as written unless datetime_format.time 
     "a 06:30:12 CST b 06:30:12 CST c 06:30:12 CST d 06:30:00 CST",
   )
   const [fraction] = locate(text, text, createdAt).slice(2)
-  expect(describe(fraction.time, now).split("\n")[2]).toBe(
-    `Your time: ${new Date(fraction.time.instant).toLocaleDateString(undefined, { timeZone: "America/Chicago" })} ${seconds("12:30:12.123Z", 3)} CST (America/Chicago)`,
+  expect(describe(fraction.time, now).split("\n")[1]).toBe(
+    `Your time: ${seconds("12:30:12.123Z", 3)} CST (America/Chicago)`,
   )
 })
 
@@ -267,7 +271,7 @@ test("a collapsed preview converts only the times it shows whole", async () => {
   const preview = collapseHeadTail(output, 1, 3, 27)
   expect(preview).toBe("05:57Z ok\n(2 more lines)\n28 09:45Z")
   // Read alone, the cut reads as a bare 09:45Z on the message's date: another instant.
-  expect(localizeText(preview, createdAt, format).text).toBe("2026-11-28 23:57 ok\n(2 more lines)\n28 03:45 CST")
+  expect(localizeText(preview, createdAt, format).text).toBe("23:57 CST ok\n(2 more lines)\n28 03:45 CST")
   const app = await testRender(
     () => <LocalizedText text={preview} source={output} createdAt={createdAt} format={format} />,
     { width: 40, height: 4 },
@@ -275,7 +279,7 @@ test("a collapsed preview converts only the times it shows whole", async () => {
   try {
     await app.renderOnce()
     expect(app.captureCharFrame().split("\n").map((row) => row.trimEnd()).slice(0, 3)).toEqual([
-      "2026-11-28 23:57 ok",
+      "23:57 CST ok",
       "(2 more lines)",
       "28 09:45Z",
     ])
@@ -301,4 +305,12 @@ test("reasoning reads its body as written, so a first line the trim dedented sta
   } finally {
     app.renderer.destroy()
   }
+})
+
+test("a time written without a date never gets one, since it can mean the next day", () => {
+  // 21:00 CST on the 28th: the 04:00Z meant here is an hour away, not yesterday's.
+  setSystemTime(new Date("2026-11-29T03:00:00Z"))
+  const evening = Date.parse("2026-11-28T23:30:00Z")
+  expect(localizeText("Quiet until 04:00Z.", evening, format).text).toBe("Quiet until 22:00 CST.")
+  expect(localizeText("Quiet until 2026-11-30T04:00Z.", evening, format).text).toBe("Quiet until 2026-11-29 22:00.")
 })

@@ -1,6 +1,6 @@
 import { useProject } from "../../context/project"
 import { useSync } from "../../context/sync"
-import { createMemo, createSignal, Show } from "solid-js"
+import { createEffect, createMemo, createSignal, Show } from "solid-js"
 import { TextAttributes, type MouseEvent } from "@opentui/core"
 import { useTheme } from "../../context/theme"
 import { TuiConfig, useTuiConfig } from "../../config"
@@ -62,7 +62,9 @@ export function toggleSidebarSessionID(config: Config, kv: KV) {
     return `Session ID ${next ? "shown" : "hidden"} until opencode exits: tui.json sets sidebar.session_id`
 }
 
-export function Sidebar(props: { sessionID: string; overlay?: boolean }) {
+// `floating` is the rows the sidebar may take while it lies over the transcript's top right corner; without it the
+// sidebar is a column of the screen. `onRows` hears the rows everything in it needs, whichever it is.
+export function Sidebar(props: { sessionID: string; floating?: number; onRows?: (rows: number) => void }) {
   const pluginRuntime = usePluginRuntime()
   const project = useProject()
   const sync = useSync()
@@ -79,6 +81,16 @@ export function Sidebar(props: { sessionID: string; overlay?: boolean }) {
   const scrollAcceleration = createMemo(() => getScrollAcceleration(tuiConfig))
   const pinned = () => sidebarTitlePinned(tuiConfig, kv)
   const showSessionID = () => sidebarShowsSessionID(tuiConfig, kv)
+  const [titleRows, setTitleRows] = createSignal(0)
+  // Undefined until it is measured: an empty sidebar measures zero rows.
+  const [contentRows, setContentRows] = createSignal<number>()
+  const [footerRows, setFooterRows] = createSignal(0)
+  const rows = createMemo(
+    () => 2 * TuiLayout.Sidebar.paddingY + (pinned() ? titleRows() : 0) + (contentRows() ?? 0) + footerRows(),
+  )
+  createEffect(() => {
+    if (contentRows() !== undefined) props.onRows?.(rows())
+  })
   const title = () => (
     <pluginRuntime.Slot
       name="sidebar_title"
@@ -131,15 +143,24 @@ export function Sidebar(props: { sessionID: string; overlay?: boolean }) {
       <box
         backgroundColor={theme.backgroundPanel}
         width={TuiLayout.Sidebar.width}
-        height="100%"
+        height={props.floating === undefined ? "100%" : Math.min(rows(), props.floating)}
         paddingTop={TuiLayout.Sidebar.paddingY}
         paddingBottom={TuiLayout.Sidebar.paddingY}
         paddingLeft={TuiLayout.Sidebar.paddingX}
         paddingRight={TuiLayout.Sidebar.paddingX}
-        position={props.overlay ? "absolute" : "relative"}
+        position={props.floating === undefined ? "relative" : "absolute"}
+        top={0}
+        right={0}
       >
         <Show when={pinned()}>
-          <box flexShrink={0} paddingRight={1} paddingBottom={1}>
+          <box
+            flexShrink={0}
+            paddingRight={1}
+            paddingBottom={1}
+            onSizeChange={function () {
+              setTitleRows(this.height)
+            }}
+          >
             {title()}
           </box>
         </Show>
@@ -153,13 +174,28 @@ export function Sidebar(props: { sessionID: string; overlay?: boolean }) {
             },
           }}
         >
-          <box flexShrink={0} gap={TuiLayout.Sidebar.gap} paddingRight={TuiLayout.Sidebar.contentPaddingRight}>
-            <Show when={!pinned()}>{title()}</Show>
+          <box
+            flexShrink={0}
+            gap={TuiLayout.Sidebar.gap}
+            onSizeChange={function () {
+              setContentRows(this.height)
+            }}
+          >
+            <Show when={!pinned()}>
+              <box paddingRight={TuiLayout.Sidebar.contentPaddingRight}>{title()}</box>
+            </Show>
             <pluginRuntime.Slot name="sidebar_content" session_id={props.sessionID} />
           </box>
         </scrollbox>
 
-        <box flexShrink={0} gap={TuiLayout.Sidebar.gap} paddingTop={TuiLayout.Sidebar.footerPaddingTop}>
+        <box
+          flexShrink={0}
+          gap={TuiLayout.Sidebar.gap}
+          paddingTop={TuiLayout.Sidebar.footerPaddingTop}
+          onSizeChange={function () {
+            setFooterRows(this.height)
+          }}
+        >
           <pluginRuntime.Slot name="sidebar_footer" mode="single_winner" session_id={props.sessionID}>
             <text fg={theme.textMuted}>
               <span style={{ fg: theme.success }}>•</span> <b>Open</b>

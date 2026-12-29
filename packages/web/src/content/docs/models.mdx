@@ -201,6 +201,10 @@ You can override existing variants or add your own:
 
 Use the keybind `variant_cycle` to quickly switch between variants. [Learn more](/docs/keybinds).
 
+The line below the TUI's prompt names the session's agent, model and, for a model with variants, its variant: highlighted when you picked it, dimmed when you did not. A dimmed one is the agent's own [variant](/docs/agents) if the agent is configured with this model, and `default` otherwise. **Default** in the variant picker, or the step after the last variant when you cycle, is a pick too: the model then runs at its own default even if the agent is configured with a variant. One turn can run on something else: a waiting [next-turn override](/docs/tui#advanced-options), which **Advanced** names at the end of the line, or another provider's model after an auto-switch.
+
+Each session keeps the agent, model and variant you picked in it, also while you look at another session and before you send anything; the home screen has its own.
+
 ---
 
 ## Loading models

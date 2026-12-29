@@ -37,7 +37,7 @@ export function createPromptSend(input: Input): PromptSend {
         ...model,
         agent: agent.name,
         model,
-        variant: input.local.model.variant.current(),
+        variant: input.local.model.variant.submitted(),
         parts: [
           {
             id: request.partID,

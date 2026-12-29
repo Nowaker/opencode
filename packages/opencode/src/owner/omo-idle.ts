@@ -4,16 +4,46 @@ type Reporter = Parameters<OmoIdleParticipant["register"]>[0]
 type Slot = {
   phase: "loading" | "ready" | "closing" | "closed"
   conflicted: boolean
+  withheld?: string
   registration?: { readonly read: Reporter }
   readonly holds: Set<Disposable>
 }
 
 type Probe =
   | { readonly status: "idle"; readonly revision: number; readonly counts: OmoIdleProof["counts"]; readonly reservations: 0 }
-  | { readonly status: "busy"; readonly active: number }
-  | { readonly status: "unknown" }
+  | { readonly status: "busy"; readonly active: number; readonly reason: string }
+  | { readonly status: "unknown"; readonly reason: string }
 
 const sources = ["queuedTasks", "runningTasks", "pendingParentWakes", "monitors"] as const
+const names = {
+  queuedTasks: "queued task",
+  runningTasks: "running task",
+  pendingParentWakes: "undelivered parent wake",
+  monitors: "monitor",
+  shellJobs: "Bash command",
+  reservations: "OMO start in progress",
+}
+
+function describe(counts: Partial<Record<keyof typeof names, number>>) {
+  return Object.entries(names)
+    .flatMap(([key, name]) => {
+      const count = counts[key as keyof typeof names]
+      return count ? [`${count} ${key === "reservations" || count === 1 ? name : `${name}s`}`] : []
+    })
+    .join(", ")
+}
+
+function unknown(reason: string) {
+  return { status: "unknown", reason } as const
+}
+
+/** Why the slot cannot vouch for its instance's background work, or undefined when it can. */
+function blocker(slot: Slot) {
+  if (slot.phase === "loading") return slot.withheld ?? "plugins are still loading"
+  if (slot.phase !== "ready") return "its plugins are shut down or shutting down"
+  if (slot.conflicted) return "OMO registered its reporter twice"
+  if (!slot.registration) return "OMO registered no reporter for its background work"
+}
 
 export function makeOmoIdleRegistry(assertOpen: () => void, blocked: () => boolean) {
   const slots = new Set<Slot>()
@@ -65,6 +95,11 @@ export function makeOmoIdleRegistry(assertOpen: () => void, blocked: () => boole
     return {
       participant,
       isReady: () => slot.phase === "ready",
+      blocker: () => blocker(slot),
+      /** The plugins loaded, but not so that this slot could ever vouch for them; says why. */
+      withhold(reason: string) {
+        slot.withheld = reason
+      },
       hasReporter: () => slot.registration !== undefined,
       ready() {
         if (slot.phase !== "loading") return
@@ -93,20 +128,24 @@ export function makeOmoIdleRegistry(assertOpen: () => void, blocked: () => boole
     const start = revision
     let reservations = 0
     for (const slot of slots) reservations += slot.holds.size
-    if (shellJobs || reservations) return { status: "busy", active: shellJobs + reservations }
-    if (unsafeTeardown || !slots.size) return { status: "unknown" }
+    if (shellJobs || reservations)
+      return { status: "busy", active: shellJobs + reservations, reason: describe({ shellJobs, reservations }) }
+    if (unsafeTeardown) return unknown("an earlier plugin instance ended without accounting for its background work")
+    if (!slots.size) return unknown("no plugin instance is loaded")
 
     const counts = { queuedTasks: 0, runningTasks: 0, pendingParentWakes: 0, monitors: 0, shellJobs }
     for (const slot of slots) {
-      if (slot.phase !== "ready" || slot.conflicted || !slot.registration) return { status: "unknown" }
-      const reported = readCounts(slot.registration.read)
+      const blocked = blocker(slot)
+      if (blocked) return unknown(blocked)
+      const reported = slot.registration && readCounts(slot.registration.read)
+      if (!reported) return unknown("OMO did not report valid counts of its background work")
       // A reporter may synchronously withdraw another slot or itself. The whole observation is then stale.
-      if (!reported || revision !== start) return { status: "unknown" }
+      if (revision !== start) return unknown("background work changed while it was counted")
       for (const key of sources) counts[key] += reported[key]
     }
     const active = counts.queuedTasks + counts.runningTasks + counts.pendingParentWakes + counts.monitors
-    if (!Number.isSafeInteger(active)) return { status: "unknown" }
-    if (active) return { status: "busy", active }
+    if (!Number.isSafeInteger(active)) return unknown("OMO did not report valid counts of its background work")
+    if (active) return { status: "busy", active, reason: describe(counts) }
     return { status: "idle", revision: start, counts, reservations: 0 }
   }
 

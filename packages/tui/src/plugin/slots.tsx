@@ -1,8 +1,9 @@
 import type { TuiPluginApi, TuiSlotContext, TuiSlotMap, TuiSlotProps } from "@opencode-ai/plugin/tui"
-import type { PluginContext } from "@opentui/core"
+import { CliRenderEvents, MouseButton, type MouseEvent, type PluginContext, type Renderable } from "@opentui/core"
 import { createSlot, createSolidSlotRegistry, type JSX, type SolidPlugin } from "@opentui/solid"
-import { children, createEffect, createRoot, createSignal } from "solid-js"
+import { children, createEffect, createRoot, createSignal, onCleanup } from "solid-js"
 import type { TuiConfig } from "../config"
+import { TuiLayout } from "../layout"
 import { isRecord } from "../util/record"
 
 type RuntimeSlotMap = TuiSlotMap<Record<string, object>>
@@ -145,7 +146,7 @@ export function createSlots() {
 
       const [dragging, setDragging] = createSignal<string>()
       const [over, setOver] = createSignal<string>()
-      let pressed: string | undefined
+      let pressed: { readonly name: string } | undefined
       const move = (from: string, to: string) => {
         const names = [...sections.values()].toSorted((a, b) => rank(a) - rank(b)).map((section) => section.name)
         const next = moveSidebarSection(names, from, to)
@@ -159,56 +160,77 @@ export function createSlots() {
           })
       }
 
-      const release = () =>
-        queueMicrotask(() => {
-          pressed = undefined
-          setDragging(undefined)
-        })
+      // The release after a lost focus still reaches a section as a drop, wherever the pointer is by then.
+      const cancel = () => {
+        pressed = undefined
+        setDragging(undefined)
+        api.renderer.off(CliRenderEvents.BLUR, cancel)
+      }
 
-      /*
-       * A section is dragged by its first line, its header; a press anywhere below it never
-       * moves the section. The press is remembered on mouse down because opentui captures
-       * whatever is under the pointer at the first drag event, which can be a gap between
-       * sections or another one. Drag events then go to that capture only, so a drag is
-       * recognized from the `over` events (they carry `source` while a capture drag is in
-       * progress). A drag that started on text that starts selections is a text selection,
-       * which sends neither, so only the header's name, arrow and blank cells are the handle.
-       * Their press prevents its default, which keeps the renderer from turning the drag into
-       * a selection the way it does for a drag from any other blank cell.
-       */
+      // OpenTUI releases the captured origin before delivering the drop to its target.
+      const release = () => {
+        const gesture = pressed
+        if (!gesture) return
+        queueMicrotask(() => {
+          if (pressed === gesture) cancel()
+        })
+      }
+
+      // Takes a press on a section's grip, or a ctrl press anywhere on its heading, as the start of a move.
+      const grab = (section: Renderable, name: string, event: MouseEvent) => {
+        if (event.button !== MouseButton.LEFT) return false
+        cancel()
+        if (event.y !== section.y) return false
+        if (!event.modifiers.ctrl && event.x !== section.x + section.width - 1) return false
+        pressed = { name }
+        api.renderer.once(CliRenderEvents.BLUR, cancel)
+        event.preventDefault()
+        api.renderer.clearSelection()
+        api.renderer.setCapturedRenderable(section)
+        return true
+      }
+
       const wrap = (name: string, content: SidebarRenderer<RuntimeSlotMap, TuiSlotContext>) =>
         ((ctx, props) => {
           const resolved = children(() => content(ctx, props))
+          // The sidebar can close, or show another session, while a section of it is held.
+          onCleanup(() => {
+            if (pressed?.name !== name) return
+            cancel()
+            api.renderer.setCapturedRenderable(undefined)
+          })
           return (
             <box
+              paddingRight={TuiLayout.Sidebar.contentPaddingRight}
               visible={resolved.toArray().some((item) => item !== null && item !== undefined && item !== false)}
               backgroundColor={
                 dragging() !== undefined && dragging() !== name && over() === name
                   ? api.theme.current.backgroundElement
                   : undefined
               }
+              // With text selected, a ctrl press goes only to what registered for it here, never to onMouseDown.
+              ref={(section: Renderable) => (section.onSelectionPress = (event) => grab(section, name, event))}
               onMouseDown={function (event) {
-                pressed = event.y === this.y ? name : undefined
-                // The header row drags the section; a drag from it must not start a text selection.
-                if (pressed) event.preventDefault()
+                grab(this, name, event)
               }}
               onMouseDrag={(event) => {
-                if (!event.isDragging && pressed) setDragging(pressed)
+                if (event.button === MouseButton.LEFT && !event.isDragging && pressed) setDragging(pressed.name)
               }}
-              onMouseOver={(event) => {
-                setOver(name)
-                if (event.source && pressed) setDragging(pressed)
-              }}
+              onMouseOver={() => setOver(name)}
               onMouseOut={() => setOver(undefined)}
               onMouseUp={release}
               onMouseDragEnd={release}
-              onMouseDrop={() => {
-                const from = dragging()
+              onMouseDrop={(event) => {
+                if (event.button !== MouseButton.LEFT) return
+                const from = pressed?.name
                 release()
                 if (from && from !== name) move(from, name)
               }}
             >
               {resolved()}
+              <text position="absolute" top={0} right={0} fg={api.theme.current.textMuted} selectable={false}>
+                ⠿
+              </text>
             </box>
           )
         }) satisfies SidebarRenderer<RuntimeSlotMap, TuiSlotContext>

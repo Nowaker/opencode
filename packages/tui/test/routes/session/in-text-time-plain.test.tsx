@@ -71,7 +71,7 @@ async function mountToast(root: string, show: Parameters<ReturnType<typeof useTo
   return { app, shows }
 }
 
-test("a toast dates a bare time by when it was shown and draws written times on the viewer's clock", async () => {
+test("a toast draws written times on the viewer's clock, a bare one without a date", async () => {
   // 00:30 UTC on 2026-11-29 is 18:30 CST the evening before for the viewer.
   setSystemTime(new Date("2026-11-29T00:30:00Z"))
   setViewerTimeZone("America/Chicago")
@@ -82,28 +82,28 @@ test("a toast dates a bare time by when it was shown and draws written times on 
     message: "Next try 23:50Z.",
   })
   try {
-    // 23:50Z dated by the toast's own UTC date (2026-11-29), not the nearest one: 17:50 CST on the 29th.
     const frame = await shows("Next try")
     expect(frame).toContain("Retry 2026-11-29 07:00")
-    expect(frame).toContain("Next try 2026-11-29 17:50.")
+    expect(frame).toContain("Next try 17:50 CST.")
     expect(frame).not.toContain("23:50Z")
   } finally {
     app.renderer.destroy()
   }
 })
 
-test("a toast relaying text written earlier dates its bare times by when that text was written", async () => {
+test("a toast relaying text written earlier reads its bare times on the clock of that day", async () => {
   setSystemTime(new Date("2026-11-29T12:00:00Z"))
   setViewerTimeZone("America/Chicago")
   await using tmp = await tmpdir()
   const { app, shows } = await mountToast(tmp.path, {
     variant: "warning",
     message: "Failed at 05:57Z",
-    createdAt: Date.parse("2026-11-27T06:00:00Z"),
+    createdAt: Date.parse("2026-07-27T06:00:00Z"),
   })
   try {
+    // Written in July, so in daylight time.
     const frame = await shows("Failed at")
-    expect(frame).toContain("Failed at 2026-11-26 23:57")
+    expect(frame).toContain("Failed at 00:57 CDT")
   } finally {
     app.renderer.destroy()
   }

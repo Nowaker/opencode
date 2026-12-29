@@ -1,11 +1,15 @@
-import { createMemo, type Accessor } from "solid-js"
+import { createMemo, createSignal, type Accessor } from "solid-js"
 import { useLocal } from "../context/local"
 import { useSync } from "../context/sync"
 import { useTheme } from "../context/theme"
-import { useDialog } from "../ui/dialog"
-import { DialogSelect } from "../ui/dialog-select"
+import { useTuiConfig } from "../config"
+import { DialogSelect, type DialogSelectRef } from "../ui/dialog-select"
+import { useSessionDialog } from "../ui/session-dialog"
 import { useToast } from "../ui/toast"
 import { Locale } from "../util/locale"
+import { parse } from "../util/model"
+import { searchedModel, searchModels, type SearchedModel } from "../util/model-search"
+import { createModelLines } from "./model-line"
 import { hasProfile, type NextTurnProfile, type NextTurnState } from "./prompt/next-turn"
 
 type Field = "agent" | "model" | "variant" | "clear"
@@ -14,34 +18,51 @@ type Props = {
   state: Accessor<NextTurnState | undefined>
   /** Sets or clears the override through the session's owner; nothing runs until a turn uses it. */
   write: (profile: NextTurnProfile | null) => Promise<unknown>
-  /** Back to the advanced options, on the Next turn row. */
+  /** One step back to the advanced options, as they were when this screen was opened from them. */
   onBack: () => void
+  /** The override was cleared here, so there is nothing left to choose. */
+  onCleared: () => void
   cursor?: Field
+  /** The search this screen opens with, when a step back returns to it. */
+  filter?: string
 }
 
 const SESSION = ""
 
 // The next-turn override's own screen, opened from its row in the advanced options: each part (agent, model,
 // variant) is set or left to the session's choice, and Clear drops the whole override. Every choice is saved
-// through the owner at once and comes back here, so the screen always shows what the owner holds.
+// through the owner at once and comes back here, so the screen always shows what the owner holds. Escape steps
+// back one screen: from a part's choices to here, on that part, and from here to the advanced options.
 export function DialogNextTurn(props: Props) {
   const local = useLocal()
   const sync = useSync()
-  const dialog = useDialog()
+  const dialog = useSessionDialog()
   const toast = useToast()
   const { theme } = useTheme()
   const pending = createMemo(() => props.state()?.pending ?? {})
-  const reopen = (cursor: Field) => dialog.replace(() => <DialogNextTurn {...props} cursor={cursor} />)
+  let list: DialogSelectRef<Field> | undefined
+  const reopen = (cursor: Field, filter = "") =>
+    dialog.replace(() => <DialogNextTurn {...props} cursor={cursor} filter={filter} />, undefined, props.onBack)
+  const backTo = (cursor: Field) => {
+    const filter = list?.filter
+    return () => reopen(cursor, filter)
+  }
 
-  function save(profile: NextTurnProfile, cursor: Field) {
-    void props.write(hasProfile(profile) ? profile : null).then(
-      () => reopen(cursor),
+  // Saves a choice made in the open dialog. The owner can take a while; whoever left that dialog or its session
+  // meanwhile stays where they went, and the save goes on.
+  function write(profile: NextTurnProfile | null, then: { saved: () => void; failed?: () => void }) {
+    const from = dialog.stack.at(-1)
+    const go = (next?: () => void) => dialog.stack.at(-1) === from && next?.()
+    void props.write(profile).then(
+      () => go(then.saved),
       (error: unknown) => {
         toast.show({ message: error instanceof Error ? error.message : String(error), variant: "error", duration: 5000 })
-        reopen(cursor)
+        go(then.failed)
       },
     )
   }
+  const save = (profile: NextTurnProfile, cursor: Field) =>
+    write(hasProfile(profile) ? profile : null, { saved: () => reopen(cursor), failed: () => reopen(cursor) })
   const without = <K extends keyof NextTurnProfile>(key: K, value: NextTurnProfile[K] | undefined): NextTurnProfile => {
     const { [key]: _, ...rest } = pending()
     return value === undefined ? rest : { ...rest, [key]: value }
@@ -71,28 +92,15 @@ export function DialogNextTurn(props: Props) {
         ]}
         onSelect={(option) => save(without("agent", option.value || undefined), "agent")}
       />
-    ))
+    ), undefined, backTo("agent"))
   }
 
   function pickModel() {
-    const key = (model: { providerID: string; modelID: string }) => `${model.providerID}/${model.modelID}`
-    const current = local.model.current()
-    const options = sync.data.provider.flatMap((provider) =>
-      Object.values(provider.models).map((model) => ({
-        title: model.name ?? model.id,
-        value: key({ providerID: provider.id, modelID: model.id }),
-        category: provider.name,
-        footer: key({ providerID: provider.id, modelID: model.id }),
-      })),
-    )
     dialog.replace(() => (
-      <DialogSelect<string>
-        title="Next turn: model"
-        current={pending().model ? key(pending().model!) : SESSION}
-        options={[{ title: "Session's model", value: SESSION, footer: current ? key(current) : "" }, ...options]}
-        onSelect={(option) => {
-          const [providerID, ...rest] = option.value.split("/")
-          const model = option.value ? { providerID, modelID: rest.join("/") } : undefined
+      <ModelSelect
+        // Read from the owner's state: `pending` ends with the screen this picker replaces.
+        current={props.state()?.pending?.model}
+        onSelect={(model) => {
           // A variant the new model does not have would make the turn fail, so it goes with the old model.
           const next = without("model", model)
           const keep = next.variant === undefined || variants(model ?? local.model.current()).includes(next.variant)
@@ -100,7 +108,7 @@ export function DialogNextTurn(props: Props) {
           save(keep ? next : withoutVariant, "model")
         }}
       />
-    ))
+    ), undefined, backTo("model"))
   }
 
   function pickVariant() {
@@ -109,12 +117,12 @@ export function DialogNextTurn(props: Props) {
         title="Next turn: variant"
         current={pending().variant ?? SESSION}
         options={[
-          { title: "Model's default", value: SESSION },
+          { title: "Not set", value: SESSION },
           ...variants(variantModel()).map((variant) => ({ title: variant, value: variant })),
         ]}
         onSelect={(option) => save(without("variant", option.value || undefined), "variant")}
       />
-    ))
+    ), undefined, backTo("variant"))
   }
 
   const options = createMemo(() => {
@@ -136,7 +144,7 @@ export function DialogNextTurn(props: Props) {
         footer: value.model ? `${value.model.providerID}/${value.model.modelID}` : "Session's model",
       },
       ...(variants(variantModel()).length > 0 || value.variant
-        ? [{ title: "Variant", value: "variant" as Field, footer: value.variant ?? "Model's default" }]
+        ? [{ title: "Variant", value: "variant" as Field, footer: value.variant ?? "Not set" }]
         : []),
       ...(hasProfile(value)
         ? [{ title: "Clear", value: "clear" as Field, footer: <span style={{ fg: theme.textMuted }}>Use the session's choice</span> }]
@@ -147,18 +155,82 @@ export function DialogNextTurn(props: Props) {
   return (
     <DialogSelect<Field>
       title="Next turn"
+      ref={(ref) => (list = ref)}
       initialCursor={props.cursor}
+      initialFilter={props.filter}
       options={options()}
       onSelect={(option) => {
         if (option.value === "agent") return pickAgent()
         if (option.value === "model") return pickModel()
         if (option.value === "variant") return pickVariant()
-        void props.write(null).then(
-          () => props.onBack(),
-          (error: unknown) =>
-            toast.show({ message: error instanceof Error ? error.message : String(error), variant: "error", duration: 5000 }),
-        )
+        write(null, { saved: props.onCleared })
       }}
+    />
+  )
+}
+
+type ModelChoice = NonNullable<NextTurnProfile["model"]>
+
+/** Every model the server lists, after the session's own choice, which is `undefined`. */
+function ModelSelect(props: { current?: ModelChoice; onSelect: (model: ModelChoice | undefined) => void }) {
+  const local = useLocal()
+  const sync = useSync()
+  const tuiConfig = useTuiConfig()
+  const [query, setQuery] = createSignal("")
+  const label = () => tuiConfig.model_label ?? "name"
+  const key = (model: ModelChoice) => `${model.providerID}/${model.modelID}`
+
+  // Everything about the models that no key press changes, so that typing only searches them.
+  const models = createMemo(() =>
+    sync.data.provider.flatMap((provider) =>
+      Object.values(provider.models).map((info) => {
+        const choice = { providerID: provider.id, modelID: info.id }
+        const name = info.name ?? info.id
+        return {
+          title: name,
+          value: key(choice),
+          category: provider.name,
+          model: searchedModel({ ...choice, provider: provider.name, name }),
+        }
+      }),
+    ),
+  )
+  const lines = createModelLines(query, models)
+  const session = createMemo(() => {
+    const title = "Session's model"
+    const model = searchedModel({ providerID: "", modelID: "", provider: "", name: title })
+    const current = local.model.current()
+    const end = current && searchedModel({ ...current, provider: "", name: "" })
+    return { title, value: SESSION, model, draw: lines.draw({ model, label: "name", end }) }
+  })
+  const end = (model: SearchedModel) => (label() === "id" ? undefined : model)
+  const browsed = createMemo(() => [
+    session(),
+    ...models().map((option) => ({
+      ...option,
+      draw: lines.draw({ model: option.model, label: label(), end: end(option.model) }),
+    })),
+  ])
+  // Without headings, so every line names its provider.
+  const searched = createMemo(() => [
+    session(),
+    ...models().map((option) => ({
+      ...option,
+      category: undefined,
+      draw: lines.draw({ model: option.model, label: label(), provider: true, end: end(option.model) }),
+    })),
+  ])
+
+  return (
+    <DialogSelect<string>
+      title="Next turn: model"
+      current={props.current ? key(props.current) : SESSION}
+      options={lines.words().length ? searchModels(searched(), lines.words()) : browsed()}
+      onFilter={setQuery}
+      skipFilter={true}
+      selectFirstMatch={true}
+      keepRows={true}
+      onSelect={(option) => props.onSelect(option.value ? parse(option.value) : undefined)}
     />
   )
 }

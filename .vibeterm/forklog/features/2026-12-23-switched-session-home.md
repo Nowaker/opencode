@@ -50,4 +50,4 @@ Follow-up of [failed calls and the automatic switch](./2026-12-23-auto-switch-fa
 
 ## Current maintenance notes
 
-- While the other provider serves the session, a turn still pauses after a tool call that needs reasoning. That is the next step.
+- Since [a switched turn goes on after its own tool calls](./2026-12-25-switched-turn-goes-on.md), a session sends the same form of history away and at home. The portable history described above is gone.

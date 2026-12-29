@@ -115,6 +115,29 @@ test("without prompt times the badge stands alone and only a mid-turn read is na
   })
 })
 
+test("footer.duration on prompts says how long one waited, unless it hardly did", async () => {
+  const shown = async (footer: { time: string; duration: string }, texts: string[], not: string) =>
+    withApp({ width: 100, config: { ...config, footer: { ...config.footer, ...footer } } }, async (rig) => {
+      await rig.ready("second answer")
+      prompt(rig, "msg_0010", 0, "start work")
+      busy(rig)
+      step(rig, "msg_0011", "msg_0010", 3, "step one", "tool-calls")
+      prompt(rig, "msg_0012", 10, "one more thing")
+      step(rig, "msg_0013", "msg_0012", 105, "step two", "stop")
+      prompt(rig, "msg_0014", 110, "and another")
+      step(rig, "msg_0015", "msg_0014", 140, "step three", "stop")
+      await rig.until(texts.join(), () => shownInOrder(rig, texts))
+      expect(rig.frame()).not.toContain(not)
+    })
+  await shown(
+    { time: "user", duration: "user" },
+    ["12:00:00 · turn started 12:00:03", "read mid-turn 12:01:45 after 1m 35s", "turn started 12:02:20 after 30.0s"],
+    "after 3.0s",
+  )
+  await shown({ time: "none", duration: "user" }, ["read mid-turn after 1m 35s", "turn started after 30.0s"], "12:0")
+  await shown({ time: "user", duration: "assistant" }, ["read mid-turn 12:01:45", "turn started 12:02:20"], "after")
+})
+
 test("Find steps through a moved prompt where it is drawn, not where it is stored", async () => {
   await withApp({ width: 100, config }, async (rig) => {
     await rig.ready("second answer")

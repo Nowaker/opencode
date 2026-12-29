@@ -1,4 +1,7 @@
+import type { Selection as TextSelection } from "@opentui/core"
+import type { TuiConfig } from "../config"
 import type { ClipboardService } from "../context/clipboard"
+import { copiedMessage, selectedText } from "../ui/collapsed-copy"
 
 type Toast = {
   show: (input: { message: string; variant: "info" | "success" | "warning" | "error" }) => void
@@ -11,7 +14,7 @@ type FocusableSelectionTarget = {
 }
 
 type Renderer = {
-  getSelection: () => { getSelectedText: () => string; selectedRenderables: FocusableSelectionTarget[] } | null
+  getSelection: () => (Pick<TextSelection, "getSelectedText"> & { selectedRenderables: FocusableSelectionTarget[] }) | null
   clearSelection: () => void
   currentFocusedRenderable?: FocusableSelectionTarget | null
 }
@@ -23,11 +26,11 @@ type SelectionKeyEvent = {
   stopPropagation: () => void
 }
 
-export function copy(renderer: Renderer, toast: Toast, clipboard: ClipboardService): boolean {
+export function copy(renderer: Renderer, toast: Toast, clipboard: ClipboardService, mode: TuiConfig.CopyMode): boolean {
   const selection = renderer.getSelection()
   if (!selection) return false
 
-  const text = selection.getSelectedText()
+  const { text, hiddenLines } = selectedText(selection, mode)
   if (!text) return false
 
   const focus = renderer.currentFocusedRenderable
@@ -36,7 +39,7 @@ export function copy(renderer: Renderer, toast: Toast, clipboard: ClipboardServi
 
   clipboard
     ?.write?.(clipboardText)
-    .then(() => toast.show({ message: "Copied to clipboard", variant: "info" }))
+    .then(() => toast.show({ message: copiedMessage(hiddenLines), variant: "info" }))
     .catch(toast.error)
 
   renderer.clearSelection()
@@ -48,12 +51,13 @@ export function handleSelectionKey(
   toast: Toast,
   event: SelectionKeyEvent,
   clipboard: ClipboardService,
+  mode: TuiConfig.CopyMode,
 ) {
   const selection = renderer.getSelection()
   if (!selection) return
 
   if (event.ctrl && event.name === "c") {
-    if (!copy(renderer, toast, clipboard)) {
+    if (!copy(renderer, toast, clipboard, mode)) {
       renderer.clearSelection()
       return
     }

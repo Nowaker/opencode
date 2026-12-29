@@ -105,7 +105,7 @@ export async function mountSidebar(input: {
     lines,
     text: () =>
       lines()
-        .map((line) => line.trimEnd())
+        .map((line) => line.replace(/\s*⠿\s*$/, "").trimEnd())
         .filter(Boolean),
     // Runs a command the way the command palette does.
     async command(name: string) {

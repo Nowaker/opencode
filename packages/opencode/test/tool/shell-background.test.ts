@@ -104,15 +104,20 @@ const runShell = Effect.fn("ShellBackgroundTest.run")(function* (
 })
 
 const cancelViaRoute = Effect.fnUntraced(function* (jobID: string, toolResultForSessionID?: SessionID) {
+  const reply = yield* cancelReply(jobID, toolResultForSessionID === undefined ? {} : { toolResultForSessionID })
+  expect(reply.status).toBe(200)
+  return reply.body
+})
+
+const cancelReply = Effect.fnUntraced(function* (jobID: string, query: Record<string, string>) {
   const directory = yield* InstanceState.directory
   const url = new URL(ExperimentalPaths.backgroundCancel.replace(":jobID", encodeURIComponent(jobID)), "http://localhost")
   url.searchParams.set("directory", directory)
-  if (toolResultForSessionID !== undefined) url.searchParams.set("toolResultForSessionID", toolResultForSessionID)
+  for (const [key, value] of Object.entries(query)) url.searchParams.set(key, value)
   return yield* Effect.promise(async (signal) => {
     const response = await Server.Default().app.fetch(new Request(url, { method: "POST", signal }))
-    expect(response.status).toBe(200)
-    const value: unknown = await response.json()
-    return value
+    const body: unknown = await response.json()
+    return { status: response.status, body }
   })
 })
 
@@ -197,7 +202,7 @@ describe.skipIf(process.platform === "win32")("tool.shell background", () => {
                 if (registry === "core") {
                   if (ordinary.status === "busy") return
                   expect(ordinary.status).toBe("acquired")
-                  expect(acquire(true)).toEqual({ status: "busy", active: 1 })
+                  expect(acquire(true)).toEqual({ status: "busy", active: 1, reason: "1 Bash command" })
                 } else {
                   expect(ordinary.status).toBe("busy")
                   expect(acquire(true)).toEqual(ordinary)
@@ -795,6 +800,23 @@ while [[ -e handoff-lease && ! -e exit-shell ]]; do sleep 0.02; done`,
   )
 
   it.live(
+    "a command moved before it printed anything shows no output, and only the model is told where it went",
+    () =>
+      inProject(
+        {},
+        Effect.gen(function* () {
+          const seen = yield* watch()
+          const result = yield* runShell({ command: "sleep 2; true", timeout: 300 })
+          const started = yield* seen.started
+          expect(result.output).toContain(`moved to the background as ${started.id}`)
+          expect(result.metadata).toMatchObject({ output: "", background: true, jobId: started.id })
+          yield* seen.exited
+        }),
+      ),
+    30_000,
+  )
+
+  it.live(
     "returns a foreground Bash error when the child exits without delivering completion",
     () =>
       inProject(
@@ -1274,6 +1296,33 @@ exit 0`,
         }),
       ),
     25_000,
+  )
+
+  it.live(
+    "a person's stop ends only a command of the session it was asked in, and is not taken for the agent's own",
+    () =>
+      inProject(
+        {},
+        Effect.gen(function* () {
+          const seen = yield* watch()
+          yield* runShell({ command: "sleep 30; true", run_in_background: true })
+          const started = yield* seen.started
+          const jobs = yield* BackgroundJob.Service
+
+          // What the button in a fork sends: the fork copied the call, and the command stayed with the original.
+          const fork = yield* cancelReply(started.id, { requestedBySessionID: "ses_fork" })
+          expect(fork).toMatchObject({ status: 409, body: { _tag: "ConflictError" } })
+          expect((yield* jobs.get(started.id))?.status).toBe("running")
+
+          expect(yield* cancelReply(started.id, { requestedBySessionID: ctx.sessionID })).toEqual({ status: 200, body: true })
+          const exited = yield* seen.exited
+          expect(exited).toMatchObject({ id: started.id, status: "cancelled" })
+          expect(exited).not.toHaveProperty("reportedBy")
+          // Over already, it belongs to nobody.
+          expect(yield* cancelReply(started.id, { requestedBySessionID: "ses_fork" })).toEqual({ status: 200, body: false })
+        }),
+      ),
+    30_000,
   )
 
   it.live("rejects missing jobs and leaves non-Bash jobs to the legacy unscoped stop", () =>

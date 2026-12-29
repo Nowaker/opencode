@@ -2719,17 +2719,19 @@ describe("session.message-v2.answered", () => {
     expect(MessageV2.answered([at(userInfo("msg_other"), 1)], "msg_gone")).toBe(true)
   })
 
-  test("a summary answers every prompt stored before it, though its parent is the older compaction marker", () => {
-    const summary = { ...assistantInfo("msg_summary", "msg_marker"), summary: true } as SessionV1.Assistant
-    const history = [
-      at(userInfo("msg_marker"), 1),
-      at(userInfo("msg_summarized"), 2),
-      at(summary, 3),
-      at(userInfo("msg_after"), 4),
-    ]
-    expect(MessageV2.answered(history, "msg_summarized")).toBe(true)
-    expect(MessageV2.answered(history, "msg_after")).toBe(false)
-  })
+  for (const finish of ["stop", undefined]) {
+    test(`a ${finish ? "published" : "unfinished"} summary ${finish ? "answers" : "does not answer"} a prompt before it`, () => {
+      const summary = { ...assistantInfo("msg_summary", "msg_marker"), summary: true, finish }
+      const history = [
+        at(userInfo("msg_marker"), 1),
+        at(userInfo("msg_summarized"), 2),
+        at(summary, 3),
+        at(userInfo("msg_after"), 4),
+      ]
+      expect(MessageV2.answered(history, "msg_summarized")).toBe(finish !== undefined)
+      expect(MessageV2.answered(history, "msg_after")).toBe(false)
+    })
+  }
 
   test("a reply whose parent is outside the history answers everything older than itself", () => {
     const history = [at(userInfo("msg_prompt"), 1), at(assistantInfo("msg_reply", "msg_compacted"), 2)]

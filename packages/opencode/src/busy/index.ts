@@ -395,6 +395,11 @@ export function stage(session: string): SessionStatusEvent.Stage | undefined {
   return { path: [...chain].reverse().map(node), ...(also.length && { also }), ...(blocked && { blocked }) }
 }
 
+/** When the session's open work of this name started, or undefined while it has none. */
+export function since(session: string, name: string) {
+  return [...open.values()].find((span) => span.session === session && span.name === name)?.start
+}
+
 export function snapshot() {
   const spans = [...open.values()]
   const sessions = [...new Set(spans.flatMap((span) => (span.session ? [span.session] : [])))]

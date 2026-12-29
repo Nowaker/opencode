@@ -72,11 +72,19 @@ export interface Options {
   readonly stdin?: ChildProcess.CommandInput
 }
 
+export interface BranchRemote {
+  readonly name: string
+  readonly url: string
+  // Whether the remote has a branch of the same name, as of the last fetch or push.
+  readonly pushed: boolean
+}
+
 export interface Interface {
   readonly run: (args: string[], opts: Options) => Effect.Effect<Result>
   readonly branch: (cwd: string) => Effect.Effect<string | undefined>
   readonly prefix: (cwd: string) => Effect.Effect<string>
   readonly defaultBranch: (cwd: string) => Effect.Effect<Base | undefined>
+  readonly branchRemote: (cwd: string, branch: string) => Effect.Effect<BranchRemote | undefined>
   readonly hasHead: (cwd: string) => Effect.Effect<boolean>
   readonly mergeBase: (cwd: string, base: string, head?: string) => Effect.Effect<string | undefined>
   readonly show: (cwd: string, ref: string, file: string, prefix?: string) => Effect.Effect<string>
@@ -190,6 +198,17 @@ const layer = Layer.effect(
       if (next) return next
       if (list.includes("main")) return { name: "main", ref: "main" } satisfies Base
       if (list.includes("master")) return { name: "master", ref: "master" } satisfies Base
+    })
+
+    // The remote a branch follows, or else the one the default branch is read from.
+    const branchRemote = Effect.fn("Git.branchRemote")(function* (cwd: string, branch: string) {
+      const followed = out(yield* run(["config", `branch.${branch}.remote`], { cwd }))
+      const name = followed && followed !== "." ? followed : yield* primary(cwd)
+      if (!name) return
+      const url = out(yield* run(["remote", "get-url", name], { cwd }))
+      if (!url) return
+      const ref = yield* run(["show-ref", "--verify", "--quiet", `refs/remotes/${name}/${branch}`], { cwd })
+      return { name, url, pushed: ref.exitCode === 0 } satisfies BranchRemote
     })
 
     const hasHead = Effect.fn("Git.hasHead")(function* (cwd: string) {
@@ -328,6 +347,7 @@ const layer = Layer.effect(
       branch,
       prefix,
       defaultBranch,
+      branchRemote,
       hasHead,
       mergeBase,
       show,

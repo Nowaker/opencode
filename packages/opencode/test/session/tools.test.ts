@@ -531,7 +531,7 @@ const mcpDeclared = hangingMcp(150)
 testEffect(limitLayer({ mcp: mcpDeclared.mcp })).live("ends an MCP tool call at its server's tool_timeout", () =>
   Effect.gen(function* () {
     const result = yield* callTool("slow_wait")
-    expect(result).toEqual({ ok: false, error: "tool call exceeded its 150ms limit (config: mcp.slow.tool_timeout)" })
+    expect(result).toEqual({ ok: false, error: expect.stringContaining("tool call exceeded its 150ms limit (config: mcp.slow.tool_timeout)") })
     expect(mcpDeclared.seen.signal?.aborted).toBe(true)
   }),
 )
@@ -544,7 +544,7 @@ testEffect(limitLayer({ mcp: mcpOverridden.mcp, config: { tool_timeout: { slow_w
       const result = yield* callTool("slow_wait")
       expect(result).toEqual({
         ok: false,
-        error: "tool call exceeded its 100ms limit (config: tool_timeout.slow_wait)",
+        error: expect.stringContaining("tool call exceeded its 100ms limit (config: tool_timeout.slow_wait)"),
       })
     }),
 )
@@ -562,7 +562,7 @@ testEffect(limitLayer({ tools: [hangingPlugin], config: { tool_timeout: { defaul
   () =>
     Effect.gen(function* () {
       const result = yield* callTool("hang")
-      expect(result).toEqual({ ok: false, error: "tool call exceeded its 100ms limit (tool default)" })
+      expect(result).toEqual({ ok: false, error: expect.stringContaining("tool call exceeded its 100ms limit (tool default)") })
     }),
 )
 
@@ -668,7 +668,7 @@ testEffect(
       { ...asking, id: "execute" },
     ],
   }),
-).live("swapped catalog excludes either agent's blanket denies and unqualified delegation despite session allows", () =>
+).live("swapped catalog excludes either agent's blanket denies despite session allows", () =>
   Effect.gen(function* () {
     const sourcePermission = [
       ...agent.permission,
@@ -683,9 +683,24 @@ testEffect(
       sourcePermission,
       sessionPermission: agent.permission,
     })
-    expect(Object.keys(catalog)).toEqual(["read"])
+    expect(Object.keys(catalog)).toEqual(["read", "task"])
   }),
 )
+
+for (const [who, action] of [["source", "deny"], ["effective", "deny"], ["effective", "ask"], ["session", "deny"]] as const) {
+  testEffect(limitLayer({ tools: [{ ...asking, id: "task" }] })).live(`a swapped session starts no subtask when its ${who} rules say ${action}`, () =>
+    Effect.gen(function* () {
+      const rules = (name: typeof who) =>
+        [...agent.permission, ...(name === who ? [{ permission: "task", pattern: "*", action }] : [])] satisfies PermissionV1.Ruleset
+      const catalog = yield* resolveFor("@ai-sdk/openai", {
+        effective: { ...agent, permission: rules("effective") },
+        sourcePermission: rules("source"),
+        sessionPermission: rules("session"),
+      })
+      expect(Object.keys(catalog)).toEqual([])
+    }),
+  )
+}
 
 for (const policy of ["source-deny", "effective-ask", "both-allow", "ordinary"] as const) {
   testEffect(limitLayer({ tools: [restrictedRead] })).live(`honors ${policy} on a pattern-specific tool call`, () =>

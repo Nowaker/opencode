@@ -56,6 +56,7 @@ const setup = Effect.fnUntraced(function* () {
     snapshot: false,
     compaction: { auto: false },
     enabled_providers: [gpt.providerID, claude.providerID],
+    agent: { plan: { model: `${claude.providerID}/${claude.modelID}`, variant: claude.variant } },
     provider: {
       [gpt.providerID]: {
         npm: "@ai-sdk/openai", options,
@@ -137,6 +138,19 @@ it.instance("runs the next prompt once on the override, clears it and leaves one
     expect(answeredBy(yield* ctx.submit(next))).toEqual([claude.providerID, claude.modelID, claude.variant])
     expect(postedModels(ctx.fixture)).toEqual([claude.modelID, gpt.modelID, claude.modelID])
     expect(JSON.stringify(ctx.fixture.captured.map((request) => request.body))).not.toContain("Next turn override applied")
+  }),
+)
+
+it.instance("an override naming only an agent runs it at its own variant when the sender is at the model's default", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    ctx.fixture.enqueue("anthropic", "Plan by override", "Plan by prompt option")
+    const input = (text: string) => ({ ...typed(ctx.sessionID, text), variant: "default" })
+    const ran = ({ info }: SessionV1.WithParts) => (info.role === "assistant" ? [info.agent, info.modelID, info.variant] : [])
+
+    yield* ctx.set({ agent: "plan" })
+    expect(ran(yield* ctx.submit(input("Use the override")))).toEqual(["plan", claude.modelID, claude.variant])
+    expect(ran(yield* ctx.submit({ ...input("Plan this one"), promptOptions: { agent: "plan" } }))).toEqual(["plan", claude.modelID, claude.variant])
   }),
 )
 

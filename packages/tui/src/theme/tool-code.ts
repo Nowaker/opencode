@@ -66,16 +66,24 @@ export function isRedColor(color: RGBA) {
   const min = Math.min(color.r, color.g, color.b)
   const lightness = (max + min) / 2
   const delta = max - min
-  if (delta === 0) return false
+  const degrees = colorHue(color)
+  if (degrees === undefined) return false
   const saturation = delta / (1 - Math.abs(2 * lightness - 1))
+  return (degrees >= 340 || degrees <= 20) && saturation >= 0.35 && lightness >= 0.2 && lightness <= 0.85
+}
+
+// The color's hue in degrees, from red at 0 through green at 120 and blue at 240; undefined for a gray.
+export function colorHue(color: RGBA) {
+  const max = Math.max(color.r, color.g, color.b)
+  const delta = max - Math.min(color.r, color.g, color.b)
+  if (delta === 0) return
   const hue =
     max === color.r
       ? (((color.g - color.b) / delta) % 6) * 60
       : max === color.g
         ? ((color.b - color.r) / delta + 2) * 60
         : ((color.r - color.g) / delta + 4) * 60
-  const degrees = hue < 0 ? hue + 360 : hue
-  return (degrees >= 340 || degrees <= 20) && saturation >= 0.35 && lightness >= 0.2 && lightness <= 0.85
+  return hue < 0 ? hue + 360 : hue
 }
 
 function closeTo(a: RGBA, b: RGBA) {

@@ -152,10 +152,8 @@ async function idleIdentity(load: PluginLoader.Loaded, id?: string): Promise<Idl
     const start = dirname(realpathSync(resolved))
     for await (const file of Filesystem.up({ targets: ["package.json"], start })) {
       const pkg = await Filesystem.readJson<unknown>(file)
-      if (isRecord(pkg) && typeof pkg.name === "string" && pkg.name.trim()) {
-        if (omoNames.has(pkg.name.trim())) return "omo"
-        break
-      }
+      if (isRecord(pkg) && typeof pkg.name === "string" && pkg.name.trim())
+        return omoNames.has(pkg.name.trim()) ? "omo" : "other"
     }
   } catch {
     return "unknown"
@@ -163,7 +161,7 @@ async function idleIdentity(load: PluginLoader.Loaded, id?: string): Promise<Idl
   return id ? "other" : "unknown"
 }
 
-type InvokePlugin = (identity: IdleIdentity, invoke: (input: PluginInput) => Promise<Hooks>) => Promise<Hooks>
+type InvokePlugin = (identity: IdleIdentity, name: string, invoke: (input: PluginInput) => Promise<Hooks>) => Promise<Hooks>
 
 // The plugin each hooks object came from, so a hook's busy span can say whose code is running.
 const pluginNames = new WeakMap<Hooks, string>()
@@ -182,7 +180,9 @@ async function applyPlugin(load: PluginLoader.Loaded, invoke: InvokePlugin, hook
     await resolvePluginId(load.source, load.spec, load.target, id, load.pkg)
     const server = getServerPlugin(plugin)
     if (!server) throw new TypeError(`Plugin ${load.spec} has no callable server`)
-    const result = await invoke(await idleIdentity(load, id), (input) => Reflect.apply(server, plugin, [input, load.options]))
+    const result = await invoke(await idleIdentity(load, id), pluginName(load, id), (input) =>
+      Reflect.apply(server, plugin, [input, load.options]),
+    )
     pluginNames.set(result, pluginName(load, id))
     hooks.push(result)
     return
@@ -190,7 +190,7 @@ async function applyPlugin(load: PluginLoader.Loaded, invoke: InvokePlugin, hook
 
   const servers = getLegacyPlugins(load.mod)
   for (const { server, id } of servers) {
-    const result = await invoke(await idleIdentity(load, id), (input) => server(input, load.options))
+    const result = await invoke(await idleIdentity(load, id), pluginName(load, id), (input) => server(input, load.options))
     pluginNames.set(result, pluginName(load, id))
     hooks.push(result)
   }
@@ -213,10 +213,13 @@ const layer = Layer.effect(
         const progress = trace?.directory === ctx.directory ? trace : undefined
         const hooks: Hooks[] = []
         let initialized = false
+        let disposing = false
         let trustworthyLoad = true
         let teardownComplete = false
         let omoInvocations = 0
         let identifiedInvocations = true
+        // Why this instance can never prove its background work idle, for whoever asks it to.
+        const unaccounted: string[] = []
         let omoHooks: Hooks | undefined
         const omoIdle = yield* Effect.acquireRelease(
           Effect.sync(OwnerQuiescence.openOmoIdleSlot),
@@ -231,6 +234,7 @@ const layer = Layer.effect(
         let abortBeforeDispose = false
         yield* Effect.addFinalizer(() =>
           Effect.gen(function* () {
+            disposing = true
             const hadOmoReporter = omoIdle.hasReporter()
             omoIdle.beginClose()
             if (abortBeforeDispose) lifetime.abort()
@@ -277,8 +281,27 @@ const layer = Layer.effect(
         const executeHistory = MessageHistory.make({ db, events, live, status, signal: lifetime.signal })
         const approvedAction = WorkerApprovedAction.forPlugin({ ctx, db, bridge, signal: lifetime.signal, sessions, status })
         abortBeforeDispose = approvedAction !== undefined
+        // The `task` tool whose subtasks a session's saved picks apply to. SessionTools takes the last registered tool
+        // with a given ID, and server plugins come last.
+        const pickingTask = (directory: string) => {
+          if (!initialized || disposing) return
+          try {
+            if (realpathSync(directory) !== ctx.directory) return
+          } catch {
+            return
+          }
+          if (!hooks.some((hook) => typeof hook["experimental.task.modelPick.resolve"] === "function")) return
+          const task = hooks.findLast((hook) => hook.tool && Object.prototype.propertyIsEnumerable.call(hook.tool, "task"))?.tool?.task
+          return task?.taskModelDefault === 2 && typeof task.taskModelRows === "function" ? task : undefined
+        }
         const makeInput = (ownerQuiescence: NonNullable<PluginInput["ownerQuiescence"]>): PluginInput => ({
           promptOrigin: 1,
+          transformHistoricalPrompts: 1,
+          taskModelDefaults: {
+            version: 2,
+            supported: async (directory) => pickingTask(directory) !== undefined,
+            rows: async ({ directory, sessionID }) => pickingTask(directory)?.taskModelRows?.({ sessionID }),
+          },
           ownerQuiescence,
           ...(approvedAction && { approvedAction }),
           messageHistory: {
@@ -321,8 +344,11 @@ const layer = Layer.effect(
         })
         const input = makeInput(omoIdle.control)
         const omoInput = makeInput({ ...omoIdle.control, omoIdleV1: omoIdle.participant })
-        const invokePlugin: InvokePlugin = async (identity, invoke) => {
-          if (identity === "unknown") identifiedInvocations = false
+        const invokePlugin: InvokePlugin = async (identity, name, invoke) => {
+          if (identity === "unknown") {
+            identifiedInvocations = false
+            unaccounted.push(`plugin ${name} has neither an id nor a package.json that names it`)
+          }
           if (identity !== "omo" || ++omoInvocations > 1) return invoke(input)
           const result = await invoke(omoInput)
           omoHooks = result
@@ -362,8 +388,11 @@ const layer = Layer.effect(
               start(candidate) {},
               missing(candidate, _retry, message) {},
               error(candidate, _retry, stage, error, resolved) {
-                if (stage === "load") trustworthyLoad = false
                 const spec = candidate.plan.spec
+                if (stage === "load") {
+                  trustworthyLoad = false
+                  unaccounted.push(`plugin ${spec} failed to load`)
+                }
                 const cause = error instanceof Error ? (error.cause ?? error) : error
                 const message = stage === "load" ? errorMessage(error) : errorMessage(cause)
 
@@ -398,6 +427,7 @@ const layer = Layer.effect(
             try: () => OwnerQuiescence.runPromise(() => applyPlugin(load, invokePlugin, hooks)),
             catch: (err) => {
               trustworthyLoad = false
+              unaccounted.push(`plugin ${load.spec} failed to start`)
               const message = errorMessage(err)
               return message
             },
@@ -463,7 +493,10 @@ const layer = Layer.effect(
           })
         })
         initialized = true
-        if (trustworthyLoad && identifiedInvocations && omoInvocations === 1) omoIdle.ready()
+        if (omoInvocations !== 1)
+          unaccounted.push(omoInvocations ? `OMO is loaded ${omoInvocations} times` : "OMO is not loaded")
+        if (unaccounted.length) omoIdle.withhold(unaccounted.join("; "))
+        else omoIdle.ready()
 
         return { hooks }
       }),

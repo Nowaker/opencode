@@ -19,7 +19,7 @@ export const ForegroundResultOwner = Context.Reference<ResultOwner | undefined>(
 })
 
 export class ForegroundShellError extends Schema.TaggedErrorClass<ForegroundShellError>()("ForegroundShellError", {
-  reason: Schema.Literals(["startup-failed", "missing-spawn", "missing-exit"]),
+  reason: Schema.Literals(["startup-failed", "missing-spawn", "missing-exit", "unsettled"]),
   message: Schema.String,
 }) {}
 

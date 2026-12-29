@@ -1,6 +1,6 @@
 import { expect, setDefaultTimeout, test } from "bun:test"
 import { json } from "../../fixture/tui-sdk"
-import { ENTER, autoSwitchPath, sessionID, withApp } from "../../fixture/apply-revert"
+import { ENTER, autoSwitchPath, rgb, sessionID, withApp } from "../../fixture/apply-revert"
 
 type Rig = Parameters<Parameters<typeof withApp>[1]>[0]
 import type { AutoSwitchStatus } from "../../../src/component/prompt/auto-switch"
@@ -45,8 +45,10 @@ const ESC = "\x1b"
 
 // Picks `value` for the session row showing `shown`: a click opens its choices, typing filters them.
 async function choose(rig: Rig, row: "Auto-switch" | "Auto-return", shown: string, value: "Inherit" | "On" | "Off") {
-  await rig.click(shown, row)
-  await rig.until(`the ${row} choices`, () => rig.frame().includes("Inherit") && !rig.frame().includes("This session"))
+  // The list scrolls into place and focuses its filter a tick after it shows; a click before that can miss the row.
+  await rig.until("the options to settle", rig.filterFocused)
+  await rig.click(row, shown)
+  await rig.until(`the ${row} choices`, () => rig.filterFocused() && rig.frame().includes("Inherit") && !rig.frame().includes("This session"))
   await rig.press(value)
   await rig.press(ENTER)
 }
@@ -56,7 +58,7 @@ test("the toggle beside the model saves through the owner, shows Saving, and kee
   await withApp({ width: 100, autoSwitch: () => json(server.status) }, async (rig) => {
     await rig.ready("second answer")
     // Nothing differs from the defaults, so the prompt shows no summary and the session's state stays out of sight.
-    expect(rig.frame()).not.toContain("▸ Advanced")
+    expect(rig.frame()).not.toContain("≡ Advanced")
     rig.setDraft("half-typed thought")
     await rig.press(CTRL_O)
     await rig.until("the session row", () => switchRow(rig.frame()).includes("On · default"))
@@ -77,7 +79,7 @@ test("the toggle beside the model saves through the owner, shows Saving, and kee
     expect(switchRow(rig.frame())).not.toContain("Saving")
     await rig.press(ESC)
     // A choice of the session's own now differs from what it gets by itself, so the summary names it.
-    await rig.until("the summary", () => rig.frame().includes("▸ Advanced: session auto-switch off"))
+    await rig.until("the summary", () => rig.frame().includes("≡ Advanced session auto-switch off"))
     expect(rig.draft().input).toBe("half-typed thought")
   })
 })
@@ -111,7 +113,7 @@ test("/auto-switch toggles from the keyboard without sending a prompt", async ()
       { action: "set-preference", preference: "on", ownerEpoch: "epoch-1", revision: 3 },
     ])
     saved.resolve(json(status({ preference: "on", reason: "session-on", revision: 4 })))
-    await rig.until("the summary", () => rig.frame().includes("▸ Advanced: session auto-switch on"))
+    await rig.until("the summary", () => rig.frame().includes("≡ Advanced session auto-switch on"))
     await rig.press(CTRL_O)
     await rig.until("the owner's acknowledgement", () => /On\s*$/.test(switchRow(rig.frame()).trimEnd()))
     expect(rig.draft().input).toBe("")
@@ -238,5 +240,41 @@ test.each([
   await withApp({ width: 120, autoSwitch: () => json(alternate), config }, async (rig) => {
     await rig.ready("second answer")
     await rig.until("the route line", () => rig.frame().includes(route))
+  })
+})
+
+test("a session option the host saved is shown, and auto-switch is asked again: the host can change it without an event", async () => {
+  const server = { status: status({ enabled: true }) }
+  const option = (value: string, label: string) => ({
+    sessionID,
+    rows: [{
+      key: "session.autoSwitchWhen", scope: "session" as const, label: "Auto-switch when", value, resolved: label, summary: label,
+      source: { kind: "session", label: "this session" }, changed: false, editable: true,
+      choices: [{ value: "low", label: "When low" }, { value: "never", label: "Not at all" }],
+    }],
+  })
+  await withApp({ width: 100, autoSwitch: () => json(server.status) }, async (rig) => {
+    await rig.ready("second answer")
+    const written: unknown[] = []
+    const host = { option: option("low", "When low") }
+    rig.api.sessionOptions.register({
+      read: async () => host.option,
+      write: async (input) => {
+        written.push(input)
+        server.status = status({ enabled: false, revision: 4, preference: "off", reason: "session-off" })
+        return (host.option = option("never", "Not at all"))
+      },
+    })
+    await rig.press(CTRL_O)
+    await rig.until("the host's row", () => rig.filterFocused() && sessionRow(rig.frame(), "Auto-switch when").includes("When low"))
+    expect(switchRow(rig.frame())).toContain("On")
+    await rig.click("Auto-switch when")
+    await rig.until("its choices", () => rig.filterFocused() && rig.frame().includes("Not at all") && !rig.frame().includes("This session"))
+    await rig.press("Not at all")
+    await rig.press(ENTER)
+    await rig.until("the write", () => written.length === 1)
+    if (!rig.frame().includes("This session")) await rig.press(CTRL_O)
+    await rig.until("the option and auto-switch as the host left them", () =>
+      sessionRow(rig.frame(), "Auto-switch when").includes("Not at all") && switchRow(rig.frame()).includes("Off"))
   })
 })

@@ -157,6 +157,7 @@ const layer = Layer.effect(
                   )
                 const input = parsed ? parsed.data : args
                 const bridge = yield* EffectBridge.make()
+                const callID = toolCtx.callID
                 let acceptingMetadata = true
                 let updates = Promise.resolve()
                 const pluginCtx: PluginToolContext = {
@@ -176,6 +177,26 @@ const layer = Layer.effect(
                   },
                   directory: ctx.directory,
                   worktree: ctx.worktree,
+                  ...(def.taskModelDefault === 2 && callID !== undefined && ({
+                    taskModelDefault: {
+                      version: 2,
+                      resolve: (target) =>
+                        bridge.promise(
+                          plugin.trigger<"experimental.task.modelPick.resolve">(
+                            "experimental.task.modelPick.resolve",
+                            {
+                              version: 2,
+                              sessionID: toolCtx.sessionID,
+                              messageID: toolCtx.messageID,
+                              callID,
+                              agent: toolCtx.agent,
+                              target,
+                            },
+                            {},
+                          ),
+                        ).then((output) => output.pick),
+                    },
+                  } satisfies Pick<PluginToolContext, "taskModelDefault">)),
                 }
                 const execute = async () => {
                   try {
