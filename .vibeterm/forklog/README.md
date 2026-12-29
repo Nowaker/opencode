@@ -50,6 +50,7 @@ carries every feature forward unchanged. That commit includes the full
 - [A switched turn goes on after its own tool calls](./features/2026-12-25-switched-turn-goes-on.md)
 - [Long sessions can switch to the other provider and come back](./features/2026-12-23-switch-long-sessions.md)
 - [Text that starts left of the screen no longer hangs the TUI](./features/2026-12-25-text-left-edge-hang.md)
+- [Temporary files go to $TMPDIR, on every machine](./features/2026-12-28-private-temp-folder.md)
 - [A stored command or /compact waits until a step answers it](./features/2026-12-23-stored-tasks-wait.md)
 - [An agent or model picked by hand stays until a prompt is sent on it](./features/2026-12-24-hand-pick-stays.md)
 - [A very long session can be compacted](./features/2026-12-23-summary-request-fits.md)
