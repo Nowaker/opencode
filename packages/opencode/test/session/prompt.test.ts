@@ -894,6 +894,87 @@ function twoModelCfg(url: string) {
   }
 }
 
+const noticeHead = (call: string) => `[vibeterm_metadata]\ncall: ${call}\nstatus: completed\n[/vibeterm_metadata]`
+const deliveredPart = (call: string, body: string, block = noticeHead(call)) => {
+  const text = `${block}\n\n---\n\n${body}`
+  return {
+    type: "text" as const,
+    text,
+    metadata: { vibeterm: { schema: 1, provenance: { modelText: text, block, entries: [] } } },
+  }
+}
+const ticketedHead = noticeHead("vibeterm_bash_exit").replace("\n", "\nprofile_override: e00aa110-ef06-49d3-bbdd-15e16bd8fc70\n")
+const markedNotice = { type: "text" as const, text: "marked notice\n<!-- OMO_INTERNAL_INITIATOR -->" }
+const ownNotice = {
+  type: "text" as const,
+  text: `${noticeHead("background_task")}\n\n---\n\nown notice`,
+  metadata: { backgroundNotice: { head: noticeHead("background_task").replace("completed", "completed\nrun: 1") } },
+}
+
+for (const [form, parts] of [
+  ["marked in its text", [markedNotice]],
+  ["marked in its metadata", [ownNotice]],
+  ["delivered by Vibeterm", [deliveredPart("vibeterm_bash_exit", "delivered notice")]],
+  ["delivered by Vibeterm with a profile ticket", [deliveredPart("vibeterm_bash_exit", "ticketed notice", ticketedHead)]],
+  ["in both forms, the marked one first", [markedNotice, ownNotice]],
+  ["in both forms, the marked one last", [ownNotice, markedNotice]],
+] as const) {
+  it.instance(`a background notice ${form} never moves the session to its stale agent and model`, () =>
+    Effect.gen(function* () {
+      const { llm } = yield* useServerConfig(twoModelCfg)
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const chat = yield* sessions.create({
+        title: "Pinned",
+        permission: [{ permission: "*", pattern: "*", action: "allow" }],
+      })
+      yield* prompt.prompt({
+        sessionID: chat.id,
+        agent: "build",
+        model: ref,
+        noReply: true,
+        parts: [{ type: "text", text: "typed prompt" }],
+      })
+      yield* llm.text("typed answer")
+      yield* prompt.loop({ sessionID: chat.id })
+      const chosen = yield* sessions.get(chat.id)
+
+      yield* prompt.prompt({ sessionID: chat.id, agent: "plan", model: other, noReply: true, parts: [...parts] })
+      const after = yield* sessions.get(chat.id)
+      expect([after.agent, after.model]).toEqual([chosen.agent, chosen.model])
+      yield* llm.text("notice answer")
+
+      const result = yield* prompt.loop({ sessionID: chat.id })
+
+      expect(result.info.role === "assistant" && [result.info.agent, result.info.modelID]).toEqual(["build", ref.modelID])
+      const hits = yield* llm.hits
+      expect(hits.map((hit) => (hit.body as { model?: string }).model)).toEqual([ref.modelID, ref.modelID])
+      const body = JSON.stringify(hits[1]?.body)
+      for (const part of parts) expect(body).toContain(JSON.stringify(part.text).slice(1, -1))
+    }),
+  )
+}
+
+for (const [what, parts] of [
+  ["a delivery with a notice's head but another call", [deliveredPart("vibeterm_prompt_session", "go on")]],
+  ["a prompt that opens with a pasted notice", [{ type: "text" as const, text: ownNotice.text }]],
+  ["a prompt with a mark left from another text", [{ ...ownNotice, text: "go on" }]],
+  ["a prompt in front of a notice", [{ type: "text" as const, text: "go on" }, ownNotice]],
+  ["a prompt behind a delivered notice", [deliveredPart("vibeterm_bash_exit", "delivered notice"), { type: "text" as const, text: "go on" }]],
+] as const) it.instance(`${what} still chooses the session's profile`, () =>
+  Effect.gen(function* () {
+    yield* useServerConfig(twoModelCfg)
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({ title: "Pinned" })
+    const queue = (agent: string, input: readonly { type: "text"; text: string }[]) =>
+      prompt.prompt({ sessionID: chat.id, agent, model: ref, noReply: true, parts: [...input] })
+    yield* queue("build", [{ type: "text", text: "typed prompt" }])
+    yield* queue("plan", parts)
+    expect((yield* sessions.get(chat.id)).agent).toBe("plan")
+  }),
+)
+
 for (const [typed, delivered] of [
   [{ agent: "build", model: ref }, { agent: "plan", model: other }],
   [{ agent: "plan", model: other }, { agent: "build", model: ref }],

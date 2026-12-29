@@ -1,4 +1,6 @@
 import { expect, setDefaultTimeout, test } from "bun:test"
+import type { TextPart } from "@opencode-ai/sdk/v2"
+import { delivered } from "../../fixture/bash-exit"
 import { json } from "../../fixture/tui-sdk"
 import type { NextTurnSource } from "../../../src/component/prompt/next-turn"
 import { ENTER, forkID, forkPath, session, sessionID, withApp, type Rig } from "../../fixture/apply-revert"
@@ -39,13 +41,13 @@ function arrive(
   if (withPart) arrivePart(rig, id)
 }
 
-function arrivePart(rig: Rig, messageID: string, ignored = false, text = "Incoming text") {
+function arrivePart(rig: Rig, messageID: string, ignored = false, text = "Incoming text", metadata?: TextPart["metadata"]) {
   rig.emit({
     id: `evt_part_${messageID}`,
     type: "message.part.updated",
     properties: {
       sessionID,
-      part: { id: `prt_${messageID}`, sessionID, messageID, type: "text", text, ignored },
+      part: { id: `prt_${messageID}`, sessionID, messageID, type: "text", text, ignored, metadata },
       time: created,
     },
   })
@@ -752,6 +754,19 @@ test("a background notice from OMO does not move the pick off the session's row"
     await rig.until("the footer to show the bumped model", () => rig.frame().includes("Build · Other"))
     arrive(rig, "msg_0020", 300, "plan", "model", undefined, false)
     arrivePart(rig, "msg_0020", false, "Background task done\n<!-- OMO_INTERNAL_INITIATOR -->")
+    await rig.until("the notice to sync", () => rig.api.state.part("msg_0020").length === 1)
+    expect(await picked(rig, 1)).toEqual(bumped("max"))
+  })
+})
+
+test("nor does a notice that carries no marker in its text", async () => {
+  await withApp({ width: 100, turns: true, choices: true }, async (rig) => {
+    await rig.ready("second answer")
+    bump(rig, "other", "max")
+    await rig.until("the footer to show the bumped model", () => rig.frame().includes("Build · Other"))
+    arrive(rig, "msg_0020", 300, "plan", "model", undefined, false)
+    const notice = delivered("3 failed", undefined, { status: "failed, exit code 5", id: "bash_1" })
+    arrivePart(rig, "msg_0020", false, notice.text, notice.metadata)
     await rig.until("the notice to sync", () => rig.api.state.part("msg_0020").length === 1)
     expect(await picked(rig, 1)).toEqual(bumped("max"))
   })

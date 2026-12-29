@@ -45,7 +45,7 @@ export function compareMessageTime(left: SessionV1.Info, right: SessionV1.Info) 
 /*
  * Input a machine queued for the session, stamped with the profile its sender saw when it queued it. A Vibeterm
  * delivery (finish and bash notices, schedules, other sessions' prompts) binds Vibeterm provenance to its text and
- * gains an inbox receipt part; an OMO background notice carries OMO's internal-initiator marker; an approved action's
+ * gains an inbox receipt part; an OMO background notice is marked in its metadata, an older one by OMO's internal-initiator marker; an approved action's
  * outcome carries its receipt marker.
  */
 export function isMachineInput(msg: SessionV1.WithParts) {

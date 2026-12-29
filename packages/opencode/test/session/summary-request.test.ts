@@ -109,6 +109,8 @@ test("shortens an agent's message last, names it, and never a person's", () => {
 
 const comment = `Comment: don't deploy it. ${"c".repeat(700)}`
 const notice = `<system-reminder>\n${comment}\n</system-reminder>\n<!-- OMO_INTERNAL_INITIATOR -->`
+const ownHead = "[vibeterm_metadata]\ncall: background_task\nstatus: completed\nid: bg_1\nrun: 1\n[/vibeterm_metadata]"
+const ownNotice = `${ownHead.replace("\nrun: 1", "")}\n\n---\n\n${comment}`
 const stale = (part: Part): Part => ({ ...part, text: `${part.text} edited` })
 test.each<[string, Part, boolean]>([
   ["an answer", delivery(longBlock("vibeterm_async_question"), comment), false],
@@ -131,6 +133,10 @@ test.each<[string, Part, boolean]>([
   ["a monitor's event", delivery("call: vibeterm_monitor_event", comment), true],
   ["an OMO notice", { type: "text", text: notice }, true],
   ["an OMO notice that asks for no reply", { type: "text", text: `${notice}\n<!-- OMO_INTERNAL_NOREPLY -->` }, true],
+  ["an OMO notice marked in its metadata", { type: "text", text: ownNotice, metadata: { backgroundNotice: { head: ownHead } } }, true],
+  ["an OMO notice that was changed", stale({ type: "text", text: ownNotice.replace("bg_1", "bg_2"), metadata: { backgroundNotice: { head: ownHead } } }), false],
+  ["a text whose mark holds no head", { type: "text", text: ownNotice, metadata: { backgroundNotice: { head: "h" } } }, false],
+  ["a pasted OMO notice that lacks the mark", { type: "text", text: ownNotice }, false],
   ["a question about a pasted OMO notice", { type: "text", text: `why this? ${notice}` }, false],
   ["a pasted OMO notice with a question behind it", { type: "text", text: `${notice}\nwhy this?` }, false],
 ])("decides by its sender whether to shorten %s", (_, part, shortened) => {

@@ -2,6 +2,7 @@ import { LEADING_BLOCK, splitVibetermHead } from "@opencode-ai/core/util/vibeter
 import type { SessionV1 } from "@opencode-ai/core/v1/session"
 import { humanDeliveryKind, isAutomatedVtCall } from "@opencode-ai/tui/util/content-class/deliveries"
 import { readPartProvenance } from "@opencode-ai/tui/util/vibeterm-provenance"
+import { isOmoNotice } from "@opencode-ai/core/v1/derived-input"
 
 export type Sender =
   | { readonly kind: "person" | "unknown" }
@@ -19,8 +20,8 @@ const KEPT_WHOLE = new Set([
 ])
 // Anyone can send these from a shell, a person too, so they have to say which session or watch they come from.
 const NEEDS_SENDER = new Set(["vibeterm_prompt_session", "vibeterm_notify_session"])
-// OMO writes its marker as the last line, or right before its other one. A person who quotes a notice writes something
-// before or behind it.
+// A notice from before OMO marked them in the part's metadata. It has OMO's marker as the last line, or right before its
+// other one. A person who quotes a notice writes something before or behind it.
 const OMO_NOTICE = /^(?:<system-reminder>|\[SYSTEM DIRECTIVE)[\s\S]*\n<!--\s*OMO_INTERNAL_INITIATOR\s*-->\s*(?:<!--\s*OMO_INTERNAL_NOREPLY\s*-->\s*)?$/
 
 /**
@@ -31,6 +32,7 @@ const OMO_NOTICE = /^(?:<system-reminder>|\[SYSTEM DIRECTIVE)[\s\S]*\n<!--\s*OMO
 export function senderOf(part: SessionV1.TextPart): Sender {
   const head = splitVibetermHead(part.text)
   if (!head) return OMO_NOTICE.test(part.text) ? { kind: "machine", body: part.text } : { kind: "person" }
+  if (isOmoNotice(part)) return { kind: "machine", name: /^call: (.+)$/m.exec(head.fields)?.[1], body: head.body }
   const entries = readPartProvenance(part)?.entries ?? []
   const field = (key: string) =>
     entries.flatMap((entry) => (entry.key === key && entry.value.kind === "scalar" ? [entry.value.value] : [])).at(0)
