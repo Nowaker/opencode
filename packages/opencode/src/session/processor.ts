@@ -78,6 +78,8 @@ export interface ProcessOptions {
   readonly draft?: boolean
   /** The caller goes on with the step itself when this provider fails for good before the step did anything. */
   readonly elsewhere?: boolean
+  /** The step runs away from the session's own provider, where the same input is sent again only while nothing came of it. */
+  readonly away?: boolean
   readonly dropped?: Effect.Effect<boolean>
 }
 
@@ -311,6 +313,7 @@ const layer = Layer.effect(
       let hasEffects = false
       let dispatchBlocked = false
       let elsewhere = false
+      let away = false
       let unavailable = false
       let routeRefusal: MeridianRouting.Refusal | undefined
       let tierRefusedBeforeInference = false
@@ -1648,6 +1651,7 @@ const layer = Layer.effect(
         })
         draft = options?.draft === true
         elsewhere = options?.elsewhere === true
+        away = options?.away === true
         unavailable = false
         overflow = undefined
         ctx.needsCompaction = false
@@ -1773,6 +1777,7 @@ const layer = Layer.effect(
                 while: (error) =>
                   !singleDispatch &&
                   !toolCalled &&
+                  !(away && hasEffects) &&
                   !(error instanceof MeridianRouting.DispatchBlocked) &&
                   !(error instanceof MeridianRouting.TierEmpty) &&
                   !SessionPause.refusal(parse(error)),

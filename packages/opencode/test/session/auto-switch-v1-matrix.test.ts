@@ -9,11 +9,12 @@ import { SessionProjector } from "@opencode-ai/core/session/projector"
 import type { ConfigV1 } from "@opencode-ai/core/v1/config/config"
 import type { ConfigProviderV1 } from "@opencode-ai/core/v1/config/provider"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
-import { Context, Effect, Fiber, Logger, Schema } from "effect"
+import { Context, Effect, Fiber, Layer, Logger, Schema } from "effect"
 import { Config } from "@/config/config"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { MeridianRouting } from "@/provider/meridian-routing"
+import { Plugin } from "@/plugin"
 import { AutoSwitch } from "@/session/auto-switch"
 import { BackgroundTask } from "@/session/background-task"
 import { SessionCompaction } from "@/session/compaction"
@@ -28,10 +29,24 @@ import { createProviderFixture } from "../fixture/phase2-provider-fixture"
 import { pollWithTimeout, testEffect } from "../lib/effect"
 
 const MatrixConfig = Context.Reference<ConfigV1.Info>("test/AutoSwitchMatrixConfig", { defaultValue: () => ({}) })
+/** What a plugin adds to the headers of each request to that provider. */
+const PluginHeaders = Context.Reference<{ readonly providerID?: string; readonly headers?: Record<string, string> }>(
+  "test/AutoSwitchMatrixPluginHeaders", { defaultValue: () => ({}) })
+const plugin = Layer.succeed(Plugin.Service, Plugin.Service.of({
+  init: () => Effect.void,
+  list: () => Effect.succeed([]),
+  trigger: (name, input, output) => Effect.gen(function* () {
+    if (name !== "chat.headers") return output
+    const added = yield* PluginHeaders
+    const { model } = input as { model: { providerID: string } }
+    return model.providerID === added.providerID ? { ...output, headers: { ...(output as { headers: object }).headers, ...added.headers } } : output
+  }),
+} satisfies Plugin.Interface))
 const it = testEffect(AppNodeBuilder.build(
   LayerNode.group([SessionPrompt.node, Session.node, SessionStatus.node, SessionPause.node, SessionCompaction.node, SessionProjector.node, Ripgrep.node, EventV2Bridge.node]),
   [
     [Config.node, TestConfig.layer({ get: () => MatrixConfig })],
+    [Plugin.node, plugin],
     [RuntimeFlags.node, RuntimeFlags.layer({ pure: true, disableDefaultPlugins: true, experimentalEventSystem: true })],
   ],
 ))
@@ -70,6 +85,9 @@ const setup = Effect.fnUntraced(function* (fixtureOptions: {
   readonly claudeInputLimit?: number
   readonly gptInputLimit?: number
   readonly pinnedProfile?: string
+  /** An account pin on the home provider, by where it comes from. */
+  readonly homePin?: { readonly from: "model" | "provider" | "plugin"; readonly providerID: string }
+  readonly agent?: ConfigV1.Info["agent"]
   readonly routes?: { readonly source: Route; readonly target: Route }
   readonly disableClaudeEffort?: boolean
   readonly managedClaude?: boolean
@@ -109,25 +127,30 @@ const setup = Effect.fnUntraced(function* (fixtureOptions: {
     modalities: { input: ["text", "image"], output: ["text"] },
     limit: { context: 256_000, output: 10_000 },
   } satisfies typeof ConfigProviderV1.Model.Type
+  const pin = { "X-Meridian-Profile": "matrix-pin" }
+  const pinned = (from: string, providerID: string) => fixtureOptions.homePin?.from === from && fixtureOptions.homePin.providerID === providerID
+  const pinnedOptions = (providerID: string, value: object) => pinned("provider", providerID) ? { ...value, headers: pin } : value
   const secondModel = (side: Route, effort: string) => second?.providerID === side.providerID
     ? { [second.modelID]: { ...model, variants: { [second.variant]: { [effort]: second.variant } } } } : {}
   const config = {
     snapshot: false,
     compaction: fixtureOptions.compaction ?? { auto: false },
     queued_prompts: fixtureOptions.queuedPrompts,
+    agent: fixtureOptions.agent,
     enabled_providers: [gpt.providerID, claude.providerID],
     provider: {
       [openai.providerID]: {
-        npm: "@ai-sdk/openai", options,
+        npm: "@ai-sdk/openai", options: pinnedOptions(openai.providerID, options),
         models: { [openai.modelID]: {
           ...model, limit: { ...model.limit, input: fixtureOptions.gptInputLimit }, options: { store: false }, variants: {
             [openai.variant]: { reasoningEffort: openai.variant }, max: { reasoningEffort: "max" },
           },
-          headers: fixtureOptions.pinnedProfile ? { "x-meridian-profile": fixtureOptions.pinnedProfile } : undefined,
+          headers: fixtureOptions.pinnedProfile ? { "x-meridian-profile": fixtureOptions.pinnedProfile }
+            : pinned("model", openai.providerID) ? pin : undefined,
         }, ...secondModel(openai, "reasoningEffort") },
       },
       [anthropic.providerID]: {
-        npm: "@ai-sdk/anthropic", options: fixtureOptions.managedClaude ? { ...options, baseURL: `${managedOrigin}/v1` } : options,
+        npm: "@ai-sdk/anthropic", options: pinnedOptions(anthropic.providerID, fixtureOptions.managedClaude ? { ...options, baseURL: `${managedOrigin}/v1` } : options),
         models: { [anthropic.modelID]: {
           ...model, limit: { ...model.limit, input: fixtureOptions.claudeInputLimit }, variants: {
             medium: { effort: "medium" },
@@ -136,7 +159,8 @@ const setup = Effect.fnUntraced(function* (fixtureOptions: {
               ...(fixtureOptions.manualThinking && { thinking: { type: "enabled", budgetTokens: 1024 } }),
             },
           },
-          headers: fixtureOptions.restrictedClaude ? { "x-meridian-require": "restricted" } : undefined,
+          headers: fixtureOptions.restrictedClaude ? { "x-meridian-require": "restricted" }
+            : pinned("model", anthropic.providerID) ? pin : undefined,
         }, ...secondModel(anthropic, "effort") },
       },
     },
@@ -147,6 +171,7 @@ const setup = Effect.fnUntraced(function* (fixtureOptions: {
     .pipe(Effect.provideService(MatrixConfig, config))
   const run = <A, E, R>(work: Effect.Effect<A, E, R>, owner: SessionID | undefined = session.id) => work.pipe(
     Effect.provideService(MatrixConfig, config),
+    Effect.provideService(PluginHeaders, fixtureOptions.homePin?.from === "plugin" ? { providerID: fixtureOptions.homePin.providerID, headers: pin } : {}),
     Effect.provideService(AutoSwitch.Owner, () => owner),
     Effect.provideService(AutoSwitch.Policy, ({ source, preference, returnPreference }) => {
       fixtureOptions.observePreference?.(preference, returnPreference, source?.variant)
@@ -594,6 +619,60 @@ for (const { name, home, away, homeWire, awayWire } of directions) {
     expect((yield* ctx.sessions.messages({ sessionID: ctx.sessionID })).filter((entry) => entry.info.role === "assistant")).toHaveLength(1)
   }))
 
+  it.instance(`a ${name} session does not send a step again on the other side once an answer had begun`, () => Effect.gen(function* () {
+    const ctx = yield* setup({ when: "out" })
+    ctx.fixture.enqueue(homeWire, refusal)
+    ctx.fixture.enqueue(awayWire, { down: true }, { text: "Half an ans", brokenOff: true }, "Said twice")
+    const result = yield* ctx.submit(submission(ctx.sessionID, home, "First."))
+    expect(result.info).toMatchObject({ role: "assistant", providerID: away.providerID, error: expect.anything() })
+    expectPosts(ctx.fixture, [paths[homeWire], paths[awayWire], paths[awayWire]])
+  }))
+
+  for (const from of ["model", "provider", "plugin"] as const) {
+    it.instance(`a ${name} session whose ${from} pins an account does not leave early`, () => Effect.gen(function* () {
+      const ctx = yield* setup({ homePin: { from, providerID: home.providerID }, early: (move) => move === "leave" })
+      ctx.fixture.enqueue(homeWire, "Answered at home")
+      ctx.fixture.enqueue(awayWire, "Left the pinned account")
+      const prompt = submission(ctx.sessionID, home, "First.")
+      expectAnswer(yield* ctx.submit(prompt), home, prompt.messageID, "Answered at home")
+      const [post] = expectPosts(ctx.fixture, [paths[homeWire]])
+      expect(post.headers["x-meridian-profile"]).toBe("matrix-pin")
+      expect(AutoSwitch.stored(yield* ctx.sessions.get(ctx.sessionID)).episode).toBeUndefined()
+    }))
+
+    it.instance(`a ${name} session whose ${from} pins an account is not asked again for proof`, () => Effect.gen(function* () {
+      const ctx = yield* setup({ when: "out", homePin: { from, providerID: home.providerID } })
+      const refused = homeWire === "openai" ? { ordinaryRefusal: true } : unproven.anthropic
+      ctx.fixture.enqueue(homeWire, refused, refused)
+      yield* ctx.submit(submission(ctx.sessionID, home, "First."))
+      expectPosts(ctx.fixture, [paths[homeWire]])
+      expect(yield* (yield* SessionPause.Service).get(ctx.sessionID)).toBeDefined()
+    }))
+  }
+
+  for (const [rule, offered] of [["allow", true], ["ask", false]] as const) {
+    it.instance(`a ${name} session whose agent stays the same ${offered ? "keeps" : "loses"} a task tool set to ${rule} on the other side`, () => Effect.gen(function* () {
+      const ctx = yield* setup({ when: "out", agent: { build: { permission: { task: rule } } } })
+      ctx.fixture.enqueue(homeWire, refusal)
+      ctx.fixture.enqueue(awayWire, "Went on there")
+      yield* ctx.submit(submission(ctx.sessionID, home, "First."))
+      const [atHome, there] = expectPosts(ctx.fixture, [paths[homeWire], paths[awayWire]])
+      const names = (body: Record<string, unknown>) => (body.tools as { name?: string }[]).map((tool) => tool.name)
+      expect(names(atHome.body)).toContain("task")
+      expect(names(there.body).includes("task")).toBe(offered)
+    }))
+  }
+
+  it.instance(`a ${name} session cannot start a subtask on the other side that its agent's rules deny`, () => Effect.gen(function* () {
+    const ctx = yield* setup({ when: "out", agent: { build: { permission: { task: { "*": "allow", explore: "deny" } } } } })
+    ctx.fixture.enqueue(homeWire, refusal)
+    ctx.fixture.enqueue(awayWire, { tool: { name: "task", input: { description: "Look", prompt: "Look around.", subagent_type: "explore" } } }, "Went on there", "The subtask ran", "The subtask ran")
+    yield* ctx.submit(submission(ctx.sessionID, home, "First."))
+    const parts = (yield* ctx.sessions.messages({ sessionID: ctx.sessionID })).flatMap((entry) => entry.parts)
+    expect(parts.filter((part) => part.type === "tool")).toMatchObject([{ tool: "task", state: { status: "error" } }])
+    expect(yield* ctx.sessions.children(ctx.sessionID)).toEqual([])
+  }))
+
   for (const [answer, old] of [["an old reading", { observedAt: 1 }], ["no", false]] as const) {
     it.instance(`a ${name} session asks the other side again when it first answers with ${answer}`, () => Effect.gen(function* () {
       const ctx = yield* setup({ when: "out" })
@@ -935,7 +1014,7 @@ for (const { name, home, away, second, homeWire, awayWire } of directions) {
     })
 
   it.instance(`a ${name} session goes on away after its own tool calls there`, () => Effect.gen(function* () {
-    const missing = { name: "read", input: { filePath: "/nonexistent/matrix.txt" }, id: "call_away_failed" }
+    const missing = { name: "read", input: { filePath: "matrix-missing.txt" }, id: "call_away_failed" }
     const ctx = yield* setup()
     ctx.fixture.enqueue(homeWire, { reasoning: thought[homeWire], tool: { ...todo, id: "call_home" } }, refusal)
     ctx.fixture.enqueue(awayWire,

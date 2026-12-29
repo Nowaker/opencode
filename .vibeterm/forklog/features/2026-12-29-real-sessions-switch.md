@@ -27,9 +27,12 @@ A live test of the automatic switch on 2026-12-29 parked the session that had us
 - Meridian also says no for the other side when its reading is only old, and being asked makes it read again. It is asked a second time after two seconds where a session would leave: a move that was refused and an early one. The way home asks once, since the session works on where it is.
 - `latestInputIsCurrent` lets a newer prompt for the same model wait. Before, a parked session that got another prompt could never move, and with `queued_prompts: "turn_end"` a session away paused at its next step.
 - `cannotCross` refuses a picture or PDF only when the model takes none. The provider's own tool search stays behind, as it only loaded definitions there; other hosted tools still block. A provider's own steps go back to it unchecked.
-- The size check counts a picture as 4,096 tokens, also inside a tool result, and a PDF by its bytes. It recognizes a picture by its media type, not by its key. A deferred tool counts by name and description. What large pictures really cost is not measured.
+- The size check counts a picture as 4,096 tokens, also inside a tool result, and a PDF by its bytes. It recognizes a picture by its media type, not by its key. A deferred tool counts by name and description. The 4,096 tokens are an estimate made for pictures of 512 pixels; what large ones cost either provider is not measured.
 - Away, `task` is offered when both agents and the session may start one outright, the rule every other tool has. A subtask gets its power from its own agent, at home too, so nothing more is possible away. `execute` and `plan_exit` stay out.
 - Meridian `07a14fc4` proves `managed_pool_blocked` for ChatGPT as well: no account is out of capacity for certain, but its routing keeps all of them out. It moves a session as the other two reasons do. Every proof from ChatGPT needs the response marker.
+- Away, the same input is sent again only while nothing came of it: text or thinking that had begun ends the turn with the provider's error instead of being said twice. A step whose tools ran goes on in a new step, as at home.
+- A session whose account is pinned never leaves early and is not asked again for proof. The pin is the header `x-meridian-profile`, whether the model, the provider or a plugin sets it (`homePinned`). The policy sees only names.
+- Whatever changes sides keeps to what its own agent may do outright, also when only the model changes, as for a subtask. Where a rule says "ask", the tool is missing or the call is denied, and the turn goes on.
 - A subtask keeps its agent and may switch although its model is not the one its agent registers: the model was its caller's choice. OMO's categories nearly always give Sisyphus-Junior another one. For a main agent the rule stays.
 - A finished answer from the other side turns a move that failed at first into a good one. Before, such a session never came home.
 
@@ -42,7 +45,8 @@ A live test of the automatic switch on 2026-12-29 parked the session that had us
 | `de8f935de6` | 2026-12-29 | A move that failed at first can come home | end of the run in `prompt.ts` |
 | `f6ec388322` | 2026-12-29 | A busy provider at the first request away | `attempt.outcome === "unavailable"` in `prompt.ts` |
 | `c87864463b`, `d6fefddd05`, `f21fffa605` | 2026-12-29 | Subtasks away; the system text counted once; subtasks on a model of their caller's choice | `exposed` in `packages/opencode/src/session/tools.ts`; `checkBudget`; `authorizeAgent` in `auto-switch.ts` |
-| the commit after them | 2026-12-29 | ChatGPT's pool can be kept out by its routing too, as Claude's | `reason` in `packages/opencode/src/provider/meridian-refusal.ts` |
+| `b71f9fb399` | 2026-12-29 | ChatGPT's pool can be kept out by its routing too, as Claude's | `reason` in `packages/opencode/src/provider/meridian-refusal.ts` |
+| the commit after it | 2026-12-29 | What the outside review found: no answer twice, pins, the ceiling for the same agent | `away` in `processor.ts`; `homePinned` and `sourcePermission` in `prompt.ts` |
 
 ## Verification
 
@@ -58,5 +62,6 @@ A live test of the automatic switch on 2026-12-29 parked the session that had us
 ## Current maintenance notes
 
 - Away, every tool whose rule isn't a plain allow is left out (`ceiling` in `packages/opencode/src/session/tools.ts`).
+- `latestInputIsCurrent` compares only the newest waiting prompt, and of it only provider and model. One in between that names another model, or another agent or effort, does not hold the move back.
 - A history too long for the other side waits at home. It can't be compacted while its own provider is closed.
 - A ChatGPT session without a set effort still can't leave, since Meridian proves a refusal only for a request that names one.

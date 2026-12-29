@@ -3756,6 +3756,21 @@ const layer = Layer.effect(
               }))) return undefined
             return { route, targetAgent, target: target.value, targetProvider }
           })
+          // An account pin holds the session on its provider. It is a header, which the model, the provider or a plugin sets.
+          const homePinned = Effect.fnUntraced(function* () {
+            const found = yield* provider.getModel(lastUser.model.providerID, lastUser.model.modelID).pipe(Effect.option)
+            // Without the model nothing says that it is free of a pin.
+            if (found._tag === "None") return true
+            const model = found.value
+            const info = yield* provider.getProvider(model.providerID)
+            const { headers } = yield* plugin.trigger(
+              "chat.headers",
+              { sessionID, agent: preferredRoute.agent, model, provider: info, message: lastUser },
+              { headers: {} },
+            )
+            return [info.options.headers, model.headers, headers].some((set) =>
+              Object.entries(set ?? {}).some(([name, value]) => !!value && name.toLowerCase() === "x-meridian-profile"))
+          })
           // Between turns, or right behind a compaction, a session may leave a side that is only low. It is recorded only
           // as its first request there goes out, so whoever takes over a run that stopped before asks again.
           let leaving: { readonly episode: AutoSwitchSchema.Episode; readonly validUntil: number } | undefined
@@ -3763,7 +3778,7 @@ const layer = Layer.effect(
             (step === 1 || summarized) && tasks.length === 0 && lastAssistant?.parentID !== lastUser.id &&
             (!episode || episode.turnID < lastUser.id)) {
             const early = yield* AutoSwitch.earlyMove(switchState, "leave", earlyFacts())
-            const homeAgent = early && (yield* agents.get(preferredRoute.agent))
+            const homeAgent = early && !(yield* homePinned()) && (yield* agents.get(preferredRoute.agent))
             if (early && homeAgent) for (const candidate of switchState.policy.alternates) {
               const alternate = yield* alternateFor(candidate, homeAgent)
               if (!alternate) continue
@@ -4222,7 +4237,8 @@ const layer = Layer.effect(
                 messages: msgs,
                 promptOps,
                 autoSwitch: routeContext,
-                sourcePermission: agent.name !== sourceAgent.name ? sourceAgent.permission : undefined,
+                // Whether the agent changes too or only its model: away, the session does what its own agent may do outright.
+                sourcePermission: switched ? sourceAgent.permission : undefined,
               }).pipe(
                 Effect.provideService(Plugin.Service, plugin),
                 Effect.provideService(Permission.Service, permission),
@@ -4358,7 +4374,7 @@ const layer = Layer.effect(
                         return false
                       })
                   : undefined,
-              }, { elsewhere: input.elsewhere || input.replacement })
+              }, { elsewhere: input.elsewhere || input.replacement, away: input.projectHistory })
               if (handle.dispatchBlocked) return "blocked" as const
               if (handle.unavailable) return "unavailable" as const
 
@@ -4596,9 +4612,8 @@ const layer = Layer.effect(
               plannedAlternate && !sticky && !backThere && askedForProof !== step &&
               !handle.routeRefusal && !handle.tierRefusedBeforeInference &&
               !handle.hasEffects && !handle.toolCalled && !sourceRequestChanged &&
-              !model.headers["x-meridian-profile"] &&
               (!episode || episode.turnID < lastUser.id) &&
-              (yield* latestInputIsCurrent())
+              (yield* latestInputIsCurrent()) && !(yield* homePinned())
             ) {
               askedForProof = step
               yield* Effect.logInfo("auto-switch asks again for a proven refusal", { sessionID, step, incident: handle.refusal.incident_id })
