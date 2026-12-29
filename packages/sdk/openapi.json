@@ -467,6 +467,10 @@
                     "session.auto-switch.continues-after-tool-call.v1": {
                       "type": "boolean",
                       "enum": [true]
+                    },
+                    "session.pause.until.v1": {
+                      "type": "boolean",
+                      "enum": [true]
                     }
                   },
                   "required": ["healthy", "version", "sessionUnpauseSelection"],
@@ -2412,6 +2416,15 @@
               "pattern": "^ses"
             },
             "required": false
+          },
+          {
+            "name": "requestedBySessionID",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "pattern": "^ses"
+            },
+            "required": false
           }
         ],
         "responses": {
@@ -2442,9 +2455,19 @@
                 }
               }
             }
+          },
+          "409": {
+            "description": "ConflictError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConflictError"
+                }
+              }
+            }
           }
         },
-        "description": "Stop a running background job. An optional toolResultForSessionID scopes the stop to a running background Bash job of that session and marks a winning stop as reported by background_cancel. Returns true only when this request stopped the job.",
+        "description": "Stop a running background job. An optional toolResultForSessionID scopes the stop to a running background Bash job of that session and marks a winning stop as reported by background_cancel. For a person's stop, an optional requestedBySessionID scopes it to a running background Bash job of that session without that mark; a job of another session answers 409. Returns true only when this request stopped the job.",
         "summary": "Cancel a background job",
         "x-codeSamples": [
           {
@@ -8283,13 +8306,16 @@
             }
           },
           "400": {
-            "description": "BadRequest | InvalidRequestError",
+            "description": "BadRequest | PromptAdmissionError | InvalidRequestError",
             "content": {
               "application/json": {
                 "schema": {
                   "anyOf": [
                     {
                       "$ref": "#/components/schemas/effect_HttpApiError_BadRequest"
+                    },
+                    {
+                      "$ref": "#/components/schemas/PromptAdmissionError"
                     },
                     {
                       "$ref": "#/components/schemas/InvalidRequestError"
@@ -9153,13 +9179,16 @@
             }
           },
           "400": {
-            "description": "BadRequest | InvalidRequestError",
+            "description": "BadRequest | PromptAdmissionError | InvalidRequestError",
             "content": {
               "application/json": {
                 "schema": {
                   "anyOf": [
                     {
                       "$ref": "#/components/schemas/effect_HttpApiError_BadRequest"
+                    },
+                    {
+                      "$ref": "#/components/schemas/PromptAdmissionError"
                     },
                     {
                       "$ref": "#/components/schemas/InvalidRequestError"
@@ -9812,13 +9841,16 @@
             }
           },
           "400": {
-            "description": "BadRequest | InvalidRequestError",
+            "description": "BadRequest | PromptAdmissionError | InvalidRequestError",
             "content": {
               "application/json": {
                 "schema": {
                   "anyOf": [
                     {
                       "$ref": "#/components/schemas/effect_HttpApiError_BadRequest"
+                    },
+                    {
+                      "$ref": "#/components/schemas/PromptAdmissionError"
                     },
                     {
                       "$ref": "#/components/schemas/InvalidRequestError"
@@ -10922,6 +10954,10 @@
                   },
                   "reason": {
                     "type": "string"
+                  },
+                  "until": {
+                    "type": "integer",
+                    "minimum": 0
                   },
                   "notice": {
                     "type": "string",
@@ -19553,6 +19589,9 @@
           "promptOptions": {
             "$ref": "#/components/schemas/PromptOptions"
           },
+          "noReply": {
+            "type": "boolean"
+          },
           "time": {
             "type": "object",
             "properties": {
@@ -20997,6 +21036,10 @@
           "reason": {
             "type": "string"
           },
+          "until": {
+            "type": "integer",
+            "minimum": 0
+          },
           "stoppedAt": {
             "type": "integer",
             "minimum": 0
@@ -21031,6 +21074,23 @@
             "$ref": "#/components/schemas/SessionPauseRefusal"
           },
           "waiter": {
+            "type": "object",
+            "properties": {
+              "owner": {
+                "type": "string"
+              },
+              "pid": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "host": {
+                "type": "string"
+              }
+            },
+            "required": ["owner", "pid", "host"],
+            "additionalProperties": false
+          },
+          "runner": {
             "type": "object",
             "properties": {
               "owner": {
@@ -28454,6 +28514,31 @@
         "required": ["version", "ownerGeneration", "admissionID", "messageID", "fence"],
         "additionalProperties": false
       },
+      "PromptAdmissionError": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "enum": ["PromptAdmissionError"]
+          },
+          "data": {
+            "type": "object",
+            "properties": {
+              "message": {
+                "type": "string"
+              },
+              "possiblyAccepted": {
+                "type": "boolean",
+                "enum": [false]
+              }
+            },
+            "required": ["message", "possiblyAccepted"],
+            "additionalProperties": false
+          }
+        },
+        "required": ["name", "data"],
+        "additionalProperties": false
+      },
       "SessionArchiveActor": {
         "type": "object",
         "properties": {
@@ -28676,31 +28761,6 @@
           }
         },
         "required": ["type", "prompt", "description", "agent"],
-        "additionalProperties": false
-      },
-      "PromptAdmissionError": {
-        "type": "object",
-        "properties": {
-          "name": {
-            "type": "string",
-            "enum": ["PromptAdmissionError"]
-          },
-          "data": {
-            "type": "object",
-            "properties": {
-              "message": {
-                "type": "string"
-              },
-              "possiblyAccepted": {
-                "type": "boolean",
-                "enum": [false]
-              }
-            },
-            "required": ["message", "possiblyAccepted"],
-            "additionalProperties": false
-          }
-        },
-        "required": ["name", "data"],
         "additionalProperties": false
       },
       "PromptNotQueuedError": {

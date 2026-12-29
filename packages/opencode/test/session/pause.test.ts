@@ -1948,7 +1948,9 @@ it.instance(
 
       const { pause } = yield* ctx.prompt.pause({ sessionID: root, source: restartPause, reason: "restart" })
       expect([...(yield* ctx.pauses.list()).keys()].sort()).toEqual([root, working].sort())
-      expect(yield* ctx.pauses.get(working)).toMatchObject({ at: pause.at, source: restartPause, reason: "restart", root })
+      expect(yield* ctx.pauses.get(working)).toMatchObject({
+        at: pause.at, source: restartPause, reason: "restart", root, state: "pending", runner: { pid: process.pid },
+      })
 
       const late = yield* ctx.sessions.create({ parentID: working, title: "Started meanwhile", permission: allowAll })
       const lateTurn = yield* ctx.prompt.prompt(text(late.id, "LATEPROMPT")).pipe(Effect.forkChild)
@@ -1965,6 +1967,12 @@ it.instance(
           "the subagent never stopped for the pause",
         )
       expect(yield* ctx.pauses.get(late.id)).toMatchObject({ at: pause.at, source: restartPause, root })
+      // The step is over, so no engine runs one: the record names the one that waits instead.
+      for (const id of [working, late.id]) {
+        const stopped = yield* ctx.pauses.get(id)
+        expect(stopped).toMatchObject({ state: "paused", waiter: { pid: process.pid } })
+        expect(stopped?.runner).toBeUndefined()
+      }
       expect(yield* ctx.llm.calls).toBe(2)
 
       yield* ctx.llm.textMatch(firstUser("LATEPROMPT"), "late done")
@@ -2162,6 +2170,69 @@ it.instance("a subagent started during a restart keeps the end its root's pause 
     yield* ctx.llm.text("done")
     yield* ctx.prompt.unpause({ sessionID: root, source: restartPause })
     yield* settledWithin(ctx, child.id, Fiber.join(turn), "the subagent never went on")
+  }),
+)
+
+/** An engine that was killed: its process is gone, and what it wrote stays. */
+const deadEngine = Effect.fnUntraced(function* () {
+  const gone = Bun.spawn(["true"])
+  yield* Effect.promise(() => gone.exited)
+  return { owner: "killed-engine", pid: gone.pid, host: os.hostname() }
+})
+
+/*
+ * 2026-12-29: OpenCode was killed 300 ms after a restart's pause, with a subagent's step still running. The subagent's
+ * pause stayed "pending". The prompt it got from the next engine was held, and nobody answered it after the unpause.
+ */
+for (const [engine, runner, answered] of [
+  ["was killed", deadEngine(), true],
+  ["still runs", Effect.succeed({ owner: "another-engine", pid: process.ppid, host: os.hostname() }), false],
+  ["is not known", Effect.succeed(undefined), false],
+] as const) {
+  it.instance(`a prompt held in a subagent whose step's engine ${engine} is ${answered ? "answered" : "left alone"} after the unpause`, () =>
+    Effect.gen(function* () {
+      const ctx = yield* setup()
+      const root = ctx.chat.id
+      const baseline = OwnerQuiescence.status().active
+      const child = yield* ctx.sessions.create({ parentID: root, title: "Child", permission: allowAll })
+      yield* ctx.prompt.prompt(text(child.id, "cut off by the kill", { noReply: true }))
+      const { pause } = yield* ctx.prompt.pause({ sessionID: root, source: restartPause })
+      const engineOfStep = yield* runner
+      yield* ctx.pauses.write(child.id, {
+        ...(yield* ctx.pauses.get(child.id))!, state: "pending", ...(engineOfStep && { runner: engineOfStep }),
+      })
+      yield* ctx.prompt.prompt(text(child.id, "HELDPROMPT"))
+      expect((yield* ctx.pauses.get(child.id))?.held).toHaveLength(1)
+
+      yield* ctx.llm.text("answered")
+      yield* ctx.prompt.unpause({
+        sessionID: root, source: restartPause, expectedPauseAt: pause.at, expectedPauseSource: pause.source,
+      })
+      if (answered) yield* settledWithin(ctx, child.id, ctx.llm.wait(1), "the held prompt was never answered")
+      yield* idle(child.id)
+      yield* ownerSettled(baseline)
+      expect(yield* ctx.llm.calls).toBe(answered ? 1 : 0)
+      expect(yield* ctx.pauses.get(child.id)).toBeUndefined()
+    }),
+  )
+}
+
+it.instance("a person's pause that takes over a running step's keeps naming the engine that runs it", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const root = ctx.chat.id
+    const { pause } = yield* ctx.prompt.pause({ sessionID: root, source: restartPause })
+    const alive = { owner: "another-engine", pid: process.ppid, host: os.hostname() }
+    yield* ctx.pauses.write(root, { ...pause, state: "pending", runner: alive })
+    yield* ctx.prompt.pause({ sessionID: root, source: { kind: "tui" } })
+    expect(yield* ctx.pauses.get(root)).toMatchObject({ source: { kind: "tui" }, state: "pending", runner: alive })
+
+    // Once that engine is gone, nothing runs any more.
+    yield* ctx.pauses.write(root, { ...pause, state: "pending", runner: yield* deadEngine() })
+    yield* ctx.prompt.pause({ sessionID: root, source: { kind: "tui" } })
+    const taken = yield* ctx.pauses.get(root)
+    expect(taken?.state).toBe("paused")
+    expect(taken?.runner).toBeUndefined()
   }),
 )
 

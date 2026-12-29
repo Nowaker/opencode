@@ -779,6 +779,7 @@ export type SessionPause = {
   state: "pending" | "paused"
   source: SessionPauseSource
   reason?: string
+  until?: number
   stoppedAt?: number
   cutTurn?: boolean
   root?: string
@@ -789,6 +790,11 @@ export type SessionPause = {
   held?: Array<SessionPauseHeld>
   error?: SessionPauseRefusal
   waiter?: {
+    owner: string
+    pid: number
+    host: string
+  }
+  runner?: {
     owner: string
     pid: number
     host: string
@@ -8221,6 +8227,7 @@ export type GlobalHealthResponses = {
     "inbox.admission.unpaused-guard.v1"?: true
     "session.unpause.archived-guard.v2"?: true
     "session.auto-switch.continues-after-tool-call.v1"?: true
+    "session.pause.until.v1"?: true
   }
 }
 
@@ -12314,6 +12321,7 @@ export type SessionPauseData = {
   body?: {
     source?: SessionPauseSource
     reason?: string
+    until?: number
     /**
      * Text of the user-only notice, used as given. opencode writes one when omitted.
      */
