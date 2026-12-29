@@ -41,6 +41,7 @@ carries every feature forward unchanged. That commit includes the full
 - [A tool call and its output are one box](./features/2026-12-27-tool-call-box.md)
 - [A chat.message hook can refuse one prompt, and the chat says why](./features/2026-12-11-chat-message-prompt-refusal.md)
 - [A failed turn says what went wrong](./features/2026-12-25-turn-error-card.md)
+- [Real sessions move to the other provider when an account pool runs out](./features/2026-12-29-real-sessions-switch.md)
 - [A session leaves a provider that is running low before a turn](./features/2026-12-26-auto-switch-early-move.md)
 - [A switched turn goes on after its own tool calls](./features/2026-12-25-switched-turn-goes-on.md)
 - [Long sessions can switch to the other provider and come back](./features/2026-12-23-switch-long-sessions.md)

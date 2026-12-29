@@ -76,7 +76,7 @@ type SnapshotSkip = {
 
 export interface ProcessOptions {
   readonly draft?: boolean
-  /** The caller runs the step on another provider when this one fails for good before the step did anything. */
+  /** The caller goes on with the step itself when this provider fails for good before the step did anything. */
   readonly elsewhere?: boolean
   readonly dropped?: Effect.Effect<boolean>
 }
@@ -93,7 +93,7 @@ export interface Handle {
   readonly tierRefusedBeforeInference: boolean
   readonly hasEffects: boolean
   readonly dispatchBlocked: boolean
-  /** With `elsewhere`: the provider could not be reached, or failed, until the retries ran out, and nothing came of the step. */
+  /** With `elsewhere`: the provider could not be reached, or failed, until its retries, if any, ran out, and nothing came of the step. */
   readonly unavailable?: boolean
   /** Whether a tool was called. `hasEffects` says so too, but also of text and reasoning. */
   readonly toolCalled: boolean

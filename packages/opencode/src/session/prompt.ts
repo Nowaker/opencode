@@ -4358,7 +4358,7 @@ const layer = Layer.effect(
                         return false
                       })
                   : undefined,
-              }, { elsewhere: input.elsewhere })
+              }, { elsewhere: input.elsewhere || input.replacement })
               if (handle.dispatchBlocked) return "blocked" as const
               if (handle.unavailable) return "unavailable" as const
 
@@ -4730,6 +4730,14 @@ const layer = Layer.effect(
                     yield* sessions.removeMessage({ sessionID, messageID: attempt.handle.message.id })
                     yield* AutoSwitch.settle(sessions, claim, "returned", lastUser.promptOptions)
                     break
+                  } else if (attempt.outcome === "unavailable") {
+                    // The first request there is sent only once. The step goes on there as any other, with its retries.
+                    yield* sessions.removeMessage({ sessionID, messageID: attempt.handle.message.id })
+                    yield* sessions.removeMessage({ sessionID, messageID: handle.message.id })
+                    yield* AutoSwitch.settle(sessions, claim, "active", lastUser.promptOptions)
+                    nextInput = releasedPrompt
+                    step--
+                    continue turnLoop
                   } else {
                     yield* sessions.removeMessage({ sessionID, messageID: handle.message.id })
                     yield* AutoSwitch.settle(

@@ -562,15 +562,26 @@ for (const { name, home, away, homeWire, awayWire } of directions) {
   it.instance(`a ${name} session whose first answer on the other side failed comes home once a later one went well`, () => Effect.gen(function* () {
     const ctx = yield* setup({ when: "out" })
     ctx.fixture.enqueue(homeWire, refusal, "Back home")
-    ctx.fixture.enqueue(awayWire, { down: true }, "Went on there")
+    ctx.fixture.enqueue(awayWire, unproven[awayWire], "Went on there")
     yield* ctx.submit(submission(ctx.sessionID, home, "First."))
     expect(AutoSwitch.stored(yield* ctx.sessions.get(ctx.sessionID)).episode).toMatchObject({ state: "failed" })
     const second = submission(ctx.sessionID, home, "Second.")
-    expectAnswer(yield* ctx.submit(second), away, second.messageID, "Went on there")
+    expectAnswer(yield* ctx.submit({ ...second, unpause: true }), away, second.messageID, "Went on there")
     expect(AutoSwitch.stored(yield* ctx.sessions.get(ctx.sessionID)).episode).toMatchObject({ state: "active" })
     yield* awaitFreshAdmission(ctx.sessionID)
     const third = submission(ctx.sessionID, home, "Third.")
     expectAnswer(yield* ctx.submit(third), home, third.messageID, "Back home")
+  }))
+
+  it.instance(`a ${name} session tries the other side again when it was only busy at the first request`, () => Effect.gen(function* () {
+    const ctx = yield* setup({ when: "out" })
+    ctx.fixture.enqueue(homeWire, refusal)
+    ctx.fixture.enqueue(awayWire, { down: true }, { down: true }, "Went on there")
+    const prompt = submission(ctx.sessionID, home, "First.")
+    expectAnswer(yield* ctx.submit(prompt), away, prompt.messageID, "Went on there")
+    expectPosts(ctx.fixture, [paths[homeWire], paths[awayWire], paths[awayWire], paths[awayWire]])
+    expect(AutoSwitch.stored(yield* ctx.sessions.get(ctx.sessionID)).episode).toMatchObject({ state: "active" })
+    expect((yield* ctx.sessions.messages({ sessionID: ctx.sessionID })).filter((entry) => entry.info.role === "assistant")).toHaveLength(1)
   }))
 
   for (const [answer, old] of [["an old reading", { observedAt: 1 }], ["no", false]] as const) {
