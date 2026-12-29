@@ -202,7 +202,7 @@ describe.skipIf(process.platform === "win32")("tool.shell background", () => {
                 if (registry === "core") {
                   if (ordinary.status === "busy") return
                   expect(ordinary.status).toBe("acquired")
-                  expect(acquire(true)).toEqual({ status: "busy", active: 1 })
+                  expect(acquire(true)).toEqual({ status: "busy", active: 1, reason: "1 Bash command" })
                 } else {
                   expect(ordinary.status).toBe("busy")
                   expect(acquire(true)).toEqual(ordinary)

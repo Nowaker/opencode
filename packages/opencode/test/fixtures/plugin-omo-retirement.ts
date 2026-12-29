@@ -97,6 +97,16 @@ const run = Effect.gen(function* () {
       } }
     `))
     yield* config([initial, other])
+  } else if (scenario === "named-callable") {
+    // What Meridian's plugin looks like: a bare function, no module id, in a package that names itself.
+    const named = join(instance.directory, "named", "plugin")
+    yield* Effect.promise(() => mkdir(named, { recursive: true }))
+    yield* Effect.promise(() => Bun.write(join(named, "..", "package.json"), '{"name":"@fixture/named"}'))
+    const other = join(named, "entry.ts")
+    yield* Effect.promise(() => Bun.write(other, `
+      export default async () => ({ [${JSON.stringify(systemHook)}]: async (_, out) => { out.system.push("named") } })
+    `))
+    yield* config([initial, other])
   } else {
     yield* config([initial])
   }
@@ -109,13 +119,18 @@ const run = Effect.gen(function* () {
     return out.system.sort()
   })
   deepStrictEqual(yield* invoke, mixed ? ["legacy detached", "reporter"]
-    : detached ? ["legacy detached"] : scenario === "clean" ? ["unrelated"] : ["reporter"])
+    : detached ? ["legacy detached"] : scenario === "clean" ? ["unrelated"]
+    : scenario === "named-callable" ? ["named", "reporter"] : ["reporter"])
 
   const owner = OwnerQuiescence.control
   const prior = owner.acquireOmoIdle()
   if (prior.status === "acquired") prior.lease[Symbol.dispose]()
   if (scenario !== "symlinked-legacy")
-    strictEqual(prior.status, scenario === "missing-disposer" ? "acquired" : "unknown", "initial scope strict acquisition")
+    strictEqual(prior.status, scenario === "missing-disposer" || scenario === "named-callable" ? "acquired" : "unknown",
+      "initial scope strict acquisition")
+  if (scenario === "unidentified")
+    deepStrictEqual(prior, { status: "unknown",
+      reason: "plugin entry.ts has neither an id nor a package.json that names it; OMO is not loaded" })
   delete process.env.OPENCODE_CONFIG_CONTENT
   yield* Effect.promise(() => disposeInstance(instance.directory, "reload"))
   yield* config([fresh])
@@ -141,7 +156,8 @@ const run = Effect.gen(function* () {
   strictEqual(owner.status().omoIdle, undefined)
   strictEqual(owner.release(ordinary), true)
   strictEqual(owner.status().sealed, false)
-  strictEqual(acquired.status, scenario === "clean" ? "acquired" : "unknown", "replacement scope strict acquisition")
+  strictEqual(acquired.status, scenario === "clean" || scenario === "named-callable" ? "acquired" : "unknown",
+    "replacement scope strict acquisition")
   if (scenario === "symlinked-legacy") strictEqual(prior.status, "unknown", "symlinked mixed scope strict acquisition")
 })
 
