@@ -457,6 +457,19 @@ export const revertFiles = Effect.fnUntraced(function* (input: Input) {
 })
 
 /**
+ * Why a snapshot is not written back in full: `open` when another try can bring back more, `gone` when none can, because
+ * the store no longer has it.
+ */
+export type Unfinished = "open" | "gone"
+
+const snapshotGone = Effect.fnUntraced(function* (input: Pick<Input, "git">, snapshot: string) {
+  const root = yield* input.git([], ["cat-file", "--batch-check"], `${snapshot}\n`)
+  if (root.code !== 0) return root.stderr.includes("not a git repository")
+  if (root.text.trimEnd().endsWith(" missing")) return true
+  return (yield* input.git([], ["ls-tree", "-r", "-z", "--name-only", snapshot])).code !== 0
+})
+
+/**
  * Writes a whole snapshot back, as redo does. Files that already are as in the snapshot are not touched. What `patches`,
  * the undone ones, say undo wrote itself is simply overwritten. Anything else was edited since and is saved before.
  */
@@ -466,23 +479,41 @@ export const restoreFiles = Effect.fnUntraced(function* (
   const kept: Kept[] = []
   const used = new Set<Item>()
   const at = (rel: string) => path.join(input.worktree, rel)
-  const failed = (step: string, result: Result) =>
+  const report = (step: string, result: Result) =>
     Effect.logError("failed to restore snapshot", {
       snapshot: input.snapshot,
       step,
       exitCode: result.code,
       stderr: result.stderr,
-    }).pipe(Effect.as({ kept, used }))
+    })
+  const failed = Effect.fnUntraced(function* (step: string, result: Result) {
+    yield* report(step, result)
+    const unfinished: Unfinished = (yield* snapshotGone(input, input.snapshot)) ? "gone" : "open"
+    return { kept, used, unfinished }
+  })
+  // What only the store lacks, no other try brings back either.
+  const done = () => ({ kept, used, unfinished: kept.some((item) => item.reason !== "missing") ? ("open" as const) : undefined })
   // This keeps what the index knows of files that are the same in the snapshot, so they need not be read or written.
   const read = yield* input.git([], ["read-tree", "--reset", input.snapshot])
   if (read.code !== 0) return yield* failed("read-tree", read)
-  yield* input.git([], ["update-index", "-q", "--refresh"])
-  const listed = yield* input.git([], ["diff-files", "--name-only", "-z", "--ignore-submodules=all"])
+  const different = Effect.fnUntraced(function* () {
+    yield* input.git([], ["update-index", "-q", "--refresh"])
+    return yield* input.git([], ["diff-files", "--name-only", "-z", "--ignore-submodules=all"])
+  })
+  const listed = yield* different()
   if (listed.code !== 0) return yield* failed("diff-files", listed)
 
   // What has to go for each file: its present version, a file in place of one of its folders, or a folder in its own.
   const targets = new Map<string, string[]>()
-  for (const rel of listed.text.split("\0").filter(Boolean)) {
+  const changed = listed.text.split("\0").filter(Boolean)
+  const missing = yield* missingContent(input, input.snapshot, changed)
+  for (const rel of changed) {
+    // git removes the current file before it finds that the earlier content is gone.
+    if (missing.has(rel)) {
+      yield* Effect.logWarning("restore did not find the earlier version of a file", { file: at(rel) })
+      kept.push({ file: at(rel), reason: "missing" })
+      continue
+    }
     const states = yield* Effect.all(parents(rel).map((folder) => kind(at(folder)).pipe(Effect.map((state) => ({ folder, state })))))
     const above = states.find((item) => item.state !== "folder")
     if (above) {
@@ -509,7 +540,9 @@ export const restoreFiles = Effect.fnUntraced(function* (
     kept.push({ file: at(rel), reason })
   }
   const files = [...targets].filter(([, list]) => !list.some((rel) => reasons.has(rel)))
-  if (!files.length) return { kept, used }
+  if (!files.length) return done()
+  const before = new Map<string, string>()
+  for (const [rel] of files) before.set(rel, yield* Effect.promise(() => fingerprint(at(rel))))
   const checkout = yield* input.git(
     [],
     ["checkout-index", "-f", "-z", "--stdin"],
@@ -519,8 +552,28 @@ export const restoreFiles = Effect.fnUntraced(function* (
     const copy = saved.get(rel)
     if (copy && copy.print !== (yield* Effect.promise(() => fingerprint(at(rel))))) used.add(copy.item)
   }
-  if (checkout.code !== 0) return yield* failed("checkout-index", checkout)
-  return { kept, used }
+  if (checkout.code !== 0) {
+    yield* report("checkout-index", checkout)
+    const left = yield* different()
+    const open = left.code === 0 ? new Set(left.text.split("\0")) : undefined
+    for (const [rel] of files) {
+      if (open && !open.has(rel)) continue
+      const after = yield* Effect.promise(() => fingerprint(at(rel)))
+      const reason = after === before.get(rel) ? "failed" : after === "missing" ? "lost" : "changed"
+      kept.push({ file: at(rel), reason })
+    }
+  }
+  return done()
+})
+
+/** Those of the files whose content in the snapshot is gone from the store. */
+const missingContent = Effect.fnUntraced(function* (input: Pick<Input, "git">, snapshot: string, files: readonly string[]) {
+  // The answers come one a line, in the order asked for.
+  if (!files.length || files.some((rel) => rel.includes("\n"))) return new Set<string>()
+  const names = files.map((rel) => `${snapshot}:${rel}\n`).join("")
+  const result = yield* input.git([], ["cat-file", "--batch-check"], names)
+  const lines = result.code === 0 ? result.text.split("\n") : []
+  return new Set(files.filter((_, index) => lines[index]?.endsWith(" missing")))
 })
 
 const unsaved = (input: Pick<Input, "refused">, rel: string) => (input.refused.has(rel) ? "space" : "unsaved")
