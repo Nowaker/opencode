@@ -16,6 +16,8 @@ function command(command: string, args: string[] = [], input?: string) {
       if (code === 0) return resolve(Buffer.concat(output))
       reject(new Error(`${command} exited with code ${code}`))
     })
+    // A program that quits before it has read the text breaks the pipe, and only stdin reports that.
+    child.stdin?.on("error", reject)
     if (input !== undefined) child.stdin?.end(input)
   })
 }
