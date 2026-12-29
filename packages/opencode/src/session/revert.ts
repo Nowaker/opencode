@@ -345,7 +345,7 @@ const layer = Layer.effect(
     })
 
     return Service.of({
-      revert: (input) => withWritableHistory(input.sessionID, revert(input)),
+      revert: (input) => withWritableHistory(input.sessionID, Effect.scoped(revert(input))),
       unrevert: (input) => withWritableHistory(input.sessionID, unrevert(input)),
       apply: (input) => withWritableHistory(input.sessionID, apply(input)),
       cleanup: (session) => withWritableHistory(session.id, cleanup(session)),

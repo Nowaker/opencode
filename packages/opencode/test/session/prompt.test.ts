@@ -10714,7 +10714,12 @@ describe.skipIf(process.platform === "win32")("tool_background", () => {
     "a call that never moves and one that waits for a person hold the step, whatever the clock says",
     () =>
       Effect.gen(function* () {
-        const held = yield* heldTools({ after_message: 0, after: 0, tools: { held_look: false } })
+        const held = yield* heldTools({
+          after_message: 0,
+          after: 0,
+          // By time alone it could move before it has reached the person.
+          tools: { held_look: false, held_person: { after: false } },
+        })
         yield* held.llm.push(
           reply()
             .tool("held_change", { name: "moves" })
@@ -11019,30 +11024,38 @@ describe.skipIf(process.platform === "win32")("tool_background", () => {
       Effect.gen(function* () {
         const run = yield* keepsWriting()
         const sessions = yield* Session.Service
-        yield* run.jobs.cancel(run.command.id)
-        yield* run.ended
-        // Its process is gone; from here on it stands for one that nothing can end.
-        ToolBackground.noteMoved(run.command.id, run.sessionID, undefined, "sleep forever")
-        yield* Effect.addFinalizer(() => Effect.sync(() => ToolBackground.noteEnded(run.command.id)))
+        // Next to the command that can be stopped, a call of one that nothing ends.
+        const stuck = "bash_stuck"
+        const [part] = (yield* sessions.messages({ sessionID: run.sessionID }))
+          .flatMap((message) => message.parts)
+          .filter((part) => part.type === "tool")
+        if (part.state.status !== "completed") throw new Error("the call of the moved command has no result")
+        const metadata = { ...part.state.metadata, jobId: stuck }
+        yield* sessions.updatePart({ ...part, id: PartID.ascending(), callID: stuck, state: { ...part.state, metadata } })
+        ToolBackground.noteMoved(stuck, run.sessionID, undefined, "sleep forever")
+        yield* Effect.addFinalizer(() => Effect.sync(() => ToolBackground.noteEnded(stuck)))
         const undo = run.revert
           .revert({ sessionID: run.sessionID, messageID: run.asked })
-          .pipe(Effect.provideService(ToolBackground.StopWait, 100))
+          .pipe(Effect.provideService(ToolBackground.StopWait, 2_000))
         for (const _ of ["first", "second"]) {
           const error = yield* Effect.flip(undo)
           expect(error).toBeInstanceOf(SessionRevert.UndoRefused)
-          expect(error.message).toContain("did not stop within 100ms and could write over them: sleep forever")
+          expect(error.message).toContain("did not stop within 2s and could write over them: sleep forever")
           expect(yield* run.read).toBe("written\n")
           expect((yield* sessions.get(run.sessionID)).revert).toBeUndefined()
         }
-        // The message stays, so the end of the command still has to be told.
-        expect(ToolBackground.isUndone(run.command.id)).toBe(false)
+        // The messages stay, so the model still has to be told how both ended.
+        const [ended] = yield* run.ended
+        expect(ended).toMatchObject({ id: run.command.id, status: "cancelled" })
+        expect(ended).not.toHaveProperty("reportedBy")
+        expect(yield* ToolBackground.takenBack(stuck)).toBe(false)
 
         const messages = yield* run.revert.revert({ sessionID: run.sessionID, messageID: run.asked, files: false })
         expect(messages.revert?.messageID).toBe(run.asked)
         expect(yield* run.read).toBe("written\n")
         yield* run.revert.unrevert({ sessionID: run.sessionID })
 
-        ToolBackground.noteEnded(run.command.id)
+        ToolBackground.noteEnded(stuck)
         yield* undo
         expect(yield* run.read).toBe("before\n")
       }),

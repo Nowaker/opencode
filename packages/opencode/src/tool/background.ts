@@ -1,5 +1,5 @@
 import path from "path"
-import { Cause, Context, Deferred, Effect, Exit, Fiber, Latch, Option } from "effect"
+import { Cause, Context, Deferred, Effect, Exit, Latch, Option } from "effect"
 import { Identifier } from "@opencode-ai/core/id/id"
 import type { ConfigV1 } from "@opencode-ai/core/v1/config/config"
 import { ShellBackgroundEvent } from "@opencode-ai/schema/shell-background-event"
@@ -181,8 +181,8 @@ type SelfMoved = {
   readonly over: Deferred.Deferred<void>
   thisTurn: boolean
   stopped: boolean
-  /** An undo takes the message with the call back, so nobody has to be told how it ended. */
-  undone: boolean
+  /** Set while an undo is about to take the message with the call back. Then nobody has to be told how it ended. */
+  undoing: Deferred.Deferred<boolean> | undefined
 }
 const selfMoved = new Map<string, SelfMoved>()
 const turnsBegan = new Map<SessionID, number>()
@@ -194,7 +194,15 @@ const leftByStop = (call: SelfMoved | undefined) =>
 export function noteMoved(id: string, sessionID: SessionID, run: SessionAbort.State | undefined, command?: string) {
   // A stopped run can still be ending while the session's next turn has begun, which waits for the call.
   const late = run?.canceled !== undefined && run.canceled.at <= (turnsBegan.get(sessionID) ?? 0)
-  selfMoved.set(id, { sessionID, run, command, over: Deferred.makeUnsafe(), thisTurn: !late, stopped: false, undone: false })
+  selfMoved.set(id, {
+    sessionID,
+    run,
+    command,
+    over: Deferred.makeUnsafe(),
+    thisTurn: !late,
+    stopped: false,
+    undoing: undefined,
+  })
 }
 
 /** Forgets a call as it ends, and tells whether its turn was stopped, so that its end starts no other. */
@@ -206,7 +214,11 @@ export function noteEnded(id: string) {
   return stopped
 }
 
-export const isUndone = (id: string) => selfMoved.get(id)?.undone === true
+/** Whether an undo takes the call back. Waits for one that has begun, which can still fail. Asked before `noteEnded`. */
+export function takenBack(id: string): Effect.Effect<boolean> {
+  const undoing = selfMoved.get(id)?.undoing
+  return undoing ? Deferred.await(undoing) : Effect.succeed(false)
+}
 
 export function beginTurn(sessionID: SessionID) {
   turnsBegan.set(sessionID, Date.now())
@@ -266,8 +278,9 @@ export const stopLeft = Effect.fn("ToolBackground.stopLeft")(function* (jobs: Ba
     left,
     Effect.fnUntraced(function* (call) {
       // A call that had just ended by itself has ended all the same.
-      const stopping = yield* jobs.cancel(call.id).pipe(Effect.forkDetach({ startImmediately: true }))
-      return { ...call, ended: Option.isSome(yield* Fiber.join(stopping).pipe(Effect.timeoutOption(wait))) }
+      const over = selfMoved.get(call.id)?.over
+      yield* jobs.cancel(call.id).pipe(Effect.forkDetach({ startImmediately: true }))
+      return { ...call, ended: !over || Option.isSome(yield* Deferred.await(over).pipe(Effect.timeoutOption(wait))) }
     }),
     { concurrency: "unbounded" },
   )
@@ -277,6 +290,9 @@ export const stopLeft = Effect.fn("ToolBackground.stopLeft")(function* (jobs: Ba
  * Stops the bash commands among `calls` that moved by themselves, whose writes could land on files an undo is about to put
  * back, and returns once they are gone. `stuck` names those that were not gone in time, also when somebody else had told
  * them to stop. The rest of what the session still runs is only named.
+ *
+ * The scope is the undo. How it closes decides whether the end of a stopped command still has to be told: after an undo
+ * that failed the message with the call stays, and the model waits to hear of it.
  */
 export const stopUndone = Effect.fn("ToolBackground.stopUndone")(function* (
   jobs: BackgroundJob.Interface,
@@ -285,27 +301,30 @@ export const stopUndone = Effect.fn("ToolBackground.stopUndone")(function* (
 ) {
   const wait = yield* StopWait
   const before = yield* running(jobs, sessionID)
-  const undone = [...selfMoved].flatMap(([id, call]) =>
-    call.sessionID === sessionID && call.command !== undefined && calls.has(id)
-      ? [{ id, call, tool: ShellID.ToolID, command: oneLine(call.command) }]
-      : [],
+  const undone = yield* Effect.acquireRelease(
+    Effect.sync(() => {
+      const undoing = Deferred.makeUnsafe<boolean>()
+      return [...selfMoved].flatMap(([id, call]) => {
+        if (call.sessionID !== sessionID || call.command === undefined || !calls.has(id)) return []
+        // The turn is taken back, so the end of its command starts no other.
+        call.stopped = true
+        call.undoing = undoing
+        return [{ id, call, undoing, tool: ShellID.ToolID, command: oneLine(call.command) }]
+      })
+    }),
+    (undone, exit) =>
+      Effect.sync(() => {
+        for (const { call, undoing } of undone) {
+          if (call.undoing === undoing) call.undoing = undefined
+          Deferred.doneUnsafe(undoing, Effect.succeed(Exit.isSuccess(exit)))
+        }
+      }),
   )
   const ended = yield* Effect.forEach(
     undone,
     Effect.fnUntraced(function* ({ id, call }) {
-      // The turn is taken back, so the end of its command starts no other. A notice of it would even end the undo,
-      // because every stored message makes that permanent.
-      call.stopped = true
-      call.undone = true
-      const stopping = yield* jobs.cancel(id).pipe(Effect.forkDetach({ startImmediately: true }))
-      const gone = yield* Fiber.join(stopping).pipe(
-        Effect.andThen(Deferred.await(call.over)),
-        Effect.timeoutOption(wait),
-        Effect.map(Option.isSome),
-      )
-      // Without the undo the message stays, and the model still waits to be told.
-      if (!gone) call.undone = false
-      return gone
+      yield* jobs.cancel(id).pipe(Effect.forkDetach({ startImmediately: true }))
+      return Option.isSome(yield* Deferred.await(call.over).pipe(Effect.timeoutOption(wait)))
     }),
     { concurrency: "unbounded" },
   )
@@ -429,8 +448,6 @@ const moveCall = Effect.fn("ToolBackground.move")(function* <A extends Output>(
 
   const publish = (ending: Ending) =>
     Effect.gen(function* () {
-      if (published) return
-      published = true
       // A listener that saw the end first would record a call that never ends.
       yield* Deferred.await(announced)
       const job = yield* host.jobs.get(id)
@@ -452,6 +469,12 @@ const moveCall = Effect.fn("ToolBackground.move")(function* <A extends Output>(
     }).pipe(
       Effect.provideService(InstanceRef, instance),
       Effect.catchCause((cause) => Effect.logError("the end of a background call was not published", { id, cause })),
+      Effect.ensuring(Effect.sync(() => noteEnded(id))),
+      Effect.when(Effect.sync(() => {
+        const first = !published
+        published = true
+        return first
+      })),
       Effect.uninterruptible,
     )
 
