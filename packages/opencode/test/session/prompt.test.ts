@@ -4789,6 +4789,39 @@ for (const [side, count] of [["after", 1], ["before", 0]] as const) {
   )
 }
 
+it.instance("compacting before an unread prompt keeps the chosen tail after requeue", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig((url) => ({ ...providerCfg(url), compaction: { tail_turns: 0 } }))
+    const sessions = yield* Session.Service
+    const prompt = yield* SessionPrompt.Service
+    const compaction = yield* SessionCompaction.Service
+    const { id: sessionID } = yield* sessions.create({ title: "Pinned" })
+    yield* llm.text("the earlier answer")
+    yield* prompt.prompt(typedInput(sessionID, "earlier work"))
+    const unread = yield* user(sessionID, "Find the brass key")
+    const tail = yield* prompt.prompt(typedInput(sessionID, "", {
+      noReply: true,
+      parts: [{ type: "text", text: "The cabinet is unlocked", synthetic: true }],
+    }))
+    yield* compaction.cut({ sessionID, messageID: unread.id, side: "before", agent: "build", model: ref })
+    yield* llm.text("the summary")
+    yield* llm.text("the key is in the drawer")
+    yield* llm.text("unexpected extra response")
+    yield* prompt.loop({ sessionID })
+    yield* prompt.loop({ sessionID })
+
+    const sent = (yield* llm.inputs).slice(1).map((body) => JSON.stringify(body))
+    expect(sent.map((body) => [occurrences(body, "Find the brass key"), occurrences(body, "The cabinet is unlocked")]))
+      .toEqual([[0, 0], [1, 1]])
+    const messages = yield* sessions.messages({ sessionID })
+    const marker = messages.flatMap((msg) => msg.parts).find((part) => part.type === "compaction")
+    expect(marker).toMatchObject({ tail_start_id: tail.info.id })
+    expect(messages.filter(({ info, parts }) => info.role === "assistant" && !info.error &&
+      parts.some((part) => part.type === "text" && part.text === "the key is in the drawer"))).toHaveLength(1)
+  }),
+  30_000,
+)
+
 it.instance("compacting before a message does not restart a turn that an earlier compaction settled", () =>
   Effect.gen(function* () {
     // The first compaction keeps the newest turn, so its stopped step is still there for the second one to find.
@@ -8219,6 +8252,70 @@ const typedInput = (sessionID: SessionID, text: string, override: Partial<Sessio
 
 const omoNotice = (sessionID: SessionID, override: Partial<SessionPrompt.PromptInput> = {}) =>
   typedInput(sessionID, "omo notice\n<!-- OMO_INTERNAL_INITIATOR -->", override)
+
+for (const scenario of ["alone", "after OMO", "after native continuation", "after several directives", "after reload", "with a failed summary", "after an answer", "on a note"] as const) {
+  it.instance(`/compact preserves human input: ${scenario}`, () =>
+    Effect.gen(function* () {
+      const { llm, dir } = yield* useServerConfig((url) => ({ ...takeoverConfig(url, "next_step"), compaction: { tail_turns: 0 } }))
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const compaction = yield* SessionCompaction.Service
+      const { id: sessionID } = yield* sessions.create({ title: "Pinned" })
+      const question = "Which drawer contains the brass key?"
+      const answer = "The narrow drawer contains it."
+      const answered = scenario === "after an answer"
+      const note = scenario === "on a note"
+      yield* llm.text("first answer")
+      yield* prompt.prompt(typedInput(sessionID, "earlier work"))
+      const messageID = MessageID.ascending()
+      if (note) yield* prompt.prompt(typedInput(sessionID, question, { messageID, noReply: true }))
+      const originalID = note ? messageID : (yield* user(sessionID, question)).id
+      if (answered) {
+        yield* llm.text(answer)
+        yield* prompt.loop({ sessionID })
+      }
+      const omo = typedInput(sessionID, "", {
+        noReply: true,
+        parts: [{ type: "text", text: "[SYSTEM DIRECTIVE: OMO - TODO CONTINUATION]\nContinue pending work.\n<!-- OMO_INTERNAL_INITIATOR -->", synthetic: true, metadata: { compaction_continue: true } }],
+      })
+      const native = typedInput(sessionID, "", {
+        noReply: true,
+        parts: [{ type: "text", text: goOn, synthetic: true, metadata: { compaction_continue: true } }],
+      })
+      if (scenario === "after OMO" || scenario === "after several directives") yield* prompt.prompt(omo)
+      if (scenario === "after native continuation" || scenario === "after several directives") yield* prompt.prompt(native)
+      if (scenario === "after several directives") yield* prompt.prompt(omo)
+      yield* compaction.create({ sessionID, agent: "build", model: ref, auto: false })
+      if (scenario === "after reload" || note) {
+        const store = yield* InstanceStore.Service
+        yield* store.reload({ directory: dir })
+      }
+      const before = yield* llm.calls
+      if (scenario === "with a failed summary") yield* llm.error(400, { error: { message: "the summarizer refused" } })
+      if (scenario !== "with a failed summary") yield* llm.text("summary of earlier work")
+      if (!answered && !note) yield* llm.text(answer)
+      yield* llm.text("unexpected extra response")
+      yield* prompt.loop({ sessionID })
+      yield* prompt.loop({ sessionID })
+
+      const sent = (yield* llm.inputs).slice(before).map((body) => JSON.stringify(body))
+      expect(sent.map((body) => [body.includes("[Assistant]: first answer") ? "summary" : "work", occurrences(body, question)]))
+        .toEqual(answered || note ? [["summary", 1]] : [["summary", 0], ["work", 1]])
+      const messages = yield* sessions.messages({ sessionID })
+      const replies = messages.filter(({ info, parts }) =>
+        info.role === "assistant" && !info.summary && !info.error && info.finish === "stop" &&
+        parts.some((part) => part.type === "text" && part.text === answer))
+      expect(replies).toHaveLength(note ? 0 : 1)
+      if (note) return
+      const reply = replies[0]
+      if (!reply || reply.info.role !== "assistant") throw new Error("Expected a successful answer")
+      const questionRow = messages.findLastIndex(({ info, parts }) => info.role === "user" &&
+        parts.some((part) => part.type === "text" && !part.ignored && part.text === question))
+      expect(reply.info.parentID === originalID || (questionRow >= 0 && questionRow < messages.indexOf(reply))).toBe(true)
+    }),
+    30_000,
+  )
+}
 
 const stepProfiles = (messages: SessionV1.WithParts[]) =>
   messages.flatMap(({ info }) => (info.role === "assistant" ? [[info.agent, info.modelID, info.variant]] : []))

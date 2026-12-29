@@ -376,6 +376,8 @@ export const User = Schema.Struct({
   role: Schema.Literal("user"),
   promptOrigin: Schema.optional(PromptOrigin),
   promptOptions: Schema.optionalKey(PromptOptions),
+  /** A note admitted without asking for its own turn. */
+  noReply: Schema.optionalKey(Schema.Literal(true)),
   time: Schema.Struct({
     created: Timestamp,
   }),

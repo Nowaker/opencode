@@ -189,6 +189,7 @@ function buildUserInfo(row: typeof MessageTable.$inferSelect): Info {
     vibeterm: d.vibeterm,
     promptOrigin,
     ...(d.promptOptions === undefined ? {} : { promptOptions: d.promptOptions }),
+    ...(d.noReply === true && { noReply: true as const }),
     time: d.time,
     format: d.format,
     summary: d.summary,
@@ -1153,15 +1154,11 @@ export function isCompactionNote(part: Part) {
   return part.type === "text" && part.metadata?.compaction_note === true
 }
 
-/** Drops every compaction that failed, its request with its attempt: neither says anything about the conversation. */
+/** Drops unpublished and failed compactions from model history, not from the pending task scan. */
 export function withoutFailedCompactions(msgs: WithParts[]) {
-  const failed = new Set(
-    msgs.flatMap((msg) =>
-      msg.info.role === "assistant" && msg.info.summary && msg.info.error ? [msg.info.id, msg.info.parentID] : [],
-    ),
-  )
-  for (const msg of msgs)
-    if (msg.info.role === "assistant" && msg.info.summary && !msg.info.error) failed.delete(msg.info.parentID)
+  const attempts = msgs.flatMap(({ info }) => info.role === "assistant" && info.summary ? [info] : [])
+  const failed = new Set(attempts.flatMap((info) => info.error || !info.finish ? [info.id, info.parentID] : []))
+  for (const info of attempts) if (info.finish && !info.error) failed.delete(info.parentID)
   return failed.size === 0 ? msgs : msgs.filter((msg) => !failed.has(msg.info.id))
 }
 
@@ -1478,7 +1475,7 @@ function ranSubtask({ info, parts }: WithParts, msgs: readonly WithParts[], find
 // The user messages after the newest assistant message: prompts and notes no step has read yet. Notices are left
 // out, since the model never sees them.
 export function unread(msgs: WithParts[]) {
-  const reader = msgs.findLastIndex((msg) => msg.info.role === "assistant")
+  const reader = msgs.findLastIndex(({ info }) => info.role === "assistant" && (!info.summary || info.finish || info.error))
   return msgs.slice(reader + 1).filter((msg) => msg.info.role === "user" && !isNotice(msg))
 }
 
@@ -1494,6 +1491,7 @@ export function answered(msgs: WithParts[], messageID: string) {
   const byID = new Map(msgs.map((msg) => [msg.info.id, msg.info]))
   return msgs.some(({ info }) => {
     if (info.role !== "assistant") return false
+    if (info.summary && !info.finish && !info.error) return false
     const reads = (!info.summary && byID.get(info.parentID)) || info
     return reads.id === target.id || isAfter(reads, target)
   })

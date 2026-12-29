@@ -532,10 +532,10 @@ function leftUnfinished(msgs: SessionV1.WithParts[]) {
 }
 
 /** The input that came in after what `step` answered. */
-function unreadAfter(msgs: SessionV1.WithParts[], step: SessionV1.Assistant) {
-  const answered = msgs.find((msg) => msg.info.id === step.parentID)?.info ?? step
+function unreadAfter(msgs: SessionV1.WithParts[], step: SessionV1.Assistant | undefined) {
+  const answered = step && (msgs.find((msg) => msg.info.id === step.parentID)?.info ?? step)
   return msgs.filter((msg) => msg.info.role === "user" && !MessageV2.isNotice(msg) && !isLoopTask(msg) &&
-    compareMessageTime(msg.info, answered) > 0)
+    (!answered || compareMessageTime(msg.info, answered) > 0))
 }
 
 // A command's step reads no prompt, so one stored before it can still wait. A command that step answered does not.
@@ -1890,6 +1890,8 @@ const layer = Layer.effect(
 
       const admittedInfo = { ...info }
       delete admittedInfo.promptOrigin
+      delete admittedInfo.noReply
+      if (input.noReply === true) admittedInfo.noReply = true
       const message = { info: admittedInfo, parts }
       const routeGuard = AutoSwitchAdmission.takeRouteGuard(message)
       if (promptOrigin && !MessageV2.isNotice(message)) admittedInfo.promptOrigin = promptOrigin
@@ -3818,7 +3820,7 @@ const layer = Layer.effect(
               .sort((left, right) => compareMessageTime(left.info, right.info))
               .find((msg) => !sameProfile(msg.info, interrupted)) : undefined
             // What no step has read is answered behind the summary, also in a run that finds the request of a killed one.
-            const unread = last ? unreadAfter(history, last) : []
+            const unread = last || (!inflight && !task.auto) ? unreadAfter(history, last) : []
             // Once a person ended the turn, that goes without a continuation, which would take the ended work up again.
             // Input that cannot move behind the summary still needs one to be answered.
             const ended = stopped && !owed?.resume && !behind && unread.every(isRequeueable)
@@ -3833,6 +3835,13 @@ const layer = Layer.effect(
             for (const msg of meanwhile ?? []) if (isQueuedInput(msg)) profileDeferred.add(msg.info.id)
             if (inflight || task.auto) for (const msg of unread) {
               if (ended || isQueuedInput(msg)) profileDeferred.add(msg.info.id)
+            }
+            if (!inflight && !task.auto && !stopped && !(last && MessageV2.isCanceled(last))) {
+              // An unread prompt still needs a turn after the summary. A note alone never asked for one.
+              const waiting = unread.findIndex((msg) => isQueuedInput(msg) && msg.info.noReply !== true)
+              if (waiting >= 0) for (const msg of unread.slice(waiting)) {
+                if (isQueuedInput(msg)) profileDeferred.add(msg.info.id)
+              }
             }
             // Nor is a prompt behind a continuation nothing has read history yet, also when a killed engine left both.
             if (behind) for (const msg of history) {

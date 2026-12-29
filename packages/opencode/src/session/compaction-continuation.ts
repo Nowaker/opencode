@@ -201,7 +201,8 @@ type Boundary =
     }
   | {
       readonly kind: "summarized"
-      readonly after: MessageID
+      readonly summary: SessionV1.Assistant
+      readonly notes: readonly SessionV1.TextPart[]
       readonly queued: readonly SessionV1.WithParts[]
       readonly resume: boolean
       /** What the turn it cut into ran on. */
@@ -254,7 +255,7 @@ export const settleContinuation = Effect.fnUntraced(function* (input: Input) {
   // Admission and publication take this same fence. Read the late queue (not the full transcript) and commit the
   // continuation, copies, and removals together so neither pause nor cancel can see a half-replayed boundary.
   const write = (enabled?: boolean) => live.guard(sessionID, Effect.gen(function* () {
-    const after = boundary.kind === "canceled" ? boundary.owed.after.id : boundary.after
+    const after = boundary.kind === "canceled" ? boundary.owed.after.id : boundary.summary.id
     const late = yield* promptsAfter(sessionID, after)
     const initial = boundary.kind === "summarized"
       ? yield* Effect.forEach(boundary.queued, ({ info }) =>
@@ -287,16 +288,16 @@ export const settleContinuation = Effect.fnUntraced(function* (input: Input) {
     const carry = boundary.kind === "canceled" || (resumed && waiting) || (continues && enabled !== false)
     const requeue = boundary.kind === "summarized" && !boundary.resume && boundary.queued.length === 0 ? [] : queue
     const tailStart = boundary.kind === "summarized" ? boundary.tailStart : undefined
-    if (!carry && !replay && !requeue.length && !tailStart) {
-      input.onCommit?.()
-      return "idle" as const
-    }
-    input.claim?.(queue, true)
+    if (carry || replay || requeue.length || tailStart) input.claim?.(queue, true)
 
     yield* DatabaseTransaction.batch(database.db, Effect.gen(function* () {
       yield* session.requireExecutionHome(sessionID)
       const committed = input.onCommit
       if (committed) yield* DatabaseTransaction.afterCommit(Effect.sync(committed))
+      if (boundary.kind === "summarized") {
+        for (const note of boundary.notes) yield* session.updatePart(note)
+        yield* session.updateMessage(boundary.summary)
+      }
       if (tailStart) yield* session.updatePart({ ...tailStart.part, tail_start_id: tailStart.id })
       const copies = new Map<string, MessageID>()
       let continuation: SessionV1.TextPart | undefined
