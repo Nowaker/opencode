@@ -2437,7 +2437,7 @@
             }
           }
         },
-        "description": "The bash commands and other tool calls a session runs in the background, oldest first. Ask after an abort what still runs.",
+        "description": "The bash commands and other tool calls a session runs in the background, oldest first, then the subagents that work for it in the background. Ask after an abort what still runs.",
         "summary": "List background work",
         "x-codeSamples": [
           {
@@ -2511,7 +2511,7 @@
             }
           }
         },
-        "description": "Stop the calls that moved to the background by themselves during the turn a person then stopped (`leftByStop`). Work somebody put in the background on purpose goes on, and once another turn has begun nothing is stopped.",
+        "description": "Stop the calls that moved to the background by themselves during the turn a person then stopped (`leftByStop`). Commands and calls somebody put in the background on purpose go on, and once another turn has begun none is stopped. A background subagent is stopped when `calls` names it, together with those it launched.",
         "summary": "Stop what a stopped turn left running",
         "requestBody": {
           "content": {
@@ -26917,14 +26917,14 @@
         "properties": {
           "id": {
             "type": "string",
-            "description": "The job, which `experimental.background.cancel` takes"
+            "description": "The job, which `experimental.background.cancel` takes. For a subagent (`tool` is `task`), the ID of its session"
           },
           "tool": {
             "type": "string"
           },
           "command": {
             "type": "string",
-            "description": "The command, or what another tool was asked, on one line"
+            "description": "The command, what another tool was asked, or the title of a subagent, on one line"
           },
           "leftByStop": {
             "type": "boolean",
@@ -26939,14 +26939,14 @@
         "properties": {
           "id": {
             "type": "string",
-            "description": "The job, which `experimental.background.cancel` takes"
+            "description": "The job, which `experimental.background.cancel` takes. For a subagent (`tool` is `task`), the ID of its session"
           },
           "tool": {
             "type": "string"
           },
           "command": {
             "type": "string",
-            "description": "The command, or what another tool was asked, on one line"
+            "description": "The command, what another tool was asked, or the title of a subagent, on one line"
           },
           "leftByStop": {
             "type": "boolean",
@@ -26954,7 +26954,7 @@
           },
           "ended": {
             "type": "boolean",
-            "description": "True for a command whose process is gone and for a call that had ended by itself. Otherwise the call was only told to stop: a command had not ended after 10 seconds, and another tool can ignore it"
+            "description": "True for a command whose process is gone, for a call that had ended by itself and for a subagent whose turn is over. Otherwise it was only told to stop: a command or a subagent had not ended after 10 seconds, and another tool can ignore it"
           }
         },
         "required": ["id", "tool", "command", "leftByStop", "ended"],

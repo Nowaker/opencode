@@ -2588,12 +2588,12 @@ export type GlobalSession = {
 
 export type BackgroundCall = {
   /**
-   * The job, which `experimental.background.cancel` takes
+   * The job, which `experimental.background.cancel` takes. For a subagent (`tool` is `task`), the ID of its session
    */
   id: string
   tool: string
   /**
-   * The command, or what another tool was asked, on one line
+   * The command, what another tool was asked, or the title of a subagent, on one line
    */
   command: string
   /**
@@ -2604,12 +2604,12 @@ export type BackgroundCall = {
 
 export type BackgroundCallStopped = {
   /**
-   * The job, which `experimental.background.cancel` takes
+   * The job, which `experimental.background.cancel` takes. For a subagent (`tool` is `task`), the ID of its session
    */
   id: string
   tool: string
   /**
-   * The command, or what another tool was asked, on one line
+   * The command, what another tool was asked, or the title of a subagent, on one line
    */
   command: string
   /**
@@ -2617,7 +2617,7 @@ export type BackgroundCallStopped = {
    */
   leftByStop: boolean
   /**
-   * True for a command whose process is gone and for a call that had ended by itself. Otherwise the call was only told to stop: a command had not ended after 10 seconds, and another tool can ignore it
+   * True for a command whose process is gone, for a call that had ended by itself and for a subagent whose turn is over. Otherwise it was only told to stop: a command or a subagent had not ended after 10 seconds, and another tool can ignore it
    */
   ended: boolean
 }

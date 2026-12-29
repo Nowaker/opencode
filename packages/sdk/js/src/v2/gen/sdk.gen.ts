@@ -913,7 +913,7 @@ export class Session extends HeyApiClient {
   /**
    * List background work
    *
-   * The bash commands and other tool calls a session runs in the background, oldest first. Ask after an abort what still runs.
+   * The bash commands and other tool calls a session runs in the background, oldest first, then the subagents that work for it in the background. Ask after an abort what still runs.
    */
   public running<ThrowOnError extends boolean = false>(
     parameters: {
@@ -985,7 +985,7 @@ export class Session extends HeyApiClient {
   /**
    * Stop what a stopped turn left running
    *
-   * Stop the calls that moved to the background by themselves during the turn a person then stopped (`leftByStop`). Work somebody put in the background on purpose goes on, and once another turn has begun nothing is stopped.
+   * Stop the calls that moved to the background by themselves during the turn a person then stopped (`leftByStop`). Commands and calls somebody put in the background on purpose go on, and once another turn has begun none is stopped. A background subagent is stopped when `calls` names it, together with those it launched.
    */
   public stopLeft<ThrowOnError extends boolean = false>(
     parameters: {
