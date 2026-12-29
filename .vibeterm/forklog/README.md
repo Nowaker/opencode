@@ -36,6 +36,7 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Active features
 
+- [A failed step passes the model chosen in an unpause on to the prompt behind it](./features/2026-12-25-choice-after-failed-step.md)
 - [The saved context of a summary is one line until it is clicked](./features/2026-12-28-saved-context-folded.md)
 - [Two copy modes: as shown, or as if everything were expanded](./features/2026-12-27-tui-copy-modes.md)
 - [A tool call and its output are one box](./features/2026-12-27-tool-call-box.md)
