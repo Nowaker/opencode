@@ -4,9 +4,9 @@
 
 - Status: active
 - Integration branch: `dev-nowaker`
-- Development branch(es): `undo-symlinked-paths`, `undo-hidden-files`, `undo-recover-followups`, `undo-leftovers`, `undo-recover-followups-2`
+- Development branch(es): `undo-symlinked-paths`, `undo-hidden-files`, `undo-recover-followups`, `undo-leftovers`, `undo-recover-followups-2`, `undo-folder-becomes-link`
 - First local commit: `e44fcbc0ae`
-- Current local commit(s): `e44fcbc0ae`, `943c64ae7f`, `dc3a2cc9de`, `24169c9510`, `6c5e40a399`, `083ea97de1`, `12652186af`, `288022d5bd`, `f8d61ccbe7`, `4dcdd42013`, `754604138a`, `a45e824fe1`, `ebf07ae791`, `dbbb362908`, `067b5ad442`, `31ea35753b`, `33d1eab1f0`, `1ed17073eb`, `296fd29955`, `3120e231d5`, `429a82d995`
+- Current local commit(s): `e44fcbc0ae`, `943c64ae7f`, `dc3a2cc9de`, `24169c9510`, `6c5e40a399`, `083ea97de1`, `12652186af`, `288022d5bd`, `f8d61ccbe7`, `4dcdd42013`, `754604138a`, `a45e824fe1`, `ebf07ae791`, `dbbb362908`, `067b5ad442`, `31ea35753b`, `33d1eab1f0`, `1ed17073eb`, `296fd29955`, `3120e231d5`, `429a82d995`, `e198e8c94b`
 - Upstream base when introduced: `f5019b302d`
 - Last checked against upstream: TBD
 
@@ -61,6 +61,7 @@ From the cluster coordinator `ses_db3847fb5ffejnoEK26vSvBe4c`: undo has to work 
 - A redo that did not bring back everything keeps the undo open while another try can help, and says so. When the snapshot itself is gone it cannot, so redo brings back the messages and says that the files stay.
 - `opencode recover --delete` names every undo it deletes. With `--project` it leaves those younger than a minute, because an undo saves its files right before it removes them.
 - Files too large for a snapshot are listed in `opencode-oversized` in the snapshot store. It only grows.
+- git refuses to add a path behind a link, and with it every other path of the same call. So files that have a link in place of a folder above them leave the snapshot index before anything is added. The link itself is recorded as a new file.
   - `read-tree --reset` keeps what the index knows of equal files, so they are not rewritten and keep their change time.
   - `opencode recover` leaves out what undo changed back unless asked with `--changed`, because that is what the undo was for.
 - Portal cannot start such an undo: vibeterm-api refuses `/session/{id}/revert`, and Portal's own undo only changes messages. It has no handling for `tui.toast.show`.
@@ -90,6 +91,7 @@ From the cluster coordinator `ses_db3847fb5ffejnoEK26vSvBe4c`: undo has to work 
 | `296fd29955` | 2026-12-29 | Say when a file is still missing or became a folder | `Damage` in `packages/opencode/src/snapshot/revert.ts`; `report` in `packages/opencode/src/session/revert.ts` |
 | `3120e231d5` | 2026-12-29 | Leave the content of ignored files out of the undo diff | `withoutContent` in `packages/opencode/src/snapshot/index.ts` |
 | `429a82d995` | 2026-12-29 | Keep a file that was once too large for a snapshot | `oversized` in `packages/opencode/src/snapshot/index.ts` and `revertFiles` |
+| `e198e8c94b` | 2026-12-29 | A link in place of a folder no longer stops the snapshots | `behindLinks` and `unlist` in `packages/opencode/src/snapshot/index.ts` |
 
 ## Verification
 
@@ -159,6 +161,7 @@ Other:
 
 - 2026-12-23 [`ses_d6592fd18ffelC1AL9Kxpn221f`](../sessions/2026-12-23-undo-keeps-unclear-files.md) - introduced.
 - 2026-12-29 the same session - redo no longer loses files, and saved undos can be deleted.
+- 2026-12-29 the same session - snapshots go on while a link stands in place of a folder.
 
 ## Current maintenance notes
 

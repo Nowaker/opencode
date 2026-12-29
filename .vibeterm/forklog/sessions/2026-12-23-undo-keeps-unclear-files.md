@@ -7,9 +7,9 @@
 - Agent/platform: `anthropic/claude-opus-5-6` / macOS
 - Repository: `vibeterm/opencode`
 - Integration branch: `dev-nowaker`
-- Development branch(es): `undo-symlinked-paths`, `undo-hidden-files`, `undo-recover-followups`, `undo-leftovers`, `undo-recover-followups-2`
+- Development branch(es): `undo-symlinked-paths`, `undo-hidden-files`, `undo-recover-followups`, `undo-leftovers`, `undo-recover-followups-2`, `undo-folder-becomes-link`
 - Upstream base: `f5019b302d`
-- Source result commit(s): `e44fcbc0ae`, `943c64ae7f`, `dc3a2cc9de`, `24169c9510`, `6c5e40a399`, `083ea97de1`, `12652186af`, `288022d5bd`, `f8d61ccbe7`, `4dcdd42013`, `754604138a`, `a45e824fe1`, `ebf07ae791`, `dbbb362908`, `067b5ad442`, `31ea35753b`, `33d1eab1f0`, `1ed17073eb`, `296fd29955`, `3120e231d5`, `429a82d995`
+- Source result commit(s): `e44fcbc0ae`, `943c64ae7f`, `dc3a2cc9de`, `24169c9510`, `6c5e40a399`, `083ea97de1`, `12652186af`, `288022d5bd`, `f8d61ccbe7`, `4dcdd42013`, `754604138a`, `a45e824fe1`, `ebf07ae791`, `dbbb362908`, `067b5ad442`, `31ea35753b`, `33d1eab1f0`, `1ed17073eb`, `296fd29955`, `3120e231d5`, `429a82d995`, `e198e8c94b`
 - Forklog commit: this file's introducing commit
 
 ## User requests
@@ -142,6 +142,14 @@ Checks of `a45e824fe1` to `429a82d995` on the NAS (Linux), 2026-12-29:
 | Session in a subfolder, another folder edited meanwhile | the other folder is set back, with a copy | untouched |
 | `opencode recover --delete` | not there | deletes by id, `--project` leaves one under a minute old |
 
+Checks of `e198e8c94b` on desktop (Linux), 2026-12-29:
+
+- The new test failed without the change: the snapshot with the link and the one of the next step were both empty.
+- `bun run typecheck` in `packages/opencode`: clean.
+- `snapshot.test.ts` 134 pass, 3 skip and 1 fail, the test that `c201357864` fixes. `removed`, `gitlinks`, `track-cohorts`, `revert-compact`, `async-snapshot`, `snapshot-tool-race` and `recover` all pass.
+- Through a running opencode with scratch data: a session changed a file, then the folder was replaced by a link by hand. Undo was refused before and now keeps the link and says so.
+- Not run on Windows, where a junction may behave differently.
+
 ## Build and install
 
 - Build command: not run
@@ -168,6 +176,7 @@ Checks of `a45e824fe1` to `429a82d995` on the NAS (Linux), 2026-12-29:
 - `296fd29955` - Say when a file is still missing or became a folder
 - `3120e231d5` - Leave the content of ignored files out of the undo diff
 - `429a82d995` - Keep a file that was once too large for a snapshot
+- `e198e8c94b` - A link in place of a folder no longer stops the snapshots
 - Required trailer: `AI-Session-ID: ses_d6592fd18ffelC1AL9Kxpn221f`
 
 ## Unknowns and blocked verification
