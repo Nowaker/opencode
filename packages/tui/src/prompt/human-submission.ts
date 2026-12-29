@@ -23,6 +23,12 @@ const openTimeoutMs = 10_000
 /** The bytes a submitting key lies in, as offsets into what this process has read from its terminal. */
 export type SubmitKey = { readonly start: number; readonly end: number; readonly reading: number }
 
+/**
+ * What tmux recorded about the bytes of a key: all from an attached terminal, or none of them, as with `send-keys` and
+ * with typing through another tmux. Undefined wherever this process cannot tell, also when the bytes are of both kinds.
+ */
+export type InputOrigin = "human" | "untrusted"
+
 type InputRecord = { readonly start: number; readonly end: number; readonly trusted: boolean }
 /** A fence, by its place in tmux's stream and in what this process has read. */
 type Fence = { readonly epoch: string; readonly start: number; readonly local: number; readonly length: number; readonly reading: number }
@@ -40,7 +46,7 @@ export function createHumanSubmission(terminal: Terminal, query: ((signal: Abort
   let received = 0
   // Changes whenever reading stops, as for $EDITOR or ctrl+z: whoever has the terminal then reads bytes not counted here.
   let reading = 0
-  let chunk: { readonly start: number; key?: string } | undefined
+  let chunk: { readonly start: number; readonly bytes: Buffer; key?: string } | undefined
   let last: Promise<unknown> = Promise.resolve()
   let opening: Fence | undefined
   let watching = false
@@ -49,7 +55,7 @@ export function createHumanSubmission(terminal: Terminal, query: ((signal: Abort
 
   const onData = (data: Buffer | string) => {
     const bytes = Buffer.from(data)
-    chunk = { start: received }
+    chunk = { start: received, bytes }
     received += bytes.length
     // The renderer handles the chunk's keys in its own listener, before any microtask runs.
     queueMicrotask(() => (chunk = undefined))
@@ -123,9 +129,9 @@ export function createHumanSubmission(terminal: Terminal, query: ((signal: Abort
     return opened
   }
 
-  /** Whether the bytes of `key` are trusted, now that a fence written after it confirms the count since the opening one. */
-  function confirmed(key: SubmitKey, aligned: Awaited<ReturnType<typeof align>>) {
-    if (!aligned) return false
+  /** Where the bytes of `key` came from, now that a fence written after it confirms the count since the opening one. */
+  function confirmed(key: SubmitKey, aligned: Awaited<ReturnType<typeof align>>): InputOrigin | undefined {
+    if (!aligned) return
     const { fence, records } = aligned
     const shift = fence.start - fence.local
     if (
@@ -136,10 +142,10 @@ export function createHumanSubmission(terminal: Terminal, query: ((signal: Abort
     ) {
       // Nothing before this fence can be trusted, but counting can start over from it.
       opening = fence
-      return false
+      return
     }
-    if (key.reading !== fence.reading || key.start < opening.local + opening.length) return false
-    return covered(records, key.start + shift, key.end + shift)
+    if (key.reading !== fence.reading || key.start < opening.local + opening.length) return
+    return coveredBy(records, key.start + shift, key.end + shift)
   }
 
   return {
@@ -155,16 +161,26 @@ export function createHumanSubmission(terminal: Terminal, query: ((signal: Abort
       if (start === undefined) return
       return { start, end: received, reading }
     },
-    /** Whether every byte of the key came from an attached terminal. Settles within `timeoutMs` and never rejects. */
-    prove(key: SubmitKey): Promise<boolean> {
+    /** The mouse button being released right now at `at`, a cell of the terminal. Call it before any await. */
+    click(at: { readonly x: number; readonly y: number }): SubmitKey | undefined {
+      if (!chunk || !stdin.isRaw) return
+      const cell = `${at.x + 1};${at.y + 1}m`
+      // A busy process reads the press and the release at once. Only a release cut in two began before this chunk.
+      const whole = chunk.bytes.toString("latin1").search(new RegExp(`\x1b\\[<\\d+;${cell}`))
+      // Modifier keys can make the button's number two digits long.
+      const start = chunk.start + (whole === -1 ? 1 - `\x1b[<28;${cell}`.length : whole)
+      return { start, end: received, reading }
+    },
+    /** Where the key came from. Settles within `timeoutMs` and never rejects. */
+    origin(key: SubmitKey): Promise<InputOrigin | undefined> {
       const signal = AbortSignal.any([AbortSignal.timeout(timeoutMs), leave.signal])
-      const expired = new Promise<boolean>((resolve) =>
-        signal.addEventListener("abort", () => resolve(false), { once: true }),
+      const expired = new Promise<undefined>((resolve) =>
+        signal.addEventListener("abort", () => resolve(undefined), { once: true }),
       )
       const proof = last
         .then(() => align(signal))
         .then((aligned) => confirmed(key, aligned))
-        .catch(() => false)
+        .catch(() => undefined)
       // One at a time, so prompts submitted in quick succession are still sent in order.
       const settled = Promise.race([proof, expired])
       last = settled
@@ -192,12 +208,14 @@ export function keyStart(chunkStart: number, raw: string | undefined) {
   return chunkStart + 1 - Buffer.byteLength(raw)
 }
 
-/** Whether every byte from `start` up to `end` lies in trusted records, which follow one another without gaps. */
-export function covered(records: readonly InputRecord[], start: number, end: number) {
+/** The one kind of record every byte from `start` up to `end` lies in. Records follow one another without gaps. */
+export function coveredBy(records: readonly InputRecord[], start: number, end: number): InputOrigin | undefined {
   const first = records[0]
   const last = records.at(-1)
-  if (!first || !last || start >= end || start < first.start || end > last.end) return false
-  return records.every((record) => record.trusted || record.end <= start || record.start >= end)
+  if (!first || !last || start >= end || start < first.start || end > last.end) return
+  const spanned = records.filter((record) => record.end > start && record.start < end)
+  if (spanned.every((record) => record.trusted)) return "human"
+  if (spanned.every((record) => !record.trusted)) return "untrusted"
 }
 
 /** Reads the answer to `paneCoverage`. Anything but a complete, consistent version 1 answer is undefined. */

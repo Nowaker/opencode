@@ -450,7 +450,7 @@ export const { use: usePromptAdmission, provider: PromptAdmissionProvider } = cr
       async send(body, key) {
         // Only an unpause records who made it, so any other prompt goes out without asking tmux.
         const human =
-          !!key && !!sync.session.reported(body.sessionID)?.paused && (await humanSubmission.prove(key))
+          !!key && !!sync.session.reported(body.sessionID)?.paused && (await humanSubmission.origin(key)) === "human"
         const options = {
           signal: sending.signal,
           fetch:
@@ -515,6 +515,16 @@ export const { use: usePromptAdmission, provider: PromptAdmissionProvider } = cr
       if (entry) admission.acknowledge(entry.messageID, properties.partID)
     }))
     onCleanup(event.on("session.deleted", ({ properties }) => admission.retireSession(properties.info.id)))
-    return { ...admission, submitKey: humanSubmission.key, watchSubmitKeys: humanSubmission.watch }
+    return {
+      ...admission,
+      submitKey: humanSubmission.key,
+      submitClick: humanSubmission.click,
+      watchSubmitKeys: humanSubmission.watch,
+      /** Options for the request of a pause action. It goes out at once; where the key or click `by` came from follows. */
+      pauseOptions(sessionID: string, pauseAction: "pause" | "unpause" | "discard", by: SubmitKey | undefined) {
+        const fetch = by && sdk.humanSubmissionFetch?.({ sessionID, pauseAction, origin: humanSubmission.origin(by) })
+        return { throwOnError: true as const, ...(fetch && { fetch }) }
+      },
+    }
   },
 })

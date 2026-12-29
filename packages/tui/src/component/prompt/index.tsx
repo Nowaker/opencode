@@ -94,7 +94,7 @@ import { archiveDetails, archiveError, archiveRecord } from "../../prompt/archiv
 import { divergenceNotice, executionHomeDivergence, type ExecutionHomeDivergence } from "../../prompt/execution-home"
 import type { SessionArchive } from "@opencode-ai/schema/session-archive"
 import { useArgs } from "../../context/args"
-import { OPENCODE_BASE_MODE, useBindings, useCommandShortcut, useCommandSlashes, useLeaderActive, useOpencodeKeymap } from "../../keymap"
+import { OPENCODE_BASE_MODE, SLASH_COMMAND, useBindings, useCommandShortcut, useCommandSlashes, useLeaderActive, useOpencodeKeymap } from "../../keymap"
 import { useTuiConfig } from "../../config"
 import { AdvancedLine } from "./advanced-line"
 import { StatusButton, StatusMessage } from "./status-message"
@@ -939,7 +939,10 @@ export function Prompt(props: PromptProps) {
     })
   }
 
-  createEffect(on(() => !!paused(), (active) => void admission.watchSubmitKeys(active)))
+  // A key is proven between two fences, so the first is asked for before the key that may need it: while paused, and
+  // from the slash on, as `/pause` comes before any pause.
+  const mayPause = createMemo(() => !!paused() || (!!props.sessionID && store.prompt.input.startsWith("/")))
+  createEffect(on(mayPause, (active) => void admission.watchSubmitKeys(active)))
   const approvedRunning = createMemo(
     () => !!props.sessionID && sdk.approvedAction?.get(props.sessionID)?.phase === "running",
   )
@@ -960,7 +963,8 @@ export function Prompt(props: PromptProps) {
     }
   })
 
-  function pauseAction(action: "pause" | "unpause" | "discard") {
+  // `by` is the key or click that ran it, only from where a person runs it directly: the slash command and the button.
+  function pauseAction(action: "pause" | "unpause" | "discard", by?: SubmitKey) {
     const sessionID = props.sessionID
     if (!sessionID) return
     const body = { sessionID, source: { kind: "tui" as const } }
@@ -968,13 +972,14 @@ export function Prompt(props: PromptProps) {
     const model = action === "unpause" ? local.model.current() : undefined
     const selection =
       agent && model ? { agent: agent.name, model: { ...model, variant: local.model.variant.submitted() } } : undefined
+    const options = admission.pauseOptions(sessionID, action, by)
     const request =
       action === "pause"
-        ? sdk.client.session.pause(body, { throwOnError: true }).then((result) => {
+        ? sdk.client.session.pause(body, options).then((result) => {
             if (!result.data.changed) toast.show({ message: "Session is already paused", variant: "info", duration: 2000 })
           })
         : action === "unpause"
-          ? sdk.client.session.unpause({ ...body, selection }, { throwOnError: true }).then((result) => {
+          ? sdk.client.session.unpause({ ...body, selection }, options).then((result) => {
               // The notice an unpause leaves names them too, but a session that was not paused itself gets none.
               if (result.data.skipped)
                 toast.show({
@@ -984,7 +989,7 @@ export function Prompt(props: PromptProps) {
               else if (!result.data.changed)
                 toast.show({ message: "Session is not paused", variant: "info", duration: 2000 })
             })
-          : sdk.client.session.discard(body, { throwOnError: true }).then((result) => {
+          : sdk.client.session.discard(body, options).then((result) => {
               toast.show({
                 message: `${result.data.discarded} deferred tool call${result.data.discarded === 1 ? "" : "s"} discarded`,
                 variant: "info",
@@ -1270,8 +1275,8 @@ export function Prompt(props: PromptProps) {
         category: "Session",
         slashName: "pause",
         enabled: Boolean(props.sessionID),
-        run: () => {
-          pauseAction("pause")
+        run: (ctx: CommandContext<Renderable, KeyEvent>) => {
+          pauseAction("pause", ctx.payload === SLASH_COMMAND ? admission.submitKey() : undefined)
           dialog.clear()
         },
       },
@@ -1281,8 +1286,8 @@ export function Prompt(props: PromptProps) {
         category: "Session",
         slashName: "unpause",
         enabled: Boolean(props.sessionID),
-        run: () => {
-          pauseAction("unpause")
+        run: (ctx: CommandContext<Renderable, KeyEvent>) => {
+          pauseAction("unpause", ctx.payload === SLASH_COMMAND ? admission.submitKey() : undefined)
           dialog.clear()
         },
       },
@@ -1292,8 +1297,8 @@ export function Prompt(props: PromptProps) {
         category: "Session",
         slashName: "discard",
         enabled: Boolean(props.sessionID),
-        run: () => {
-          pauseAction("discard")
+        run: (ctx: CommandContext<Renderable, KeyEvent>) => {
+          pauseAction("discard", ctx.payload === SLASH_COMMAND ? admission.submitKey() : undefined)
           dialog.clear()
         },
       },
@@ -4075,7 +4080,7 @@ export function Prompt(props: PromptProps) {
                 <Show when={!pausedWithParent()}>
                   <text fg={theme.warning}>paused</text>
                 </Show>
-                <StatusButton label="/unpause" onPress={() => pauseAction("unpause")} />
+                <StatusButton label="/unpause" onPress={(event) => pauseAction("unpause", admission.submitClick(event))} />
               </box>
               {/* Only the message gives way, down to its ellipsis. /discard drops work, so it is named here but only typed. */}
               <box

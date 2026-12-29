@@ -322,9 +322,9 @@ export function noticeText(input: {
       ? input.preserved
         ? "Paused: no routable account. The attempt was preserved."
         : "Paused: no routable account. The refused step was dropped; /unpause runs it again."
-      : `Paused by ${who}. The running step finishes; nothing else runs until /unpause.`,
-    unpause: `Unpaused by ${who}.`,
-    discard: `${input.count ?? 0} deferred tool call${input.count === 1 ? "" : "s"} discarded by ${who}.`,
+      : `Paused ${who}. The running step finishes; nothing else runs until /unpause.`,
+    unpause: `Unpaused ${who}.`,
+    discard: `${input.count ?? 0} deferred tool call${input.count === 1 ? "" : "s"} discarded ${who}.`,
   }[input.action]
   return `${lines.join("\n")}\n\n${text}${input.skipped ? ` ${skippedText(input.skipped)}` : ""}`
 }
@@ -335,10 +335,11 @@ export function skippedText(count: number) {
 
 function describe(source: Source) {
   const where = source.machine ? ` on ${source.machine}` : ""
-  if (source.kind === "tui") return `the user (TUI)${where}`
+  // An agent can type into a TUI too, so the notice names the place and nobody. Its `origin` comes later, if at all.
+  if (source.kind === "tui") return `in the TUI${where}`
   if (source.kind === "tool")
-    return `a tool call${source.tool ? ` (${source.tool})` : ""}${source.sessionID ? ` from session ${source.sessionID}` : ""}${where}`
-  return `the API${source.client ? ` (${source.client})` : ""}${where}`
+    return `by a tool call${source.tool ? ` (${source.tool})` : ""}${source.sessionID ? ` from session ${source.sessionID}` : ""}${where}`
+  return `by the API${source.client ? ` (${source.client})` : ""}${where}`
 }
 
 export interface Interface {

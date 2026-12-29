@@ -4,6 +4,7 @@ import { Flag } from "@opencode-ai/core/flag/flag"
 import { createSimpleContext } from "./helper"
 import { batch, onCleanup, onMount } from "solid-js"
 import type { BashBackgroundOwner } from "../routes/session/bash-background-action"
+import type { InputOrigin } from "../prompt/human-submission"
 import { createApprovedActivity, type ApprovedActivitySource } from "../routes/session/approved-action"
 import { createNextTurn, engineNextTurn, type NextTurnSource } from "../component/prompt/next-turn"
 
@@ -13,8 +14,16 @@ export type EventSource = {
 
 export type BindSessionOwner = (sessionID: string) => Promise<boolean>
 
-/** A fetch that vouches, for one prompt and only beside its request, that a person submitted it. */
-export type HumanSubmissionFetch = (submission: { sessionID: string; messageID: string }) => typeof fetch
+/**
+ * A fetch that says, only beside the request, that a person submitted one prompt. For a pause action it sends the
+ * request at once, and what `origin` settles to after it.
+ */
+export type HumanSubmissionFetch = (
+  submission: { sessionID: string } & (
+    | { messageID: string }
+    | { pauseAction: "pause" | "unpause" | "discard"; origin: Promise<InputOrigin | undefined> }
+  ),
+) => typeof fetch
 
 export const EVENT_BATCH_INTERVAL_MS = 100
 

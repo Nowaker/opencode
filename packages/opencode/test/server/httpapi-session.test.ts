@@ -379,6 +379,64 @@ describe("session HttpApi", () => {
     )
   }
 
+  it.live("a TUI pause action waits for no measurement, and only its own notice gets what was measured", () =>
+    Effect.gen(function* () {
+      const directory = yield* tmpdirScoped()
+      const call = (path: string, body: unknown, context?: Context.Context<never>) =>
+        Effect.promise(async () => {
+          const headers = { "x-opencode-directory": directory, "content-type": "application/json" }
+          const init = body === undefined ? { headers } : { method: "POST", headers, body: JSON.stringify(body) }
+          const response = await Server.Default().app.fetch(new Request(`http://localhost${path}`, init), context)
+          expect(response.status).toBe(200)
+          return response.json()
+        })
+      const { id: sessionID } = yield* call("/session", {})
+      type Origin = "human" | "untrusted" | undefined
+      const measured = (pauseAction: "pause" | "unpause" | "discard", origin: Origin | Promise<Origin>, id = sessionID) =>
+        Context.make(SessionPrompt.HumanSubmission, { sessionID: id, pauseAction, origin: Promise.resolve(origin) })
+      // The body's own claim never counts.
+      const tui = { source: { kind: "tui", machine: "mini", origin: "human" } }
+      const act = (action: "pause" | "unpause" | "discard", body: unknown, context?: Context.Context<never>) =>
+        call(pathFor(SessionPaths[action], { sessionID }), body, context)
+
+      const notices = Effect.gen(function* () {
+        const transcript: SessionV1.WithParts[] = yield* call(pathFor(SessionPaths.messages, { sessionID }), undefined)
+        return transcript.flatMap((message) => message.parts).flatMap((part) =>
+          part.type === "text" && part.metadata?.pause
+            ? [[part.metadata.pause.action, part.metadata.pause.source.origin, part.text.split("\n\n")[1].split(".")[0]]]
+            : [],
+        )
+      })
+
+      // This one is measured only after every later action.
+      const late = Promise.withResolvers<Origin>()
+      const { pause } = yield* act("pause", tui, measured("pause", late.promise))
+      expect(pause.source).toEqual({ kind: "tui", machine: "mini" })
+      yield* act("discard", tui, measured("unpause", "human"))
+      yield* act("unpause", tui, measured("unpause", "untrusted"))
+      yield* act("pause", tui, measured("pause", "human", "ses_other"))
+      yield* act("unpause", tui)
+      yield* act("pause", { source: { kind: "api", client: "portal" } }, measured("pause", "human"))
+
+      const amended = (index: number, origin: string) =>
+        pollWithTimeout(
+          notices.pipe(Effect.map((found) => (found[index][1] === origin ? found : undefined))),
+          `notice ${index} never became ${origin}`,
+          "15 seconds",
+        )
+      expect((yield* amended(2, "untrusted"))[0][1]).toBe("unknown")
+      late.resolve("human")
+      expect(yield* amended(0, "human")).toEqual([
+        ["pause", "human", "Paused in the TUI on mini"],
+        ["discard", "unknown", "0 deferred tool calls discarded in the TUI on mini"],
+        ["unpause", "untrusted", "Unpaused in the TUI on mini"],
+        ["pause", "unknown", "Paused in the TUI on mini"],
+        ["unpause", "unknown", "Unpaused in the TUI on mini"],
+        ["pause", undefined, "Paused by the API (portal)"],
+      ])
+    }),
+  )
+
   it.instance(
     "a part that comes in over the API cannot claim who lifted a pause",
     () => Effect.gen(function* () {

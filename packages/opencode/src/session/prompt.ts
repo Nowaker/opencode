@@ -818,15 +818,20 @@ export const InboxPromptAttempt = Context.Reference<{
   readonly admission: Deferred.Deferred<void, AdmissionError>
   readonly value: string
 } | undefined>("@opencode/SessionPrompt.InboxPromptAttempt", { defaultValue: () => undefined })
+export type HumanSubmission = { readonly sessionID: string } & (
+  | { readonly messageID: string }
+  | {
+      readonly pauseAction: SessionPause.Action
+      /** Settles after the action was sent: what the TUI measured of its key or click, undefined if nothing. */
+      readonly origin: Promise<"human" | "untrusted" | undefined>
+    }
+)
 /**
- * The one submission this process's own TUI proved a person made. It arrives beside the request over the worker's
- * message port, never in it, so no HTTP client can claim it. A prompt nested in that request inherits the reference
- * but has other IDs.
+ * The one submission this process's own TUI proved a person made, or the one pause action it measures. It arrives
+ * beside the request over the worker's message port, never in it, so no HTTP client can claim it. A prompt nested in
+ * that request inherits the reference but has other IDs.
  */
-export const HumanSubmission = Context.Reference<{
-  readonly sessionID: string
-  readonly messageID: string
-} | undefined>("@opencode/SessionPrompt.HumanSubmission", { defaultValue: () => undefined })
+export const HumanSubmission = Context.Reference<HumanSubmission | undefined>("@opencode/SessionPrompt.HumanSubmission", { defaultValue: () => undefined })
 type PromptError = Image.Error | AdmissionError | MachineProvenance.ExecutionHomeChangedAfterAdmission
 
 const layer = Layer.effect(
@@ -1995,7 +2000,8 @@ const layer = Layer.effect(
           ? "machine"
           : undefined
       const origin: SessionPauseEvent.NoticeSource["origin"] =
-        submission && submission.sessionID === input.sessionID && submission.messageID === input.messageID
+        submission && "messageID" in submission &&
+          submission.sessionID === input.sessionID && submission.messageID === input.messageID
           ? "human"
           : hookOrigin
 
@@ -2539,11 +2545,52 @@ const layer = Layer.effect(
     // Subagents let go on by themselves, with the pause above them that no longer holds them.
     const exempt = new Map<SessionID, PauseIdentity>()
 
+    /*
+     * Adds what the TUI measured of the key or click behind a pause action to the notice it left. It comes after the
+     * action, which never waits for it, so only the metadata says it: the text may be on screen by now.
+     */
+    const recordOrigin = Effect.fnUntraced(function* (message: SessionV1.WithParts, action: SessionPause.Action) {
+      const proof = yield* HumanSubmission
+      const { id: messageID, sessionID } = message.info
+      const partID = message.parts[0]?.id
+      if (!partID || !proof || !("pauseAction" in proof)) return
+      if (proof.sessionID !== sessionID || proof.pauseAction !== action) return
+      yield* Effect.promise(() => proof.origin).pipe(
+        Effect.flatMap((origin) =>
+          origin === undefined
+            ? Effect.void
+            : live.guard(
+                sessionID,
+                DatabaseTransaction.boundedBatch(db, Effect.gen(function* () {
+                  yield* sessions.requireExecutionHome(sessionID)
+                  yield* assertHistoryWritable(sessionID)
+                  const part = yield* sessions.getPart({ sessionID, messageID, partID })
+                  const pause = part?.type === "text" ? part.metadata?.pause : undefined
+                  if (part?.type !== "text" || !pause) return
+                  yield* sessions.updatePart({
+                    ...part,
+                    metadata: { ...part.metadata, pause: { ...pause, source: { ...pause.source, origin } } },
+                  })
+                })),
+              ),
+        ),
+        Effect.catchCause((cause) =>
+          Effect.logWarning("origin of a pause action not recorded", {
+            "session.id": sessionID, action, cause: Cause.pretty(cause),
+          }),
+        ),
+        (work) => OwnerQuiescence.fork(work, scope, true),
+      )
+    })
+
     const notice = Effect.fnUntraced(function* (
       sessionID: SessionID,
       text: string,
       pause: { action: SessionPause.Action; source: SessionPauseEvent.NoticeSource; at: number },
     ) {
+      const tui = pause.source.kind === "tui"
+      // Only the notice says who acted: the stored pause is matched by its source.
+      const shown = tui ? { ...pause, source: { ...pause.source, origin: "unknown" as const } } : pause
       // Keep the notice visually associated with the last prompt without changing the session's selection.
       const latest = yield* sessions
         .findMessage(sessionID, (msg) => msg.info.role === "user" && !MessageV2.isNotice(msg) && !MessageV2.isOneTurn(msg.info))
@@ -2558,11 +2605,12 @@ const layer = Layer.effect(
             model: { providerID: info.model.providerID, modelID: info.model.modelID },
             variant: info.model.variant,
           }),
-          parts: [{ type: "text", text, ignored: true, metadata: { pause } }],
+          parts: [{ type: "text", text, ignored: true, metadata: { pause: shown } }],
         },
         undefined,
         pause.action === "pause" ? pause : undefined,
       ).pipe(
+        Effect.tap((message) => (tui ? recordOrigin(message, pause.action) : Effect.void)),
         Effect.catchIf((error) => error instanceof SupersededPauseNotice, () => Effect.void),
         Effect.orDie,
         Effect.asVoid,

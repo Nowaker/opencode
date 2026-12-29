@@ -63,10 +63,15 @@ async function pane(options: Options = {}) {
       writes.forEach(([text, trusted]) => records.push({ length: text.length, trusted }))
       stdin.emit("data", Buffer.from(writes.map(([text]) => text).join("")))
     },
+    async origin() {
+      const key = keys.at(-1)
+      if (!key) throw new Error("no key was read")
+      return submission.origin(key)
+    },
     async proven() {
       const key = keys.at(-1)
       if (!key) throw new Error("no key was read")
-      return submission.prove(key)
+      return (await submission.origin(key)) === "human"
     },
   }
 }
@@ -88,6 +93,44 @@ describe("human submission", () => {
     rig.read(["\r", false])
     rig.read(["typed", true])
     expect(await rig.proven()).toBe(false)
+  })
+
+  test("an Enter counts as untrusted only where every byte that could be its own was measured to be", async () => {
+    const sent = await pane()
+    sent.read(["\r", false])
+    expect(await sent.origin()).toBe("untrusted")
+
+    const mixed = await pane()
+    mixed.read(["x", false], ["\r", true])
+    expect(await mixed.origin()).toBeUndefined()
+
+    const shifted = await pane()
+    shifted.read(["\r", false])
+    shifted.lose("x")
+    expect(await shifted.origin()).toBeUndefined()
+
+    const unmeasured = await pane({ answer: () => "\n" })
+    unmeasured.read(["\r", false])
+    expect(await unmeasured.origin()).toBeUndefined()
+  })
+
+  test.each([
+    { reads: "read apart", split: 12 },
+    { reads: "read at once", split: 0 },
+    { reads: "with the release cut in two", split: 15 },
+  ])("a click is proven by the bytes of its release, also right after the opening fence: $reads", async ({ split }) => {
+    for (const trusted of [true, false]) {
+      const rig = await pane()
+      let click: SubmitKey | undefined
+      rig.stdin.on("data", (chunk: Buffer) => {
+        if (chunk.toString().endsWith("m")) click = rig.submission.click({ x: 99, y: 37 })
+      })
+      const bytes = "\x1b[<0;100;38M\x1b[<0;100;38m"
+      if (split) rig.read([bytes.slice(0, split), trusted])
+      rig.read([bytes.slice(split), trusted])
+      if (!click) throw new Error("no click was read")
+      expect(await rig.submission.origin(click)).toBe(trusted ? "human" : "untrusted")
+    }
   })
 
   test("a read that mixes both, or a key only partly from a terminal, is not", async () => {
