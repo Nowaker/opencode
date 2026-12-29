@@ -38,7 +38,8 @@ The fork coordinator's decisions on the outside review of round 2, which did not
 ## Constraints and non-goals
 
 - Nothing lands and nothing is installed live.
-- Rollout order: a machine needs this fix before or together with the merged engine. Pushing `v2-nowaker` starts that rollout by itself: the collector's fork sync (`fork:opencode2`) rebuilds and installs `opencode2` on every machine that follows the branch. So `v2-nowaker` is not pushed before the landing is approved and this fix is in place.
+- Rollout order: before the merged engine is installed on a machine, that machine needs both this fix and Vibeterm Tools `659f613337` (`fix/v2-tools-on-merged-engine` in `nowaker/opencode-tools`). Without the Tools commit, Tools reports every native spawn on the merged engine as refused.
+- `v2-nowaker` is never pushed before the landing is approved and both are in place. The push itself starts the rollout: the collector's fork sync (`fork:opencode2`) rebuilds and installs `opencode2` on every machine that follows the branch.
 - A limit for a stuck child is not part of this work: `syncPollTimeoutMs` and `syncMaxAssistantTurns` have no counterpart in the v2 bridge, so a stuck child blocks its parent. It is on the v2 sub-coordinator's list.
 
 ## Branch and upstream movement
@@ -60,6 +61,14 @@ The state after round 3:
 - Only an interrupt with reason `user` counts as a stop: it cancels the child without a notice. An aborted call waits at most 60 s for that event. After any other abort, a shutdown included, the child runs on and its end is reported.
 - After the handover, a stopped or archived parent gets the notice without being woken, a moved one is looked up when the notice is sent, and a deleted one settles the debt.
 
+## Engine changes in the merge that Vibeterm has to know
+
+Reported on 2026-12-29 by the v2 sub-coordinator [`ses_e383ee7faffe6JX8m2EP26dXUC`](https://portal.vibeterm.nas.ts.nowaker.net/session/ses_e383ee7faffe6JX8m2EP26dXUC) from Tools' tests on the merge build; they add to the merge record's list.
+
+- `server.connected` now carries `data.stream`. Tools' event reader accepted only empty data; fixed in Tools `e4576b8da0`, which `659f613337` contains.
+- A child session sends its last reply to its parent as `<background-result kind="subagent">` each time it finishes, and wakes the parent. A child created with `metadata.subagentNotice: "none"` does neither.
+- Plugins get a missing session as `SessionNotFoundError`, the public API's tag, and no longer as the internal `Session.NotFoundError`.
+
 ## Features touched
 
 None. The change is in OMO's v2 bridge.
@@ -69,7 +78,8 @@ None. The change is in OMO's v2 bridge.
 Round 3, on the NAS:
 
 - `c946f5f874`: plugin-v2 unit tests 278/0; both typechecks clean.
-- Real engines and the whole parity suite: TBD (`hrd_my8ifobbd663c2eb9f`).
+- `c946f5f874` on real engines (`hrd_my8oz3vjd0520dd4da`): the whole parity suite on the merge build 35 covered, 0 failed, 9 skipped; 61 probes pass and one is skipped (`baseline-native-glob-rejection`, no baseline bundle given). The six foreground probes pass on the merge build; on the pre-merge build five pass and `foreground-restart` is skipped, because that engine doesn't continue foreground children after a restart.
+- An earlier run (`hrd_my8ifobbd663c2eb9f`) is void: the copied bundle folder lacked `node_modules`, so OMO never loaded.
 
 Round 2, on hania-arch:
 
@@ -97,6 +107,7 @@ Round 2, on hania-arch:
 ## Unknowns and blocked verification
 
 - Outside review: round 2 not cleared, five points, all addressed in round 3. Review of round 3: TBD.
+- Found after `c946f5f874` went to the reviewer: it knows only the merged engine's tag for a missing session, one failed parent lookup at start skips every debt after it until the next start, and a parent deleted while the engine runs settles its debt only at the next start. A fix is on `wip/v2-foreground-wait-r4` (`c296c0213d`), not tested yet.
 - The review's claim that the `within-handoff` probe set no limit was wrong: it ran with 600 s. The case where the limit runs out was missing; `foreground-past-handoff` and `foreground-stop-past-handoff` cover it.
 - The engine has no cancel for a single tool call, only a stop of the whole session.
 - A notice sent while the engine is still carrying out the parent's stop can wake the parent once. From reading the code, the engine's own notices have the same gap.
