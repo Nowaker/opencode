@@ -14,7 +14,7 @@
 ## Release note
 
 - The wheel over a running tool call scrolls the chat. Before, a long command could scroll its own text inside a box of a few rows.
-- A running command looks like a finished one: the same rows, folded from the start, with **Click to expand**. Its spinner stands in the place of the `$`.
+- A running command looks like a finished one: the same rows, and where `tool_input.collapse` sets a limit, folded from the start with **Click to expand**. Its spinner stands in the place of the `$`.
 
 ## Original request
 
@@ -25,12 +25,12 @@ Damian, 2026-12-29, about a running `bash` call on m4max, relayed verbatim by co
 ## Goals
 
 - Up and down on the wheel scroll the chat wherever the pointer is, whatever the layout does to the text under it.
-- A running command has the rows it keeps when it ends.
-- A running command is folded before its first output too.
+- A running command has the rows it keeps when it ends, also when it fails before its first output.
+- A running command is folded before its first output too, where `tool_input.collapse` sets a limit. The default is no limit.
 
 ## Non-goals
 
-- A command that waits for permission still shows whole, as one line of text in the warning color.
+- A command that waits for permission shows whole, as text without a box, also while another request of the session is answered first. The one being asked about is in the warning color. A refused command shows the same way.
 - Sideways scrolling of a diff that does not wrap (`diff_wrap_mode`) stays with the diff.
 - A text in no scroll box still scrolls itself.
 
@@ -45,7 +45,8 @@ Damian, 2026-12-29, about a running `bash` call on m4max, relayed verbatim by co
 | Commit | Workday | Change | Stable seam |
 |---|---|---|---|
 | the commit that added this row | 2026-12-29 | a text in a scroll box never takes the vertical wheel | `handleScroll` of `TextBufferRenderable` in both chunks of `patches/@opentui%2Fcore@0.4.5.patch`; it finds the box by `verticalScrollBar` |
-| the commit that added this row | 2026-12-29 | one text for a running and a finished command; folded before the first output | `Shell`, `ShellCommand`, `useAsksPermission` in `routes/session/index.tsx` |
+| the commit that added this row | 2026-12-29 | one text for a running and a finished command; folded before the first output | `Shell`, `ShellCommand` in `routes/session/index.tsx` |
+| the commit that added this row | 2026-12-29 | after an outside review: a command whose request waits behind another no longer looks as if it runs; a call that fails before its first output keeps its box | `boxed` and `asksPermission` in `Shell`, `refusedCall` in `routes/session/index.tsx` |
 
 ## Verification
 
@@ -55,7 +56,7 @@ Damian, 2026-12-29, about a running `bash` call on m4max, relayed verbatim by co
 
 ## Timeline
 
-- 2026-12-29 [`ses_d8364b730ffe2xuuSleKn2rg0g`](https://portal.vibeterm.desktop.ts.nowaker.net/session/ses_d8364b730ffe2xuuSleKn2rg0g) - introduced.
+- 2026-12-29 [`ses_d8364b730ffe2xuuSleKn2rg0g`](https://portal.vibeterm.desktop.ts.nowaker.net/session/ses_d8364b730ffe2xuuSleKn2rg0g) - introduced, and corrected after an outside review.
 
 ## Follow-ups
 

@@ -33,7 +33,7 @@ Damian, 2026-12-27, relayed verbatim by coordinator [`ses_d63d4bd4cffe1wuhnRs1Hs
 
 ## Non-goals
 
-- Blocks without output look as before: subtask rows, todos, questions, read and grep while their preview is closed, glob and web lookups, skill, execute, bash without output or refused before it started, write without diagnostics, and plugin tools drawn as one line.
+- Blocks without output look as before: subtask rows, todos, questions, read and grep while their preview is closed, glob and web lookups, skill, execute, bash that finished without output metadata, waits for permission or was refused (since 2026-12-29 one that runs or failed is in a box from the start), write without diagnostics, and plugin tools drawn as one line.
 
 ## Rationale and constraints
 
