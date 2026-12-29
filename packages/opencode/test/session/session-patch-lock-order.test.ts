@@ -5,6 +5,19 @@ import { Session } from "@/session/session"
 import { awaitWithTimeout } from "../lib/effect"
 import { Feed, it, snapshot } from "./live-events.fixture"
 
+it.instance("a pause metadata patch can leave the session timestamp alone", () =>
+  Effect.gen(function* () {
+    const session = yield* Session.Service
+    const target = yield* session.create({})
+    const pause = { at: Date.now(), mode: "soft", state: "paused", source: { kind: "tool" } } as const
+    yield* Effect.sleep("5 millis")
+    yield* session.setPauseMetadata(target.id, pause, { touch: false })
+    expect(yield* session.get(target.id)).toMatchObject({ time: { updated: target.time.updated }, metadata: { pause } })
+    yield* session.setPauseMetadata(target.id, null, { touch: false })
+    expect(yield* session.get(target.id)).toMatchObject({ time: { updated: target.time.updated }, metadata: { pause: null } })
+  }),
+)
+
 it.instance("a metadata patch waiting for a live snapshot leaves SQLite available to the snapshot", () =>
   Effect.gen(function* () {
     const session = yield* Session.Service
