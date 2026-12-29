@@ -40,6 +40,7 @@ async function mount(stored: TuiSessionModelDefaultProfile | null, answer?: (pro
     { TuiConfigProvider },
     { ToastProvider },
     { OpencodeKeymapProvider, registerOpencodeKeymap },
+    { RouteProvider },
   ] = await Promise.all([
     import("../../src/ui/dialog"),
     import("../../src/component/dialog-session-model-default"),
@@ -48,6 +49,7 @@ async function mount(stored: TuiSessionModelDefaultProfile | null, answer?: (pro
     import("../../src/config"),
     import("../../src/ui/toast"),
     import("../../src/keymap"),
+    import("../../src/context/route"),
   ])
   const [row, setRow] = createSignal<TuiSessionModelDefaultRow | undefined>({ ...catalog, stored })
   const writes: (TuiSessionModelDefaultProfile | null)[] = []
@@ -57,6 +59,10 @@ async function mount(stored: TuiSessionModelDefaultProfile | null, answer?: (pro
   function Open() {
     const dialog = useDialog()
     dialogs = dialog
+    const back = () => {
+      backs++
+      dialog.clear()
+    }
     onMount(() =>
       dialog.replace(() => (
         <DialogSessionModelDefault
@@ -68,12 +74,9 @@ async function mount(stored: TuiSessionModelDefaultProfile | null, answer?: (pro
             if (applied && current) setRow({ ...current, stored: profile })
             return applied
           }}
-          onBack={() => {
-            backs++
-            dialog.clear()
-          }}
+          onBack={back}
         />
-      )),
+      ), undefined, back),
     )
     return <text>prompt</text>
   }
@@ -90,9 +93,11 @@ async function mount(stored: TuiSessionModelDefaultProfile | null, answer?: (pro
             <KVProvider>
               <ThemeProvider mode="dark">
                 <ToastProvider>
-                  <DialogProvider>
-                    <Open />
-                  </DialogProvider>
+                  <RouteProvider>
+                    <DialogProvider>
+                      <Open />
+                    </DialogProvider>
+                  </RouteProvider>
                 </ToastProvider>
               </ThemeProvider>
             </KVProvider>

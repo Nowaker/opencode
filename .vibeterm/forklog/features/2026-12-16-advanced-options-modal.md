@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): original `feat/advanced-options-modal`, on top of `feat/composer-lists-and-options` (`d32c877e15`); follow-up `advanced-control` (held for paired review)
 - First local commit: `337b619c7f`
-- Current local commit(s): `337b619c7f`
+- Current local commit(s): `337b619c7f`, and the commit that made Escape go back (`fix/advanced-options-step-back`)
 - Upstream base when introduced: `006d837c50` (merge-base with `github/v1`)
 - Last checked against upstream: `006d837c50`
 - Supersedes: [Priority and auto-switch behind an advanced prompt row](./2026-12-15-prompt-options-row.md) (its inline expansion; the per-turn options it sends are unchanged)
@@ -28,6 +28,13 @@
 > same thing needs to be passed to portal. currently, one icon opens two checkboxes for auto/switch and auto/return; that surface should get larger and contain the other ones too.
 
 (Damian, 2026-12-15 ~21:40Z, relayed verbatim by fork coordinator [`ses_ef8235798ffejGr4sa22eXmVNv`](https://portal.vibeterm.m4max.ts.nowaker.net/session/ses_ef8235798ffejGr4sa22eXmVNv).)
+
+> esc in ^o menu does not always mean go back - but it should. it often just closes the whole thing.
+
+> \> As the settings say
+> it should say what the settings say in dimmed color maybe; i like how in later example, we showed rule name that matched.
+
+(Damian, 2026-12-28 01:27Z and 01:33Z, relayed verbatim by the Meridian coordinator [`ses_fe8a27c6effe6KEx3TRNvOLgUo`](https://portal.vibeterm.mini.ts.nowaker.net/session/ses_fe8a27c6effe6KEx3TRNvOLgUo).)
 
 ## Goals
 
@@ -53,14 +60,19 @@
 - The modal uses the large dialog and truncates a value to the room its longest label leaves, so `Spawn model` never shrinks to `Spa`.
 - `TuiLayout.promptChromeRows` takes the summary's row count (0 or 1), so the instant frame and the TUI size the prompt alike with and without it.
 
+- Escape goes one step back in every menu under the modal, to the row it was opened from with the search typed there, and closes the modal from its own list; ctrl+c closes everything. A dialog names its step back as the third argument of `dialog.replace`, and Escape and a click on the `esc` label take it. A dialog that names none closes as before, so nothing outside the modal changes, and plugins' `api.ui.dialog.replace` does not offer it. A finished choice returns to the list without the search.
+- A next-turn choice is saved by the session's owner, which can take a while. Its answer opens a screen only if the dialog the choice was made in is still the open one (`write` in `dialog-next-turn.tsx`); the save itself always goes on, and a refusal is always shown, with the session's title once another one is open. The menu and everything opened from it close when another session is shown (`ui/session-dialog.tsx`).
+- A choice may carry a `detail`, shown dimmed behind its label: what a choice that follows something else comes to now. On the highlighted row it stays weaker too (`dimDescription` of a `DialogSelect` option, which other dialogs do not set): never bold, and faded towards the row's color by up to 40%, as far as it keeps a contrast of 3:1, our own limit for dimming (`weakerText`). In 9 of the 66 theme and mode pairs the row's own text is at or below about 3:1, so there only the weight differs. The host words it; without one nothing is shown. Vibeterm fills it from opencode-tools `_lib/session-options`.
+
 ## Changes
 
 | Commit | Workday | Change | Stable seam |
 |---|---|---|---|
 | `337b619c7f` | 2026-12-16 | modal, summary line, `prompt.options_summary`, `api.sessionOptions`, engine session rows, scoped runtime field, instant frame and layout | `component/dialog-prompt-options.tsx` `DialogAdvancedOptions`; `component/prompt/prompt-options.ts` `advancedRows`, `optionsSummary`, `withEngineSessionRows`; `TuiSessionOptionsSource` in `packages/plugin/src/tui.ts`; `TuiLayout.optionsSummaryRows`; `opencode/src/plugin/tui/runtime.ts` scoped API |
 | the commit that added this row | 2026-12-25 | Advanced moves from a row of its own to the right end of the agent/model line, `≡ Advanced P0 · auto-switch off ctrl+o`: dimmed name, key in the text color, changes in the warning color. It gives up its width before anything else on the line | `component/prompt/advanced-line.tsx` `AdvancedLine`; `advancedLine` in `prompt-options.ts`, which replaces `optionsSummary`; `paintPrompt` in `instant/frame.ts`; `TuiLayout.optionsSummaryRows` is gone |
-| the commit that added this row | 2026-12-25 | the Spawn model editor, Escape one screen back, `ctrl+o` from the loading screen on | `component/dialog-session-model-default.tsx`; `escapeBack` in `ui/dialog.tsx`; `readyModelDefaults` in `prompt-options.ts`; `advancedKeys` in `instant/session.ts` |
+| the commit that added this row | 2026-12-25 | the Spawn model editor, Escape one screen back, `ctrl+o` from the loading screen on | `component/dialog-session-model-default.tsx`; `readyModelDefaults` in `prompt-options.ts`; `advancedKeys` in `instant/session.ts` |
 | the commit that added this row | 2026-12-25 | the read-only Spawn row of a tab too old for the owner's answer says `Restart this tab to edit` | the read-only view in `component/dialog-prompt-options.tsx`, from the reason `older-engine`, which opencode-tools' `parseSessionOptionsReply` leaves in place of an answer it cannot read safely |
+| this commit | 2026-12-28 | Escape goes one step back; a choice's `detail`; the home prompt's folder | `back` in `ui/dialog.tsx`; `pick`, `reopen` in `component/dialog-prompt-options.tsx`, `write`, `reopen` in `dialog-next-turn.tsx`; `choices[].detail` of `TuiSessionOptionRow`; `supportsHomeDirectory` of `TuiSessionOptionsSource`; `dimDescription` in `ui/dialog-select.tsx` |
 
 ## Verification
 
@@ -73,11 +85,14 @@
   - Stock (no plugin, no `options_summary`): no summary row; ctrl+o shows This prompt and the engine's own `Auto-switch Off · by rule`, `Auto-return Off · default`.
 - A `MaxListenersExceededWarning` on `PromptTextareaRenderable` at startup appears on `feat/composer-lists-and-options` too, so it predates this feature.
 
+- Escape and details, 2026-12-28: `test/routes/session/advanced-options.test.tsx` drives the whole app through all seven rows, the three next-turn pickers, ctrl+c, a click on `esc`, a plugin's dialog without a step back, and the dimmed details. Its four cases and the changed next-turn case fail on `e351c93275`: https://github.com/Nowaker/opencode/actions/runs/52258892552. The whole tui suite, 1750 pass, 1 skip, 0 fail, `plugin-lifecycle.test.ts` 6 pass, types of `tui`, `plugin` and `opencode` clean: https://github.com/Nowaker/opencode/actions/runs/52258876542. `auto-switch.test.tsx` typed before the search field had focus and failed 3 of 5 runs on `e351c93275`; it waits now, 5 of 5 pass. Tried in a real terminal from source with Vibeterm's route plugin, a fake model and scratch data
+
 ## Timeline
 
 - 2026-12-16 [`ses_d8364b730ffe2xuuSleKn2rg0g`](../sessions/2026-12-16-advanced-options-modal.md) - built on `feat/advanced-options-modal`, not merged into `dev-nowaker` or installed.
 - 2026-12-19 [`ses_d704963e6ffeyPsW2cERRgHmTq`](../sessions/2026-12-19-next-turn-landing.md) - landed on `dev-nowaker` inside `next-turn-admission`; dropped the false "Vibeterm sets 'always'" for `prompt.options_summary` (`26ea86eb47`).
 - 2026-12-19 [`ses_d71ec0aeeffey7ILFyfdD3I4Q5`](../sessions/2026-12-19-next-turn-override.md) - Next turn row under **This session** (`27ddabfae0` by `ses_d7330b9d8ffeRL5ZlHL0O4iIuk`, wired to the engine by `078e45c8ea`).
+- 2026-12-28 [`ses_d4b714b1cffeSeSjHxXuOKHhQg`](https://portal.vibeterm.hania-arch.ts.nowaker.net/session/ses_d4b714b1cffeSeSjHxXuOKHhQg) - Escape goes back, choices say what they come to.
 
 - 2026-12-25 `ses_d8364b730ffe2xuuSleKn2rg0g` - Damian: "move it to the same line as the model provider line, aligned right. rename to: [glyph] Advanced ctrl+o. make consistent with other places in opencode where name is dimmed, and shortcut is white."
 
@@ -96,6 +111,8 @@ Damian, 2026-12-21: “of note is that ctrl+o -> spawn model shows read only now
 **Subtask** is split off (2026-12-25). Damian chose to pick per row, category or named agent, instead of one model for all, so the single Subtask editor and the `experimental.task.modelDefault.resolve` hook behind it are not released. They stay on `advanced-control-model-defaults-r3` (`8ee3cce551`), where the per-row version starts.
 
 **Sending the model's default by name is split off** (2026-12-25), to its own later change. A prompt without a variant gets the agent's own, so Default picked in the prompt still means the agent's effort. Two attempts are on `spawn-default-by-name-draft` (`2f0a0c1750`); both could send `default` for a prompt nobody chose it for, because the pick was kept in a set beside the prompt. The Spawn editor does not need it: Vibeterm names a saved Model's default itself when it spawns.
+
+The home prompt tells the folder its session will start in, as the submit decides it (`newSessionDirectory`), to a source that declares `supportsHomeDirectory`, as Vibeterm's does. For a worktree still to be made there is no folder, and Auto-switch says nothing of what it comes to. The Spawn editor uses the same folder and the same step back (`back` of `dialog.replace`); its own Escape binding per menu is gone.
 
 ## Current maintenance notes
 

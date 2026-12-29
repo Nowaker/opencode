@@ -1,8 +1,8 @@
 import type { TuiSessionModelDefaultProfile, TuiSessionModelDefaultRow } from "@opencode-ai/plugin/tui"
 import { createMemo, type Accessor } from "solid-js"
 import { useTheme } from "../context/theme"
-import { escapeBack, useDialog } from "../ui/dialog"
-import { DialogSelect } from "../ui/dialog-select"
+import { DialogSelect, type DialogSelectRef } from "../ui/dialog-select"
+import { useSessionDialog } from "../ui/session-dialog"
 
 type Field = "agent" | "model" | "variant" | "save" | "inherit"
 type Draft = { agent: string | null; model: string | null; variant: string | null }
@@ -17,6 +17,8 @@ type Props = {
   onBack: () => void
   draft?: Draft
   cursor?: Field
+  /** The search this screen opens with, when a step back returns to it. */
+  filter?: string
   visit?: Visit
 }
 
@@ -29,7 +31,7 @@ const DEFAULT = ""
 // shown as it was saved, marked unavailable, and is never offered. Escape steps back one screen, keeping the draft:
 // from a part's choices to here, on that part, and from here to the advanced options, where the draft is dropped.
 export function DialogSessionModelDefault(props: Props) {
-  const dialog = useDialog()
+  const dialog = useSessionDialog()
   const { theme } = useTheme()
   const visit = props.visit ?? { busy: false }
   const draft = createMemo(() => props.draft ?? fromStored(props.row()?.stored ?? null))
@@ -38,7 +40,8 @@ export function DialogSessionModelDefault(props: Props) {
   const model = (id: string | null) => props.row()?.models.find((item) => item.id === id)
   const variants = (id: string | null) => model(id)?.variants ?? []
 
-  function open(next: { draft?: Draft; cursor?: Field }) {
+  let list: DialogSelectRef<Field> | undefined
+  function open(next: { draft?: Draft; cursor?: Field; filter?: string }) {
     dialog.replace(() => (
       <DialogSessionModelDefault
         row={props.row}
@@ -47,8 +50,13 @@ export function DialogSessionModelDefault(props: Props) {
         visit={visit}
         draft={next.draft}
         cursor={next.cursor}
+        filter={next.filter}
       />
-    ))
+    ), undefined, props.onBack)
+  }
+  const backTo = (draft: Draft, cursor: Field) => {
+    const filter = list?.filter
+    return () => open({ draft, cursor, filter })
   }
 
   function save(profile: TuiSessionModelDefaultProfile | null) {
@@ -74,14 +82,13 @@ export function DialogSessionModelDefault(props: Props) {
       <DialogSelect<string>
         title={`${title}: agent`}
         current={value.agent ?? DEFAULT}
-        bindings={escapeBack(() => open({ draft: value, cursor: "agent" }))}
         options={[
           { title: "Tool's default", value: DEFAULT },
           ...(props.row()?.agents ?? []).map((agent) => ({ title: agent.label, value: agent.id })),
         ]}
         onSelect={(option) => open({ draft: { ...value, agent: option.value || null }, cursor: "agent" })}
       />
-    ))
+    ), undefined, backTo(value, "agent"))
   }
 
   function pickModel() {
@@ -90,7 +97,6 @@ export function DialogSessionModelDefault(props: Props) {
       <DialogSelect<string>
         title={`${title}: model`}
         current={value.model ?? undefined}
-        bindings={escapeBack(() => open({ draft: value, cursor: "model" }))}
         options={(props.row()?.models ?? []).map((item) => ({
           title: item.label,
           value: item.id,
@@ -102,7 +108,7 @@ export function DialogSessionModelDefault(props: Props) {
           open({ draft: { ...value, model: option.value, variant }, cursor: "model" })
         }}
       />
-    ))
+    ), undefined, backTo(value, "model"))
   }
 
   function pickVariant() {
@@ -111,7 +117,6 @@ export function DialogSessionModelDefault(props: Props) {
       <DialogSelect<string>
         title={`${title}: variant`}
         current={value.variant ?? DEFAULT}
-        bindings={escapeBack(() => open({ draft: value, cursor: "variant" }))}
         options={[
           // Auto-switch moves a turn only from an explicit variant.
           { title: "Model's default", value: DEFAULT, footer: "auto-switch stays off" },
@@ -119,7 +124,7 @@ export function DialogSessionModelDefault(props: Props) {
         ]}
         onSelect={(option) => open({ draft: { ...value, variant: option.value || null }, cursor: "variant" })}
       />
-    ))
+    ), undefined, backTo(value, "variant"))
   }
 
   const options = createMemo(() => {
@@ -158,8 +163,9 @@ export function DialogSessionModelDefault(props: Props) {
   return (
     <DialogSelect<Field>
       title={title}
+      ref={(ref) => (list = ref)}
       initialCursor={props.cursor}
-      bindings={escapeBack(props.onBack)}
+      initialFilter={props.filter}
       options={options()}
       emptyView={
         <box paddingLeft={4} paddingRight={4} paddingTop={1}>

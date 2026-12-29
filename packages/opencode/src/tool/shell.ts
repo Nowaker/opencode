@@ -1,4 +1,4 @@
-import { Cause, Deferred, Effect, Exit, Fiber, Latch, Semaphore, Stream } from "effect"
+import { Cause, Deferred, Effect, Exit, Fiber, Latch, Option, Semaphore, Stream } from "effect"
 import os from "os"
 import { createWriteStream } from "node:fs"
 import * as Tool from "./tool"
@@ -32,6 +32,7 @@ import { ShellHandoff } from "./shell/handoff"
 import { ShellBackgroundOutput } from "./shell/background-output"
 import {
   cancelUnsettledForeground,
+  FOREGROUND_RESULT_LIMIT_MS,
   FOREGROUND_TERM_GRACE_MS,
   ForegroundResultOwner,
   ForegroundShellError,
@@ -104,6 +105,18 @@ type Scan = {
 type Chunk = {
   text: string
   size: number
+}
+
+type Metadata = {
+  output: string
+  exit: number | null
+  truncated: boolean
+  /** The command was stopped at its timeout, or the rest of its output was lost then. */
+  timedOut?: boolean
+  background?: boolean
+  jobId?: string
+  outputPath?: string
+  readiness?: "ready" | "exited" | "timeout" | "aborted"
 }
 
 const resolveWasm = (asset: string) => {
@@ -242,6 +255,14 @@ function pathArgs(list: Part[], ps: boolean, cmd = false) {
   return out
 }
 
+function exists(pid: number) {
+  try {
+    return process.kill(pid, 0)
+  } catch (error) {
+    return !(error instanceof Error && "code" in error && error.code === "ESRCH")
+  }
+}
+
 function preview(text: string) {
   if (text.length <= MAX_METADATA_LENGTH) return text
   return "...\n\n" + text.slice(-MAX_METADATA_LENGTH)
@@ -322,6 +343,7 @@ function cmd(shell: string, command: string, cwd: string, env: NodeJS.ProcessEnv
       env,
       stdin: "ignore",
       detached: false,
+      forceKillAfter: FOREGROUND_TERM_GRACE_MS,
     })
   }
 
@@ -331,6 +353,8 @@ function cmd(shell: string, command: string, cwd: string, env: NodeJS.ProcessEnv
     env,
     stdin: "ignore",
     detached: process.platform !== "win32",
+    // Without it the end of the job waits for the process to close, and one that never does keeps its place for good.
+    forceKillAfter: FOREGROUND_TERM_GRACE_MS,
   })
 }
 const parser = lazy(async () => {
@@ -499,9 +523,12 @@ export const ShellTool = Tool.define(
       let outputWasCut = () => false
       const incompleteOutput = () => outputIncomplete || outputWasCut()
       let expired = false
+      // The command had ended, but the rest of its output did not come within the call's limit.
+      let outputLost = false
       let aborted = false
       let capped = false
       let isProcessRunning = Effect.succeed(false)
+      let isExitUnnoticed = Effect.succeed(false)
       let spawnError: string | undefined
       // Undefined means the owned handle has not delivered its exit receipt.
       let exitReceipt: number | null | undefined
@@ -674,7 +701,10 @@ export const ShellTool = Tool.define(
           outputWasCut = () => CrossSpawnSpawner.wasOutputCut(handle)
           const kill = Effect.suspend(() => handle.kill({ forceKillAfter: FOREGROUND_TERM_GRACE_MS }))
           return yield* Effect.gen(function* () {
-            isProcessRunning = handle.isRunning.pipe(Effect.orDie)
+            const isRunning = handle.isRunning.pipe(Effect.orDie)
+            // Without its exit event a process that is gone looks as if it still ran.
+            isExitUnnoticed = Effect.map(isRunning, (running) => running && !exists(handle.pid))
+            isProcessRunning = Effect.map(isRunning, (running) => running && exists(handle.pid))
             exited.spawnedAt = Date.now()
             if (!isBackground && !ctx.abort.aborted) resultOwner?.spawned()
             yield* Deferred.succeed(spawned, undefined)
@@ -886,6 +916,27 @@ export const ShellTool = Tool.define(
         }).pipe(Effect.andThen(Effect.fail(error)))
 
       const deadline = performance.now() + input.timeout + 100
+      // The limit ends the call and not only the wait for its command: whatever is left to do then gets this long.
+      const withinGrace = <A, E, R>(work: Effect.Effect<A, E, R>) =>
+        work.pipe(Effect.timeoutOption(Math.max(0, deadline + FOREGROUND_RESULT_LIMIT_MS - performance.now())))
+      /** Saves output that is too long to be shown, if there is time. Otherwise only its end is kept. */
+      const save = (text: string) => Effect.map(withinGrace(trunc.write(text)), Option.getOrUndefined)
+      /** Fails the call with the output so far. What is left of its command is the registry's to clean up. */
+      const failUnsettled = (reason: ForegroundShellError["reason"], message: string) =>
+        Effect.gen(function* () {
+          yield* cancelUnsettledForeground(background, id, releaseJob)
+          const all = bufferedOutput()
+          const end = tail(all, limits.maxLines, limits.maxBytes)
+          const path = file || (end.cut ? yield* save(all) : undefined)
+          return yield* failForeground(
+            new ForegroundShellError({
+              reason,
+              message: `${message} It may already have taken effect: check before running it again.\n\n${
+                end.text ? `Output so far${path ? `, captured in ${path}` : ""}:\n${end.text}` : "There was no output."
+              }`,
+            }),
+          )
+        })
       const wait = (control?: typeof handoff) =>
         Effect.raceAll([
           background.wait({ id }).pipe(Effect.map(({ info }) => ({ kind: "settled", info }) as const)),
@@ -935,7 +986,7 @@ export const ShellTool = Tool.define(
         preview: last,
         path: file,
         trimmed: cut,
-        partial: incompleteOutput() || ((receipt?.status === "cancelled" || aborted || expired) && !readerFinished),
+        partial: outputLost || incompleteOutput() || ((receipt?.status === "cancelled" || aborted || expired) && !readerFinished),
       })
       let drainedSnapshot: ReturnType<typeof snapshotOutput> | undefined
       if (outcome.kind === "timeout") {
@@ -948,18 +999,25 @@ export const ShellTool = Tool.define(
             exited.code = exitReceipt
             releaseJob()
             // Native teardown can hold outputLock; the in-memory snapshot does not need to join it.
-            drainedSnapshot = yield* Deferred.await(outputDrained).pipe(Effect.map(snapshotOutput))
-          } else if (!running) {
+            outputLost = Option.isNone(yield* withinGrace(Deferred.await(outputDrained)))
+            if (outputLost) receipt = yield* cancelUnsettledForeground(background, id, releaseJob)
+            drainedSnapshot = snapshotOutput()
+          } else if (!hasSpawned) {
             receipt = yield* cancelUnsettledForeground(background, id, releaseJob)
             if (receipt?.status === "cancelled") {
               return yield* failForeground(
-                new ForegroundShellError(
-                  hasSpawned
-                    ? { reason: "missing-exit", message: "Bash exited without a completion receipt." }
-                    : { reason: "missing-spawn", message: "Bash did not acknowledge startup before the deadline." },
-                ),
+                new ForegroundShellError({
+                  reason: "missing-spawn",
+                  message: "Bash did not acknowledge startup before the deadline.",
+                }),
               )
             }
+          } else if (!running) {
+            // Such an exit may only just have happened.
+            const ended = (yield* isExitUnnoticed) ? yield* withinGrace(background.wait({ id })) : Option.none()
+            if (Option.isNone(ended))
+              return yield* failUnsettled("missing-exit", "Bash exited without a completion receipt.")
+            receipt = ended.value.info
           } else if (input.onTimeout === "background" && !BARE_SLEEP.test(input.command.trim())) {
             const choice = yield* Effect.gen(function* () {
               // Reserve promotion before yielding to the registry. Once native exit chooses foreground,
@@ -978,10 +1036,27 @@ export const ShellTool = Tool.define(
               return promoted ? "background" : "settled"
             }).pipe(Effect.uninterruptible)
             if (choice === "background") movedTo = yield* started("timeout")
-            if (choice === "foreground") receipt = (yield* background.wait({ id })).info
+            if (choice === "foreground") {
+              const ended = yield* withinGrace(background.wait({ id }))
+              if (Option.isNone(ended) && exitReceipt === undefined)
+                return yield* failUnsettled("missing-exit", "Bash exited without a completion receipt.")
+              outputLost = Option.isNone(ended)
+              if (exitReceipt !== undefined) exited.code = exitReceipt
+              receipt = Option.isSome(ended)
+                ? ended.value.info
+                : yield* cancelUnsettledForeground(background, id, releaseJob)
+            }
             if (choice === "settled") receipt = yield* background.get(id)
           } else {
-            if (yield* background.cancel(id)) expired = true
+            // The job counts as cancelled at once, but what stops its command may never return.
+            const stopping = yield* background.cancel(id).pipe(Effect.forkDetach({ startImmediately: true }))
+            const stopped = yield* withinGrace(Fiber.join(stopping))
+            if (Option.isNone(stopped))
+              return yield* failUnsettled(
+                "unsettled",
+                `Bash exceeded its timeout of ${input.timeout} ms and could not be stopped, so it may still be running.`,
+              )
+            if (stopped.value) expired = true
             else receipt = yield* background.get(id)
           }
         }
@@ -1001,6 +1076,11 @@ export const ShellTool = Tool.define(
           `shell tool terminated command after exceeding timeout ${input.timeout} ms. If this command is expected to take longer and is not waiting for interactive input, retry with a larger timeout value in milliseconds.`,
         )
       }
+      if (outputLost) {
+        meta.push(
+          `The command ended ${exited.code === null ? "by a signal" : `with exit code ${exited.code}`}, but the rest of its output did not arrive within the timeout of ${input.timeout} ms and is lost. What the command did is done.`,
+        )
+      }
       if (aborted) {
         // A stream that breaks stops its calls too, and nobody asked for that.
         const run = yield* SessionAbort.Current
@@ -1015,17 +1095,19 @@ export const ShellTool = Tool.define(
             : `The command was still running after the timeout of ${input.timeout} ms, so it moved to the background as ${id} instead of being stopped. ${notice(movedTo)}`,
         )
       }
-      const snapshot = drainedSnapshot ?? (yield* outputLock.withPermits(1)(Effect.sync(snapshotOutput)))
+      const snapshot =
+        drainedSnapshot ??
+        Option.getOrElse(yield* withinGrace(outputLock.withPermits(1)(Effect.sync(snapshotOutput))), snapshotOutput)
       const end = tail(snapshot.text, limits.maxLines, limits.maxBytes)
       const truncated = snapshot.trimmed || end.cut || snapshot.partial
-      const outputPath = snapshot.path || (end.cut ? yield* trunc.write(snapshot.text) : undefined)
+      const outputPath = snapshot.path || (end.cut ? yield* save(snapshot.text) : undefined)
 
       let output = end.text
       if (!output) output = "(no output)"
 
       if (truncated && outputPath && !movedTo) {
         output = `...output truncated...\n\n${snapshot.partial ? "Captured" : "Full"} output saved to: ${outputPath}\n\n` + output
-      }
+      } else if (end.cut && !movedTo) output = `...output truncated, and there was no time to save all of it...\n\n` + output
 
       if (meta.length > 0) {
         output += "\n\n<shell_metadata>\n" + meta.join("\n") + "\n</shell_metadata>"
@@ -1036,6 +1118,7 @@ export const ShellTool = Tool.define(
           output: snapshot.preview || preview(output),
           exit: movedTo ? null : exited.code,
           truncated,
+          ...((expired || outputLost) && { timedOut: true }),
           ...(movedTo ? { background: true, jobId: id, outputPath: movedTo } : truncated && outputPath ? { outputPath } : {}),
         },
         output,
@@ -1056,7 +1139,7 @@ export const ShellTool = Tool.define(
           description: prompt.description,
           parameters: prompt.parameters,
           callTimeout: (args) => (typeof args.timeout === "number" ? args.timeout : defaultTimeoutMs),
-          execute: (params: Parameters, ctx: Tool.Context) =>
+          execute: (params: Parameters, ctx: Tool.Context): Effect.Effect<Tool.ExecuteResult<Metadata>> =>
             Effect.gen(function* () {
               const instanceCtx = yield* InstanceState.context
               const cwd = params.workdir

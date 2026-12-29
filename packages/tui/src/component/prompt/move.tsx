@@ -171,13 +171,14 @@ export function usePromptMove(input: { projectID: () => string | undefined; sess
   const pending = createMemo(() => Boolean(homeDestination?.destination()))
   const pendingNew = createMemo(() => homeDestination?.destination()?.type === "new")
 
-  async function getDirectory(context?: string) {
+  /** The folder chosen for a new session; undefined while it is a worktree still to be made. */
+  const directory = createMemo(() => {
     const value = homeDestination?.destination()
-    if (!value) return
-    if (value.type === "directory") {
-      return value.directory
-    }
-    return await create(context)
+    return value?.type === "directory" ? value.directory : undefined
+  })
+
+  async function getDirectory(context?: string) {
+    return directory() ?? (pendingNew() ? await create(context) : undefined)
   }
 
   function startSubmit() {
@@ -202,6 +203,7 @@ export function usePromptMove(input: { projectID: () => string | undefined; sess
   return {
     creating,
     creatingDots,
+    directory,
     finishSubmit,
     getDirectory,
     open,

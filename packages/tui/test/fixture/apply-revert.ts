@@ -103,7 +103,9 @@ export async function withApp(
     plugins?: BuiltinTuiPlugin[]
     /** tui.json settings the scenario runs under, beside the defaults. */
     config?: Parameters<typeof createTuiResolvedConfig>[0]
-    history?: (url: URL, messages: readonly (typeof transcript)[number][]) => Response
+    history?: (url: URL, messages: readonly (typeof transcript)[number][]) => Response | Promise<Response>
+    /** The agent and model the server has on the session's row; none without it. */
+    row?: Pick<Session, "agent" | "model">
     /** Messages the server holds that no page of `history` returned yet. */
     unread?: readonly { readonly info: { readonly id: string } }[]
     /** A message the server fails to read by its ID. */
@@ -124,7 +126,7 @@ export async function withApp(
     },
   }))
   const server = {
-    session: { ...session, revert: options.reverted ? { messageID: "msg_0003" } : undefined },
+    session: { ...session, ...options.row, revert: options.reverted ? { messageID: "msg_0003" } : undefined },
     messages: transcript,
   }
   const events = createEventSource()
@@ -450,12 +452,16 @@ function createRig(input: {
         line.spans.some((span) => span.text.includes(text) && rgb(span.bg).join(",") === expected),
       )
     },
-    /** The drawn foreground of the first span holding `text` on the line that also holds `row`, as 0-255 RGB. */
-    fg(text: string, row = text) {
+    /** The first drawn span holding `text` on the line that also holds `row`. */
+    span(text: string, row = text) {
       const line = input.setup
         .captureSpans()
         .lines.find((item) => item.spans.map((span) => span.text).join("").includes(row) && item.spans.some((span) => span.text.includes(text)))
-      const span = line?.spans.find((item) => item.text.includes(text))
+      return line?.spans.find((item) => item.text.includes(text))
+    },
+    /** That span's foreground, as 0-255 RGB. */
+    fg(text: string, row = text) {
+      const span = this.span(text, row)
       return span && rgb(span.fg)
     },
     /** The text of every crossed-out span on screen. */

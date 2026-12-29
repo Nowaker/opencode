@@ -531,7 +531,7 @@ const mcpDeclared = hangingMcp(150)
 testEffect(limitLayer({ mcp: mcpDeclared.mcp })).live("ends an MCP tool call at its server's tool_timeout", () =>
   Effect.gen(function* () {
     const result = yield* callTool("slow_wait")
-    expect(result).toEqual({ ok: false, error: "tool call exceeded its 150ms limit (config: mcp.slow.tool_timeout)" })
+    expect(result).toEqual({ ok: false, error: expect.stringContaining("tool call exceeded its 150ms limit (config: mcp.slow.tool_timeout)") })
     expect(mcpDeclared.seen.signal?.aborted).toBe(true)
   }),
 )
@@ -544,7 +544,7 @@ testEffect(limitLayer({ mcp: mcpOverridden.mcp, config: { tool_timeout: { slow_w
       const result = yield* callTool("slow_wait")
       expect(result).toEqual({
         ok: false,
-        error: "tool call exceeded its 100ms limit (config: tool_timeout.slow_wait)",
+        error: expect.stringContaining("tool call exceeded its 100ms limit (config: tool_timeout.slow_wait)"),
       })
     }),
 )
@@ -562,7 +562,7 @@ testEffect(limitLayer({ tools: [hangingPlugin], config: { tool_timeout: { defaul
   () =>
     Effect.gen(function* () {
       const result = yield* callTool("hang")
-      expect(result).toEqual({ ok: false, error: "tool call exceeded its 100ms limit (tool default)" })
+      expect(result).toEqual({ ok: false, error: expect.stringContaining("tool call exceeded its 100ms limit (tool default)") })
     }),
 )
 
