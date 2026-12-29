@@ -5,8 +5,8 @@
 - Status: active
 - Integration branch: `dev-nowaker`
 - Development branch(es): `temp-files-rule`
-- First local commit: `369ccc33da`
-- Current local commit(s): `369ccc33da`, `e7b7d9f556`
+- First local commit: `d0eee4e9a4`
+- Current local commit(s): `d0eee4e9a4`, `38f01c043d`, `3ff735c560`
 - Upstream base when introduced: `f5019b302d`
 - Last checked against upstream: TBD
 
@@ -36,8 +36,9 @@ Damian approved the rule on 2026-12-28 (`qst_2ba0648fa001XMjM10m7gOoIhE`).
 
 | Commit | Workday | Change | Stable seam |
 |---|---|---|---|
-| `369ccc33da` | 2026-12-27 | the rule in the tool's description; a private folder without a TMPDIR of its own | `tool/shell/shell.txt`; `tmpRoot` in `packages/core/src/global-path.ts`; `TMPDIR` in `packages/core/src/global.ts` |
-| `e7b7d9f556` | 2026-12-27 | the suites' scratch goes there too when started inside a repository; it went to `/var/tmp` | `packages/core/test/preload.ts`; `packages/opencode/test/lib/temp-outside-repository.ts` |
+| `d0eee4e9a4` | 2026-12-27 | the rule in the tool's description; a private folder without a TMPDIR of its own | `tool/shell/shell.txt`; `tmpRoot` in `packages/core/src/global-path.ts`; `TMPDIR` in `packages/core/src/global.ts` |
+| `38f01c043d` | 2026-12-27 | the suites' scratch goes there too when started inside a repository; it went to `/var/tmp` | `packages/core/test/preload.ts`; `packages/opencode/test/lib/temp-outside-repository.ts` |
+| `3ff735c560` | 2026-12-29 | the description says that what nobody uses there for 3 days may be deleted | `tool/shell/shell.txt` |
 
 ## Verification
 
