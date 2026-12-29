@@ -845,6 +845,8 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
 
         const inStore = (options: string[], command: string[], stdin?: string) =>
           git([...options, ...core, ...args(command)], { cwd: state.worktree, stdin })
+        const different = () =>
+          git([...core, ...args(["diff-files", "--name-only", "-z", ignoreSubmodules, "--", "."])], { cwd: state.directory })
 
         // When this fails, the record also names files that are still there, which does no harm.
         const undone = Effect.fnUntraced(function* (
@@ -882,6 +884,7 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
               snapshot,
               patches,
               git: inStore,
+              different,
               save: (files, kind) => Effect.promise(() => copies.save(files, kind)),
               refused: copies.refused,
             }),
@@ -900,6 +903,7 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
             worktree: state.worktree,
             patches,
             git: inStore,
+            different,
             save: (files: string[], kind?: Item["kind"]) => Effect.promise(() => copies.save(files, kind)),
             refused: copies.refused,
           }
