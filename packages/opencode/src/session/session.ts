@@ -89,6 +89,7 @@ export function fromRow(row: SessionRow): Info {
         partID: row.revert.partID ? PartID.make(row.revert.partID) : undefined,
         snapshot: row.revert.snapshot,
         diff: row.revert.diff,
+        kept: row.revert.kept?.map((id) => MessageID.make(id)),
       }
     : undefined
   return {
@@ -164,6 +165,7 @@ export function toRow(info: Info) {
           partID: info.revert.partID,
           snapshot: info.revert.snapshot,
           diff: info.revert.diff,
+          kept: info.revert.kept?.map((id) => SessionMessage.ID.make(id)),
         }
       : null,
     permission: info.permission,
@@ -292,6 +294,9 @@ const Revert = Schema.Struct({
   partID: optional(PartID),
   snapshot: optional(Schema.String),
   diff: optional(Schema.String),
+  kept: optional(Schema.Array(MessageID)).annotate({
+    description: "Messages stored since the revert that start no turn, such as notices. They are not part of it and stay",
+  }),
 })
 
 export const Model = Schema.Struct({
