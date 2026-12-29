@@ -248,6 +248,7 @@ export type Session = {
     partID?: string
     snapshot?: string
     diff?: string
+    kept?: Array<string>
   }
 }
 
@@ -2595,6 +2596,7 @@ export type GlobalSession = {
     partID?: string
     snapshot?: string
     diff?: string
+    kept?: Array<string>
   }
   project: ProjectSummary | null
 }
@@ -3879,6 +3881,7 @@ export type RevertState = {
   snapshot?: string
   diff?: string
   files?: Array<FileDiff>
+  kept?: Array<string>
 }
 
 export type PermissionV2Source = {
