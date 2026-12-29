@@ -532,12 +532,15 @@ const layer = Layer.effect(
       const newer = (replay ? MessageV2.withoutFailedCompactions(input.messages).filter((msg) => !deferred.has(msg.info.id)) : visible)
         .filter(behind)
       // `cut` checked the message; a revert or removal since then leaves nothing to cut at, so the usual tail applies.
-      const cutIndex = visible.findIndex((msg) => msg.info.id === compactionPart?.cut)
-      const cut = cutIndex > 0 ? compactionPart?.cut : undefined
+      const cursor = older.find((msg) => msg.info.id === compactionPart?.cut) ??
+        queued.find((msg) => msg.info.id === compactionPart?.cut && !behind(msg))
+      const cutIndex = cursor ? older.findIndex((msg) => !MessageV2.isAfter(cursor.info, msg.info)) : -1
+      const headEnd = cursor && cutIndex === -1 ? older.length : cutIndex
+      const cut = headEnd > 0 ? cursor : undefined
       // The tail reaches up to the compaction, so with one the prompt would be there twice, once with the media it was
       // refused for.
       const selected = cut
-        ? { head: visible.slice(0, cutIndex), tail_start_id: cut }
+        ? { head: older.slice(0, headEnd), tail_start_id: older[headEnd]?.info.id }
         : replay ? { head: older, tail_start_id: undefined }
         : yield* select({
             messages: older,
@@ -712,6 +715,7 @@ const layer = Layer.effect(
         const texts = parts.filter((part) => part.type === "text" || part.type === "reasoning")
         for (const part of texts)
           yield* session.removePart({ sessionID: input.sessionID, messageID: msg.id, partID: part.id })
+        delete processor.message.finish
         delete processor.message.time.completed
         yield* session.updateMessage(processor.message)
         return texts.flatMap((part) => (part.type === "text" ? [part.text.trim()] : [])).filter(Boolean).join("\n\n")
@@ -769,7 +773,7 @@ const layer = Layer.effect(
                   messages: [{ role: "user", content: [{ type: "text", text: request.text }] }],
                   model,
                 },
-                { draft, dropped: Deferred.isDone(written) },
+                { draft, deferCompletion: true, dropped: Deferred.isDone(written) },
               )
               const result = yield* (request.refused ? untilWritten(attempt) : attempt).pipe(
                 request.parts > 1 || request.refused
@@ -820,8 +824,14 @@ const layer = Layer.effect(
         return "stop"
       }
       if (summarized.kind === "failed") return "stop"
+      if (!processor.message.finish) {
+        processor.message.error = new NamedError.Unknown({ message: "The summary stream ended without a finish" }).toObject()
+        yield* session.updateMessage(processor.message)
+        return "stop"
+      }
+      const notes: SessionV1.TextPart[] = []
       if (summarized.note)
-        yield* session.updatePart({
+        notes.push({
           id: PartID.ascending(),
           messageID: msg.id,
           sessionID: input.sessionID,
@@ -831,7 +841,7 @@ const layer = Layer.effect(
         })
 
       if (cut) {
-        yield* session.updatePart({
+        notes.push({
           id: PartID.ascending(),
           messageID: parentID,
           sessionID: input.sessionID,
@@ -840,10 +850,10 @@ const layer = Layer.effect(
           metadata: { compaction_note: true },
           text: cutNote({
             at: Date.now(),
-            held: visible.slice(cutIndex),
+            held: [...older.slice(headEnd), ...queued.filter((msg) => !behind(msg) && !MessageV2.isAfter(cut.info, msg.info))],
             failed: [
-              ...messages.slice(messages.findIndex((msg) => msg.info.id === cut)),
-              ...(input.settled ?? []).filter((msg) => MessageV2.isAfter(msg.info, visible[cutIndex]?.info)),
+              ...messages.slice(messages.findIndex((msg) => msg.info.id === cut.info.id)),
+              ...(input.settled ?? []).filter((msg) => MessageV2.isAfter(msg.info, cut.info)),
             ].filter((msg) => msg.info.role === "assistant" && msg.info.summary && msg.info.error).length,
           }),
         })
@@ -861,7 +871,7 @@ const layer = Layer.effect(
           onContinuation: input.onContinuation,
           onCommit: () => { committed = true },
           boundary: {
-            kind: "summarized", after: msg.id, queued, resume, replay, turn: input.turn,
+            kind: "summarized", summary: processor.message, notes, queued, resume, replay, turn: input.turn,
             tooLarge: overflow && (mostlyMedia(history) ? "media" : "tokens"), waits, tailStart,
           },
         }).pipe(

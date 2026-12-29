@@ -281,7 +281,11 @@ function fake(
     retry: undefined,
     updateToolCall: Effect.fn("TestSessionProcessor.updateToolCall")(() => Effect.succeed(undefined)),
     completeToolCall: Effect.fn("TestSessionProcessor.completeToolCall")(() => Effect.void),
-    process: Effect.fn("TestSessionProcessor.process")(() => Effect.succeed(result)),
+    process: Effect.fn("TestSessionProcessor.process")((_, options) => Effect.sync(() => {
+      if (result === "continue" && !options?.draft) msg.finish = "stop"
+      msg.time.completed = Date.now()
+      return result
+    })),
     waitForSnapshots: Effect.void,
   } satisfies SessionProcessorModule.SessionProcessor.Handle
 }

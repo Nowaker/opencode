@@ -80,6 +80,7 @@ export interface ProcessOptions {
   readonly elsewhere?: boolean
   /** The step runs away from the session's own provider, where the same input is sent again only while nothing came of it. */
   readonly away?: boolean
+  readonly deferCompletion?: boolean
   readonly dropped?: Effect.Effect<boolean>
 }
 
@@ -309,6 +310,12 @@ const layer = Layer.effect(
       let acceptedNarrative = false
       let completingText = false
       let draft = false
+      let deferCompletion = false
+      const storedMessage = () => {
+        const message = ctx.assistantMessage
+        if (!deferCompletion || message.error) return message
+        return { ...message, finish: undefined, time: { created: message.time.created } }
+      }
       let overflow: string | undefined
       let hasEffects = false
       let dispatchBlocked = false
@@ -1298,7 +1305,7 @@ const layer = Layer.effect(
               cost: usage.cost,
             } satisfies SessionV1.StepFinishPart
             yield* session.updatePart(finish)
-            yield* session.updateMessage(ctx.assistantMessage)
+            yield* session.updateMessage(storedMessage())
             const start = ctx.snapshot
             ctx.snapshot = undefined
             const patch = start ? recordPatch(start) : undefined
@@ -1458,7 +1465,7 @@ const layer = Layer.effect(
             DatabaseTransaction.boundedBatch(
               database.db,
               Effect.forEach(closing, session.updatePart, { discard: true }).pipe(
-                Effect.andThen(session.updateMessage(ctx.assistantMessage)),
+                Effect.andThen(session.updateMessage(storedMessage())),
               ),
             ),
           ).pipe(Effect.catchTag("SqlError", Effect.die), Effect.withSpan("SessionProcessor.closeStep")),
@@ -1653,6 +1660,7 @@ const layer = Layer.effect(
         elsewhere = options?.elsewhere === true
         away = options?.away === true
         unavailable = false
+        deferCompletion = options?.deferCompletion === true
         overflow = undefined
         ctx.needsCompaction = false
         ctx.refusal = undefined
