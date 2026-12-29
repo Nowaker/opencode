@@ -1,5 +1,5 @@
 /** @jsxImportSource @opentui/solid */
-import { setDefaultTimeout, test } from "bun:test"
+import { expect, setDefaultTimeout, test } from "bun:test"
 import { mountDialog } from "../fixture/dialog"
 
 setDefaultTimeout(30_000)
@@ -29,4 +29,26 @@ test("a grouped list one line high shows the selected row, not the heading over 
   await rig.press("up")
   await rig.press("up")
   await shows("apple")
+})
+
+test.each([
+  { what: "the list starts on a later row", cursor: "leek", text: "pear", takes: "pear" },
+  { what: "the row it was on still exists among the matches", cursor: "pear", text: "le", takes: "leek" },
+])("Enter right after typing takes the first match, when $what", async ({ cursor, text, takes }) => {
+  const { DialogSelect } = await import("../../src/ui/dialog-select")
+  const taken: string[] = []
+  await using app = await mountDialog(
+    () => () => (
+      <DialogSelect<string>
+        title="Quick"
+        initialCursor={cursor}
+        options={["apple", "pear", "leek", "apple leaf"].map((value) => ({ title: value, value }))}
+        onSelect={(option) => taken.push(option.value)}
+      />
+    ),
+    { width: 60, height: 40 },
+  )
+  await app.rig.until("the list", () => app.rig.frame().includes("leek"))
+  await app.rig.typeEnter(text)
+  expect(taken).toEqual([takes])
 })

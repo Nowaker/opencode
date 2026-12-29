@@ -301,6 +301,8 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
       // centers it once the rows are drawn.
       const restored = cursor === undefined ? -1 : flat().findIndex((opt) => isDeepEqual(opt.value, cursor))
       if (restored >= 0) moveTo(restored)
+      // So is the first match, or Enter right after typing would take the row that now stands where the old one stood.
+      else if (filter.length > 0) moveTo(0, false, false)
       setTimeout(() => {
         const cursorIndex = cursor === undefined ? -1 : flat().findIndex((opt) => isDeepEqual(opt.value, cursor))
         if (cursorIndex >= 0) return moveTo(cursorIndex, true)

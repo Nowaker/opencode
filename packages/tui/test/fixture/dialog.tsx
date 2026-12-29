@@ -108,6 +108,13 @@ export async function mountDialog(
       if (key === "up" || key === "down") app.mockInput.pressArrow(key)
       await app.renderOnce()
     },
+    /** Types into the focused filter and presses Enter in the same breath, as a paste or a slow terminal delivers it. */
+    async typeEnter(text: string) {
+      await until("a focused filter", () => app.renderer.currentFocusedRenderable instanceof InputRenderable)
+      for (const key of text) app.mockInput.pressKey(key)
+      app.mockInput.pressEnter()
+      await app.renderOnce()
+    },
     // Types into a picker's filter, which takes focus a tick after the picker mounts, and takes the first match.
     // `gone` is a choice the filter must have hidden before Enter, so Enter takes the match. A replaced screen's
     // filter keeps the focus, neither destroyed nor blurred, until the new screen's filter takes it a tick after
