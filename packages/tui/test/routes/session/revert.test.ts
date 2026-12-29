@@ -198,6 +198,17 @@ describe("revertSession", () => {
     expect(rig.toasts).toEqual([{ variant: "error", message: "Session is busy: ses_test" }])
   })
 
+  test("taking back a message stored since the undo leaves the undo where it is", async () => {
+    const rig = harness({ messageID: "msg_2", kept: ["msg_5", "msg_6", "msg_7"] })
+    const pending = revertSession({ ...rig.deps, sessionID, messageID: "msg_6", files: false })
+    expect(rig.store.session[0].revert).toEqual({ messageID: "msg_2", kept: ["msg_5"] })
+    expect(await pending).toBe(true)
+
+    rig.answer.result = { error: { message: "boom" } }
+    expect(await revertSession({ ...rig.deps, sessionID, messageID: "msg_5", files: false })).toBe(false)
+    expect(rig.store.session[0].revert).toEqual({ messageID: "msg_2", kept: ["msg_5"] })
+  })
+
   test("leaves a newer state alone when it rolls back", async () => {
     const rig = harness()
     let fail: (value: { error: unknown }) => void = () => {}
