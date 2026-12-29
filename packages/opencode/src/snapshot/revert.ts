@@ -553,13 +553,28 @@ const undoneVersions = Effect.fnUntraced(function* (
       )
       const known = chunk.filter((rel) => ids.has(rel))
       if (!known.length) continue
-      // With the filters git uses to store a file. If one cannot be read, all of the chunk count as edited.
-      const now = yield* input.git([], ["hash-object", "--", ...known])
-      const current = now.code === 0 ? now.text.split("\n") : []
-      for (const [index, rel] of known.entries())
-        if (current[index] === ids.get(rel) && (yield* kind(path.join(input.worktree, rel))) === "file") result.add(rel)
+      // If one cannot be read, all of the chunk count as edited.
+      const hashes = Effect.fnUntraced(function* (...options: string[]) {
+        const now = yield* input.git([], ["hash-object", ...options, "--", ...known])
+        return now.code === 0 ? now.text.split("\n") : []
+      })
+      const plain = yield* hashes("--no-filters")
+      const stored = yield* hashes()
+      for (const [index, rel] of known.entries()) {
+        if ((yield* kind(path.join(input.worktree, rel))) !== "file") continue
+        // A filter can drop a part of the file, such as a notebook's output, and an edit to it as well. The file then
+        // counts only when it is what git writes for the stored version.
+        if (plain[index] === ids.get(rel) || (stored[index] === ids.get(rel) && (yield* asWritten(input, hash, rel))))
+          result.add(rel)
+      }
     }
   return result
+})
+
+const asWritten = Effect.fnUntraced(function* (input: Pick<Input, "worktree" | "git">, hash: string, rel: string) {
+  const written = yield* input.git([], ["cat-file", "--filters", `${hash}:${rel}`])
+  const now = yield* attempt(() => fs.readFile(path.join(input.worktree, rel)))
+  return written.code === 0 && !(now instanceof Error) && now.equals(written.stdout)
 })
 
 /**

@@ -1879,6 +1879,77 @@ describe("revert + compact workflow", () => {
       ),
     )
 
+  const storeOf = (dir: string) =>
+    Effect.promise(async () => {
+      const root = path.join(Global.Path.data, "snapshot")
+      const stores = (await fs.readdir(root)).map((project) => path.join(root, project, Hash.fast(dir)))
+      return stores.find((store) => existsSync(store))!
+    })
+  /** Filters for *.nb, as from the user's own git configuration, which the snapshot store reads too. */
+  const notebookFilter = Effect.fnUntraced(function* (dir: string, clean: string, smudge: string) {
+    yield* write(path.join(dir, ".gitattributes"), "*.nb filter=notebook\n")
+    yield* (yield* Snapshot.Service).track()
+    const store = yield* storeOf(dir)
+    yield* Effect.promise(async () => {
+      await $`git --git-dir ${store} config filter.notebook.clean ${clean}`.quiet()
+      await $`git --git-dir ${store} config filter.notebook.smudge ${smudge}`.quiet()
+    })
+  })
+
+  it.live(
+    "a redo saves an edit that git's filters leave out of a file",
+    provideTmpdirInstance(
+      (dir) =>
+        Effect.gen(function* () {
+          const session = yield* Session.Service
+          const revert = yield* SessionRevert.Service
+          const file = path.join(dir, "a.nb")
+          yield* notebookFilter(dir, "sed /^out:/d", "cat")
+          yield* write(file, "code 1\n")
+          const sid = (yield* session.create({})).id
+          const one = yield* prompt(sid, dir)
+          yield* fileStep(one.a, file, { next: "code 2\n" })
+          yield* revert.revert({ sessionID: sid, messageID: one.u.id })
+          const [first] = yield* undosOf(sid)
+          yield* write(file, "code 1\nout: THE USER'S\n")
+
+          yield* revert.unrevert({ sessionID: sid })
+
+          expect(yield* read(file)).toBe("code 2\n")
+          const undo = (yield* undosOf(sid)).find((item) => item.id !== first!.id)
+          expect(undo?.files.map((item) => [item.path, item.kind])).toEqual([["a.nb", "overwritten"]])
+          yield* recoverAll(undo!)
+          expect(yield* read(path.join(dir, "a.recovered.nb"))).toBe("code 1\nout: THE USER'S\n")
+        }),
+      { git: true },
+    ),
+  )
+
+  it.live(
+    "a redo takes no file for edited that git's filters wrote differently than it is stored",
+    provideTmpdirInstance(
+      (dir) =>
+        Effect.gen(function* () {
+          const session = yield* Session.Service
+          const revert = yield* SessionRevert.Service
+          const file = path.join(dir, "a.nb")
+          yield* notebookFilter(dir, "tr A-Z a-z", "tr a-z A-Z")
+          yield* write(file, "ONE\n")
+          const sid = (yield* session.create({})).id
+          const one = yield* prompt(sid, dir)
+          yield* fileStep(one.a, file, { next: "TWO\n" })
+          yield* revert.revert({ sessionID: sid, messageID: one.u.id })
+          expect(yield* read(file)).toBe("ONE\n")
+
+          yield* revert.unrevert({ sessionID: sid })
+
+          expect(yield* read(file)).toBe("TWO\n")
+          expect(yield* undosOf(sid)).toHaveLength(1)
+        }),
+      { git: true },
+    ),
+  )
+
   it.live(
     "a redo keeps edits that cannot be saved and tells",
     provideTmpdirInstance(
