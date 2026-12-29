@@ -394,7 +394,7 @@ export interface Hooks {
     },
   ) => Promise<void>
   "experimental.chat.messages.transform"?: (
-    input: { autoSwitch?: AutoSwitchContext },
+    input: { autoSwitch?: AutoSwitchContext; compactionID?: string },
     output: {
       messages: {
         info: Message

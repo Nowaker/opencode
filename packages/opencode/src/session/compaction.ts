@@ -153,10 +153,14 @@ function hookModel(model: Provider.Model) {
   }
 }
 
-function projectHistoricalPrompt(source: SessionV1.WithParts, transformed: SessionV1.WithParts[]) {
+function indexTransformed(messages: SessionV1.WithParts[]) {
+  const index = new Map<MessageID, SessionV1.WithParts | undefined>()
+  for (const msg of messages) index.set(msg.info.id, index.has(msg.info.id) ? undefined : msg)
+  return index
+}
+
+function projectHistoricalPrompt(source: SessionV1.WithParts, msg: SessionV1.WithParts | undefined) {
   const { id, sessionID } = source.info
-  const matches = transformed.filter((msg) => msg.info.id === id)
-  const msg = matches.length === 1 ? matches[0] : undefined
   const original = new Set(source.parts.flatMap((part) =>
     part.type === "text" && part.sessionID === sessionID && part.messageID === id ? [part.id] : [],
   ))
@@ -592,13 +596,14 @@ const layer = Layer.effect(
       const conversationModel = yield* provider
         .getModel(continueAs.model.providerID, continueAs.model.modelID)
         .pipe(Effect.catch(() => Effect.succeed(undefined)))
-      const transform = Effect.fnUntraced(function* (messages: SessionV1.WithParts[]) {
-        const output = yield* plugin.trigger("experimental.chat.messages.transform", {}, { messages: structuredClone(messages) })
+      const transform = Effect.fnUntraced(function* (messages: SessionV1.WithParts[], context: { compactionID?: string }) {
+        const output = yield* plugin.trigger("experimental.chat.messages.transform", context, { messages: structuredClone(messages) })
         return output.messages
       })
       // The summary (including provider retries) and hook readers share this one transform of the head.
-      const transformedHead = yield* Effect.cached(transform(selected.head))
-      const headIDs = new Set(selected.head.map((msg) => msg.info.id))
+      const transformedHead = yield* Effect.cached(transform(selected.head, {}))
+      const transformedHeadIndex = yield* Effect.cached(transformedHead.pipe(Effect.map(indexTransformed)))
+      const headByID = new Map(selected.head.map((msg) => [msg.info.id, msg]))
       const bridge = yield* EffectBridge.make()
       const projected = new Map<string, ReturnType<typeof projectHistoricalPrompt> | undefined>()
       const decodeID = Schema.decodeUnknownOption(MessageID)
@@ -613,9 +618,8 @@ const layer = Layer.effect(
             if (projected.has(id)) continue
             const parsed = decodeID(id)
             if (Option.isNone(parsed)) continue
-            const source = Option.getOrUndefined(yield* MessageV2.get({ sessionID: input.sessionID, messageID: parsed.value }).pipe(
+            const source = headByID.get(parsed.value) ?? (yield* MessageV2.getUserText({ sessionID: input.sessionID, messageID: parsed.value }).pipe(
               Effect.provideService(Database.Service, database),
-              Effect.option,
             ))
             if (source?.info.role !== "user" || source.info.id !== id || source.info.sessionID !== input.sessionID) {
               projected.set(id, undefined)
@@ -623,12 +627,15 @@ const layer = Layer.effect(
             }
             sources.push(source)
           }
-          const outside = sources.filter((msg) => !headIDs.has(msg.info.id))
-          const head = sources.length > outside.length ? yield* transformedHead : []
-          const historical = outside.length ? yield* transform(outside.sort((a, b) => compareMessageTime(a.info, b.info))) : []
+          const outside = sources.filter((msg) => !headByID.has(msg.info.id))
+          const head = sources.length > outside.length ? yield* transformedHeadIndex : undefined
+          const historical = outside.length
+            ? indexTransformed(yield* transform(outside.sort((a, b) => compareMessageTime(a.info, b.info)), { compactionID: parentID }))
+            : undefined
           for (const source of sources) {
-            const result = headIDs.has(source.info.id) ? head : historical
-            projected.set(source.info.id, projectHistoricalPrompt(source, result))
+            const id = source.info.id
+            const result = headByID.has(id) ? head : historical
+            projected.set(id, projectHistoricalPrompt(source, result?.get(id)))
           }
           return structuredClone(requested.flatMap((id) => projected.get(id) ?? []))
         })))

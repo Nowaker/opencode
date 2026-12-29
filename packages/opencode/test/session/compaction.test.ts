@@ -476,6 +476,12 @@ itCompaction.live("projects requested historical prompts on first and repeated c
     const session = yield* ssn.create({})
     const foreign = yield* ssn.create({})
     const old = yield* createUserMessage(session.id, text)
+    const diff = { file: "fixture.txt", before: "before", after: "after", patch: "fixture diff", additions: 1, deletions: 1 }
+    yield* ssn.updateMessage({ ...old, summary: { diffs: [diff] } })
+    const file = yield* ssn.updatePart({
+      id: PartID.ascending(), messageID: old.id, sessionID: session.id, type: "file",
+      mime: "image/png", url: "data:image/png;base64,AAAA",
+    })
     const removed = yield* createUserMessage(session.id, "fixture removed by transform")
     const other = yield* createUserMessage(foreign.id, marker)
     yield* Effect.promise(async () => {
@@ -486,10 +492,10 @@ itCompaction.live("projects requested historical prompts on first and repeated c
       await Bun.write(firstPlugin, `export default async (plugin) => {
         const hits = []
         return {
-          "experimental.chat.messages.transform": async (_, { messages }) => {
+          "experimental.chat.messages.transform": async (input, { messages }) => {
             for (const { info, parts } of messages) for (const part of parts) {
               if (info.id !== ${JSON.stringify(old.id)} || part.type !== "text") continue
-              hits.push(info.id)
+              hits.push({ input, types: parts.map((part) => part.type), patch: info.summary?.diffs?.[0]?.patch })
               part.text = part.text.replace(${JSON.stringify(marker)}, "fixture-intermediate")
                 + " [transformed]"
             }
@@ -513,27 +519,32 @@ itCompaction.live("projects requested historical prompts on first and repeated c
         },
       })`)
     })
-    const checkProjection = (count: number, partID: string | undefined) => Effect.promise(async () => {
+    const checkProjection = (compactionID: string | undefined, partID: string | undefined) => Effect.promise(async () => {
       const rows = [
         { id: old.id, parts: [{ id: partID, type: "text", text: text.replace(marker, "fixture-masked") + " [transformed]" }] },
         { id: removed.id, parts: [] },
       ]
       expect(await Bun.file(report).json()).toEqual({ capability: 1, rows, again: rows })
-      expect(await Bun.file(calls).json()).toEqual(Array.from({ length: count }, () => old.id))
+      expect(await Bun.file(calls).json()).toEqual([
+        { input: {}, types: ["text", "file"] },
+        ...(compactionID ? [{ input: { compactionID }, types: ["text"] }] : []),
+      ])
     })
     yield* createCompactionMarker(session.id)
     const first = yield* ssn.messages({ sessionID: session.id })
     const originalPartID = first.find((msg) => msg.info.id === old.id)?.parts[0]?.id
     yield* SessionCompaction.use.process({ parentID: first.at(-1)!.info.id, messages: first, sessionID: session.id, auto: false })
-    yield* checkProjection(1, originalPartID)
+    yield* checkProjection(undefined, originalPartID)
     yield* createUserMessage(session.id, "latest turn")
     yield* createCompactionMarker(session.id)
     const second = MessageV2.filterCompacted(yield* MessageV2.stream(session.id))
     expect(second.some((msg) => msg.info.id === old.id)).toBe(false)
     yield* SessionCompaction.use.process({ parentID: second.at(-1)!.info.id, messages: second, sessionID: session.id, auto: false })
-    yield* checkProjection(2, originalPartID)
-    const stored = (yield* ssn.messages({ sessionID: session.id })).find((msg) => msg.info.id === old.id)
-    expect(stored?.parts[0]).toMatchObject({ type: "text", text })
+    yield* checkProjection(second.at(-1)!.info.id, originalPartID)
+    const database = yield* Database.Service
+    const stored = yield* MessageV2.get({ sessionID: session.id, messageID: old.id }).pipe(Effect.provideService(Database.Service, database))
+    expect(stored.parts).toEqual([expect.objectContaining({ type: "text", text }), file])
+    expect(stored.info).toMatchObject({ summary: { diffs: [diff] } })
   }).pipe(withCompaction({ llm: stub.llmLayer }))
 }))
 
@@ -2350,6 +2361,15 @@ describe("session.compaction of a conversation larger than the model", () => {
   itCompaction.instance("is asked for in a smaller request when the model refuses it", () => {
     const stub = llm()
     const sent: string[] = []
+    const transformInputs: unknown[] = []
+    const plugin = Layer.mock(Plugin.Service)({
+      trigger: <Name extends string, Input, Output>(name: Name, input: Input, output: Output) => {
+        if (name === "experimental.chat.messages.transform") transformInputs.push(input)
+        return Effect.succeed(output)
+      },
+      list: () => Effect.succeed([]),
+      init: () => Effect.void,
+    })
     stub.push(refuse(sent, "prompt is too long: 64000 tokens > 32000 maximum"))
     stub.push(reply("the summary", (input) => sent.push(promptText(input))))
     return Effect.gen(function* () {
@@ -2363,13 +2383,14 @@ describe("session.compaction of a conversation larger than the model", () => {
 
       expect(yield* run(session.id)).toBe("continue")
       expect(sent).toHaveLength(2)
+      expect(transformInputs).toEqual([{}])
       expect(bytes(sent[1])).toBeLessThanOrEqual(bytes(sent[0]) * 0.45)
       const [stored, ...others] = yield* summaries(session.id)
       expect(others).toEqual([])
       expect(stored.info).toMatchObject({ finish: "stop", error: undefined })
       expect(texts(stored)[0]).toBe("the summary")
       expect(errors).toEqual([])
-    }).pipe(withCompaction({ llm: stub.llmLayer, provider: small() }))
+    }).pipe(withCompaction({ llm: stub.llmLayer, provider: small(), plugin }))
   })
 
   itCompaction.instance("fails after three smaller requests were refused as well", () => {
