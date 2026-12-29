@@ -6,7 +6,7 @@ import { findContrast } from "../routes/session/find-contrast"
 import type { DialogSelectRow } from "../ui/dialog-select"
 import { contrast } from "../util/contrast"
 import { matchedPositions, searchWords, type SearchedModel } from "../util/model-search"
-import { join, shorten, slice, tellingSpans, width, type MarkedText } from "../util/marked-text"
+import { differingSpans, join, leastWidth, shorten, slice, tellingSpans, width, type MarkedText, type Span } from "../util/marked-text"
 import { stringWidth } from "../util/tool-input"
 
 /** What a model list's line shows. */
@@ -23,8 +23,8 @@ export type ModelLine = {
 
 type Style = Pick<TextChunk, "fg" | "bg" | "attributes">
 
-/** The search of a model list and how its lines are drawn, with the letters the search matched highlighted. */
-export function createModelLines(query: Accessor<string>) {
+/** The search of a list of these models and how its lines are drawn, with the letters the search matched highlighted. */
+export function createModelLines(query: Accessor<string>, listed: Accessor<readonly { model: SearchedModel }[]>) {
   const sync = useSync()
   const { theme } = useTheme()
   const words = createMemo(() => searchWords(query()), [], { equals: (a, b) => a.join(" ") === b.join(" ") })
@@ -37,6 +37,7 @@ export function createModelLines(query: Accessor<string>) {
   const telling = createMemo(() => ({
     ids: tellingSpans(sync.data.provider.map((provider) => provider.id)),
     names: tellingSpans(sync.data.provider.map((provider) => provider.name)),
+    twins: twinSpans(listed().map((item) => item.model)),
   }))
   return {
     words,
@@ -88,6 +89,22 @@ export function matchStyle(theme: Theme, state: DialogSelectRow["state"]): Style
 
 const block = (fg: RGBA, bg: RGBA): Style => ({ fg: findContrast(fg, bg), bg, attributes: TextAttributes.BOLD })
 
+/** For the ID of each model whose provider has another one of the same name: what in its model ID tells them apart. */
+function twinSpans(models: readonly SearchedModel[]): ReadonlyMap<string, Span> {
+  return new Map(
+    Object.values(Object.groupBy(models, (model) => `${model.providerID.text}\n${model.name.text}`)).flatMap(
+      (twins = []) => {
+        if (twins.length === 1) return []
+        const spans = differingSpans(twins.map((model) => model.modelID.text))
+        return twins.flatMap((model) => {
+          const span = spans.get(model.modelID.text)
+          return span ? [[model.id.text, span] as const] : []
+        })
+      },
+    ),
+  )
+}
+
 const GAP = 2
 // Fewer columns than these say nothing about an ID or a cut provider ID.
 const MIN_ID = 12
@@ -100,6 +117,7 @@ const MODEL = { share: 0.8 }
 /**
  * The line's parts in `columns`. The provider is cut before the model, down to what still tells it from others. An ID
  * at the right edge has only the room the rest leaves it, and is left out if cut where the line names both already.
+ * A model with the same name as another one of its provider always has its ID there, with room for what differs.
  */
 function layoutModelLine(
   line: ModelLine,
@@ -110,7 +128,7 @@ function layoutModelLine(
   }: {
     words: readonly string[]
     columns: number
-    telling: Record<"ids" | "names", ReturnType<typeof tellingSpans>>
+    telling: Record<"ids" | "names" | "twins", ReadonlyMap<string, Span>>
   },
 ): MarkedText[] {
   const model = line.model
@@ -143,17 +161,24 @@ function layoutModelLine(
     const slash = of.providerID.text.length
     const name = slice(whole, slash + 1)
     const provider = Math.max(least, room - width(name) - 1)
-    if (provider < 1) return shorten(name, room, MODEL)
+    const cut = { ...MODEL, telling: telling.twins.get(of.id.text) }
+    if (provider < 1) return shorten(name, room, cut)
     return join(
       shorten(slice(whole, 0, slash), least || provider >= MIN_CUT ? provider : 1, {
         telling: telling.ids.get(of.providerID.text),
       }),
       slice(whole, slash, slash + 1),
-      shorten(name, room - provider - 1, MODEL),
+      shorten(name, room - provider - 1, cut),
     )
   }
   const text = typeof line.end === "string" ? part(line.end, [], "end") : undefined
-  const room = columns - (text ? width(text) + GAP : 0)
+  const whole = columns - (text ? width(text) + GAP : 0)
+  const twin = line.label === "name" ? telling.twins.get(model.id.text) : undefined
+  // A long difference leaves the names half of the line.
+  const reserved = twin
+    ? Math.min(Math.max(Math.min(MIN_ID, stringWidth(model.modelID.text)), leastWidth(model.modelID.text, twin)) + GAP, Math.floor(whole / 2))
+    : 0
+  const room = whole - reserved
   const note = line.note ? part(` ${line.note}`, [], "detail") : undefined
 
   const left = () => {
@@ -178,18 +203,21 @@ function layoutModelLine(
   }
   const parts = left()
   const used = parts.reduce((sum, item) => sum + width(item), 0)
-  const spare = columns - used - GAP
+  const spare = whole - used - GAP
   const trailing = () => {
-    if (!line.end || typeof line.end === "string") return
-    const whole = id(line.end, "end")
-    if (width(whole) <= spare) return whole
-    if (line.provider || spare < MIN_ID) return
+    const of = twin ? model : line.end
+    if (!of || typeof of === "string") return
+    const full = id(of, "end")
+    if (width(full) <= spare) return full
+    if (!twin && (line.provider || spare < MIN_ID)) return
     // A heading names the provider of the line's own model, but not that of another one.
-    return shortenID(whole, line.end, spare, line.end === model ? 0 : leastProvider(line.end.providerID.text, spare))
+    return shortenID(full, of, spare, of === model ? 0 : leastProvider(of.providerID.text, spare))
   }
-  const end = text ?? trailing()
-  if (!end) return parts
-  return [...parts, part(" ".repeat(Math.max(0, columns - used - width(end)))), end]
+  const shown = trailing()
+  if (!shown && !text) return parts
+  const end = [...(shown ? [shown] : []), ...(shown && text ? [part(" ".repeat(GAP))] : []), ...(text ? [text] : [])]
+  const taken = end.reduce((sum, item) => sum + width(item), used)
+  return [...parts, part(" ".repeat(Math.max(0, columns - taken))), ...end]
 }
 
 const leastProvider = (provider: string, room: number) => Math.min(stringWidth(provider), Math.ceil(room * PROVIDER))

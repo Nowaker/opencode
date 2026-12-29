@@ -3,7 +3,7 @@ import { stringWidth } from "./tool-input"
 /** A stretch of a line. `marks` is as long as `text`, with a "^" under every matched letter. */
 export type MarkedText = { readonly text: string; readonly marks: string; readonly weak?: "detail" | "end" }
 
-type Span = { readonly start: number; readonly end: number }
+export type Span = { readonly start: number; readonly end: number }
 
 const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" })
 const ELLIPSIS: MarkedText = { text: "…", marks: " " }
@@ -53,6 +53,41 @@ export function tellingSpans(texts: readonly string[]): ReadonlyMap<string, Span
     }),
   )
 }
+
+// A version stays whole: the "6" of "5.6" alone reads as another one.
+const WORD_BEFORE = /(?:\d+[.-](?=\d{1,2}(?!\d)))?[\p{L}\p{N}]+[^\p{L}\p{N}]*$/u
+
+/** Where these texts differ, for `shorten` to keep: from the word the first difference is in or behind to the last one. */
+export function differingSpans(texts: readonly string[]): ReadonlyMap<string, Span> {
+  const shortest = Math.min(...texts.map((text) => text.length))
+  const common = (at: (text: string, index: number) => string, most: number) => {
+    const index = Array.from({ length: most }, (_, index) => index).find((index) =>
+      texts.some((text) => at(text, index) !== at(texts[0], index)),
+    )
+    return index ?? most
+  }
+  const before = common((text, index) => text[index], shortest)
+  const behind = common((text, index) => text[text.length - 1 - index], shortest - before)
+  return new Map(
+    texts.map((text) => {
+      const last = text.length - behind
+      return [
+        text,
+        {
+          start: before - (text.slice(0, before).match(WORD_BEFORE)?.[0].length ?? 0),
+          end: last + (text.slice(last).match(/^[^\p{L}\p{N}]*[\p{L}\p{N}]+/u)?.[0].length ?? 0),
+        },
+      ] as const
+    }),
+  )
+}
+
+/** The columns `shorten` needs to keep this span of the text. */
+export const leastWidth = (text: string, telling: Span) =>
+  Math.min(
+    stringWidth(text),
+    MIN_START + 1 + stringWidth(text.slice(telling.start, telling.end)) + (telling.end < text.length ? 1 : 0),
+  )
 
 /**
  * The text in `room` columns: its start always, then what tells it from others, then the matched letters as far as

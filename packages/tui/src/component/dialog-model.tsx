@@ -36,7 +36,6 @@ export function DialogModel(props: {
   const toast = useToast()
   const tuiConfig = useTuiConfig()
   const [query, setQuery] = createSignal(props.filter ?? "")
-  const lines = createModelLines(query)
   const sessionID = createMemo(() => (route.data.type === "session" ? route.data.sessionID : undefined))
   const request = cybersecTransport(sdk)
   const cybersec = createCybersecPreservation({
@@ -78,6 +77,7 @@ export function DialogModel(props: {
       ),
     ),
   )
+  const lines = createModelLines(query, models)
 
   const popularProviders = createMemo(() => {
     if (connected()) return []

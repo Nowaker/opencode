@@ -366,9 +366,49 @@ test.each(pickers)("%s: a filtered line shows its ID whole or not at all", async
   await withApp({ width: 120, height: 60, providers, nextTurn: owner().source }, async (rig) => {
     await open(rig, picker)
     await search(rig, picker, "opus")
-    for (const line of models(rig, picker)) expect(line).not.toContain("…")
+    const lines = models(rig, picker)
+    for (const line of lines) expect(line).not.toContain("…")
+    const opus = lines.filter((line) => line.startsWith("Claude Opus 5.6 "))
+    expect(opus).toHaveLength(2)
+    expect(opus[0]).not.toBe(opus[1])
   })
 })
+
+// Each two share their name, and their IDs differ only at the end or only in the middle.
+const twins = [
+  {
+    id: "openrouter",
+    name: "OpenRouter",
+    models: [
+      { id: "anthropic/claude-opus-5.6", name: "Claude Opus 5.6", release_date: "2026-11-01" },
+      { id: "anthropic/claude-opus-5.6:free", name: "Claude Opus 5.6", release_date: "2026-11-01" },
+      { id: "anthropic/claude-opus-5.6-20261101-extended-v1:0", name: "Claude Opus 5.6 Dated", release_date: "2026-11-01" },
+      { id: "anthropic/claude-opus-5.6-20261221-extended-v1:0", name: "Claude Opus 5.6 Dated", release_date: "2026-11-01" },
+    ],
+  },
+]
+
+test.each(pickers.flatMap((picker) => [60, 44].map((width) => [picker, width] as const)))(
+  "%s: models of one provider with the same name say which is which at %i columns",
+  async (picker, width) => {
+    const tellsApart = (lines: string[], provider: string) => {
+      for (const id of ["5\\.6", "5\\.6:free", "20261101\\S*", "20261221\\S*"])
+        expect(lines.filter((line) => new RegExp(`^${provider}.*[^:]\\b${id}$`).test(line))).toHaveLength(1)
+      expect(new Set(lines).size).toBe(4)
+    }
+    await withApp({ width, height: 60, providers: twins, nextTurn: owner().source }, async (rig) => {
+      await open(rig, picker)
+      tellsApart(models(rig, picker).filter((line) => line.startsWith("Claude")), "Claude")
+      await search(rig, picker, "opus")
+      tellsApart(models(rig, picker), "Clau.* Open")
+    })
+    await withApp({ width, height: 60, providers: twins, nextTurn: owner().source, config: byID }, async (rig) => {
+      await open(rig, picker)
+      await search(rig, picker, "opus")
+      tellsApart(models(rig, picker), "openrouter/")
+    })
+  },
+)
 
 // A dialog that puts its cursor somewhere in a timer set it when the filter changed. One set now runs after it.
 const settled = () => new Promise((resolve) => setTimeout(resolve, 1))

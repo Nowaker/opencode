@@ -175,7 +175,6 @@ function ModelSelect(props: { current?: ModelChoice; onSelect: (model: ModelChoi
   const sync = useSync()
   const tuiConfig = useTuiConfig()
   const [query, setQuery] = createSignal("")
-  const lines = createModelLines(query)
   const label = () => tuiConfig.model_label ?? "name"
   const key = (model: ModelChoice) => `${model.providerID}/${model.modelID}`
 
@@ -194,6 +193,7 @@ function ModelSelect(props: { current?: ModelChoice; onSelect: (model: ModelChoi
       }),
     ),
   )
+  const lines = createModelLines(query, models)
   const session = createMemo(() => {
     const title = "Session's model"
     const model = searchedModel({ providerID: "", modelID: "", provider: "", name: title })
