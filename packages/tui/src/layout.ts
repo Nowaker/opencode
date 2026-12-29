@@ -115,6 +115,8 @@ export const StartupNotice = {
   elsewhere: "Typed for another session, not submitted",
   unknown: "Not run: no such command here",
   unavailable: "Agent/model you chose is not available here",
+  reading: "Reading commands…",
+  unread: "Commands aren't loaded yet, press Enter again",
   sessionLoading: "Loading session…",
   gap: 1,
 } as const
