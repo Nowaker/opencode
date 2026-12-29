@@ -242,3 +242,39 @@ test.each([
     await rig.until("the route line", () => rig.frame().includes(route))
   })
 })
+
+test("a session option the host saved is shown, and auto-switch is asked again: the host can change it without an event", async () => {
+  const server = { status: status({ enabled: true }) }
+  const option = (value: string, label: string) => ({
+    sessionID,
+    rows: [{
+      key: "session.autoSwitchWhen", scope: "session" as const, label: "Auto-switch when", value, resolved: label, summary: label,
+      source: { kind: "session", label: "this session" }, changed: false, editable: true,
+      choices: [{ value: "low", label: "When low" }, { value: "never", label: "Not at all" }],
+    }],
+  })
+  await withApp({ width: 100, autoSwitch: () => json(server.status) }, async (rig) => {
+    await rig.ready("second answer")
+    const written: unknown[] = []
+    const host = { option: option("low", "When low") }
+    rig.api.sessionOptions.register({
+      read: async () => host.option,
+      write: async (input) => {
+        written.push(input)
+        server.status = status({ enabled: false, revision: 4, preference: "off", reason: "session-off" })
+        return (host.option = option("never", "Not at all"))
+      },
+    })
+    await rig.press(CTRL_O)
+    await rig.until("the host's row", () => rig.filterFocused() && sessionRow(rig.frame(), "Auto-switch when").includes("When low"))
+    expect(switchRow(rig.frame())).toContain("On")
+    await rig.click("Auto-switch when")
+    await rig.until("its choices", () => rig.filterFocused() && rig.frame().includes("Not at all") && !rig.frame().includes("This session"))
+    await rig.press("Not at all")
+    await rig.press(ENTER)
+    await rig.until("the write", () => written.length === 1)
+    if (!rig.frame().includes("This session")) await rig.press(CTRL_O)
+    await rig.until("the option and auto-switch as the host left them", () =>
+      sessionRow(rig.frame(), "Auto-switch when").includes("Not at all") && switchRow(rig.frame()).includes("Off"))
+  })
+})

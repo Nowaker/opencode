@@ -974,3 +974,37 @@ test("a plan_exit that pruning publishes again does not change the agent", async
     expect(await picked(rig, 1)).toEqual({ ...initial, agent: "plan" })
   })
 })
+
+test("a model chosen by hand marks the text of the next prompt only, also the model it already was", async () => {
+  await withApp({ width: 120, turns: true, choices: true }, async (rig) => {
+    await rig.ready("second answer")
+    const send = async (text: string) => {
+      const before = rig.posts(promptPath)
+      const sent = rig.gate(promptPath)
+      await rig.press(text)
+      await rig.press(ENTER)
+      await rig.until(`"${text}" to reach the server`, () => rig.posts(promptPath) === before + 1)
+      const body = rig.bodies(promptPath).at(-1)
+      sent.resolve(json({ info: { id: body.messageID }, parts: [] }))
+      await rig.until("an empty prompt", () => rig.api.prompt.snapshot().ready && rig.api.prompt.read().input === "")
+      return { modelID: body.model.modelID, marks: body.parts.map((part: { metadata?: unknown }) => part.metadata) }
+    }
+    const choose = async (model: string) => {
+      rig.api.keymap.dispatchCommand("model.list")
+      await rig.until("the model list", () => rig.filterFocused() && rig.frame().includes("Select model"))
+      await rig.press(model)
+      await rig.press(ENTER)
+      await rig.until("the list to close", () => !rig.frame().includes("Select model"))
+      // A model with variants asks for one next; closing that keeps its default.
+      rig.api.ui.dialog.clear()
+      await rig.until("the prompt", () => !rig.frame().includes("Select variant") && rig.api.prompt.snapshot().ready)
+    }
+    const mark = { vibetermModelPicked: true }
+    expect(await send("nothing chosen")).toEqual({ modelID: "model", marks: [undefined] })
+    await choose("Model")
+    expect(await send("the same model")).toEqual({ modelID: "model", marks: [mark] })
+    expect(await send("once only")).toEqual({ modelID: "model", marks: [undefined] })
+    await choose("Other")
+    expect(await send("another model")).toEqual({ modelID: "other", marks: [mark] })
+  })
+})
