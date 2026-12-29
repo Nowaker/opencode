@@ -43,13 +43,13 @@ Damian, 2026-12-27, relayed verbatim by coordinator [`ses_d63d4bd4cffe1wuhnRs1Hs
 - `useBashBackground` belongs to the call rather than the button, which changes place when the first output arrives. It exists only while the command runs: each one is a keymap layer and a question to the owner, and a chat has hundreds of finished commands.
 - `InlineToolRow` stays the same renderable when the box comes around it. Drawing it anew ended a selection that had begun on the line.
 - The label of **Send to background** can't be selected, like **[ actions ]**: it is a button. Its mouse-down prevents the default, or OpenTUI begins a selection there and a drag from it copies the output it passes.
-- In a clipped box a row box is measured no higher than the limit, so a cut running command reported nothing hidden. `RunningCommand` places its spinner beside the text without a row box.
+- In a clipped box a row box is measured no higher than the limit, so a cut running command reported nothing hidden. Since 2026-12-29 the spinner is drawn over the "$" of the command, see [the wheel over a tool call](./2026-12-29-wheel-scrolls-chat.md).
 
 ## Changes
 
 | Commit | Workday | Change | Stable seam |
 |---|---|---|---|
-| `7fd44e7a1c` | 2026-12-27 | one box per call; a cut running command offers **Click to expand** | `ToolBoxProvider`, `ToolBoxPiece`, `ToolBoxLines`, `ToolBoxEnd`, `BlockTool`, `InlineTool`, `RunningCommand` in `routes/session/index.tsx`; `frame` of `TranscriptDisclosure` |
+| `7fd44e7a1c` | 2026-12-27 | one box per call; a cut running command offers **Click to expand** | `ToolBoxProvider`, `ToolBoxPiece`, `ToolBoxLines`, `ToolBoxEnd`, `BlockTool`, `InlineTool` in `routes/session/index.tsx`; `frame` of `TranscriptDisclosure` |
 | `032188c326` | 2026-12-27 | a test's screen has room for four boxes | `in-text-time-tool.test.tsx` |
 | `09d5980f39` | 2026-12-27 | **Send to background** in the last row | `useBashBackground`, `BashBackgroundButton` in `bash-background-action.tsx`; `ToolBoxControls` |
 | `b00d2c0645` | 2026-12-28 | after review: a drag from a plugin tool's line survives its output, the button is no text and exists only for a running command | `frame` of `InlineToolRow`; `background` in `Shell`; `kept` in `ToolBoxProvider`; `toolFooterShows` |

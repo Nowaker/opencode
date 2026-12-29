@@ -1,6 +1,5 @@
 import {
   batch,
-  children,
   createContext,
   createComputed,
   createEffect,
@@ -4592,6 +4591,16 @@ export function StyledOutput(props: {
   )
 }
 
+// Whether the session is asking for permission to run this call right now.
+function useAsksPermission(part: () => ToolPart) {
+  const ctx = use()
+  const sync = useSync()
+  return createMemo(() => {
+    const callID = sync.data.permission[ctx.sessionID]?.at(0)?.tool?.callID
+    return callID !== undefined && callID === part().callID
+  })
+}
+
 function InlineTool(props: {
   icon: string
   iconColor?: RGBA
@@ -4610,17 +4619,12 @@ function InlineTool(props: {
 }) {
   const { theme } = useTheme()
   const ctx = use()
-  const sync = useSync()
   const renderer = useRenderer()
   const call = useContext(toolCallScope)
   const [hover, setHover] = createSignal(false)
   const [errorExpanded, setErrorExpanded] = createSignal(false)
 
-  const permission = createMemo(() => {
-    const callID = sync.data.permission[ctx.sessionID]?.at(0)?.tool?.callID
-    if (!callID) return false
-    return callID === props.part.callID
-  })
+  const permission = useAsksPermission(() => props.part)
 
   const error = createMemo(() => (props.part.state.status === "error" ? props.part.state.error : undefined))
 
@@ -4967,6 +4971,7 @@ function Shell(props: ToolProps) {
   const ctx = use()
   const call = useContext(toolCallScope)
   const isRunning = createMemo(() => props.part.state.status === "running")
+  const asksPermission = useAsksPermission(() => props.part)
   // Only a running command has the button, and with it a check with the owner and a command in the palette.
   const background = createMemo(() => {
     if (!isRunning()) return
@@ -5048,7 +5053,7 @@ function Shell(props: ToolProps) {
         copyText={() => [summary.text(), `$ ${command()}`, stringValue(props.metadata.output) === undefined ? "" : toolErrorText(props.part), !drawnBelow() && sent() ? backgroundCommandText(sent()!) : ""].filter(Boolean).join("\n\n")}
       >
         <Show
-          when={stringValue(props.metadata.output) !== undefined}
+          when={stringValue(props.metadata.output) !== undefined || (isRunning() && command() && !asksPermission())}
           fallback={
             <InlineTool icon="$" pending="Writing command…" complete={stringValue(props.input.command)} part={props.part} findRef={inlineRef}>
               {stringValue(props.input.command)}
@@ -5065,16 +5070,21 @@ function Shell(props: ToolProps) {
             onClick={commandOverflow() || expandableOutput() ? toggleCall : undefined}
           >
             <ClippedRows limit={commandLimit()} expanded={commandExpanded() || searchCommand()} onClip={setCommandClipped}>
-              <Show
-                when={ctx.tui.syntax?.bash !== false}
-                fallback={
-                  <Show when={isRunning()} fallback={<text fg={theme.text} ref={shellRef}>$ {command()}</text>}>
-                    <RunningCommand textRef={inlineRef}>{command()}</RunningCommand>
-                  </Show>
-                }
-              >
-                <ShellCommand command={command()} running={isRunning()} findRef={shellRef} runningRef={inlineRef} />
-              </Show>
+              <box flexShrink={0}>
+                <Show
+                  when={ctx.tui.syntax?.bash !== false}
+                  fallback={<text fg={theme.text} ref={shellRef}>$ {command()}</text>}
+                >
+                  <ShellCommand command={command()} findRef={shellRef} />
+                </Show>
+                {/* Over the "$" rather than in a row with the command: the command keeps its rows when the call ends, and a
+                    row in ClippedRows is measured no higher than the limit, so a cut command would offer no "Click to expand". */}
+                <Show when={isRunning()}>
+                  <box position="absolute" left={0} top={0}>
+                    <Spinner color={theme.text} />
+                  </box>
+                </Show>
+              </box>
             </ClippedRows>
             <ToolBoxSent />
           </BlockTool>
@@ -5102,7 +5112,7 @@ function Shell(props: ToolProps) {
 // exactly as before, with each token a colored span. It draws plain at once and takes its colors
 // when the parser worker answers, which the shared cache makes immediate for a command already
 // seen. Colors come from toolSyntax, which never uses red: in the transcript red means failure.
-export function ShellCommand(props: { command: string; running: boolean; findRef?: (target: TextRenderable) => void; runningRef?: (target: TextRenderable) => void }) {
+export function ShellCommand(props: { command: string; findRef?: (target: TextRenderable) => void }) {
   const { theme, toolSyntax } = useTheme()
   const ctx = use()
   const [highlighted, setHighlighted] = createSignal<{ command: string; highlights: SimpleHighlight[] }>()
@@ -5117,27 +5127,10 @@ export function ShellCommand(props: { command: string; running: boolean; findRef
     if (result?.command !== props.command) return [{ text: props.command, fg: theme.text }]
     return treeSitterToTextChunks(result.command, result.highlights, toolSyntax(), { enabled: false })
   })
-  const spans = children(() => <CommandSpans segments={segments()} />)
   return (
-    <Show when={props.running} fallback={<text fg={theme.text} ref={props.findRef}>$ {spans()}</text>}>
-      <RunningCommand textRef={props.runningRef}>{spans()}</RunningCommand>
-    </Show>
-  )
-}
-
-// The spinner stands beside the command without sharing a row box with it: in ClippedRows a row box is measured no
-// higher than the limit, so a cut command would report nothing hidden and offer no "Click to expand".
-function RunningCommand(props: { textRef?: (target: TextRenderable) => void; children: JSX.Element }) {
-  const { theme } = useTheme()
-  return (
-    <box paddingLeft={2} flexShrink={0}>
-      <box position="absolute" left={0} top={0}>
-        <Spinner color={theme.text} />
-      </box>
-      <text flexShrink={0} fg={theme.text} ref={(target: TextRenderable) => props.textRef?.(target)}>
-        {props.children}
-      </text>
-    </box>
+    <text fg={theme.text} ref={props.findRef}>
+      $ <CommandSpans segments={segments()} />
+    </text>
   )
 }
 
