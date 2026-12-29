@@ -28,6 +28,25 @@ test("an exit notice Vibeterm delivered names its command and how it ended", () 
   })
 })
 
+test("a notice in the short form says it in its head", () => {
+  const short = (id: string, status: string, call?: string) => said(delivered("3 failed", call, { status, id, command: "make" }))
+  expect(ends([
+    short("bash_one", "completed"),
+    short("bash_two", "failed, exit code 5"),
+    short("bash_three", "cancelled"),
+    short("bash_four", "timed out and was stopped"),
+    short("bash_five", "running, these lines matched", "vibeterm_bash_lines"),
+    short("bash_six", "stopped by a signal", "vibeterm_bash_stopped"),
+    said(delivered(bashExit({ id: "bash_seven", status: "completed" }), undefined, { status: "completed", id: "bash_eight" })),
+  ])).toEqual({
+    bash_one: "completed",
+    bash_two: "failed with exit code 5",
+    bash_three: "stopped",
+    bash_four: "stopped at its time limit",
+    bash_eight: "completed",
+  })
+})
+
 test("a notice without its own record ends nothing", () => {
   const { metadata: _, ...unbound } = delivered(bashExit({ id: "bash_one", status: "completed", exitCode: 0 }))
   expect(ends([said(unbound as Part)])).toEqual({})
