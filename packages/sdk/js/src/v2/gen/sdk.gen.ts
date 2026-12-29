@@ -50,6 +50,10 @@ import type {
   ExperimentalSessionBackgroundResponses,
   ExperimentalSessionListErrors,
   ExperimentalSessionListResponses,
+  ExperimentalSessionRunningErrors,
+  ExperimentalSessionRunningResponses,
+  ExperimentalSessionStopLeftErrors,
+  ExperimentalSessionStopLeftResponses,
   ExperimentalWorkspaceAdapterListErrors,
   ExperimentalWorkspaceAdapterListResponses,
   ExperimentalWorkspaceCreateErrors,
@@ -907,6 +911,42 @@ export class Session extends HeyApiClient {
   }
 
   /**
+   * List background work
+   *
+   * The bash commands and other tool calls a session runs in the background, oldest first. Ask after an abort what still runs.
+   */
+  public running<ThrowOnError extends boolean = false>(
+    parameters: {
+      sessionID: string
+      directory?: string
+      workspace?: string
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "path", key: "sessionID" },
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).get<
+      ExperimentalSessionRunningResponses,
+      ExperimentalSessionRunningErrors,
+      ThrowOnError
+    >({
+      url: "/experimental/session/{sessionID}/background",
+      ...options,
+      ...params,
+    })
+  }
+
+  /**
    * Background subagents
    *
    * Detach any synchronous subagents currently blocking the session and continue them in the background.
@@ -939,6 +979,49 @@ export class Session extends HeyApiClient {
       url: "/experimental/session/{sessionID}/background",
       ...options,
       ...params,
+    })
+  }
+
+  /**
+   * Stop what a stopped turn left running
+   *
+   * Stop the calls that moved to the background by themselves during the turn a person then stopped (`leftByStop`). Work somebody put in the background on purpose goes on, and once another turn has begun nothing is stopped.
+   */
+  public stopLeft<ThrowOnError extends boolean = false>(
+    parameters: {
+      sessionID: string
+      directory?: string
+      workspace?: string
+      calls?: Array<string>
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "path", key: "sessionID" },
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+            { in: "body", key: "calls" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).post<
+      ExperimentalSessionStopLeftResponses,
+      ExperimentalSessionStopLeftErrors,
+      ThrowOnError
+    >({
+      url: "/experimental/session/{sessionID}/background/stop",
+      ...options,
+      ...params,
+      headers: {
+        "Content-Type": "application/json",
+        ...options?.headers,
+        ...params.headers,
+      },
     })
   }
 }

@@ -1776,8 +1776,10 @@ export type GlobalEvent = {
           callID: string
           id: string
           command: string
+          tool?: string
+          startedAt?: number
           outputPath: string
-          reason: "requested" | "timeout" | "user" | "message"
+          reason: "requested" | "timeout" | "user" | "message" | "time" | "stopped"
           timeoutMs: number
           cancelToolReceipt?: 1
         }
@@ -1801,12 +1803,16 @@ export type GlobalEvent = {
           sessionID: string
           id: string
           command: string
-          status: "completed" | "failed" | "timeout" | "cancelled"
+          tool?: string
+          startedAt?: number
+          status: "completed" | "failed" | "timeout" | "cancelled" | "unknown"
+          turnStopped?: boolean
           reportedBy?: "background_cancel"
           exitCode?: number
           durationMs: number
           outputPath: string
           output: string
+          outputCut?: boolean
           finalLines?: {
             sequence: number
             lines: Array<string>
@@ -2279,12 +2285,30 @@ export type Config = {
      */
     timeout?: number | false
     on_timeout?: "background" | "kill"
+  }
+  tool_background?: {
+    /**
+     * How long a call must have run before a waiting message moves it, in milliseconds, or false for never (default: 10000). A message that arrives sooner moves the call when it reaches that age, unless it has ended.
+     */
+    after_message?: number | false
+    /**
+     * How long a call may hold up the turn when no message waits, in milliseconds, or false for as long as it takes (default: 60000).
+     */
+    after?: number | false
+    timeout?: number
     on_message?: {
       prompt?: boolean
       wake_now?: boolean
       wake_later?: boolean
       wake_never?: boolean
-      min_runtime?: number
+    }
+    tools?: {
+      [key: string]:
+        | false
+        | {
+            after_message?: number | false
+            after?: number | false
+          }
     }
   }
   compaction?: {
@@ -2560,6 +2584,42 @@ export type GlobalSession = {
     diff?: string
   }
   project: ProjectSummary | null
+}
+
+export type BackgroundCall = {
+  /**
+   * The job, which `experimental.background.cancel` takes
+   */
+  id: string
+  tool: string
+  /**
+   * The command, or what another tool was asked, on one line
+   */
+  command: string
+  /**
+   * It moved by itself during the turn a person then stopped, so its end starts no turn
+   */
+  leftByStop: boolean
+}
+
+export type BackgroundCallStopped = {
+  /**
+   * The job, which `experimental.background.cancel` takes
+   */
+  id: string
+  tool: string
+  /**
+   * The command, or what another tool was asked, on one line
+   */
+  command: string
+  /**
+   * It moved by itself during the turn a person then stopped, so its end starts no turn
+   */
+  leftByStop: boolean
+  /**
+   * True for a command whose process is gone and for a call that had ended by itself. Otherwise the call was only told to stop: a command had not ended after 10 seconds, and another tool can ignore it
+   */
+  ended: boolean
 }
 
 export type McpResource = {
@@ -6845,8 +6905,10 @@ export type ShellBackgroundStarted = {
     callID: string
     id: string
     command: string
+    tool?: string
+    startedAt?: number
     outputPath: string
-    reason: "requested" | "timeout" | "user" | "message"
+    reason: "requested" | "timeout" | "user" | "message" | "time" | "stopped"
     timeoutMs: number
     cancelToolReceipt?: 1
   }
@@ -6890,12 +6952,16 @@ export type ShellBackgroundExited = {
     sessionID: string
     id: string
     command: string
-    status: "completed" | "failed" | "timeout" | "cancelled"
+    tool?: string
+    startedAt?: number
+    status: "completed" | "failed" | "timeout" | "cancelled" | "unknown"
+    turnStopped?: boolean
     reportedBy?: "background_cancel"
     exitCode?: number
     durationMs: number
     outputPath: string
     output: string
+    outputCut?: boolean
     finalLines?: {
       sequence: number
       lines: Array<string>
@@ -7881,8 +7947,10 @@ export type EventShellBackgroundStarted = {
     callID: string
     id: string
     command: string
+    tool?: string
+    startedAt?: number
     outputPath: string
-    reason: "requested" | "timeout" | "user" | "message"
+    reason: "requested" | "timeout" | "user" | "message" | "time" | "stopped"
     timeoutMs: number
     cancelToolReceipt?: 1
   }
@@ -7908,12 +7976,16 @@ export type EventShellBackgroundExited = {
     sessionID: string
     id: string
     command: string
-    status: "completed" | "failed" | "timeout" | "cancelled"
+    tool?: string
+    startedAt?: number
+    status: "completed" | "failed" | "timeout" | "cancelled" | "unknown"
+    turnStopped?: boolean
     reportedBy?: "background_cancel"
     exitCode?: number
     durationMs: number
     outputPath: string
     output: string
+    outputCut?: boolean
     finalLines?: {
       sequence: number
       lines: Array<string>
@@ -8885,6 +8957,37 @@ export type ExperimentalSessionListResponses = {
 
 export type ExperimentalSessionListResponse = ExperimentalSessionListResponses[keyof ExperimentalSessionListResponses]
 
+export type ExperimentalSessionRunningData = {
+  body?: never
+  path: {
+    sessionID: string
+  }
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/experimental/session/{sessionID}/background"
+}
+
+export type ExperimentalSessionRunningErrors = {
+  /**
+   * BadRequest | InvalidRequestError
+   */
+  400: EffectHttpApiErrorBadRequest | InvalidRequestError
+}
+
+export type ExperimentalSessionRunningError = ExperimentalSessionRunningErrors[keyof ExperimentalSessionRunningErrors]
+
+export type ExperimentalSessionRunningResponses = {
+  /**
+   * What the session runs in the background
+   */
+  200: Array<BackgroundCall>
+}
+
+export type ExperimentalSessionRunningResponse =
+  ExperimentalSessionRunningResponses[keyof ExperimentalSessionRunningResponses]
+
 export type ExperimentalSessionBackgroundData = {
   body?: never
   path: {
@@ -8916,6 +9019,40 @@ export type ExperimentalSessionBackgroundResponses = {
 
 export type ExperimentalSessionBackgroundResponse =
   ExperimentalSessionBackgroundResponses[keyof ExperimentalSessionBackgroundResponses]
+
+export type ExperimentalSessionStopLeftData = {
+  body?: {
+    calls?: Array<string>
+  }
+  path: {
+    sessionID: string
+  }
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/experimental/session/{sessionID}/background/stop"
+}
+
+export type ExperimentalSessionStopLeftErrors = {
+  /**
+   * BadRequest | InvalidRequestError
+   */
+  400: EffectHttpApiErrorBadRequest | InvalidRequestError
+}
+
+export type ExperimentalSessionStopLeftError =
+  ExperimentalSessionStopLeftErrors[keyof ExperimentalSessionStopLeftErrors]
+
+export type ExperimentalSessionStopLeftResponses = {
+  /**
+   * Every call it told to stop, and whether it has ended for certain
+   */
+  200: Array<BackgroundCallStopped>
+}
+
+export type ExperimentalSessionStopLeftResponse =
+  ExperimentalSessionStopLeftResponses[keyof ExperimentalSessionStopLeftResponses]
 
 export type ExperimentalBackgroundCancelData = {
   body?: never

@@ -2373,6 +2373,170 @@
             "source": "import { createOpencodeClient } from \"@opencode-ai/sdk\n\nconst client = createOpencodeClient()\nawait client.experimental.session.background({\n  ...\n})"
           }
         ]
+      },
+      "get": {
+        "tags": ["experimental"],
+        "operationId": "experimental.session.running",
+        "parameters": [
+          {
+            "name": "sessionID",
+            "in": "path",
+            "schema": {
+              "type": "string",
+              "pattern": "^ses"
+            },
+            "required": true
+          },
+          {
+            "name": "directory",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          },
+          {
+            "name": "workspace",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "What the session runs in the background",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/BackgroundCall"
+                  },
+                  "description": "What the session runs in the background"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "BadRequest | InvalidRequestError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/effect_HttpApiError_BadRequest"
+                    },
+                    {
+                      "$ref": "#/components/schemas/InvalidRequestError"
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "description": "The bash commands and other tool calls a session runs in the background, oldest first. Ask after an abort what still runs.",
+        "summary": "List background work",
+        "x-codeSamples": [
+          {
+            "lang": "js",
+            "source": "import { createOpencodeClient } from \"@opencode-ai/sdk\n\nconst client = createOpencodeClient()\nawait client.experimental.session.running({\n  ...\n})"
+          }
+        ]
+      }
+    },
+    "/experimental/session/{sessionID}/background/stop": {
+      "post": {
+        "tags": ["experimental"],
+        "operationId": "experimental.session.stopLeft",
+        "parameters": [
+          {
+            "name": "sessionID",
+            "in": "path",
+            "schema": {
+              "type": "string",
+              "pattern": "^ses"
+            },
+            "required": true
+          },
+          {
+            "name": "directory",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          },
+          {
+            "name": "workspace",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Every call it told to stop, and whether it has ended for certain",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/BackgroundCallStopped"
+                  },
+                  "description": "Every call it told to stop, and whether it has ended for certain"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "BadRequest | InvalidRequestError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/effect_HttpApiError_BadRequest"
+                    },
+                    {
+                      "$ref": "#/components/schemas/InvalidRequestError"
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "description": "Stop the calls that moved to the background by themselves during the turn a person then stopped (`leftByStop`). Work somebody put in the background on purpose goes on, and once another turn has begun nothing is stopped.",
+        "summary": "Stop what a stopped turn left running",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "calls": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "x-codeSamples": [
+          {
+            "lang": "js",
+            "source": "import { createOpencodeClient } from \"@opencode-ai/sdk\n\nconst client = createOpencodeClient()\nawait client.experimental.session.stopLeft({\n  ...\n})"
+          }
+        ]
       }
     },
     "/experimental/background/{jobID}/cancel": {
@@ -2412,6 +2576,15 @@
               "pattern": "^ses"
             },
             "required": false
+          },
+          {
+            "name": "requestedBySessionID",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "pattern": "^ses"
+            },
+            "required": false
           }
         ],
         "responses": {
@@ -2442,9 +2615,19 @@
                 }
               }
             }
+          },
+          "409": {
+            "description": "ConflictError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConflictError"
+                }
+              }
+            }
           }
         },
-        "description": "Stop a running background job. An optional toolResultForSessionID scopes the stop to a running background Bash job of that session and marks a winning stop as reported by background_cancel. Returns true only when this request stopped the job.",
+        "description": "Stop a running background job. An optional toolResultForSessionID scopes the stop to a running background Bash job of that session and marks a winning stop as reported by background_cancel. For a person's stop, an optional requestedBySessionID scopes it to a running background Bash job of that session without that mark; a job of another session answers 409. Returns true only when this request stopped the job.",
         "summary": "Cancel a background job",
         "x-codeSamples": [
           {
@@ -8283,13 +8466,16 @@
             }
           },
           "400": {
-            "description": "BadRequest | InvalidRequestError",
+            "description": "BadRequest | PromptAdmissionError | InvalidRequestError",
             "content": {
               "application/json": {
                 "schema": {
                   "anyOf": [
                     {
                       "$ref": "#/components/schemas/effect_HttpApiError_BadRequest"
+                    },
+                    {
+                      "$ref": "#/components/schemas/PromptAdmissionError"
                     },
                     {
                       "$ref": "#/components/schemas/InvalidRequestError"
@@ -9153,13 +9339,16 @@
             }
           },
           "400": {
-            "description": "BadRequest | InvalidRequestError",
+            "description": "BadRequest | PromptAdmissionError | InvalidRequestError",
             "content": {
               "application/json": {
                 "schema": {
                   "anyOf": [
                     {
                       "$ref": "#/components/schemas/effect_HttpApiError_BadRequest"
+                    },
+                    {
+                      "$ref": "#/components/schemas/PromptAdmissionError"
                     },
                     {
                       "$ref": "#/components/schemas/InvalidRequestError"
@@ -9812,13 +10001,16 @@
             }
           },
           "400": {
-            "description": "BadRequest | InvalidRequestError",
+            "description": "BadRequest | PromptAdmissionError | InvalidRequestError",
             "content": {
               "application/json": {
                 "schema": {
                   "anyOf": [
                     {
                       "$ref": "#/components/schemas/effect_HttpApiError_BadRequest"
+                    },
+                    {
+                      "$ref": "#/components/schemas/PromptAdmissionError"
                     },
                     {
                       "$ref": "#/components/schemas/InvalidRequestError"
@@ -19553,6 +19745,9 @@
           "promptOptions": {
             "$ref": "#/components/schemas/PromptOptions"
           },
+          "noReply": {
+            "type": "boolean"
+          },
           "time": {
             "type": "object",
             "properties": {
@@ -24367,12 +24562,19 @@
                       "command": {
                         "type": "string"
                       },
+                      "tool": {
+                        "type": "string"
+                      },
+                      "startedAt": {
+                        "type": "integer",
+                        "minimum": 0
+                      },
                       "outputPath": {
                         "type": "string"
                       },
                       "reason": {
                         "type": "string",
-                        "enum": ["requested", "timeout", "user", "message"]
+                        "enum": ["requested", "timeout", "user", "message", "time", "stopped"]
                       },
                       "timeoutMs": {
                         "type": "integer",
@@ -24468,9 +24670,19 @@
                       "command": {
                         "type": "string"
                       },
+                      "tool": {
+                        "type": "string"
+                      },
+                      "startedAt": {
+                        "type": "integer",
+                        "minimum": 0
+                      },
                       "status": {
                         "type": "string",
-                        "enum": ["completed", "failed", "timeout", "cancelled"]
+                        "enum": ["completed", "failed", "timeout", "cancelled", "unknown"]
+                      },
+                      "turnStopped": {
+                        "type": "boolean"
                       },
                       "reportedBy": {
                         "type": "string",
@@ -24488,6 +24700,9 @@
                       },
                       "output": {
                         "type": "string"
+                      },
+                      "outputCut": {
+                        "type": "boolean"
                       },
                       "finalLines": {
                         "type": "object",
@@ -25780,6 +25995,42 @@
               "on_timeout": {
                 "type": "string",
                 "enum": ["background", "kill"]
+              }
+            },
+            "additionalProperties": false
+          },
+          "tool_background": {
+            "type": "object",
+            "properties": {
+              "after_message": {
+                "anyOf": [
+                  {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  {
+                    "type": "boolean",
+                    "enum": [false]
+                  }
+                ],
+                "description": "How long a call must have run before a waiting message moves it, in milliseconds, or false for never (default: 10000). A message that arrives sooner moves the call when it reaches that age, unless it has ended."
+              },
+              "after": {
+                "anyOf": [
+                  {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  {
+                    "type": "boolean",
+                    "enum": [false]
+                  }
+                ],
+                "description": "How long a call may hold up the turn when no message waits, in milliseconds, or false for as long as it takes (default: 60000)."
+              },
+              "timeout": {
+                "type": "integer",
+                "exclusiveMinimum": 0
               },
               "on_message": {
                 "type": "object",
@@ -25795,13 +26046,50 @@
                   },
                   "wake_never": {
                     "type": "boolean"
-                  },
-                  "min_runtime": {
-                    "type": "integer",
-                    "minimum": 0
                   }
                 },
                 "additionalProperties": false
+              },
+              "tools": {
+                "type": "object",
+                "additionalProperties": {
+                  "anyOf": [
+                    {
+                      "type": "boolean",
+                      "enum": [false]
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "after_message": {
+                          "anyOf": [
+                            {
+                              "type": "integer",
+                              "minimum": 0
+                            },
+                            {
+                              "type": "boolean",
+                              "enum": [false]
+                            }
+                          ]
+                        },
+                        "after": {
+                          "anyOf": [
+                            {
+                              "type": "integer",
+                              "minimum": 0
+                            },
+                            {
+                              "type": "boolean",
+                              "enum": [false]
+                            }
+                          ]
+                        }
+                      },
+                      "additionalProperties": false
+                    }
+                  ]
+                }
               }
             },
             "additionalProperties": false
@@ -26622,6 +26910,54 @@
           }
         },
         "required": ["id", "slug", "projectID", "directory", "title", "version", "time", "project"],
+        "additionalProperties": false
+      },
+      "BackgroundCall": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "The job, which `experimental.background.cancel` takes"
+          },
+          "tool": {
+            "type": "string"
+          },
+          "command": {
+            "type": "string",
+            "description": "The command, or what another tool was asked, on one line"
+          },
+          "leftByStop": {
+            "type": "boolean",
+            "description": "It moved by itself during the turn a person then stopped, so its end starts no turn"
+          }
+        },
+        "required": ["id", "tool", "command", "leftByStop"],
+        "additionalProperties": false
+      },
+      "BackgroundCallStopped": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "The job, which `experimental.background.cancel` takes"
+          },
+          "tool": {
+            "type": "string"
+          },
+          "command": {
+            "type": "string",
+            "description": "The command, or what another tool was asked, on one line"
+          },
+          "leftByStop": {
+            "type": "boolean",
+            "description": "It moved by itself during the turn a person then stopped, so its end starts no turn"
+          },
+          "ended": {
+            "type": "boolean",
+            "description": "True for a command whose process is gone and for a call that had ended by itself. Otherwise the call was only told to stop: a command had not ended after 10 seconds, and another tool can ignore it"
+          }
+        },
+        "required": ["id", "tool", "command", "leftByStop", "ended"],
         "additionalProperties": false
       },
       "McpResource": {
@@ -28476,6 +28812,31 @@
         "required": ["version", "ownerGeneration", "admissionID", "messageID", "fence"],
         "additionalProperties": false
       },
+      "PromptAdmissionError": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "enum": ["PromptAdmissionError"]
+          },
+          "data": {
+            "type": "object",
+            "properties": {
+              "message": {
+                "type": "string"
+              },
+              "possiblyAccepted": {
+                "type": "boolean",
+                "enum": [false]
+              }
+            },
+            "required": ["message", "possiblyAccepted"],
+            "additionalProperties": false
+          }
+        },
+        "required": ["name", "data"],
+        "additionalProperties": false
+      },
       "SessionArchiveActor": {
         "type": "object",
         "properties": {
@@ -28698,31 +29059,6 @@
           }
         },
         "required": ["type", "prompt", "description", "agent"],
-        "additionalProperties": false
-      },
-      "PromptAdmissionError": {
-        "type": "object",
-        "properties": {
-          "name": {
-            "type": "string",
-            "enum": ["PromptAdmissionError"]
-          },
-          "data": {
-            "type": "object",
-            "properties": {
-              "message": {
-                "type": "string"
-              },
-              "possiblyAccepted": {
-                "type": "boolean",
-                "enum": [false]
-              }
-            },
-            "required": ["message", "possiblyAccepted"],
-            "additionalProperties": false
-          }
-        },
-        "required": ["name", "data"],
         "additionalProperties": false
       },
       "PromptNotQueuedError": {
@@ -39520,12 +39856,19 @@
               "command": {
                 "type": "string"
               },
+              "tool": {
+                "type": "string"
+              },
+              "startedAt": {
+                "type": "integer",
+                "minimum": 0
+              },
               "outputPath": {
                 "type": "string"
               },
               "reason": {
                 "type": "string",
-                "enum": ["requested", "timeout", "user", "message"]
+                "enum": ["requested", "timeout", "user", "message", "time", "stopped"]
               },
               "timeoutMs": {
                 "type": "integer",
@@ -39656,9 +39999,19 @@
               "command": {
                 "type": "string"
               },
+              "tool": {
+                "type": "string"
+              },
+              "startedAt": {
+                "type": "integer",
+                "minimum": 0
+              },
               "status": {
                 "type": "string",
-                "enum": ["completed", "failed", "timeout", "cancelled"]
+                "enum": ["completed", "failed", "timeout", "cancelled", "unknown"]
+              },
+              "turnStopped": {
+                "type": "boolean"
               },
               "reportedBy": {
                 "type": "string",
@@ -39676,6 +40029,9 @@
               },
               "output": {
                 "type": "string"
+              },
+              "outputCut": {
+                "type": "boolean"
               },
               "finalLines": {
                 "type": "object",
@@ -42777,12 +43133,19 @@
               "command": {
                 "type": "string"
               },
+              "tool": {
+                "type": "string"
+              },
+              "startedAt": {
+                "type": "integer",
+                "minimum": 0
+              },
               "outputPath": {
                 "type": "string"
               },
               "reason": {
                 "type": "string",
-                "enum": ["requested", "timeout", "user", "message"]
+                "enum": ["requested", "timeout", "user", "message", "time", "stopped"]
               },
               "timeoutMs": {
                 "type": "integer",
@@ -42869,9 +43232,19 @@
               "command": {
                 "type": "string"
               },
+              "tool": {
+                "type": "string"
+              },
+              "startedAt": {
+                "type": "integer",
+                "minimum": 0
+              },
               "status": {
                 "type": "string",
-                "enum": ["completed", "failed", "timeout", "cancelled"]
+                "enum": ["completed", "failed", "timeout", "cancelled", "unknown"]
+              },
+              "turnStopped": {
+                "type": "boolean"
               },
               "reportedBy": {
                 "type": "string",
@@ -42889,6 +43262,9 @@
               },
               "output": {
                 "type": "string"
+              },
+              "outputCut": {
+                "type": "boolean"
               },
               "finalLines": {
                 "type": "object",
