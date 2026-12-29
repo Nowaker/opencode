@@ -19604,6 +19604,13 @@
               },
               "diff": {
                 "type": "string"
+              },
+              "kept": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "pattern": "^msg"
+                }
               }
             },
             "required": ["messageID"],
@@ -26886,6 +26893,13 @@
               },
               "diff": {
                 "type": "string"
+              },
+              "kept": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "pattern": "^msg"
+                }
               }
             },
             "required": ["messageID"],
@@ -30739,6 +30753,13 @@
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/FileDiff"
+            }
+          },
+          "kept": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^msg_"
             }
           }
         },
