@@ -18,6 +18,7 @@ import { Plugin } from "@/plugin"
 import { AutoSwitch } from "@/session/auto-switch"
 import { BackgroundTask } from "@/session/background-task"
 import { SessionCompaction } from "@/session/compaction"
+import { MovedPromptAliases } from "@/session/moved-prompt-aliases"
 import { SessionPause } from "@/session/pause"
 import { SessionPrompt } from "@/session/prompt"
 import { MessageID, SessionID } from "@/session/schema"
@@ -972,7 +973,11 @@ for (const { name, home, away, second, homeWire, awayWire } of directions) {
       const compaction = yield* SessionCompaction.Service
       yield* ctx.run(compaction.create({ sessionID: ctx.sessionID, agent: home.agent, auto: false, model: { providerID: home.providerID, modelID: home.modelID } }))
       const prompt = submission(ctx.sessionID, home, "Second.")
-      expectAnswer(yield* ctx.submit(prompt), home, prompt.messageID, "Second answer")
+      const answer = yield* ctx.submit(prompt)
+      // A summary that was made puts the prompt behind it, under a new ID.
+      const moved = MovedPromptAliases.find((yield* ctx.sessions.get(ctx.sessionID)).metadata, prompt.messageID)
+      expect(moved !== undefined).toBe(made)
+      expectAnswer(answer, home, moved ?? prompt.messageID, "Second answer")
       expect(asked).toEqual(made ? [true, true] : [true])
     }))
   }
