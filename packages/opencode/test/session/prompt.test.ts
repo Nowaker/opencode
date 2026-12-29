@@ -4898,6 +4898,76 @@ it.instance("retrying either previous ID of a twice-moved unread prompt answers 
   30_000,
 )
 
+it.instance("retrying the first of two moved prompts never returns an unrelated later answer", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig((url) => ({ ...providerCfg(url), compaction: { tail_turns: 0 } }))
+    const sessions = yield* Session.Service
+    const prompt = yield* SessionPrompt.Service
+    const compaction = yield* SessionCompaction.Service
+    const { id: sessionID } = yield* sessions.create({ title: "Pinned" })
+    yield* llm.text("the earlier answer")
+    yield* prompt.prompt(typedInput(sessionID, "earlier work"))
+    const first = yield* user(sessionID, "Find the brass key", true)
+    const second = yield* user(sessionID, "Find the silver key", true)
+    yield* compaction.cut({ sessionID, messageID: first.id, side: "before", agent: "build", model: ref })
+    yield* llm.text("the summary")
+    yield* llm.text("both keys are in the drawer")
+    const joined = yield* prompt.loop({ sessionID })
+    const messages = yield* sessions.messages({ sessionID })
+    const movedFirst = messages.find(({ parts }) => parts.some((part) => part.type === "text" && part.text === "Find the brass key"))
+    const movedSecond = messages.find(({ parts }) => parts.some((part) => part.type === "text" && part.text === "Find the silver key"))
+    if (!movedFirst || !movedSecond) throw new Error("compaction lost the waiting prompts")
+    expect(movedFirst.info.id).not.toBe(first.id)
+    expect(movedSecond.info.id).not.toBe(second.id)
+    expect(joined.info).toMatchObject({ role: "assistant", parentID: movedSecond.info.id })
+    const sharedRequest = JSON.stringify((yield* llm.inputs)[2])
+    expect(sharedRequest).toContain("Find the brass key")
+    expect(sharedRequest).toContain("Find the silver key")
+    yield* llm.text("an unrelated answer")
+    const later = yield* prompt.prompt(typedInput(sessionID, "What time is it?"))
+
+    const retried = yield* prompt.prompt(queuedPrompt(sessionID, first.id, "Find the brass key"))
+
+    expect(retried.info.id).not.toBe(later.info.id)
+    expect(retried.info.id).toBe(movedFirst.info.id)
+    expect(yield* llm.calls).toBe(4)
+  }),
+  30_000,
+)
+
+for (const moved of [false, true]) it.instance(`unpause on an ${moved ? "already moved" : "ordinary"} unanswered retry releases its pause`, () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig((url) => ({ ...providerCfg(url), compaction: { tail_turns: 0 } }))
+    const sessions = yield* Session.Service
+    const prompt = yield* SessionPrompt.Service
+    const compaction = yield* SessionCompaction.Service
+    const pauses = yield* SessionPause.Service
+    const { id: sessionID } = yield* sessions.create({ title: "Pinned" })
+    yield* llm.text("the earlier answer")
+    yield* prompt.prompt(typedInput(sessionID, "earlier work"))
+    const text = "Find the brass key"
+    const original = yield* user(sessionID, text, true)
+    if (moved) {
+      yield* compaction.create({ sessionID, agent: "build", model: ref, auto: false })
+      const messages = yield* sessions.messages({ sessionID })
+      const marker = messages.at(-1)?.parts.find((part) => part.type === "compaction")
+      if (!marker) throw new Error("missing compaction marker")
+      yield* llm.text("the summary")
+      yield* compaction.process({ sessionID, messages, part: marker, profileDeferred: new Set([original.id]) })
+    }
+    yield* prompt.pause({ sessionID })
+    yield* llm.text("the key is in the drawer")
+
+    const retried = yield* prompt.prompt({ ...queuedPrompt(sessionID, original.id, text), unpause: true })
+
+    expect(yield* pauses.get(sessionID)).toBeUndefined()
+    expect(retried.info.role).toBe("assistant")
+    expect(retried.parts.some((part) => part.type === "text" && part.text === "the key is in the drawer")).toBe(true)
+    expect(yield* llm.calls).toBe(moved ? 3 : 2)
+  }),
+  30_000,
+)
+
 it.instance("a fork does not inherit retry IDs from a prompt moved in the source session", () =>
   Effect.gen(function* () {
     const { llm } = yield* useServerConfig((url) => ({ ...providerCfg(url), compaction: { tail_turns: 0 } }))
