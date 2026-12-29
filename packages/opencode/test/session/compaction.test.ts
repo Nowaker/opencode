@@ -36,6 +36,8 @@ import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { buildPrompt } from "@opencode-ai/core/session/compaction"
 import type { Hooks } from "@opencode-ai/plugin"
+import path from "node:path"
+import { pathToFileURL } from "node:url"
 
 const summary = Layer.succeed(
   SessionSummary.Service,
@@ -457,6 +459,83 @@ function compactionContext(context: string) {
 }
 
 type Compacting = Parameters<Required<Hooks>["experimental.session.compacting"]>
+
+itCompaction.live("projects requested historical prompts on first and repeated compaction", provideTmpdirInstance((directory) => {
+  const marker = "fixture-middle-marker"
+  const text = "a".repeat(10 * 1024) + marker + "b".repeat(10 * 1024 - marker.length)
+  const stub = llm()
+  stub.push(reply("first summary"))
+  stub.push(reply("second summary"))
+  return Effect.gen(function* () {
+    const firstPlugin = path.join(directory, "first-transform.mjs")
+    const secondPlugin = path.join(directory, "second-transform.mjs")
+    const report = path.join(directory, "projection.json")
+    const calls = path.join(directory, "transform-calls.json")
+    const ids = path.join(directory, "requested.json")
+    const ssn = yield* SessionNs.Service
+    const session = yield* ssn.create({})
+    const foreign = yield* ssn.create({})
+    const old = yield* createUserMessage(session.id, text)
+    const removed = yield* createUserMessage(session.id, "fixture removed by transform")
+    const other = yield* createUserMessage(foreign.id, marker)
+    yield* Effect.promise(async () => {
+      await Bun.write(ids, JSON.stringify([old.id, other.id, old.id, removed.id, MessageID.ascending()]))
+      await Bun.write(path.join(directory, "opencode.json"), JSON.stringify({
+        plugin: [pathToFileURL(firstPlugin).href, pathToFileURL(secondPlugin).href],
+      }))
+      await Bun.write(firstPlugin, `export default async (plugin) => {
+        const hits = []
+        return {
+          "experimental.chat.messages.transform": async (_, { messages }) => {
+            for (const { info, parts } of messages) for (const part of parts) {
+              if (info.id !== ${JSON.stringify(old.id)} || part.type !== "text") continue
+              hits.push(info.id)
+              part.text = part.text.replace(${JSON.stringify(marker)}, "fixture-intermediate")
+                + " [transformed]"
+            }
+            await Bun.write(${JSON.stringify(calls)}, JSON.stringify(hits))
+          },
+          "experimental.session.compacting": async (input) => {
+            const ids = await Bun.file(${JSON.stringify(ids)}).json()
+            const project = input.transformHistoricalPrompts
+            const rows = await project?.(ids)
+            const again = await project?.(ids)
+            await Bun.write(${JSON.stringify(report)}, JSON.stringify({ capability: plugin.transformHistoricalPrompts, rows, again }))
+          },
+        }
+      }`)
+      await Bun.write(secondPlugin, `export default async () => ({
+        "experimental.chat.messages.transform": async (_, { messages }) => {
+          for (const { info, parts } of messages) for (const part of parts) {
+            if (info.id === ${JSON.stringify(removed.id)}) part.messageID = ${JSON.stringify(other.id)}
+            if (part.type === "text") part.text = part.text.replace("fixture-intermediate", "fixture-masked")
+          }
+        },
+      })`)
+    })
+    const checkProjection = (count: number, partID: string | undefined) => Effect.promise(async () => {
+      const rows = [
+        { id: old.id, parts: [{ id: partID, type: "text", text: text.replace(marker, "fixture-masked") + " [transformed]" }] },
+        { id: removed.id, parts: [] },
+      ]
+      expect(await Bun.file(report).json()).toEqual({ capability: 1, rows, again: rows })
+      expect(await Bun.file(calls).json()).toEqual(Array.from({ length: count }, () => old.id))
+    })
+    yield* createCompactionMarker(session.id)
+    const first = yield* ssn.messages({ sessionID: session.id })
+    const originalPartID = first.find((msg) => msg.info.id === old.id)?.parts[0]?.id
+    yield* SessionCompaction.use.process({ parentID: first.at(-1)!.info.id, messages: first, sessionID: session.id, auto: false })
+    yield* checkProjection(1, originalPartID)
+    yield* createUserMessage(session.id, "latest turn")
+    yield* createCompactionMarker(session.id)
+    const second = MessageV2.filterCompacted(yield* MessageV2.stream(session.id))
+    expect(second.some((msg) => msg.info.id === old.id)).toBe(false)
+    yield* SessionCompaction.use.process({ parentID: second.at(-1)!.info.id, messages: second, sessionID: session.id, auto: false })
+    yield* checkProjection(2, originalPartID)
+    const stored = (yield* ssn.messages({ sessionID: session.id })).find((msg) => msg.info.id === old.id)
+    expect(stored?.parts[0]).toMatchObject({ type: "text", text })
+  }).pipe(withCompaction({ llm: stub.llmLayer }))
+}))
 
 function compactingHook(edit: (input: Compacting[0], output: Compacting[1]) => void) {
   return Layer.mock(Plugin.Service)({

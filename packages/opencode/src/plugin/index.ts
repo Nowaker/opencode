@@ -279,6 +279,7 @@ const layer = Layer.effect(
         abortBeforeDispose = approvedAction !== undefined
         const makeInput = (ownerQuiescence: NonNullable<PluginInput["ownerQuiescence"]>): PluginInput => ({
           promptOrigin: 1,
+          transformHistoricalPrompts: 1,
           ownerQuiescence,
           ...(approvedAction && { approvedAction }),
           messageHistory: {
