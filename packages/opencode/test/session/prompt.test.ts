@@ -8220,6 +8220,16 @@ const typedInput = (sessionID: SessionID, text: string, override: Partial<Sessio
 const omoNotice = (sessionID: SessionID, override: Partial<SessionPrompt.PromptInput> = {}) =>
   typedInput(sessionID, "omo notice\n<!-- OMO_INTERNAL_INITIATOR -->", override)
 
+/** An OMO directive as stored now, as stored before it named its kind, and as stored before it had any metadata. */
+const omoDirectives = {
+  tagged: { compaction_continue: true, omoDirective: { kind: "runtime-fallback" } },
+  untagged: { compaction_continue: true },
+  "marker-only": undefined,
+}
+const omoDirective = (form: keyof typeof omoDirectives) => ({
+  type: "text" as const, text: "continue\n<!-- OMO_INTERNAL_INITIATOR -->", synthetic: true, metadata: omoDirectives[form],
+})
+
 const stepProfiles = (messages: SessionV1.WithParts[]) =>
   messages.flatMap(({ info }) => (info.role === "assistant" ? [[info.agent, info.modelID, info.variant]] : []))
 
@@ -8697,6 +8707,97 @@ test("a cancel covers the compactions requested before it that no aborted step a
 })
 
 /** A turn whose step asked for a permission that a person rejected. */
+const vibetermDelivery = (sessionID: SessionID, text: string, override: Partial<SessionPrompt.PromptInput> = {}) =>
+  typedInput(sessionID, "", {
+    parts: [{ type: "text", text, metadata: { vibeterm: { schema: 1, provenance: { modelText: text } } } }],
+    ...override,
+  })
+
+/** A session at rest after one answered prompt, with `waiting` stored since; `run` starts it and returns what was sent. */
+const restingWith = Effect.fn("test.restingWith")(function* (
+  waiting: (sessionID: SessionID) => SessionPrompt.PromptInput[],
+  config: Partial<ConfigV1.Info> = {},
+) {
+  const { llm } = yield* useServerConfig((url) => ({ ...takeoverConfig(url, config.queued_prompts ?? "next_step"), ...config }))
+  const prompt = yield* SessionPrompt.Service
+  const sessions = yield* Session.Service
+  const { id: sessionID } = yield* sessions.create({ title: "Pinned", permission: allowAll })
+  yield* llm.text("first answer")
+  yield* prompt.prompt(typedInput(sessionID, "do the work"))
+  for (const input of waiting(sessionID)) yield* prompt.prompt({ ...input, noReply: true })
+  const run = Effect.fn("test.restingWith.run")(function* (...replies: string[]) {
+    for (const text of replies) yield* llm.text(text)
+    yield* prompt.loop({ sessionID })
+    return (yield* llm.hits).slice(1).map((hit) => ({ model: hit.body.model, text: JSON.stringify(hit.body) }))
+  })
+  return { sessionID, sessions, run }
+})
+
+for (const form of ["tagged", "untagged"] as const) {
+  it.instance(`/compact answers a person's prompt that waits behind ${form === "tagged" ? "a tagged" : "an untagged"} OMO directive`, () =>
+    Effect.gen(function* () {
+      const { sessionID, run } = yield* restingWith((sessionID) => [
+        typedInput(sessionID, "", { parts: [omoDirective(form)] }),
+        typedInput(sessionID, "the person's question", otherProfile),
+      ], { compaction: { tail_turns: 0 } })
+      const compaction = yield* SessionCompaction.Service
+      yield* compaction.create({ sessionID, agent: "build", model: ref, auto: false })
+
+      const sent = yield* run("the summary", "the answer", "unexpected extra response")
+      expect(sent.map((request) => request.text.includes("the person's question"))).toEqual([false, true])
+      expect(sent[1]?.model).toBe(takeover.modelID)
+    }),
+    30_000,
+  )
+
+  it.instance(`with turn_end, ${form === "tagged" ? "a tagged" : "an untagged"} OMO fallback keeps its model though a plain delivery came in after it`, () =>
+    Effect.gen(function* () {
+      const { sessionID, sessions, run } = yield* restingWith((sessionID) => [
+        typedInput(sessionID, "", { ...otherProfile, parts: [omoDirective(form)] }),
+        vibetermDelivery(sessionID, "a session finished"),
+      ], { queued_prompts: "turn_end" })
+
+      const sent = yield* run("both answered", "unexpected extra response")
+      expect(sent.map((request) => request.model)).toEqual([takeover.modelID])
+      expect(sent[0]?.text).toContain("a session finished")
+      expect(yield* sessions.get(sessionID)).toMatchObject({ agent: "build", model: { id: ref.modelID } })
+    }),
+    30_000,
+  )
+}
+
+it.instance("a delivery for one turn runs on its own model though a marker-only OMO directive waits with it", () =>
+  Effect.gen(function* () {
+    const { run } = yield* restingWith((sessionID) => [
+      vibetermDelivery(sessionID, "for one turn", { ...otherProfile, promptOptions: { model: takeover } }),
+      typedInput(sessionID, "", { parts: [omoDirective("marker-only")] }),
+    ])
+
+    const sent = yield* run("answered", "answered too", "unexpected extra response")
+    expect(sent[0]?.text).toContain("for one turn")
+    expect(sent[0]?.model).toBe(takeover.modelID)
+  }),
+  30_000,
+)
+
+it.instance("/compact during a turn keeps a typed prompt that carries an OMO part", () =>
+  Effect.gen(function* () {
+    const compaction = yield* SessionCompaction.Service
+    const run = yield* sendDuringStep({
+      config: { compaction: { tail_turns: 0 } },
+      first: reply().tool("first", { value: "a" }),
+      send: (sessionID) => queueInputs([typedInput(sessionID, "", {
+        parts: [{ type: "text", text: "the person's question" }, { ...omoDirective("marker-only"), metadata: { omoDirective: { kind: "continuation" } } }],
+      })]).pipe(Effect.tap(() => compaction.create({ sessionID, agent: "build", model: ref, auto: false }))),
+      then: [reply().text("the summary").stop(), reply().text("the answer").stop()],
+    })
+
+    expect(run.inputs.map((input) => input.includes("the person's question"))).toEqual([false, false, true])
+  }),
+  { git: true },
+  30_000,
+)
+
 const rejectedTurn = Effect.fn("test.rejectedTurn")(function* (usage = 100) {
   const { llm } = yield* useServerConfig((url) => takeoverConfig(url, "next_step"))
   const compaction = yield* SessionCompaction.Service

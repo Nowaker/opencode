@@ -31,6 +31,7 @@ import { SummaryRequest } from "./summary-request"
 import {
   canceledPart,
   continuationPart,
+  isAutomaticFollowup,
   isExplicitInput,
   isQueuedInput,
   isRequeueable,
@@ -570,7 +571,7 @@ function latestWork(msgs: SessionV1.WithParts[]) {
 
 function pendingContinuation(msgs: SessionV1.WithParts[], last: SessionV1.Assistant | undefined) {
   // Use stored chronology: compacted history can place an older retained turn after the summary.
-  return newestUser(msgs, (msg) => (!last || compareMessageTime(msg.info, last) > 0) && !!continuationPart(msg))
+  return newestUser(msgs, (msg) => (!last || compareMessageTime(msg.info, last) > 0) && isAutomaticFollowup(msg))
 }
 
 function hasCompactionCohort(msgs: SessionV1.WithParts[], answered: SessionV1.Info) {

@@ -1,5 +1,6 @@
 import { Database } from "@opencode-ai/core/database/database"
 import { DatabaseTransaction } from "@opencode-ai/core/database/transaction"
+import { isCompactionContinuation } from "@opencode-ai/core/v1/derived-input"
 import type { SessionV1 } from "@opencode-ai/core/v1/session"
 import { Effect } from "effect"
 import { isRecord } from "@/util/record"
@@ -28,7 +29,7 @@ export function isQueuedInput(msg: SessionV1.WithParts): msg is UserMessage {
 // An approved action's receipt names the message it is stored as, so a copy under another ID would not be found and the
 // outcome would be delivered twice. It stays where it is: one that came in before the summary is part of it.
 export function isRequeueable(msg: SessionV1.WithParts): msg is UserMessage {
-  return msg.info.role === "user" && !MessageV2.isNotice(msg) && !continuationPart(msg) && !msg.parts.some((part) =>
+  return msg.info.role === "user" && !MessageV2.isNotice(msg) && !isAutomaticFollowup(msg) && !msg.parts.some((part) =>
     part.type === "compaction" || part.type === "subtask" || ApprovedActionReceiptPart.ownsPart(part),
   )
 }
@@ -44,8 +45,17 @@ export function isPersonsInput(msg: SessionV1.WithParts) {
   ))
 }
 
+/** The part a compaction wrote to go on with the work it interrupted, never one of OMO's directives. */
 export function continuationPart(msg: SessionV1.WithParts) {
-  return msg.parts.find((part): part is SessionV1.TextPart =>
+  return msg.parts.find((part): part is SessionV1.TextPart => isCompactionContinuation(part))
+}
+
+/**
+ * Whether the message goes on with earlier work: a compaction's continuation, or a directive of OMO's, which marks its
+ * own the same way to have them scheduled alike. Which debts and queue a compaction left is `continuationPart`'s to say.
+ */
+export function isAutomaticFollowup(msg: SessionV1.WithParts) {
+  return msg.parts.some((part) =>
     part.type === "text" && part.synthetic === true && part.metadata?.compaction_continue === true,
   )
 }
