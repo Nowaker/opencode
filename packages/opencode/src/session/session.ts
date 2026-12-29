@@ -1196,27 +1196,31 @@ const layer: Layer.Layer<
       )
     })
 
+    // Always with a new time: Vibeterm's continuation journal takes a metadata write that leaves the time alone for one
+    // by a stranger, and then never applies the claim that waits there.
+    const publishPromptMoves = (current: Info, metadata: Info["metadata"]) =>
+      events.publish(SessionV1.Event.Updated, {
+        sessionID: current.id,
+        info: { ...current, metadata, time: { ...current.time, updated: Date.now() } },
+      })
+
     const recordPromptMoves: Interface["recordPromptMoves"] = (sessionID, moves) =>
       writeSession(sessionID, Effect.gen(function* () {
         const current = yield* get(sessionID)
-        const metadata = MovedPromptAliases.advance(current.metadata, moves)
-        yield* events.publish(SessionV1.Event.Updated, {
-          sessionID,
-          info: { ...current, metadata, time: { ...current.time, updated: Date.now() } },
-        })
+        yield* publishPromptMoves(current, MovedPromptAliases.advance(current.metadata, moves))
       }))
 
     const publishPromptRetirement = Effect.fnUntraced(function* (sessionID: SessionID, targets: ReadonlySet<string>) {
       const current = yield* get(sessionID)
       const metadata = MovedPromptAliases.retire(current.metadata, targets)
-      if (metadata) yield* events.publish(SessionV1.Event.Updated, { sessionID, info: { ...current, metadata } })
+      if (metadata) yield* publishPromptMoves(current, metadata)
     })
 
     const finishPromptMoves: Interface["finishPromptMoves"] = (sessionID, targets) =>
       writeSession(sessionID, Effect.gen(function* () {
         const current = yield* get(sessionID)
         const metadata = MovedPromptAliases.finish(current.metadata, targets)
-        if (metadata) yield* events.publish(SessionV1.Event.Updated, { sessionID, info: { ...current, metadata } })
+        if (metadata) yield* publishPromptMoves(current, metadata)
       }))
 
     const setCybersecPreservation: Interface["setCybersecPreservation"] = (input) =>

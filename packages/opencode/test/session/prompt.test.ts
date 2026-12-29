@@ -38,7 +38,7 @@ import { Image } from "../../src/image/image"
 import { Question } from "../../src/question"
 import { Todo } from "../../src/session/todo"
 import { Session } from "@/session/session"
-import { MessageTable, PartTable, SessionMessageTable } from "@opencode-ai/core/session/sql"
+import { MessageTable, PartTable, SessionMessageTable, SessionTable } from "@opencode-ai/core/session/sql"
 import { LLM } from "../../src/session/llm"
 import { MessageV2 } from "../../src/session/message-v2"
 import { FSUtil } from "@opencode-ai/core/fs-util"
@@ -5186,8 +5186,12 @@ it.instance("the session keeps only the 50 newest moved prompt IDs, until their 
     const aliases = (yield* sessions.get(sessionID)).metadata?.movedPromptAliases
     expect(Object.keys(aliases ?? {})).toEqual(pending.slice(1).map(({ id }) => id))
     const targets = Object.values(aliases ?? {}).flatMap((target) => typeof target === "string" ? [MessageID.make(target)] : [])
+    const { db } = yield* Database.Service
+    yield* db.update(SessionTable).set({ time_updated: 1 }).where(eq(SessionTable.id, sessionID)).run().pipe(Effect.orDie)
     yield* sessions.removeMessage({ sessionID, messageID: targets[0] })
     expect((yield* sessions.get(sessionID)).metadata?.movedPromptAliases?.[pending[1].id]).toBeUndefined()
+    // Vibeterm's continuation journal drops a waiting claim when metadata changes under an unchanged time.
+    expect((yield* sessions.get(sessionID)).time.updated).toBeGreaterThan(1)
     expect(Object.keys((yield* sessions.get(sessionID)).metadata?.movedPromptAliases ?? {})).toHaveLength(49)
     for (const messageID of targets.slice(1)) yield* sessions.removeMessage({ sessionID, messageID })
     expect((yield* sessions.get(sessionID)).metadata?.movedPromptAliases).toBeUndefined()
