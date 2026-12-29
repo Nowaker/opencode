@@ -10918,56 +10918,133 @@ describe.skipIf(process.platform === "win32")("tool_background", () => {
     30_000,
   )
 
+  // A turn whose command moved by itself and keeps writing a file, and what an undo of that turn shows.
+  const keepsWriting = Effect.fn("test.keepsWriting")(function* (first = "") {
+    const { dir, llm } = yield* useServerConfig((url) => ({ ...twoModelCfg(url), tool_background: { after: 200 } }))
+    const file = path.join(dir, "kept.txt")
+    yield* writeText(file, "before\n")
+    const events = yield* EventV2Bridge.Service
+    const jobs = yield* BackgroundJob.Service
+    const exited: Exited[] = []
+    const notices: string[] = []
+    const off = yield* events.listen((event) =>
+      Effect.sync(() => {
+        if (event.type === ShellBackgroundEvent.Exited.type) exited.push(event.data as Exited)
+        if (event.type === TuiEvent.ToastShow.type) notices.push((event.data as { message: string }).message)
+      }),
+    )
+    yield* Effect.addFinalizer(() => off)
+    yield* llm.push(
+      reply().tool("bash", {
+        command: `${first}while [ -e kept.txt ]; do echo written > kept.txt; sleep 0.02; done`,
+        workdir: dir,
+      }),
+      reply().text("the answer").stop(),
+    )
+    const prompt = yield* SessionPrompt.Service
+    const chat = yield* (yield* Session.Service).create({ title: "Pinned", permission: allowAll })
+    const asked = MessageID.ascending()
+    yield* prompt.prompt(queuedPrompt(chat.id, asked, "do the work"))
+    const [command] = yield* ToolBackground.running(jobs, chat.id)
+    expect(command).toMatchObject({ tool: "bash" })
+    const read = Effect.promise(() => Bun.file(file).text())
+    yield* pollWithTimeout(
+      read.pipe(Effect.map((text) => (text === "written\n" ? true : undefined))),
+      "the command never wrote",
+      "10 seconds",
+    )
+    const ended = pollWithTimeout(
+      Effect.sync(() => (exited.length ? exited : undefined)),
+      "the command never ended",
+      "10 seconds",
+    )
+    return { read, jobs, notices, ended, command, asked, sessionID: chat.id, revert: yield* SessionRevert.Service }
+  })
+
   it.instance(
     "undo ends a moved command that keeps writing before it puts the files back, and leaves one started on purpose",
     () =>
       Effect.gen(function* () {
-        const { dir, llm } = yield* useServerConfig((url) => ({ ...twoModelCfg(url), tool_background: { after: 200 } }))
-        const file = path.join(dir, "kept.txt")
-        yield* writeText(file, "before\n")
-        const events = yield* EventV2Bridge.Service
-        const jobs = yield* BackgroundJob.Service
-        const exited: Exited[] = []
-        const notices: string[] = []
-        const off = yield* events.listen((event) =>
-          Effect.sync(() => {
-            if (event.type === ShellBackgroundEvent.Exited.type) exited.push(event.data as Exited)
-            if (event.type === TuiEvent.ToastShow.type) notices.push((event.data as { message: string }).message)
-          }),
-        )
-        yield* Effect.addFinalizer(() => off)
-        yield* llm.push(
-          reply().tool("bash", { command: "while [ -e kept.txt ]; do echo written > kept.txt; sleep 0.02; done", workdir: dir }),
-          reply().text("the answer").stop(),
-        )
-        const prompt = yield* SessionPrompt.Service
-        const chat = yield* (yield* Session.Service).create({ title: "Pinned", permission: allowAll })
-        const asked = MessageID.ascending()
-        yield* prompt.prompt(queuedPrompt(chat.id, asked, "do the work"))
-        const [command] = yield* ToolBackground.running(jobs, chat.id)
-        expect(command).toMatchObject({ tool: "bash" })
-        yield* jobs.start({
+        const run = yield* keepsWriting()
+        yield* run.jobs.start({
           id: "bash_on_purpose",
           type: "bash",
-          metadata: { background: true, parentSessionId: chat.id, command: "npm run dev" },
+          metadata: { background: true, parentSessionId: run.sessionID, command: "npm run dev" },
           run: Effect.never,
         })
-        yield* pollWithTimeout(
-          Effect.promise(() => Bun.file(file).text()).pipe(Effect.map((text) => (text === "written\n" ? true : undefined))),
-          "the command never wrote",
-          "10 seconds",
-        )
 
-        const revert = yield* SessionRevert.Service
-        yield* revert.revert({ sessionID: chat.id, messageID: asked })
-        // The process is gone by now, so nothing can write the file again. A notice of it would make the undo permanent.
-        expect(exited).toMatchObject([{ id: command.id, status: "cancelled", reportedBy: "background_cancel" }])
-        expect(yield* Effect.promise(() => Bun.file(file).text())).toBe("before\n")
-        expect((yield* ToolBackground.running(jobs, chat.id)).map((item) => item.id)).toEqual(["bash_on_purpose"])
-        expect(notices.join("\n")).toContain("Undo stopped in the background: while [ -e kept.txt ]")
-        expect(notices.join("\n")).toContain("Still running in the background: npm run dev")
-        expect((yield* revert.unrevert({ sessionID: chat.id })).revert).toBeUndefined()
-        expect(yield* Effect.promise(() => Bun.file(file).text())).toBe("written\n")
+        yield* run.revert.revert({ sessionID: run.sessionID, messageID: run.asked })
+        // A notice of its end would make the undo permanent.
+        expect(yield* run.ended).toMatchObject([{ id: run.command.id, status: "cancelled", reportedBy: "background_cancel" }])
+        expect(yield* run.read).toBe("before\n")
+        expect((yield* ToolBackground.running(run.jobs, run.sessionID)).map((item) => item.id)).toEqual(["bash_on_purpose"])
+        expect(run.notices.join("\n")).toContain("Undo stopped in the background: while [ -e kept.txt ]")
+        expect(run.notices.join("\n")).toContain("Still running in the background: npm run dev")
+        expect((yield* run.revert.unrevert({ sessionID: run.sessionID })).revert).toBeUndefined()
+        expect(yield* run.read).toBe("written\n")
+      }),
+    { git: true },
+    60_000,
+  )
+
+  it.instance(
+    "undo waits for a command that a second stop has just told to end and that is still writing",
+    () =>
+      Effect.gen(function* () {
+        const run = yield* keepsWriting("trap '' TERM; ")
+        ToolBackground.stopTurn(run.sessionID)
+        const stopping = yield* ToolBackground.stopLeft(run.jobs, run.sessionID).pipe(
+          Effect.forkChild({ startImmediately: true }),
+        )
+        yield* pollWithTimeout(
+          run.jobs.get(run.command.id).pipe(Effect.map((job) => (job?.status === "cancelled" ? true : undefined))),
+          "the command was not told to end",
+        )
+        // It ignores the first signal, so its job is over while its process still writes.
+        expect(stopping.pollUnsafe()).toBeUndefined()
+
+        yield* run.revert.revert({ sessionID: run.sessionID, messageID: run.asked })
+        expect(yield* run.read).toBe("before\n")
+        expect(yield* run.ended).toMatchObject([{ id: run.command.id, status: "cancelled", reportedBy: "background_cancel" }])
+        expect(yield* Fiber.join(stopping)).toMatchObject([{ id: run.command.id, ended: true }])
+        expect(yield* run.read).toBe("before\n")
+      }),
+    { git: true },
+    60_000,
+  )
+
+  it.instance(
+    "undo changes no file while a command cannot be stopped, says which one, and works once it has ended",
+    () =>
+      Effect.gen(function* () {
+        const run = yield* keepsWriting()
+        const sessions = yield* Session.Service
+        yield* run.jobs.cancel(run.command.id)
+        yield* run.ended
+        // Its process is gone; from here on it stands for one that nothing can end.
+        ToolBackground.noteMoved(run.command.id, run.sessionID, undefined, "sleep forever")
+        yield* Effect.addFinalizer(() => Effect.sync(() => ToolBackground.noteEnded(run.command.id)))
+        const undo = run.revert
+          .revert({ sessionID: run.sessionID, messageID: run.asked })
+          .pipe(Effect.provideService(ToolBackground.StopWait, 100))
+        for (const _ of ["first", "second"]) {
+          const error = yield* Effect.flip(undo)
+          expect(error).toBeInstanceOf(SessionRevert.UndoRefused)
+          expect(error.message).toContain("did not stop within 100ms and could write over them: sleep forever")
+          expect(yield* run.read).toBe("written\n")
+          expect((yield* sessions.get(run.sessionID)).revert).toBeUndefined()
+        }
+        // The message stays, so the end of the command still has to be told.
+        expect(ToolBackground.isUndone(run.command.id)).toBe(false)
+
+        const messages = yield* run.revert.revert({ sessionID: run.sessionID, messageID: run.asked, files: false })
+        expect(messages.revert?.messageID).toBe(run.asked)
+        expect(yield* run.read).toBe("written\n")
+        yield* run.revert.unrevert({ sessionID: run.sessionID })
+
+        ToolBackground.noteEnded(run.command.id)
+        yield* undo
+        expect(yield* run.read).toBe("before\n")
       }),
     { git: true },
     60_000,

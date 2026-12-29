@@ -19,6 +19,7 @@ import { SessionRunState } from "./run-state"
 import { SessionSummary } from "./summary"
 import { BackgroundJob } from "@/background/job"
 import { ToolBackground } from "@/tool/background"
+import { ToolTimeout } from "@/tool/timeout"
 import { skippedSnapshot } from "./snapshot-gap"
 import { InstanceState } from "@/effect/instance-state"
 import { NamedError } from "@opencode-ai/core/util/error"
@@ -39,14 +40,15 @@ export const RevertInput = Schema.Struct({
 })
 export type RevertInput = Schema.Schema.Type<typeof RevertInput>
 
-export class NoUndoSnapshot extends Schema.TaggedErrorClass<NoUndoSnapshot>()("NoUndoSnapshot", {
+/** The files stay as they are. The message says why. */
+export class UndoRefused extends Schema.TaggedErrorClass<UndoRefused>()("UndoRefused", {
   message: Schema.String,
 }) {}
 
 export interface Interface {
   readonly revert: (
     input: RevertInput,
-  ) => Effect.Effect<Session.Info, Session.BusyError | NoUndoSnapshot | MessageHistoryState.Error>
+  ) => Effect.Effect<Session.Info, Session.BusyError | UndoRefused | MessageHistoryState.Error>
   readonly unrevert: (input: { sessionID: SessionID }) => Effect.Effect<Session.Info, Session.BusyError | MessageHistoryState.Error>
   readonly apply: (input: { sessionID: SessionID }) => Effect.Effect<Session.Info, Session.BusyError | MessageHistoryState.Error>
   readonly cleanup: (session: Session.Info) => Effect.Effect<void, MessageHistoryState.Error>
@@ -90,6 +92,15 @@ const layer = Layer.effect(
         : rev
       yield* sessions.setRevert({ sessionID: session.id, revert: kept, summary: session.summary })
       return yield* sessions.get(session.id).pipe(Effect.orDie)
+    })
+
+    const refuse = Effect.fnUntraced(function* (sessionID: SessionID, reason: string, background?: string) {
+      const message = [reason, background].filter(Boolean).join("\n")
+      yield* events.publish(Session.Event.Error, {
+        sessionID,
+        error: new NamedError.Unknown({ message }).toObject(),
+      })
+      return yield* new UndoRefused({ message })
     })
 
     const revert = Effect.fn("SessionRevert.revert")(function* (input: RevertInput) {
@@ -175,29 +186,28 @@ const layer = Layer.effect(
       if (!rev) return session
       if (input.files === false) return yield* revertMessages(session, rev)
       if (crossesGap) {
-        const message = "No undo snapshot exists for a step in this revert. Use Revert messages to keep file changes."
-        yield* events.publish(Session.Event.Error, {
-          sessionID: input.sessionID,
-          error: new NamedError.Unknown({ message }).toObject(),
-        })
-        return yield* new NoUndoSnapshot({ message })
+        return yield* refuse(
+          input.sessionID,
+          "No undo snapshot exists for a step in this revert. Use Revert messages to keep file changes.",
+        )
       }
 
       // Before the files are read: a command that goes on would write over what this puts back.
       const background = yield* ToolBackground.stopUndone(jobs, input.sessionID, jobsIn(all, rev))
+      if (background.stuck.length)
+        return yield* refuse(
+          input.sessionID,
+          `No file was changed, because this command did not stop within ${ToolTimeout.format(background.wait)} and could write over them: ${named(background.stuck)}. Undo again once it has ended, or use Revert messages to keep file changes.`,
+          backgroundNotice(background),
+        )
       rev.snapshot = session.revert?.snapshot ?? (yield* snap.track(input.sessionID))
       // Empty means it failed, undefined that snapshots are off. Without it nothing could bring the current files back.
-      if (rev.snapshot === "" && patches.length) {
-        const message = [
+      if (rev.snapshot === "" && patches.length)
+        return yield* refuse(
+          input.sessionID,
           "No undo snapshot could be taken of the current files, so no file was changed. Use Revert messages to keep file changes.",
           backgroundNotice(background),
-        ].filter(Boolean).join("\n")
-        yield* events.publish(Session.Event.Error, {
-          sessionID: input.sessionID,
-          error: new NamedError.Unknown({ message }).toObject(),
-        })
-        return yield* new NoUndoSnapshot({ message })
-      }
+        )
       const last: Step | undefined = steps.at(-1)
       if (outside) starts.push({ hash: last?.end ?? last?.start ?? "", step: 0 })
       const result = yield* snap.revert(
@@ -358,15 +368,18 @@ function jobsIn(messages: SessionV1.WithParts[], rev: NonNullable<Session.Info["
   )
 }
 
-function backgroundNotice(background: { readonly stopped: ToolBackground.Running[]; readonly left: ToolBackground.Running[] }) {
-  const named = (calls: ToolBackground.Running[]) =>
-    calls
-      .slice(0, 3)
-      .map(({ tool, command }) => {
-        const text = tool === "bash" ? command : `${tool} ${command}`
-        return text.length > 60 ? `${text.slice(0, 59)}…` : text
-      })
-      .join(", ") + (calls.length > 3 ? ` and ${calls.length - 3} more` : "")
+type Named = Pick<ToolBackground.Running, "tool" | "command">
+
+const named = (calls: readonly Named[]) =>
+  calls
+    .slice(0, 3)
+    .map(({ tool, command }) => {
+      const text = tool === "bash" ? command : `${tool} ${command}`
+      return text.length > 60 ? `${text.slice(0, 59)}…` : text
+    })
+    .join(", ") + (calls.length > 3 ? ` and ${calls.length - 3} more` : "")
+
+function backgroundNotice(background: { readonly stopped: readonly Named[]; readonly left: readonly Named[] }) {
   return [
     ...(background.stopped.length ? [`Undo stopped in the background: ${named(background.stopped)}`] : []),
     ...(background.left.length ? [`Still running in the background: ${named(background.left)}`] : []),
