@@ -1,17 +1,21 @@
-import { TextAttributes, type RGBA } from "@opentui/core"
-import { createMemo, createSignal } from "solid-js"
+import { TextAttributes, type RGBA, type TextRenderable } from "@opentui/core"
+import { createEffect, createMemo, createSignal } from "solid-js"
 import { useClipboard } from "../../context/clipboard"
 import { useTheme } from "../../context/theme"
 import { useBindings } from "../../keymap"
 import { copyText, onClick } from "../../ui/click"
 import { useDialog } from "../../ui/dialog"
 import { DialogDocument } from "../../ui/dialog-document"
+import { localizeText, record } from "../../ui/in-text-time"
+import { LocalizedText } from "../../ui/localized-text"
 import { useToast } from "../../ui/toast"
 import { stringWidth, truncate } from "../../util/tool-input"
 
 // A message in the status row under the prompt, on one line. It asks for the cells its text needs and gives up the ones
 // its row lacks; what is left then ends in an ellipsis, underlines under the pointer, and a click opens the message
 // whole. A message shown whole takes no clicks. `full` is the message `text` stands in for, when that is a shorter one.
+// Times are on the viewer's clock, without the underline they have elsewhere: here that says a click opens the message.
+// Every copy gives them back as written.
 // The parent lays it out in a row. Give the parent a minimum width, not this: Yoga leaves an item unshrunk at its own.
 export function StatusMessage(props: { title: string; text: string; full?: string; fg: RGBA }) {
   const dialog = useDialog()
@@ -19,14 +23,17 @@ export function StatusMessage(props: { title: string; text: string; full?: strin
   // handler has no owner, so it lives on and throws once the row's <Show> is gone.
   const message = createMemo(() => props.full ?? props.text)
   const standsIn = createMemo(() => message() !== props.text)
-  const line = createMemo(() => {
-    const text = props.text.replace(/\s+/g, " ").trim()
-    return standsIn() ? `${text}…` : text
-  })
+  const local = createMemo(() => localizeText(props.text.replace(/\s+/g, " ").trim()))
+  const line = createMemo(() => (standsIn() ? `${local().text}…` : local().text))
   const [width, setWidth] = createSignal(Infinity)
   const [hover, setHover] = createSignal(false)
   const shown = createMemo(() => truncate(line(), width()))
   const opens = createMemo(() => standsIn() || shown() !== line())
+  let target: TextRenderable | undefined
+  createEffect(() => {
+    const whole = shown() === line() ? shown().length : shown().length - 1
+    if (target) record(target, shown(), local().spans.filter((span) => span.end <= whole), false)
+  })
   return (
     <box
       // Not a width: setting one turns flexShrink off (@opentui/core Renderable), and the text would overrun the row.
@@ -45,7 +52,7 @@ export function StatusMessage(props: { title: string; text: string; full?: strin
         dialog.replace(() => <DialogStatusMessage title={title} message={text} />)
       })}
     >
-      <text fg={props.fg} wrapMode="none" attributes={hover() && opens() ? TextAttributes.UNDERLINE : 0}>
+      <text ref={target} fg={props.fg} wrapMode="none" attributes={hover() && opens() ? TextAttributes.UNDERLINE : 0}>
         {shown()}
       </text>
     </box>
@@ -92,9 +99,7 @@ function DialogStatusMessage(props: { title: string; message: string }) {
         </box>
       }
     >
-      <text fg={theme.text} wrapMode="word">
-        {props.message}
-      </text>
+      <LocalizedText text={props.message} fg={theme.text} wrapMode="word" />
     </DialogDocument>
   )
 }

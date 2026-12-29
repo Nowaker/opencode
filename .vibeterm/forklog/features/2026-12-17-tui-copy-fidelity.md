@@ -69,6 +69,7 @@ Reported by `ses_d791365deffeT35uCSpY321Hcb`; see its [session record](../sessio
 
 ## Timeline
 
+- 2026-12-27 [`ses_d463a755effeU7X1RHV7y8gnde`](../sessions/2026-12-27-copy-modes-tool-box.md) - `8f2c8726eb`: text cut off by its own size or a box around it is no longer copied, and [copy modes](./2026-12-27-tui-copy-modes.md) decide about collapsed parts.
 - 2026-12-18 [Sidebar repeat-copy follow-up](../sessions/2026-12-18-sidebar-repeat-copy.md) - a one-column slip left pointer capture behind and swallowed the next press. On m2pro, installed vt-878 copied on releases 1 and 3; candidate source copied the heading and first item on all four. Header reorder and ordinary clicks still work. Source: OpenTUI `f7dfa0d02f` and bundled OpenCode `85860c9191`.
 - 2026-12-17 [`ses_d791365deffeT35uCSpY321Hcb`](../sessions/2026-12-17-tui-copy-fidelity.md) - introduce, then rework after three rounds of the coordinator's Oracle review (movement decides click or drag, selection refreshed on release and wheel, lines placed by screen row, margin anchor, drag releases run no click handler, focus loss cancels a gesture): copy fidelity, sidebar headings, drag from any cell. Evidence: `178e17c706`, `45f50a011c`; `test/routes/session/copy-selection.test.tsx`.
 

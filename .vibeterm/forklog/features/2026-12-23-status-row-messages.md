@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `prompt-status-messages` (on `aabb980420`)
 - First local commit: `8d860d222a` (reviewed as `a267ba1298`)
-- Current local commit(s): `8d860d222a`, `ca7a9b5979`
+- Current local commit(s): `8d860d222a`, `ca7a9b5979`, `b94bfa238c`
 - Upstream base when introduced: `f5019b302d`
 - Last checked against upstream: not checked
 
@@ -59,6 +59,7 @@ Damian, relayed verbatim by [`ses_d6467fdc0ffeY32nimoecUgT9m`](https://portal.vi
 |---|---|---|---|
 | `a267ba1298` | 2026-12-23 | The button, the shared message and its dialog, the Resend button, the gap | `StatusMessage`, `StatusButton` in `packages/tui/src/component/prompt/status-message.tsx`; the status row in `packages/tui/src/component/prompt/index.tsx`; `truncate`, `stringWidth` in `packages/tui/src/util/tool-input.ts` |
 | `ca7a9b5979` | 2026-12-24 | A click no longer crashes the TUI once the clicked row changes, and an open dialog keeps its text | `message`, `standsIn`, `opens` in `StatusMessage` |
+| `b94bfa238c` | 2026-12-28 | Times in a message and its dialog are on the viewer's clock; copies give them as written | `localizeText` and `record` in `StatusMessage` |
 
 - `packages/tui/src/ui/dialog-document.tsx` and `packages/tui/test/fixture/prompt-app.ts` are byte for byte those of `mcp-stack` at `1d3d184156`, whose MCP dialogs use the same reading dialog.
 
@@ -71,6 +72,7 @@ Damian, relayed verbatim by [`ses_d6467fdc0ffeY32nimoecUgT9m`](https://portal.vi
 
 ## Timeline
 
+- 2026-12-28 [`ses_d447e4b30ffeFTfT1bGTN6ZwN7`](../sessions/2026-12-28-paused-footer-other-project.md) - `b94bfa238c`.
 - 2026-12-24 [`ses_d63d4bd4cffe1wuhnRs1HsBQAu`](../sessions/2026-12-24-pauses-picks-status-row.md) - `ca7a9b5979`, after an independent review.
 - 2026-12-23 [`ses_d5b131486ffeyEx1m2VCU5V2Gn`](../sessions/2026-12-23-status-row-messages.md) - written.
 

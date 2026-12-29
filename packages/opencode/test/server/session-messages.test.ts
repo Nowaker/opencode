@@ -87,6 +87,23 @@ function json<T>(response: HttpClientResponse.HttpClientResponse) {
 
 describe("session messages endpoint", () => {
   it.instance(
+    "leaves out absent fields instead of sending null, paged or not",
+    withoutWatcher(
+      Effect.gen(function* () {
+        const session = yield* sessionScoped
+        const [first] = yield* fill(session.id, 2)
+        const paths = ["/message?limit=1", "/message?limit=2", "/message", `/message/${first}`]
+        for (const path of paths) {
+          const body = yield* request(`/session/${session.id}${path}`).pipe(Effect.flatMap((response) => response.text))
+          expect(body).toContain('"type":"text"')
+          expect(body).not.toContain(":null")
+        }
+      }),
+    ),
+    { git: true },
+  )
+
+  it.instance(
     "returns cursor headers for older pages",
     withoutWatcher(
       Effect.gen(function* () {
