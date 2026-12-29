@@ -11102,7 +11102,11 @@ describe.skipIf(process.platform === "win32")("tool_background", () => {
         const held = yield* heldTools({ after: 300 })
         const streamed = yield* Deferred.make<void>()
         yield* held.llm.push(
-          reply().tool("held_change", { name: "running" }).wait(deferredAsPromise(streamed)).tool("held_change", { name: "deferred" }),
+          reply()
+            .tool("held_change", { name: "running" })
+            .flush()
+            .wait(deferredAsPromise(streamed))
+            .tool("held_change", { name: "deferred" }),
           reply().text("the answer").stop(),
         )
         const { prompt, sessionID, turn } = yield* work()

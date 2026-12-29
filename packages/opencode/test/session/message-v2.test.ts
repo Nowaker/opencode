@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { createXai } from "@ai-sdk/xai"
+import { Effect } from "effect"
 import { APICallError, generateText, type ModelMessage } from "ai"
 import { owedContinuation } from "../../src/session/compaction-continuation"
 import { MessageV2 } from "../../src/session/message-v2"
