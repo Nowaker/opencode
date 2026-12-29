@@ -163,7 +163,7 @@ These parts of the screen act when you click them. Where a keybind or slash comm
 | Session title | Top of the session sidebar | Renames the session (`/rename`) |
 | Session ID | Below the session title in the sidebar | Copies the ID |
 | Message ID (`msg_...`) | Message footers, when [`footer.message_id`](#footer) shows them | Copies the ID |
-| A time written in text | Underlined times the agent, a tool, a question or a notice wrote, shown on your clock. See [Times in text](#times-in-text) | Opens what was written: the original text, the instant in UTC, your time and timezone, how long ago, and whether the date was taken from the message |
+| A time written in text | Underlined times the agent, a tool, a question or a notice wrote, shown on your clock. See [Times in text](#times-in-text) | Opens what was written: the original text, the instant in UTC, your time and timezone, and how long ago. For a time without a date: the original text and your time |
 | An ID in the transcript | Text the agent or a tool wrote: a session or message ID, any other prefixed ID such as `prt_...`, or a tool call ID after a `callID:` label | Copies the ID, unless a plugin handles it (see below) |
 | An MCP server | MCP section of the session sidebar | Connects or disconnects that server, as `/mcps` does, without opening the dialog. The dot shows `⋯` until the server answers. |
 | A modified file | Modified Files section of the session sidebar | Opens the diff viewer (`/diff`) at that file |
@@ -975,7 +975,7 @@ Uppercase `MM` is always the month and lowercase `mm` the minute. Each part acce
 
 A time written with its timezone in what the agent, a tool, a question or a notice wrote, such as `2026-11-29T05:57Z`, `2026-11-28 23:57-06:00` or `05:57Z`, is shown underlined on your clock, in the viewer's timezone described above. A time from today shows the time and the timezone's short name (`11:57 PM CST`); an older or later one shows the date, then the time, both per `datetime_format`. Times update at midnight and when the viewer's timezone changes.
 
-- A time written without a date, such as `05:57Z`, takes the UTC date of the message it appears in. Where no write time is recorded, such as session titles and tool output, it stays as written; a full date and time is still converted.
+- A time written without a date, such as `05:57Z`, shows only the time and the timezone, on any day: `until 04:00Z` written in the evening means the next day, which OpenCode cannot know. Where no write time is recorded, such as session titles and tool output, it stays as written; a full date and time is still converted.
 - Inline code, fenced code, link addresses, paths, URLs and `*_local` provenance fields keep the time as written. So does shell, file and search output, which is data rather than prose.
 - A plugin or MCP tool's output converts only when it is prose. Output that is JSON, a diff, file or search lines, docs with fenced code, or a log whose lines open with a time stays as written, whatever `syntax.tool_output` and `syntax.file_output` say.
 - A time whose written copy cannot be matched to exactly one place on screen stays as written rather than guessing. In a collapsed tool block this includes a time the preview cuts through, and one whose text also appears in the hidden lines; expand the block to see it converted.
