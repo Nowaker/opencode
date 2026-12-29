@@ -37,6 +37,7 @@ import { Session } from "@/session/session"
 import { SessionStatus } from "@/session/status"
 import { TestConfig } from "../fixture/config"
 import { TestInstance, tmpdir } from "../fixture/fixture"
+import { otherEngine } from "../fixture/other-engine"
 import { createProviderFixture } from "../fixture/phase2-provider-fixture"
 import { awaitWithTimeout, pollWithTimeout, testEffect } from "../lib/effect"
 
@@ -1000,6 +1001,78 @@ for (const arrivals of ["a person's prompt and then a plain delivery", "a plain 
         .toEqual({ linked: ["Linked answer"], delivery: later, person: later })
       expect(fixture.captured.filter(({ method }) => method === "POST").map((post) => `${post.wire}${isSummary(post) ? " summary" : ""}`))
         .toEqual(["openai", "anthropic", "anthropic", "anthropic summary", "anthropic", ...(person ? ["openai"] : [])])
+    }), autoCompact),
+  )
+}
+
+// A second engine on this host summarizes for the same request and is first. It goes on with the linked turn, and with the
+// prompt that waited, which it stored again behind its summary. The parent's call belongs to this engine.
+for (const other of ["answers later", "has answered, and the waiting prompt too", "has answered, and the prompt still waits", "is gone before its answer"] as const) {
+  it.instance(`a linked turn whose compaction another engine finished first: that one ${other}`, () =>
+    withFixture((fixture) => Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const prompts = yield* SessionPrompt.Service
+      const gone = other === "is gone before its answer"
+      const parent = yield* sessions.create({ title: "Parent" })
+      const child = yield* sessions.create({ parentID: parent.id, title: "Child" })
+      const originalID = MessageID.ascending()
+      const arrived = yield* Latch.make()
+      yield* Effect.addFinalizer(() => arrived.open)
+      fixture.enqueue("openai", { refusal: "quota_exhausted" })
+      fixture.enqueue("anthropic", { tool: glob }, { claudeFailure: "too-large" }, { text: "The summary", wait: Effect.runPromise(arrived.await) },
+        gone ? "Linked answer" : "Unexpected extra step")
+      const waiter = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source, variant: source.variant,
+        agent: "general", parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
+      const handoff = yield* request(child.id, originalID, { model: target, operationID: `two-engines-${other}`, waiter })
+      expect(yield* prompts.resubmitParkedChild(handoff)).toMatchObject({ kind: "accepted", messageID: handoff.messageID })
+      yield* pollWithTimeout(Effect.sync(() => fixture.captured.find((post) => post.method === "POST" && isSummary(post))), "the summary was never asked for", "10 seconds")
+      const promptID = MessageID.ascending()
+      const admitted = yield* Deferred.make<void, SessionPrompt.AdmissionError>()
+      const person = gone ? undefined : yield* prompts.prompt({ sessionID: child.id, messageID: promptID, model: source, variant: source.variant, agent: "general",
+        parts: [{ type: "text", text: "What did the person ask?" }] }, admitted).pipe(Effect.forkChild)
+      if (person) yield* awaitWithTimeout(Deferred.await(admitted), "the prompt was not admitted", "10 seconds")
+
+      const sessionID = child.id
+      const compactionRequest = (yield* sessions.messages({ sessionID })).find((msg) => msg.parts.some((part) => part.type === "compaction"))!.info.id
+      const step = Effect.fnUntraced(function* (parentID: MessageID, text: string, summary?: true) {
+        const time = yield* MessageV2.nextTime(sessionID)
+        const info = yield* sessions.createMessage({ id: MessageID.ascending(), sessionID, role: "assistant", parentID, finish: "stop", ...(summary && { summary }),
+          mode: "general", agent: "general", modelID: target.modelID, providerID: target.providerID, cost: 0, path: { cwd: "/", root: "/" },
+          tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }, time: { created: time, completed: time } })
+        yield* sessions.updatePart({ id: PartID.ascending(), messageID: info.id, sessionID, type: "text", text })
+      })
+      const input = Effect.fnUntraced(function* (model: typeof source | typeof target, part: { text: string; synthetic?: true; metadata?: Record<string, unknown> }) {
+        const info = yield* sessions.createMessage({ id: MessageID.ascending(), sessionID, role: "user", agent: "general", model,
+          time: { created: yield* MessageV2.nextTime(sessionID) } })
+        yield* sessions.updatePart({ id: PartID.ascending(), messageID: info.id, sessionID, type: "text", ...part })
+        return info.id
+      })
+      yield* step(compactionRequest, "The other summary", true)
+      const continuation = yield* input(target, { text: goOn, synthetic: true, metadata: { compaction_continue: true, compaction_linked: true } })
+      const moved = person && (yield* input(source, { text: "What did the person ask?" }))
+      if (moved) {
+        yield* sessions.recordPromptMoves(sessionID, new Map([[promptID, moved]]))
+        yield* sessions.removeMessage({ sessionID, messageID: promptID })
+      }
+      yield* sessions.updatePart({ id: PartID.ascending(), messageID: compactionRequest, sessionID, type: "text", text: "", synthetic: true, ignored: true,
+        metadata: { compaction_closed: true, compaction_finished_by: yield* otherEngine(gone ? "gone" : "lives") } })
+      if (other.startsWith("has answered")) yield* step(continuation, "Linked answer")
+      if (moved && other === "has answered, and the waiting prompt too") yield* step(moved, "Answer to the person")
+      yield* arrived.open
+      if (other === "answers later") {
+        yield* pollWithTimeout(sessions.messages({ sessionID }).pipe(Effect.map((msgs) =>
+          msgs.some(({ info }) => info.role === "assistant" && info.summary && info.error) || undefined)), "this engine never saw the other summary", "10 seconds")
+        expect(waiter.pollUnsafe()).toBeUndefined()
+        yield* step(continuation, "Linked answer")
+      }
+
+      const answer = (fiber: Fiber.Fiber<SessionV1.WithParts, unknown>) => awaitWithTimeout(Fiber.join(fiber), "a caller never heard", "20 seconds").pipe(Effect.map(textsOf))
+      expect(yield* answer(waiter)).toEqual(["Linked answer"])
+      if (person) expect(yield* answer(person)).toEqual(["Linked answer"])
+      yield* untilAtRest(sessionID)
+      expect(fixture.captured.filter(({ method }) => method === "POST").map((post) => `${post.wire}${isSummary(post) ? " summary" : ""}`))
+        .toEqual(["openai", "anthropic", "anthropic", "anthropic summary", ...(gone ? ["anthropic"] : [])])
+      expect((yield* sessions.messages({ sessionID })).filter((msg) => textsOf(msg).some((text) => text.startsWith(goOn)))).toHaveLength(1)
     }), autoCompact),
   )
 }
