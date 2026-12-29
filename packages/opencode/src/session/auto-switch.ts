@@ -187,7 +187,7 @@ export function same(left: AutoSwitchSchema.Route | null, right: AutoSwitchSchem
 export function eligiblePair(source: AutoSwitchSchema.Route, target: AutoSwitchSchema.Route) {
   const from = MeridianRouting.routeProvider(source.providerID)
   const to = MeridianRouting.routeProvider(target.providerID)
-  return !!from && !!to && from !== to && !!source.variant && !!target.variant
+  return !!from && !!to && from !== to && (from === "claude" || !!source.variant) && !!target.variant
 }
 
 function identity(name: string) {
@@ -316,7 +316,9 @@ export const inspect = Effect.fnUntraced(function* (
     projectDirectory: session.directory,
     parentID: session.parentID ?? null,
     agent: source?.agent ?? session.agent ?? "",
-    source,
+    source: source && !source.variant && MeridianRouting.routeProvider(source.providerID) === "claude"
+      ? { ...source, variant: MeridianRouting.CLAUDE_DEFAULT_EFFORT }
+      : source,
     phase2Capability: "reverse-routing-v1",
     preference: options?.autoSwitch ?? state.preference,
     returnPreference: effectiveReturnPreference,
@@ -452,7 +454,7 @@ export function save(
 export const settle = Effect.fnUntraced(function* (
   sessions: Session.Interface,
   claim: AutoSwitchSchema.Episode,
-  failed: boolean,
+  result: "active" | "failed" | "returned",
   options?: SessionV1.PromptOptions,
 ) {
   for (let retry = 0; retry < 3; retry++) {
@@ -461,8 +463,8 @@ export const settle = Effect.fnUntraced(function* (
     if (!current || episode?.state !== "claimed" || episode.at !== claim.at) return
     if (
       yield* save(sessions, current, {
-        episode: episode.returnPending ? returned(episode)
-          : { ...episode, state: failed ? "failed" : "active", returnPending: false },
+        episode: episode.returnPending || result === "returned" ? returned(episode)
+          : { ...episode, state: result, returnPending: false },
       })
     )
       return

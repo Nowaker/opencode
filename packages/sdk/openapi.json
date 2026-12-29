@@ -463,6 +463,10 @@
                     "session.unpause.archived-guard.v2": {
                       "type": "boolean",
                       "enum": [true]
+                    },
+                    "session.auto-switch.continues-after-tool-call.v1": {
+                      "type": "boolean",
+                      "enum": [true]
                     }
                   },
                   "required": ["healthy", "version", "sessionUnpauseSelection"],

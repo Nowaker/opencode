@@ -15,6 +15,7 @@ import { RuntimeFlags } from "@/effect/runtime-flags"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { MeridianRouting } from "@/provider/meridian-routing"
 import { AutoSwitch } from "@/session/auto-switch"
+import { BackgroundTask } from "@/session/background-task"
 import { SessionCompaction } from "@/session/compaction"
 import { SessionPause } from "@/session/pause"
 import { SessionPrompt } from "@/session/prompt"
@@ -75,12 +76,12 @@ const setup = Effect.fnUntraced(function* (fixtureOptions: {
   readonly restrictedClaude?: boolean
   /** Claude thinks with a fixed budget, as older models do. */
   readonly manualThinking?: boolean
-  /** The switch is turned off once GPT got its first request. */
-  readonly oneStepAway?: boolean
+  /** The switch is turned off once this provider got its first request. */
+  readonly oneStepAway?: "openai" | "anthropic"
   readonly port?: number
   readonly compaction?: ConfigV1.Info["compaction"]
   readonly queuedPrompts?: ConfigV1.Info["queued_prompts"]
-  readonly observePreference?: (preference: string, returnPreference: string) => void
+  readonly observePreference?: (preference: string, returnPreference: string, effort: string | null | undefined) => void
   readonly afterAvailability?: "policy-revision" | "route-removed"
   /** Whether the session moves although neither side refused anything; never, when left out. */
   readonly early?: Early
@@ -129,6 +130,7 @@ const setup = Effect.fnUntraced(function* (fixtureOptions: {
         npm: "@ai-sdk/anthropic", options: fixtureOptions.managedClaude ? { ...options, baseURL: `${managedOrigin}/v1` } : options,
         models: { [anthropic.modelID]: {
           ...model, limit: { ...model.limit, input: fixtureOptions.claudeInputLimit }, variants: {
+            medium: { effort: "medium" },
             [anthropic.variant]: {
               effort: anthropic.variant, disabled: fixtureOptions.disableClaudeEffort,
               ...(fixtureOptions.manualThinking && { thinking: { type: "enabled", budgetTokens: 1024 } }),
@@ -147,10 +149,10 @@ const setup = Effect.fnUntraced(function* (fixtureOptions: {
     Effect.provideService(MatrixConfig, config),
     Effect.provideService(AutoSwitch.Owner, () => owner),
     Effect.provideService(AutoSwitch.Policy, ({ source, preference, returnPreference }) => {
-      fixtureOptions.observePreference?.(preference, returnPreference)
+      fixtureOptions.observePreference?.(preference, returnPreference, source?.variant)
       const afterAvailability = fixture.captured.some((request) => request.wire === "availability")
       return {
-        enabled: !fixtureOptions.oneStepAway || !fixture.captured.some((request) => request.wire === "openai"),
+        enabled: !fixtureOptions.oneStepAway || !fixture.captured.some((request) => request.wire === fixtureOptions.oneStepAway),
         reason: "default-on",
         policyRevision: afterAvailability && fixtureOptions.afterAvailability === "policy-revision" ? "changed" : "matrix",
         alternates: afterAvailability && fixtureOptions.afterAvailability === "route-removed" ? [] :
@@ -449,9 +451,9 @@ it.instance("switches the same GPT tool continuation to Claude without repeating
     const wire = anthropicMessages(alternate?.body.messages)
     expect(wire.map((message) => message.role)).toEqual(["user", "assistant", "user"])
     expect(wire[0].content.find((block) => block.type === "text")).toMatchObject({ text: input.parts[0].text })
-    expect(wire[1].content.find((block) => block.type === "tool_use")).toMatchObject({ id: "call_portable_1", name: gptTool.name, input: toolInput })
-    expect(wire[2].content.find((block) => block.type === "tool_result")).toMatchObject({ tool_use_id: "call_portable_1", content: toolOutput })
-    expect(JSON.stringify(alternate?.body)).not.toMatch(/matrix-gpt-private-reasoning|matrix-gpt-encrypted-blob|call_matrix_native_gpt/)
+    expect(wire[1].content.find((block) => block.type === "tool_use")).toMatchObject({ id: gptTool.id, name: gptTool.name, input: toolInput })
+    expect(wire[2].content.find((block) => block.type === "tool_result")).toMatchObject({ tool_use_id: gptTool.id, content: toolOutput })
+    expect(JSON.stringify(alternate?.body)).not.toMatch(/matrix-gpt-private-reasoning|matrix-gpt-encrypted-blob/)
     expectAnswer(result, claude, input.messageID, "Claude completed the original turn")
     expect(userIDs(messages)).toEqual([input.messageID])
     const current = yield* ctx.sessions.get(ctx.sessionID)
@@ -501,10 +503,10 @@ it.instance("returns to Claude on the next idle prompt with its own tool exchang
     ])
     const [, , , alternate, returning] = expectPosts(ctx.fixture, ["/v1/messages", "/v1/messages", "/v1/messages", "/v1/responses", "/v1/messages"])
     expect(alternate?.body).toMatchObject({ model: gpt.modelID, reasoning: { effort: gpt.variant }, input: expect.arrayContaining([
-      expect.objectContaining({ type: "function_call", name: claudeTool.name, call_id: "call_portable_1", arguments: JSON.stringify(toolInput) }),
-      expect.objectContaining({ type: "function_call_output", call_id: "call_portable_1", output: toolOutput }),
+      expect.objectContaining({ type: "function_call", name: claudeTool.name, call_id: claudeTool.id, arguments: JSON.stringify(toolInput) }),
+      expect.objectContaining({ type: "function_call_output", call_id: claudeTool.id, output: toolOutput }),
     ]) })
-    expect(JSON.stringify(alternate?.body)).not.toMatch(/matrix-claude-private-thinking|matrix-claude-signature|toolu_matrix_native_claude/)
+    expect(JSON.stringify(alternate?.body)).not.toMatch(/matrix-claude-private-thinking|matrix-claude-signature/)
     expect(returning?.body).toMatchObject({ model: claude.modelID, output_config: { effort: claude.variant } })
     const blocks = anthropicMessages(returning?.body.messages).flatMap((message) => message.content)
     expect(blocks.find((block) => block.type === "tool_use")).toMatchObject({ id: claudeTool.id, name: claudeTool.name, input: toolInput })
@@ -523,6 +525,8 @@ const directions = [
 ] as const
 const thought = { anthropic: claudeReasoning, openai: gptReasoning } as const
 const secrets = { anthropic: /matrix-claude-(?:private|signature)/, openai: /matrix-gpt-(?:private|encrypted)/ } as const
+/** What a provider needs to read its own reasoning again. */
+const proof = { anthropic: claudeReasoning.signature, openai: gptReasoning.encryptedContent } as const
 const paths = { anthropic: "/v1/messages", openai: "/v1/responses" } as const
 const todo = { name: gptTool.name, input: toolInput }
 const roomy = { compaction: { auto: true, preserve_recent_tokens: 0 } }
@@ -895,6 +899,57 @@ for (const { name, home, away, second, homeWire, awayWire } of directions) {
       return { ...ctx, pause, posts }
     })
 
+  it.instance(`a ${name} session goes on away after its own tool calls there`, () => Effect.gen(function* () {
+    const missing = { name: "read", input: { filePath: "/nonexistent/matrix.txt" }, id: "call_away_failed" }
+    const ctx = yield* setup()
+    ctx.fixture.enqueue(homeWire, { reasoning: thought[homeWire], tool: { ...todo, id: "call_home" } }, refusal)
+    ctx.fixture.enqueue(awayWire,
+      { reasoning: thought[awayWire], tool: missing }, { reasoning: thought[awayWire], tool: { ...todo, id: "call_away" } }, "away answer")
+    const input = submission(ctx.sessionID, home, "Run some tools.")
+    expectAnswer(yield* ctx.submit(input), away, input.messageID, "away answer")
+    const posts = ctx.fixture.captured.filter((request) => request.method === "POST")
+    expect(posts.map((request) => request.path)).toEqual(
+      [paths[homeWire], paths[homeWire], paths[awayWire], paths[awayWire], paths[awayWire]],
+    )
+    const last = JSON.stringify(posts.at(-1)?.body)
+    expect(last).not.toMatch(secrets[homeWire])
+    expect(last.split(proof[awayWire])).toHaveLength(3)
+    for (const id of ["call_home", "call_away_failed", "call_away"]) expect(last).toContain(id)
+    expect(last).toContain("not found")
+  }))
+
+  it.instance(`a ${name} session that comes home in the middle of a turn keeps its own steps and what was done away`, () => Effect.gen(function* () {
+    const ctx = yield* setup({ oneStepAway: awayWire })
+    ctx.fixture.enqueue(homeWire, { reasoning: thought[homeWire], tool: { ...todo, id: "call_home" } }, refusal, "home again")
+    ctx.fixture.enqueue(awayWire, { reasoning: thought[awayWire], tool: { ...todo, id: "call_away" } })
+    const input = submission(ctx.sessionID, home, "Run some tools.")
+    expectAnswer(yield* ctx.submit(input), home, input.messageID, "home again")
+    const last = JSON.stringify(ctx.fixture.captured.filter((request) => request.method === "POST").at(-1)?.body)
+    expect(last).toMatch(secrets[homeWire])
+    expect(last).not.toMatch(secrets[awayWire])
+    for (const id of ["call_home", "call_away"]) expect(last).toContain(id)
+  }))
+
+  it.instance(`a ${name} session takes an image along`, () => Effect.gen(function* () {
+    const ctx = yield* setup()
+    ctx.fixture.enqueue(homeWire, refusal)
+    ctx.fixture.enqueue(awayWire, "a pixel")
+    const input = submission(ctx.sessionID, home, "Describe this.")
+    const image = { type: "file", mime: "image/png", url: `data:image/png;base64,${png}` } as const
+    expectAnswer(yield* ctx.submit({ ...input, parts: [...input.parts, image] }), away, input.messageID, "a pixel")
+    expect(JSON.stringify(ctx.fixture.captured.at(-1)?.body)).toContain(png)
+  }))
+
+  it.instance(`a compacted ${name} session can switch`, () => Effect.gen(function* () {
+    const ctx = yield* setup(roomy)
+    ctx.fixture.enqueue(homeWire, { tool: todo, inputTokens: 250_000 }, "the summary", "home answer", refusal)
+    ctx.fixture.enqueue(awayWire, "away answer")
+    yield* ctx.submit(submission(ctx.sessionID, home, "Run a tool."))
+    const input = submission(ctx.sessionID, home, "Go on.")
+    expectAnswer(yield* ctx.submit(input), away, input.messageID, "away answer")
+    expect(JSON.stringify(ctx.fixture.captured.at(-1)?.body)).toContain("the summary")
+  }))
+
   it.instance(`a ${name} session back from a switch runs its tools with its own reasoning only`, () => Effect.gen(function* () {
     const ctx = yield* switched({}, { reasoning: thought[awayWire], text: "away answer" })
     ctx.fixture.enqueue(homeWire, { reasoning: thought[homeWire], tool: todo }, "home again")
@@ -939,6 +994,78 @@ for (const { name, home, away, second, homeWire, awayWire } of directions) {
       expect(AutoSwitch.stored(yield* ctx.sessions.get(ctx.sessionID)).episode).toMatchObject({ state: "returned" })
     }))
   }
+
+  it.instance(`a ${name} session too large to come back as it is comes back and is compacted first`, () => Effect.gen(function* () {
+    const ctx = yield* switched(roomy, { text: "away answer", inputTokens: 250_000 })
+    expect(yield* ctx.pause).toBeUndefined()
+    expect(ctx.posts()).toHaveLength(2)
+
+    ctx.fixture.enqueue(homeWire, "the summary", "home again")
+    const result = yield* ctx.submit(submission(ctx.sessionID, home, "Go on."))
+    expect(result.parts.filter((part) => part.type === "text").map((part) => part.text)).toEqual(["home again"])
+    expect(yield* ctx.pause).toBeUndefined()
+    expect(AutoSwitch.stored(yield* ctx.sessions.get(ctx.sessionID)).episode).toMatchObject({ state: "returned" })
+    expect(ctx.posts().slice(2).map((request) => request.path)).toEqual([paths[homeWire], paths[homeWire]])
+    expect(JSON.stringify(ctx.posts().at(-1)?.body)).toContain("Go on.")
+  }))
+
+  for (const [when, replies, cause] of [
+    ["fills the context with a tool call", [{ tool: todo, inputTokens: 250_000 }], "will not fit"],
+    ["is refused as too large after a tool call", [{ tool: todo }, { tooLarge: true }], "too large"],
+  ] as const) {
+    it.instance(`a ${name} session that ${when} away says so instead of ending its turn`, () => Effect.gen(function* () {
+      const ctx = yield* switched(roomy, ...replies)
+      expect(yield* ctx.pause).toContain(cause)
+      expect(ctx.posts()).toHaveLength(1 + replies.length)
+      expect(AutoSwitch.stored(yield* ctx.sessions.get(ctx.sessionID)).episode).toMatchObject({ state: "active" })
+
+      yield* awaitFreshAdmission(ctx.sessionID)
+      ctx.fixture.enqueue(homeWire, ...(cause === "will not fit" ? ["the summary"] : []), "home again")
+      const result = yield* ctx.submit({ ...submission(ctx.sessionID, home, "Go on."), unpause: true })
+      expect(result.parts.filter((part) => part.type === "text").map((part) => part.text)).toEqual(["home again"])
+      expect(ctx.posts().at(-1)?.path).toBe(paths[homeWire])
+      expect(yield* ctx.pause).toBeUndefined()
+    }))
+  }
+
+  it.instance(`a ${name} session waits at home when the first request away is refused as too large`, () => Effect.gen(function* () {
+    const ctx = yield* switched(roomy, { tooLarge: true })
+    const pauses = yield* SessionPause.Service
+    expect(yield* pauses.get(ctx.sessionID)).toMatchObject({
+      reason: expect.stringContaining("too large"),
+      error: { code: "no_routable_account", model: { providerID: home.providerID, modelID: home.modelID } },
+    })
+    expect(ctx.posts()).toHaveLength(2)
+    expect(AutoSwitch.stored(yield* ctx.sessions.get(ctx.sessionID)).episode).toMatchObject({ state: "returned" })
+    expect((yield* ctx.sessions.messages({ sessionID: ctx.sessionID })).filter(({ info }) => info.role === "assistant")).toEqual([])
+
+    // The parked prompt is answered first.
+    ctx.fixture.enqueue(homeWire, "first answered", "home again")
+    const next = submission(ctx.sessionID, home, "Go on.")
+    expectAnswer(yield* ctx.submit({ ...next, unpause: true }), home, next.messageID, "home again")
+  }))
+
+  it.instance(`a ${name} session whose return failed tries again after a turn that paused away`, () => Effect.gen(function* () {
+    const ctx = yield* switched(roomy, "away answer")
+    ctx.fixture.enqueue(homeWire, refusal)
+    ctx.fixture.enqueue(awayWire, { tool: todo, inputTokens: 250_000 })
+    const stopped = yield* ctx.submit(submission(ctx.sessionID, home, "Second."))
+    expect(yield* ctx.pause).toContain("will not fit")
+    // A parent that waits for this session must not take the step for its answer.
+    expect(BackgroundTask.outcome(stopped)).toEqual({ state: "error", text: "Stopped before it was finished" })
+    expect(AutoSwitch.stored(yield* ctx.sessions.get(ctx.sessionID)).episode).toMatchObject({ returnCooldown: true })
+
+    yield* awaitFreshAdmission(ctx.sessionID)
+    yield* ctx.submit({ ...submission(ctx.sessionID, home, "Third."), unpause: true })
+    expect(yield* ctx.pause).toContain("will not fit")
+    expect(ctx.posts()).toHaveLength(4)
+
+    yield* awaitFreshAdmission(ctx.sessionID)
+    ctx.fixture.enqueue(homeWire, "the summary", "home again")
+    const result = yield* ctx.submit({ ...submission(ctx.sessionID, home, "Fourth."), unpause: true })
+    expect(result.parts.filter((part) => part.type === "text").map((part) => part.text)).toEqual(["home again"])
+    expect(yield* ctx.pause).toBeUndefined()
+  }))
 
   it.instance(`a ${name} session back from a switch sends the same from an engine that doesn't own it`, () => Effect.gen(function* () {
     const ctx = yield* switched({}, { reasoning: thought[awayWire], text: "away answer" })
@@ -991,9 +1118,65 @@ for (const { name, home, away, second, homeWire, awayWire } of directions) {
   }))
 }
 
+for (const { name, home, homeWire, awayWire } of directions) {
+  it.instance(`Claude gets the whole history again after steps of the other provider, with a ${name} session`, () => Effect.gen(function* () {
+    const ctx = yield* setup()
+    ctx.fixture.enqueue(homeWire, "one", refusal, { tool: todo }, "three", refusal)
+    ctx.fixture.enqueue(awayWire, "two", "four")
+    for (const text of ["First.", "Second.", "Third.", "Fourth."]) {
+      yield* ctx.submit(submission(ctx.sessionID, home, text))
+      yield* awaitFreshAdmission(ctx.sessionID)
+    }
+    const resets = (wire: string) => ctx.fixture.captured.filter((request) => request.wire === wire)
+      .map((request) => request.headers["x-meridian-system-prompt-reset"])
+    // Only the first request to Claude behind a step of GPT asks for it: Meridian would answer from its own copy, which
+    // lacks that step.
+    expect(resets("anthropic")).toEqual(home === claude ? [undefined, undefined, "1", undefined, undefined] : ["1", "1"])
+    expect(resets("openai").filter(Boolean)).toEqual([])
+  }))
+}
+
+// Claude is not sent what GPT thought, so it misses nothing of a step that did only that.
+for (const [name, reply, reset] of [["", "two", "1"], [" unless GPT only thought", { reasoning: gptReasoning }, undefined]] as const) {
+  it.instance(`Claude gets the whole history again when a person comes back to it from GPT${name}`, () => Effect.gen(function* () {
+    const ctx = yield* setup()
+    ctx.fixture.enqueue("anthropic", "one", "three", "four")
+    ctx.fixture.enqueue("openai", reply)
+    for (const model of [claude, gpt, claude, claude]) yield* ctx.submit(submission(ctx.sessionID, model, "Go on."))
+    expect(expectPosts(ctx.fixture, ["/v1/messages", "/v1/responses", "/v1/messages", "/v1/messages"])
+      .map((request) => request?.headers["x-meridian-system-prompt-reset"])).toEqual([undefined, undefined, reset, undefined])
+  }))
+}
+
+for (const variant of [undefined, "default"]) {
+  it.instance(`a Claude session with ${variant ?? "no"} effort switches as one with medium and comes back without one`, () => Effect.gen(function* () {
+    const efforts = new Set<string | null | undefined>()
+    const ctx = yield* setup({ observePreference: (_, __, effort) => efforts.add(effort) })
+    ctx.fixture.enqueue("anthropic", refusal, "home again")
+    ctx.fixture.enqueue("openai", "away answer")
+    const model = { providerID: claude.providerID, modelID: claude.modelID }
+    const prompt = (text: string) => ({ ...submission(ctx.sessionID, claude, text), model, variant })
+    const first = prompt("First.")
+    expectAnswer(yield* ctx.submit(first), gpt, first.messageID, "away answer")
+    yield* awaitFreshAdmission(ctx.sessionID)
+    const second = prompt("Second.")
+    const result = yield* ctx.submit(second)
+    expect(result.info).toMatchObject({ parentID: second.messageID, providerID: claude.providerID })
+    expect(result.parts.filter((part) => part.type === "text").map((part) => part.text)).toEqual(["home again"])
+
+    expect([...efforts]).toEqual(["medium"])
+    expect(ctx.fixture.captured.filter((request) => request.wire === "availability").map((request) => request.query)).toEqual([
+      { provider: "chatgpt", model: gpt.modelID, variant: gpt.variant }, { provider: "claude", model: claude.modelID, variant: "medium" },
+    ])
+    const [before, , after] = expectPosts(ctx.fixture, ["/v1/messages", "/v1/responses", "/v1/messages"])
+    for (const request of [before, after]) expect(JSON.stringify(request?.body)).not.toContain('"effort"')
+    expect((yield* ctx.sessions.get(ctx.sessionID)).model?.variant ?? "default").toBe("default")
+  }))
+}
+
 it.instance("a Claude session with manual thinking leaves it out until the turn that ran a tool away is over", () => Effect.gen(function* () {
   const older = { ...claude, modelID: ModelV2.ID.make("claude-opus-4-5") }
-  const ctx = yield* setup({ manualThinking: true, oneStepAway: true, routes: { source: gpt, target: older } })
+  const ctx = yield* setup({ manualThinking: true, oneStepAway: "openai", routes: { source: gpt, target: older } })
   const tool = (id: string) => ({ tool: { ...todo, id } })
   ctx.fixture.enqueue("anthropic", refusal, tool("toolu_home"), "home again", tool("toolu_next"), "next answer")
   ctx.fixture.enqueue("openai", { reasoning: gptReasoning, tool: todo })
@@ -1126,6 +1309,21 @@ it.instance("parks a Luna refusal when Haiku lacks the approved explicit effort"
   }),
 )
 
+for (const [source, target] of [[gpt, claude], [claude, gpt]] as const) {
+  it.instance(`takes a long history along to ${target.providerID}`, () => Effect.gen(function* () {
+    const ctx = yield* setup()
+    const long = "A long answer. ".repeat(20_000)
+    const [from, to] = source === gpt ? ["openai", "anthropic"] as const : ["anthropic", "openai"] as const
+    ctx.fixture.enqueue(from, long, refusal)
+    ctx.fixture.enqueue(to, "Went on from it")
+    yield* ctx.submit(submission(ctx.sessionID, source, "Write a long answer."))
+    const next = submission(ctx.sessionID, source, "Go on.")
+
+    expectAnswer(yield* ctx.submit(next), target, next.messageID, "Went on from it")
+    expect(JSON.stringify(ctx.fixture.captured.at(-1)?.body)).toContain(long)
+  }))
+}
+
 for (const cause of ["unsupported-output", "context-budget", "missing response marker", "profile pin"] as const) {
   it.instance(`parks for ${cause} without sending an alternate request`, () =>
     Effect.gen(function* () {
@@ -1161,7 +1359,7 @@ for (const cause of ["unsupported-output", "context-budget", "missing response m
         expect(pause?.reason).not.toContain("Claude")
         return
       }
-      expect(pause?.reason).toContain(cause)
+      expect(pause?.reason).toContain(cause === "context-budget" ? "too large" : cause)
     }),
   )
 }

@@ -3425,6 +3425,8 @@ const layer = Layer.effect(
         let nextInput: MessageID | undefined
         // The step already sent once more to have its refusal proven.
         let askedForProof = 0
+        // The prompt whose turn this run last took a step of.
+        let answering: MessageID | undefined
         let activeRelease: MessageID | undefined
         const session = yield* sessions.requireExecutionHome(sessionID)
         const previousIdle = AutoSwitch.begin(sessionID)
@@ -3632,6 +3634,7 @@ const layer = Layer.effect(
           }
 
           input?.select(lastUser.id, resumed)
+          answering = lastUser.id
           step++
           if (step === 1)
             yield* title({
@@ -3644,7 +3647,7 @@ const layer = Layer.effect(
           const preferredRoute = {
             ...lastUser.model,
             agent: yield* effectivePrimaryAgent(lastUser),
-            variant: lastUser.model.variant ?? null,
+            variant: lastUser.model.variant === "default" ? null : lastUser.model.variant ?? null,
           }
           const withoutForeignReasoning = (messages: SessionV1.WithParts[], model: Provider.Model) =>
             hasSwitched ? AutoSwitchTranscript.withoutForeignReasoning(messages, model) : messages
@@ -3793,6 +3796,11 @@ const layer = Layer.effect(
             if (sticky?.early && !withdrawn) wasThereEarly(sticky)
             if (!ran) step--
           }
+          // The history is only compacted at home, so the session has to be back before that starts.
+          const returnFirst = Effect.gen(function* () {
+            if (!(yield* recordReturn())) declinedReturn = true
+            step--
+          })
           const effectiveRoute = (returning ? preferredRoute : sticky?.target) ?? preferredRoute
           if (sticky && !returning && effectiveRoute.agent !== preferredRoute.agent && lastUser.system) {
             if (sticky.early) {
@@ -3860,9 +3868,7 @@ const layer = Layer.effect(
 
           if (task?.type === "compaction") {
             if (sticky && returning) {
-              // The history is compacted at home, so the session has to be back before that starts.
-              if (!(yield* recordReturn())) declinedReturn = true
-              step--
+              yield* returnFirst
               continue
             }
             if (sticky?.early) {
@@ -4081,6 +4087,10 @@ const layer = Layer.effect(
               goHome()
               continue
             }
+            if (sticky && returning) {
+              yield* returnFirst
+              continue
+            }
             if (sticky) {
               yield* pause({
                 sessionID,
@@ -4262,7 +4272,16 @@ const layer = Layer.effect(
               // Engine-owned and after the comparison above, so that guard still sees only plugin edits, and the
               // preferred and alternate attempts get the same request.
               const recovered = RecoveryPointerProjection.project(attemptMessages)
-              const requestMessages = input.projectHistory ? recovered : withoutForeignReasoning(recovered, model)
+              projectionReason = input.projectHistory
+                ? AutoSwitchTranscript.cannotCross({ messages: recovered, model })
+                : undefined
+              if (projectionReason) {
+                yield* Effect.logInfo("auto-switch history blocked", { sessionID, reason: projectionReason })
+                return "blocked" as const
+              }
+              const requestMessages = input.projectHistory
+                ? AutoSwitchTranscript.withoutForeignReasoning(recovered, model)
+                : withoutForeignReasoning(recovered, model)
 
               // An interrupted/aborted assistant turn (no finish reason, or an
               // error) can survive as the trailing history message and get
@@ -4283,27 +4302,16 @@ const layer = Layer.effect(
                 return converted.slice(0, Math.max(before.length, end))
               })
 
-              const projected = input.projectHistory
-                ? AutoSwitchTranscript.project({ messages: requestMessages, model })
-                : undefined
-              if (projected?.kind === "blocked") {
-                projectionReason = projected.reason
-                yield* Effect.logInfo("auto-switch history blocked", { sessionID, reason: projected.reason })
-                return "blocked" as const
-              }
-
               const [skills, env, instructions, mcpInstructions, modelMsgs] = yield* Effect.all([
                 sys.skills(agent).pipe(Busy.track("prompt.system", { detail: "skills" })),
                 sys.environment(model).pipe(Busy.track("prompt.system", { detail: "environment" })),
                 instruction.system().pipe(Effect.orDie, Busy.track("prompt.system", { detail: "instructions" })),
                 sys.mcp(agent, session.permission).pipe(Busy.track("prompt.system", { detail: "mcp" })),
-                projected
-                  ? Effect.succeed(projected.messages)
-                  : convert.pipe(
-                      Busy.track("prompt.messages", {
-                        detail: `${requestMessages.length} messages · ${requestMessages.reduce((sum, msg) => sum + msg.parts.length, 0)} parts`,
-                      }),
-                    ),
+                convert.pipe(
+                  Busy.track("prompt.messages", {
+                    detail: `${requestMessages.length} messages · ${requestMessages.reduce((sum, msg) => sum + msg.parts.length, 0)} parts`,
+                  }),
+                ),
               ]).pipe(Busy.track("prompt.build"))
               const system = [
                 ...env,
@@ -4337,6 +4345,7 @@ const layer = Layer.effect(
                 beforeDispatch: input.beforeDispatch,
                 autoSwitch: routeContext,
                 preferredReturn: input.preferredReturn ? true : undefined,
+                replayHistory: AutoSwitchTranscript.claudeMissesStep(requestMessages, model),
                 withoutManualThinking: hasSwitched && AutoSwitchTranscript.continuesForeignCalls(requestMessages, model),
                 retries: input.replacement || input.preferredReturn ? 0 : undefined,
                 validateRequest: input.projectHistory
@@ -4389,7 +4398,17 @@ const layer = Layer.effect(
 
               if (result === "stop") return "break" as const
               if (result === "compact") {
-                if (input.projectHistory) return "full" as const
+                if (input.elsewhere) return "full" as const
+                if (input.projectHistory) {
+                  // Whether the turn can go on from a finished step is checked before the next one.
+                  if (handle.message.finish) return "continue" as const
+                  yield* pause({
+                    sessionID,
+                    source: { kind: "api", client: "auto-switch" },
+                    reason: SessionPause.switchParkReason("the history is too large for it, and it is only compacted on the session's own provider"),
+                  })
+                  return "break" as const
+                }
                 if (handle.message.finish && !mayCompact(handle.message.tokens, handle.message)) return "continue" as const
                 yield* compactionDebug({
                   event: "assistant_result_compact",
@@ -4423,7 +4442,7 @@ const layer = Layer.effect(
           const stickyAtDispatch = sticky
           // A retry of the same request finds the revision the recorded early move left behind.
           let expectedRevision = switchState?.revision
-          const answering = released ?? nextInput
+          const releasedPrompt = released ?? nextInput
           nextInput = undefined
           if (released && releasedInput.get(sessionID) === released) {
             releasedInput.delete(sessionID)
@@ -4584,7 +4603,7 @@ const layer = Layer.effect(
               askedForProof = step
               yield* Effect.logInfo("auto-switch asks again for a proven refusal", { sessionID, step, incident: handle.refusal.incident_id })
               yield* sessions.removeMessage({ sessionID, messageID: handle.message.id })
-              nextInput = answering
+              nextInput = releasedPrompt
               step--
               continue
             }
@@ -4593,11 +4612,11 @@ const layer = Layer.effect(
               : !handle.routeRefusal && !handle.tierRefusedBeforeInference ? "stale-evidence" : episode?.turnID === lastUser.id || sticky || backThere ? "attempted" : "route-ineligible"
             let alternateProjectionReason: AutoSwitchTranscript.BlockReason | undefined
             let fencePredicate: AutoSwitch.FencePredicate | undefined
-            const sourceEffort = preferredProvider && MeridianRouting.wireEffort({ provider: preferredProvider, model, variant: preferredRoute.variant })
+            const sourceEffort = preferredProvider && MeridianRouting.requestEffort({ provider: preferredProvider, model, variant: preferredRoute.variant })
             const exactSource = model.id === model.api.id && sourceEffort !== undefined && (
               handle.tierRefusedBeforeInference && AutoSwitch.same(preferredRoute, effectiveRoute) ||
               handle.routeRefusal?.type === preferredProvider && handle.routeRefusal?.wireModel === model.api.id &&
-                handle.routeRefusal?.variant === sourceEffort
+                handle.routeRefusal?.variant === sourceEffort.effort
             )
             let gate = !exactSource ? "source-wire" : !plannedAlternate ? "policy-candidate" : "source-admission"
             if (
@@ -4702,12 +4721,21 @@ const layer = Layer.effect(
                     fencePredicate ??= alternateProjectionReason ? "history-or-request-projection" : "dispatch-guard"
                     yield* sessions.removeMessage({ sessionID, messageID: attempt.handle.message.id })
                     break
+                  } else if (
+                    SessionV1.ContextOverflowError.isInstance(attempt.handle.message.error) && !attempt.handle.hasEffects
+                  ) {
+                    // Nothing was done away, so the session waits at home for its account, as if it had not switched.
+                    alternateProjectionReason = "context-budget"
+                    blockedReason = "route-ineligible"
+                    yield* sessions.removeMessage({ sessionID, messageID: attempt.handle.message.id })
+                    yield* AutoSwitch.settle(sessions, claim, "returned", lastUser.promptOptions)
+                    break
                   } else {
                     yield* sessions.removeMessage({ sessionID, messageID: handle.message.id })
                     yield* AutoSwitch.settle(
                       sessions,
                       claim,
-                      !!attempt.handle.refusal || !!attempt.handle.message.error,
+                      attempt.handle.refusal || attempt.handle.message.error ? "failed" : "active",
                       lastUser.promptOptions,
                     )
                     if (attempt.handle.refusal) {
@@ -4722,7 +4750,7 @@ const layer = Layer.effect(
                       })
                       if (session.parentID) nextInput = lastUser.id
                     }
-                    if (attempt.outcome === "break" || attempt.outcome === "full") break turnLoop
+                    if (attempt.outcome === "break") break turnLoop
                     continue turnLoop
                   }
                 }
@@ -4776,6 +4804,14 @@ const layer = Layer.effect(
         run.pauseRead = true
         const pending = yield* pauses.get(sessionID)
         if (pending?.state === "pending") yield* markPaused(sessionID, pending)
+        // The other provider cannot go on, so the next prompt may take the session home, as after a finished turn.
+        if (pending?.source?.kind === "api" && pending.source.client === "auto-switch") {
+          AutoSwitch.noteCleanEnd(sessionID)
+          // The delay after a return that failed is over with the next turn, also when that one paused.
+          const current = answering ? yield* AutoSwitch.inspect(sessions, sessionID) : undefined
+          if (current?.episode?.returnCooldown && current.episode.turnID !== answering)
+            yield* AutoSwitch.save(sessions, current, { episode: { ...current.episode, returnCooldown: false } })
+        }
         yield* processor.settle(sessionID)
         yield* compaction.prune({ sessionID }).pipe(Effect.ignore, (work) => OwnerQuiescence.fork(work, scope))
     const result = yield* lastAssistant(sessionID)

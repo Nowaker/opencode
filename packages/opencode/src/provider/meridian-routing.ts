@@ -89,6 +89,21 @@ export function wireEffort(input: Target): string | undefined {
   return typeof effort === "string" && effort.length > 0 ? effort : undefined
 }
 
+/** What Claude counts for the switch when a session names no effort, which is the default of its current models. */
+export const CLAUDE_DEFAULT_EFFORT = "medium"
+
+const namesNoEffort = (input: Target) =>
+  input.provider === "claude" && matchesProvider(input.provider, input.model) && (!input.variant || input.variant === "default")
+
+/**
+ * What the request of a route states as its effort, or undefined for a route that can't be checked. Claude's may state
+ * none. ChatGPT's must, as Meridian proves a refusal only for a stated one.
+ */
+export function requestEffort(input: Target): { readonly effort: string | undefined } | undefined {
+  const effort = wireEffort(input)
+  return effort !== undefined || namesNoEffort(input) ? { effort } : undefined
+}
+
 export function supports(input: Target) {
   return wireEffort(input) !== undefined
 }
@@ -109,7 +124,8 @@ export const probe = Effect.fn("MeridianRouting.probe")(function* (input: Omit<T
   readonly configuredBase?: unknown
 }) {
   const provider = input.provider ?? "chatgpt"
-  const variant = wireEffort({ ...input, provider })
+  const variant = wireEffort({ ...input, provider }) ??
+    (namesNoEffort({ ...input, provider }) ? wireEffort({ ...input, provider, variant: CLAUDE_DEFAULT_EFFORT }) : undefined)
   if (variant === undefined) return undefined
   const trust = yield* resolvedTrust()
   if (loanerTier(input.model.providerID)) {
@@ -181,7 +197,7 @@ export const probeAgain = Effect.fn("MeridianRouting.probeAgain")(function* (inp
 
 type Fetch = (input: string | URL | Request, init?: RequestInit) => Promise<Response>
 type Fence = {
-  readonly effort: string
+  readonly effort: string | undefined
   readonly singleDispatch: boolean
   readonly dispatch: (send: () => Promise<Response>) => Promise<Response>
 }
