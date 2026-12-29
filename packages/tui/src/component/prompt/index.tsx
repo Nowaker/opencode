@@ -3175,6 +3175,8 @@ export function Prompt(props: PromptProps) {
     await new Promise<void>((resolve) => createRoot((dispose) => {
       const timer = setTimeout(() => setStartupNotice({ type: "unread" }), TYPED_COMMANDS_MS)
       createEffect(() => {
+        // At once: what took the prompt away can be gone again before the commands arrive.
+        if (startupNotice()?.type === "reading" && (dialog.stack.length > 0 || disabled())) interruptStartup()
         if (startupNotice()?.type === "reading" && sync.data.command_status === "loading") return
         clearTimeout(timer)
         resolve()
@@ -3186,9 +3188,8 @@ export function Prompt(props: PromptProps) {
       setStartupNotice({ type: "unread" })
       return false
     }
-    if (input.isDestroyed || disabled() || dialog.stack.length > 0 || auto()?.visible ||
-      typing.draftID !== pressed.draftID || store.mode !== pressed.mode || props.sessionID !== pressed.sessionID ||
-      store.prompt.parts.length > 0) {
+    if (input.isDestroyed || auto()?.visible || typing.draftID !== pressed.draftID || store.mode !== pressed.mode ||
+      props.sessionID !== pressed.sessionID || store.prompt.parts.length > 0) {
       interruptStartup()
       return false
     }

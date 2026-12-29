@@ -204,6 +204,30 @@ for (const [how, change, left] of [
     }, { fetch })
   })
 
+test("a dialog opened and closed again takes back an Enter that waits for the project's commands", async () => {
+  const { sent, list, fetch } = server("other")
+  const loaded = Promise.withResolvers<void>()
+  list.answer = () => loaded.promise
+  await withPrompt(async (rig) => {
+    const { ui } = rig.api
+    const finished = stopCommand(rig.api)
+    await type(rig, "/stop-it ")
+    await rig.press("\r")
+    expect(await rig.settle()).toContain(StartupNotice.reading)
+    ui.dialog.replace(() => ui.DialogAlert({ title: "Something else", message: "Looked at meanwhile" }))
+    await wait(() => rig.frame().includes("Something else"))
+    ui.dialog.clear()
+    expect(await rig.settle()).toContain(StartupNotice.interrupted)
+    loaded.resolve()
+    await rig.settle()
+    expect([sent, finished]).toEqual([[], []])
+    expect(rig.text()).toBe("/stop-it ")
+    await rig.press("\r")
+    await wait(() => sent.length > 0 || finished.length > 0)
+    expect([sent, finished]).toEqual([[], ["stop"]])
+  }, { fetch })
+})
+
 for (const [how, first] of [
   ["never answers", () => new Promise<void>(() => {})],
   ["fails", async () => json({}, { status: 500 })],
