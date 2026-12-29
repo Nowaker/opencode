@@ -2006,13 +2006,17 @@ const layer = Layer.effect(
           )) {
             return yield* new AdmissionRejected({ message: "The session's next-turn override changed before admission" })
           }
-          yield* revert.cleanup(current)
+          // Only a turn makes an undo permanent. A note or a notice of background work leaves redo possible.
+          const beside = input.noReply === true && admittedInfo.sessionID === current.id
+          if (!beside) yield* revert.cleanup(current)
           if (moved) {
             const survivor = yield* db.select({ data: MessageTable.data }).from(MessageTable)
               .where(and(eq(MessageTable.id, moved), eq(MessageTable.session_id, input.sessionID))).get()
               .pipe(Effect.orDie)
             if (survivor?.data.role === "user") return { moved } as const
           }
+          // Not before: a retry of a note that is stored under another ID stores nothing under this one.
+          if (beside) yield* revert.keep(current, admittedInfo.id)
           const cleared = input.noReply === true ? undefined : yield* clearPromptPause(input, admittedInfo)
           const pauseNotice =
             input.noReply === true &&
@@ -3730,6 +3734,14 @@ const layer = Layer.effect(
         let answering: MessageID | undefined
         let activeRelease: MessageID | undefined
         const session = yield* sessions.requireExecutionHome(sessionID)
+        // A turn can begin without a prompt of its own, such as one that only reads stored notes.
+        if (session.revert)
+          yield* live
+            .guard(
+              sessionID,
+              DatabaseTransaction.batch(db, Effect.flatMap(sessions.requireExecutionHome(sessionID), revert.cleanup)),
+            )
+            .pipe(Effect.orDie)
         const previousIdle = AutoSwitch.begin(sessionID)
         let declinedReturn = false
         // Once the other side cannot go on, a session that left its own early is back on it for the rest of the turn.
