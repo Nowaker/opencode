@@ -2205,6 +2205,8 @@ const layer = Layer.effect(
       })
     // Subagent sessions holding their loop at a step boundary until the pause they inherited ends.
     const waiting = new Map<SessionID, Deferred.Deferred<void>>()
+    // Subagents let go on by themselves, with the pause above them that no longer holds them.
+    const exempt = new Map<SessionID, PauseIdentity>()
 
     const notice = Effect.fnUntraced(function* (
       sessionID: SessionID,
@@ -2321,6 +2323,41 @@ const layer = Layer.effect(
       return yield* MessageV2.filterCompactedEffect(sessionID).pipe(Effect.provideService(Database.Service, database))
     })
 
+    // Whether a pause has something to stop here: a turn, held calls, or a prompt that waits. No run of this engine does
+    // not mean none, as another one may run it.
+    const atWork = Effect.fnUntraced(function* (sessionID: SessionID) {
+      const run = runs.get(sessionID)
+      if (run && !run.drained) return true
+      // Asked of every subagent of a long session, so only a few messages are read, and more only behind a row of notices.
+      const recent = yield* sessions.messages({ sessionID, limit: 4 }).pipe(Effect.orDie)
+      const newest = recent.findLast((msg) => !MessageV2.isNotice(msg)) ?? (recent.length
+        ? Option.getOrUndefined(yield* sessions.findMessage(sessionID, (msg) => !MessageV2.isNotice(msg)).pipe(Effect.orDie))
+        : undefined)
+      return !!newest && (newest.info.role === "user" || hasOutstandingTurn(newest) || newest.parts.some(isDeferredToolPart))
+    })
+
+    /*
+     * A subagent that starts to run under a pause recorded only on those at work takes it over from the session above.
+     * Asked once per run: a pause that comes later finds the run and is written to it.
+     */
+    const inheritPause = Effect.fnUntraced(function* (session: Session.Info) {
+      if (!session.parentID) return
+      const above = yield* pauses.covering(session.id)
+      const freed = exempt.get(session.id)
+      if (freed && !(above && SessionPause.samePause(freed, above))) exempt.delete(session.id)
+      else if (freed) return
+      if (!above) return
+      yield* pauses.mutate({ sessionID: session.id }, (current) =>
+        Effect.gen(function* () {
+          // Read again under the write lock: a release that came first has already freed those it found holding the pause.
+          const still = current ? undefined : yield* pauses.covering(session.id)
+          if (!still || !(yield* canInheritPauseChange(session.id))) return
+          const { held: _held, stoppedAt: _stoppedAt, cutTurn: _cutTurn, waiter: _waiter, replaced: _replaced, ...shared } = still
+          yield* pauses.write(session.id, { ...shared, state: pauseState(session.id) })
+        }),
+      ).pipe(Effect.catchTag("PauseChangedError", Effect.die))
+    })
+
     // A run marks a pending pause as paused when it stops; one past its last look at the pause no longer does.
     const pauseState = (sessionID: SessionID) => {
       const run = runs.get(sessionID)
@@ -2374,6 +2411,7 @@ const layer = Layer.effect(
           // through idle children: a grandchild can own a live loop even after its parent finishes.
           const run = runs.get(id)
           if (error && (!run || run.drained)) continue
+          if (SessionPause.onlyAtWork(source) && !(yield* atWork(id))) continue
           yield* live.guard(
             id,
             pauses.mutate(expected, () =>
@@ -2395,6 +2433,7 @@ const layer = Layer.effect(
             ),
           )
         }
+        if (SessionPause.stoppedNothing(result.pause)) return
         yield* notice(
           input.sessionID,
           input.notice ??
@@ -2599,6 +2638,7 @@ const layer = Layer.effect(
 
     // Wake readers only after the transaction committed, outside its inherited connection context.
     const finishRelease = Effect.fnUntraced(function* (input: UnpauseInput, root: SessionPause.Info | undefined) {
+      if (root?.root) exempt.set(input.sessionID, root)
       const { released, skipped } = yield* releaseInherited(input.sessionID, root, hasPauseExpectation(input))
       const cleared = [...(root ? [{ sessionID: input.sessionID, pause: root }] : []), ...released]
       const orphans: SessionID[] = []
@@ -2607,10 +2647,21 @@ const layer = Layer.effect(
         const signal = waiting.get(sessionID)
         if (signal) yield* Deferred.succeed(signal, undefined)
         else if (yield* orphaned(sessionID, pause, sessionID !== input.sessionID)) orphans.push(sessionID)
-        // Another process runs it, or nothing does. The session itself is the caller's to run.
-        else if (sessionID !== input.sessionID) yield* dropTakingUp(sessionID, pause)
+        else if (sessionID !== input.sessionID) {
+          // An idle one whose prompt the pause held answers it now. Its sender got the prompt back and does not wait.
+          // Any other is run by another process, or by nothing. The session itself is the caller's to run.
+          const run = runs.get(sessionID)
+          if (pause.held?.length && pause.state === "paused" && pause.stoppedAt === undefined && (!run || run.drained))
+            yield* drive(sessionID, undefined, () => true, hasPauseExpectation(input)).pipe(
+              Effect.ignore,
+              Effect.ensuring(dropTakingUp(sessionID, pause)),
+              (work) => OwnerQuiescence.fork(work, scope),
+              OwnerQuiescence.subject(sessionID),
+            )
+          else yield* dropTakingUp(sessionID, pause)
+        }
       }
-      if (root) {
+      if (root && (skipped || !SessionPause.stoppedNothing(root))) {
         const at = Date.now()
         const source = sourceOf(input.source)
         const text = input.notice === undefined
@@ -2785,8 +2836,10 @@ const layer = Layer.effect(
             handoff.resume = resume
             yield* DatabaseTransaction.afterCommit(Deferred.succeed(resume.committed, true).pipe(Effect.asVoid))
           } else if (selection && user?.role === "user") yield* applyResumeSelection(user, selection, true)
-          const recorded = yield* sessions.recordExecution(sessionID, (row) => Effect.succeed(row.time.archived === undefined))
-          if (!recorded) return yield* new SessionPause.ChangedError({ sessionID })
+          // Nothing runs after a pause that stopped nothing, so there is no execution to record.
+          if ((deferred > 0 || !SessionPause.stoppedNothing(current)) &&
+            !(yield* sessions.recordExecution(sessionID, (row) => Effect.succeed(row.time.archived === undefined))))
+            return yield* new SessionPause.ChangedError({ sessionID })
           yield* endPause(sessionID, current)
           return { pause: current, deferred }
         }),
@@ -3345,6 +3398,10 @@ const layer = Layer.effect(
         yield* Deferred.succeed(admission, undefined)
         return message
       }
+      if (input.unpause === true) {
+        const above = yield* pauses.covering(input.sessionID)
+        if (above) exempt.set(input.sessionID, above)
+      }
       const start = { sessionID: input.sessionID, stopped: false, idles: cleared !== undefined }
       starting.add(start)
       yield* Deferred.succeed(admission, undefined)
@@ -3425,6 +3482,7 @@ const layer = Layer.effect(
         let nextInput: MessageID | undefined
         let activeRelease: MessageID | undefined
         const session = yield* sessions.requireExecutionHome(sessionID)
+        yield* inheritPause(session)
         const previousIdle = AutoSwitch.begin(sessionID)
         let declinedReturn = false
         // After a compaction failed, how full the conversation must be for another one on the same model. Another model
