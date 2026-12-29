@@ -1878,6 +1878,23 @@ it.instance("unpausing a root whose own pause is already gone releases the subag
 
 const restartPause: SessionPause.Source = { kind: "tool", tool: "vibeterm_schedule_meridian_restart", machine: "mini" }
 
+it.instance("keeps the first pause deadline on the root and its child until unpause", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const root = ctx.chat.id
+    const child = yield* ctx.sessions.create({ parentID: root, title: "Child" })
+    const until = Date.now() + 60_000
+    const input = { sessionID: root, source: { kind: "tui" as const }, until }
+    expect((yield* ctx.prompt.pause(input)).pause).toMatchObject({ until })
+    expect(yield* ctx.pauses.get(child.id)).toMatchObject({ root, until })
+    expect(yield* ctx.prompt.pause({ ...input, until: until + 60_000 })).toMatchObject({ changed: false, pause: { until } })
+    expect(yield* ctx.pauses.get(root)).toMatchObject({ until })
+    yield* ctx.prompt.unpause({ sessionID: root })
+    expect(yield* ctx.pauses.get(root)).toBeUndefined()
+    expect(yield* ctx.pauses.get(child.id)).toBeUndefined()
+  }),
+)
+
 for (const [who, source] of [
   ["the TUI", { kind: "tui", machine: "mini" }],
   ["Portal", { kind: "api", client: "portal", machine: "mini" }],
@@ -1891,7 +1908,10 @@ for (const [who, source] of [
       const separate = yield* ctx.sessions.create({ parentID: root, title: "Paused by a session" })
       const agent: SessionPause.Source = { kind: "tool", tool: "vibeterm_pause_turn", sessionID: "ses_other" }
       yield* ctx.prompt.pause({ sessionID: separate.id, source: agent })
-      const restart = (yield* ctx.prompt.pause({ sessionID: root, source: restartPause, reason: "restart" })).pause
+      const until = Date.now() + 60_000
+      const restartInput = { sessionID: root, source: restartPause, reason: "restart", until }
+      const restart = (yield* ctx.prompt.pause(restartInput)).pause
+      expect(restart).toMatchObject({ until })
       const held = [{ messageID: MessageID.ascending(), at: 1 }]
       yield* ctx.pauses.write(root, { ...restart, held, stoppedAt: 2, cutTurn: true })
 
