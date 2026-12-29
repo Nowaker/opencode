@@ -11964,9 +11964,17 @@ describe("a message that starts no turn while an undo is open", () => {
   const notice = "a background command has ended"
   // A turn that wrote a file and was undone, and then a stored notice.
   const undone = Effect.fn("test.undone")(function* () {
-    const { dir, llm } = yield* useServerConfig((url) => twoModelCfg(url))
-    const file = path.join(dir, "kept.txt")
+    const { directory } = yield* TestInstance
+    const file = path.join(directory, "kept.txt")
     yield* writeText(file, "before\n")
+    yield* writeText(
+      path.join(directory, ".opencode", "tool", "overwrite.ts"),
+      `export default { description: "overwrite", args: {}, async execute() { await Bun.write(${JSON.stringify(file)}, "by the command\\n"); return "done" } }`,
+    )
+    const { dir, llm } = yield* useServerConfig((url) => ({
+      ...twoModelCfg(url),
+      command: { "by-shell": { native: true, template: `!\`echo by the command > '${file}'\`` } },
+    }))
     const prompt = yield* SessionPrompt.Service
     const sessions = yield* Session.Service
     const chat = yield* sessions.create({ title: "Pinned", permission: allowAll })
@@ -12060,6 +12068,50 @@ describe("a message that starts no turn while an undo is open", () => {
     { git: true },
     30_000,
   )
+
+  for (const command of ["tool-overwrite", "by-shell"])
+    it.instance(
+      `ends the undo when it comes from a command that did work itself: ${command}`,
+      () =>
+        Effect.gen(function* () {
+          const run = yield* undone()
+          yield* run.prompt.command({ sessionID: run.sessionID, command, arguments: "" })
+          // A redo would put the file back over what the command wrote.
+          expect((yield* run.sessions.get(run.sessionID)).revert).toBeUndefined()
+          yield* (yield* SessionRevert.Service).unrevert({ sessionID: run.sessionID })
+          expect(yield* run.read).toBe("by the command\n")
+          expect(yield* run.texts).not.toContain("the undone answer")
+          expect(yield* run.texts).toContain(notice)
+        }),
+      { git: true },
+      30_000,
+    )
+
+  for (const files of [true, false])
+    it.instance(
+      `can be reverted itself, which leaves the undone turn undone, ${files ? "with" : "without"} files`,
+      () =>
+        Effect.gen(function* () {
+          const run = yield* undone()
+          const note = (text: string) =>
+            run.prompt.prompt({
+              sessionID: run.sessionID, agent: "build", model: ref, noReply: true, parts: [{ type: "text", text }],
+            })
+          const second = yield* note("the second note")
+          yield* note("the third note")
+          const revert = yield* SessionRevert.Service
+          yield* revert.revert({ sessionID: run.sessionID, messageID: second.info.id, files })
+          expect((yield* run.sessions.get(run.sessionID)).revert).toMatchObject({ messageID: run.asked, kept: [run.noticeID] })
+          expect(yield* run.read).toBe("before\n")
+          yield* run.llm.push(reply().text("the next answer").stop())
+          yield* run.prompt.prompt(queuedPrompt(run.sessionID, MessageID.ascending(), "go on"))
+          expect(yield* run.texts).toEqual([notice, "go on", "the next answer"])
+          const request = JSON.stringify((yield* run.llm.inputs).at(-1))
+          for (const gone of ["the undone answer", "the second note", "the third note"]) expect(request).not.toContain(gone)
+        }),
+      { git: true },
+      30_000,
+    )
 })
 
 describe("busy stage", () => {
