@@ -95,6 +95,8 @@ The loop kept unread prompts out of the summary only for a compaction inside a r
 - An explicit cut still uses the selected message's position even when the unread message moves; the stored tail starts at the first original row retained, not at the removed prompt.
 - A successful summary becomes final in the same transaction as the queue move and tail update. Until then its stored row has no finish, does not hide unread input and is not sent as history on retry.
 - A moved prompt keeps its previous IDs in the same user row. A retry by one of those IDs finds the current row and returns its stored answer, or drives that row if it is still waiting. Forks and overflow replays do not carry the move aliases. The lookup is session-scoped and skipped for server-generated IDs.
+- If a later step may have read the moved prompt as part of a batch but no reply explicitly names it, a retry returns the accepted user row, not an unrelated answer. A moved prompt's retry with `unpause: true` uses the normal guarded pause release.
+- The SQLite migration `20261229054657_moved_prompt_index` indexes only rows that carry move aliases. The retry query searches that index rather than walking ordinary history; it does not rely on a client ID's timestamp or a cached session bound.
 - Explicit cuts choose their retained tail only from rows before the compaction request; a note after the request remains live input without reopening compacted history.
 
 ## Why `noReply` is stored
@@ -137,6 +139,7 @@ All commands ran in `packages/opencode` on nas unless noted.
 - `./packages/sdk/js/script/build.ts` from the repository root and `bun run generate` from `packages/client`: both exit 0. `bun typecheck`: clean.
 - Initial selected runs: 333 passed, 1 skipped, 0 failed (196 service tests, 134 prompt integration cases, 3 real-process restarts). Package typecheck and native Linux build/`--version` smoke passed. An earlier, broader run before the atomic and explicit-cut changes passed 450 tests, with 2 skipped.
 - Review follow-up: 157 focused tests passed with no failures, including the three process-restart cases, the old unmarked note, the post-marker note, and repeated sends by original and intermediate IDs. Package typecheck and both SDK generators passed. A warm SQLite fixture with 33,973 messages measured approximately 27–33 ms per alias lookup; ordinary server-generated IDs skip this lookup.
+- Second review: red tests reproduced an unrelated later answer being returned for a retry and a moved retry failing to release a pause. The final OpenCode run passed 159 focused tests, including the restart cases; Core passed the migration regression, and both package typechecks passed. On a disposable database with 34,000 ordinary messages, SQLite changed from the session-wide index to `message_moved_prompt_session_idx`; skewed, moved-current and imported alias IDs were still found. This checks the query plan, not latency or migration time on a live database.
 - Real surface: the process-restart cases use actual `opencode serve` processes and `/send-now` against an isolated local provider and SQLite database. No production traffic.
 
 ### Merge checks
@@ -161,6 +164,7 @@ The coordinator asked for a `git merge-tree` check against four changes for late
 
 - The restart tests cover before compaction, after a rolled-back summary settlement, and after a durable answer. They do not establish exactly-once execution across arbitrary crashes: a crash after an assistant row is created but before the provider is asked can still leave an unanswered prompt, as on the base. That window was not changed here.
 - No new test covers a `/compact` before the session's first step: every case in the matrix has an answered prompt before it.
+- If Vibeterm moves a session to an older OpenCode engine that does not resolve compaction move aliases, retrying a moved prompt by its original ID can be answered twice. This mixed-version limit remains until all participating engines understand the aliases.
 - An unmarked legacy row does not trigger the new idle compaction behavior by itself. A fresh prompt behind a stopped step retains the base behavior in this branch.
 - P3, not fixed: OMO's legacy model fallback continues a turn on another model with a directive that names it. A later step of that turn, or a compaction during it, can lose that model and go on with the session's own. [`ses_d402a1dc1ffe4YxuGO122ra2q6`](https://portal.vibeterm.nas.ts.nowaker.net/session/ses_d402a1dc1ffe4YxuGO122ra2q6) found it by reading the code while reviewing `automatic-input-source`. The compaction case is already in that branch's base.
 
@@ -173,6 +177,7 @@ The coordinator asked for a `git merge-tree` check against four changes for late
 ## Commit provenance
 
 - `ee49305228` - keep unread input after summary, preserve explicit cuts, and commit summary completion with the replay boundary.
+- `7bce17e514` and `8e652e6920` - index move aliases, avoid unrelated replies and honor `unpause` on retries.
 - Related work: `5502c974b0` stores the same `noReply` mark and `4a99586fcb` answers an unread prompt after a `/compact` at rest. Neither is in this branch's base. When `compact-answers-waiting` lands, keep one copy of each.
 - Required trailer: `AI-Session-ID: ses_d41877f63ffeRrgiWWRj7pWG8w`
 
