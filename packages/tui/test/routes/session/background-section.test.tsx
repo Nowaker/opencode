@@ -155,24 +155,9 @@ test("a finished, queued result says what it waits for, and goes once the model 
   await withPrompt(
     async (rig) => {
       await shows(rig, "queued, read with your next message")
-      const lists = () => rig.paths.filter((path) => path === listPath).length
-      const step = (id: string): Parameters<PromptRig["emit"]>[0] => ({
-        directory,
-        payload: {
-          id: `evt_${id}`,
-          type: "message.updated",
-          properties: { sessionID, info: { ...transcript[1].info, id } as Message },
-        },
-      })
-      const before = lists()
-      rig.emit(step("msg_199"))
-      await rig.settle()
-      expect(lists()).toBe(before)
-
       state.items = []
-      rig.emit(step("msg_201"))
+      rig.emit(changed)
       await gone(rig, "command a")
-      expect(lists()).toBe(before + 1)
     },
     { fetch },
   )

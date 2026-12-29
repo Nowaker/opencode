@@ -45,17 +45,8 @@ export function createBackgroundActivity(input: {
     input.on((event) => {
       switch (event.payload.type) {
         case "session.background.changed":
-        case "shell.background.started":
-        case "shell.background.exited":
           if (event.payload.properties.sessionID === watched) void refresh()
           return
-        case "message.updated": {
-          const { sessionID, info } = event.payload.properties
-          if (sessionID !== watched || info.role !== "assistant") return
-          // A step that began after a result was stored may have read it, which only the server can tell.
-          if (items().some((item) => item.resultMessageID !== undefined && item.resultMessageID < info.id)) void refresh()
-          return
-        }
         case "server.connected":
         case "server.instance.disposed":
           void refresh()

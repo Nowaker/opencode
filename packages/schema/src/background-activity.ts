@@ -17,6 +17,8 @@ export const Item = Schema.Struct({
   tool: Schema.String,
   /** Its description or command. */
   title: Schema.String,
+  /** The session it runs in, for a subagent that has one. */
+  childSessionID: optional(SessionID),
   startedAt: NonNegativeInt,
   endedAt: optional(NonNegativeInt),
   /** An ended item is listed only until the model has read its result. */
@@ -39,7 +41,7 @@ export const Switched = Schema.Struct({ wake: Wake, late: Schema.Boolean }).anno
   identifier: "BackgroundWakeSwitched",
 })
 
-/** The session's background items changed; list them again. */
+/** The session's background items changed, or the model may have read a result they wait for; list them again. */
 export const Changed = define({
   type: "session.background.changed",
   schema: { sessionID: SessionID },

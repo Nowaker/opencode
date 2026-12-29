@@ -6,6 +6,7 @@ import { ModelV2 } from "@opencode-ai/core/model"
 import { Npm } from "@opencode-ai/core/npm"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { BackgroundActivityEvent } from "@opencode-ai/schema/background-activity"
+import { ShellBackgroundEvent } from "@opencode-ai/schema/shell-background-event"
 import { Effect, Layer } from "effect"
 import { mkdir, rm } from "fs/promises"
 import path from "path"
@@ -25,7 +26,7 @@ import { AccountTest } from "../fake/account"
 import { AuthTest } from "../fake/auth"
 import { NpmTest } from "../fake/npm"
 import { TestInstance } from "../fixture/fixture"
-import { testEffect } from "../lib/effect"
+import { pollWithTimeout, testEffect } from "../lib/effect"
 
 // What sending now answers; the turn itself is SessionPrompt's own business.
 const sent: (MessageID | undefined)[] = []
@@ -126,6 +127,27 @@ const recorded = (id: string) =>
     (record) => Effect.sync(record.remove),
   )
 
+/** The sessions viewers are told to list again, in order. */
+const toldViewers = Effect.gen(function* () {
+  const events = yield* EventV2Bridge.Service
+  const told: string[] = []
+  const unsubscribe = yield* events.listen((event) =>
+    Effect.sync(() => {
+      if (event.type !== BackgroundActivityEvent.Changed.type) return
+      told.push((event.data as { sessionID: string }).sessionID)
+    }),
+  )
+  yield* Effect.addFinalizer(() => unsubscribe)
+  return {
+    told,
+    count: (count: number) =>
+      pollWithTimeout(
+        Effect.sync(() => (told.length >= count ? true : undefined)),
+        `viewers were not told ${count} times`,
+      ),
+  }
+})
+
 const model = { providerID: ProviderV2.ID.make("test"), modelID: ModelV2.ID.make("model") }
 
 // A session holding a prompt and one result after it, as `item.json` names it; `read` adds the step that read the
@@ -203,6 +225,51 @@ describe("background activity", () => {
         expect(yield* activity.list(sessionID)).toEqual([])
       }),
     ),
+  )
+
+  it.instance("viewers are told once when a step begins that may have read a result, when it finishes, and when it is undone", () =>
+    withPlugin(
+      storing,
+      Effect.gen(function* () {
+        const activity = yield* BackgroundActivity.Service
+        const sessions = yield* Session.Service
+        const { sessionID, read } = yield* stored("queue")
+        expect(yield* activity.list(sessionID)).toHaveLength(1)
+        const viewers = yield* toldViewers
+
+        const step = yield* read
+        yield* sessions.updateMessage({ ...step, cost: 1 })
+        yield* sessions.updateMessage({ ...step, finish: "stop" })
+        yield* viewers.count(2)
+        expect(yield* activity.list(sessionID)).toEqual([])
+
+        // Nothing waits any more, so another step tells nobody. The undo does.
+        yield* sessions.updateMessage({ ...step, id: MessageID.ascending() })
+        yield* sessions.removeMessage({ sessionID, messageID: step.id })
+        yield* viewers.count(3)
+        expect(viewers.told).toEqual([sessionID, sessionID, sessionID])
+      }),
+    ),
+  )
+
+  it.instance("a step of a session whose results nobody waits for tells no viewer, and the start and end of a command do", () =>
+    Effect.gen(function* () {
+      const events = yield* EventV2Bridge.Service
+      const { read } = yield* stored("queue")
+      const viewers = yield* toldViewers
+      yield* read
+      const command = { sessionID, id: "bash_1", command: "make", outputPath: "/out" }
+      yield* events.publish(ShellBackgroundEvent.Started, {
+        ...command,
+        messageID: "msg_1",
+        callID: "call_1",
+        reason: "requested",
+        timeoutMs: null,
+      })
+      yield* events.publish(ShellBackgroundEvent.Exited, { ...command, status: "completed", durationMs: 1, output: "" })
+      yield* viewers.count(2)
+      expect(viewers.told).toEqual([sessionID, sessionID])
+    }),
   )
 
   it.instance("a result whose reading step was undone is listed again", () =>

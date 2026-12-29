@@ -5,12 +5,13 @@ import { Database } from "@opencode-ai/core/database/database"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { BackgroundActivityEvent } from "@opencode-ai/schema/background-activity"
 import { SessionCompactionEvent } from "@opencode-ai/schema/session-compaction-event"
-import { Context, Effect, Layer, Schema } from "effect"
+import { ShellBackgroundEvent } from "@opencode-ai/schema/shell-background-event"
+import { Context, Effect, Layer, Schema, Scope } from "effect"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { Plugin } from "@/plugin"
 import { MessageV2 } from "@/session/message-v2"
 import { SessionPrompt } from "@/session/prompt"
-import { MessageID, type SessionID } from "@/session/schema"
+import { MessageID, SessionID } from "@/session/schema"
 import { ShellID } from "@/tool/shell/id"
 import { ShellJobRecord } from "@/tool/shell/job-record"
 import { BackgroundJob } from "./job"
@@ -41,6 +42,21 @@ const READ_SESSIONS = 50
 const READ_RESULTS = 1_000
 
 const isInSession = Schema.is(Schema.Struct({ sessionID: Schema.String }))
+const isStep = Schema.is(
+  Schema.Struct({
+    info: Schema.Struct({ id: Schema.String, role: Schema.Literal("assistant"), finish: Schema.optional(Schema.String) }),
+  }),
+)
+
+/** What is known of a session whose items were listed. */
+type Listed = {
+  /** The results the model has read. Their owners cannot tell, and keep listing them for a while. */
+  readonly read: Set<string>
+  /** The oldest listed result it has not. */
+  waiting?: string
+  /** The step viewers were last told about, which may have read that one. */
+  step?: string
+}
 const isItem = Schema.is(BackgroundActivityEvent.Item)
 
 const layer = Layer.effect(
@@ -52,20 +68,48 @@ const layer = Layer.effect(
     const prompt = yield* SessionPrompt.Service
     const database = yield* Database.Service
 
-    // Results the model has read, by session and message. Their owners cannot tell, and keep listing them for a while.
-    const reads = new Map<string, Set<string>>()
-    const readIn = (sessionID: SessionID) => {
-      const read = reads.get(sessionID) ?? new Set<string>()
-      reads.delete(sessionID)
-      reads.set(sessionID, read)
-      for (const old of [...reads.keys()].slice(0, Math.max(0, reads.size - READ_SESSIONS))) reads.delete(old)
-      return read
+    const scope = yield* Scope.Scope
+    const sessions = new Map<string, Listed>()
+    const listedIn = (sessionID: SessionID) => {
+      const listed: Listed = sessions.get(sessionID) ?? { read: new Set() }
+      sessions.delete(sessionID)
+      sessions.set(sessionID, listed)
+      for (const old of [...sessions.keys()].slice(0, Math.max(0, sessions.size - READ_SESSIONS))) sessions.delete(old)
+      return listed
     }
-    // An undo can take back the step that read a result, and a compaction moves what it holds back.
+    // Whether an event may change what is listed for its session, so viewers need no other event than `Changed`.
+    const alters = (sessionID: string, event: { readonly type: string; readonly data: unknown }) => {
+      switch (event.type) {
+        case ShellBackgroundEvent.Started.type:
+        case ShellBackgroundEvent.Exited.type:
+          return true
+        // An undo can take back the step that read a result, and a compaction moves what it holds back.
+        case SessionV1.Event.MessageRemoved.type:
+        case SessionCompactionEvent.Compacted.type:
+          return sessions.delete(sessionID)
+        case SessionV1.Event.MessageUpdated.type: {
+          const listed = sessions.get(sessionID)
+          if (listed?.waiting === undefined || !isStep(event.data) || event.data.info.id < listed.waiting) return false
+          // A step is updated often. It reads a result as it begins, a summary as it finishes.
+          const step = `${event.data.info.id}:${event.data.info.finish}`
+          if (listed.step === step) return false
+          listed.step = step
+          return true
+        }
+      }
+      return false
+    }
     const unsubscribe = yield* events.listen((event) =>
-      Effect.sync(() => {
-        if (event.type !== SessionV1.Event.MessageRemoved.type && event.type !== SessionCompactionEvent.Compacted.type) return
-        if (isInSession(event.data)) reads.delete(event.data.sessionID)
+      Effect.suspend(() => {
+        if (!isInSession(event.data) || !alters(event.data.sessionID, event)) return Effect.void
+        // Not in the publication this listens to: that one holds the session's fence, which a live view may wait for.
+        return events
+          .publish(
+            BackgroundActivityEvent.Changed,
+            { sessionID: SessionID.make(event.data.sessionID) },
+            event.location ? { location: event.location } : undefined,
+          )
+          .pipe(Effect.forkIn(scope), Effect.asVoid)
       }),
     )
     yield* Effect.addFinalizer(() => unsubscribe)
@@ -103,14 +147,19 @@ const layer = Layer.effect(
           sessionID,
           dropped: output.items.length - items.length,
         })
-      const read = readIn(sessionID)
+      const listed = listedIn(sessionID)
+      const read = listed.read
       const waiting = items.flatMap(({ resultMessageID: id }) => (id === undefined || read.has(id) ? [] : [id]))
-      if (waiting.length === 0) return items.filter(({ resultMessageID: id }) => id === undefined)
+      if (waiting.length === 0) {
+        listed.waiting = undefined
+        return items.filter(({ resultMessageID: id }) => id === undefined)
+      }
       const history = yield* MessageV2.filterCompactedEffect(sessionID).pipe(
         Effect.provideService(Database.Service, database),
         Effect.orDie,
       )
       for (const id of waiting) if (MessageV2.isRead(history, id)) read.add(id)
+      listed.waiting = waiting.filter((id) => !read.has(id)).toSorted()[0]
       for (const old of [...read].slice(0, Math.max(0, read.size - READ_RESULTS))) read.delete(old)
       return items.flatMap((item): BackgroundActivityEvent.Item[] => {
         const { wakeFixed: _fixed, ...rest } = item
