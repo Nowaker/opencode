@@ -3,6 +3,7 @@ import { tableDecorationRow } from "../../ui/text-decoration"
 import type { FindLeaf } from "./find-corpus"
 import type { FindMatch } from "./find-matcher"
 import { findMatchRow } from "./find-position"
+import { savedContextPartID } from "./find-projection"
 
 type FindViewport = {
   readonly scroll: ScrollBoxRenderable
@@ -72,7 +73,9 @@ function transcriptAnchors(scroll: ScrollBoxRenderable) {
 
 function matchY(leaf: FindLeaf<FindRenderable> | undefined, hit: FindMatch, anchors: ReadonlyMap<string, Renderable>) {
   if (!leaf) return
-  const anchor = anchors.get(leaf.anchorID)
+  // The saved context is a row inside its part's; every other anchor is a row of the transcript itself.
+  const part = savedContextPartID(leaf.anchorID)
+  const anchor = part === undefined ? anchors.get(leaf.anchorID) : anchors.get(part)?.findDescendantById(leaf.anchorID)
   if (!anchor) return
   const target = leaf.target
   if (!target) return anchor.y

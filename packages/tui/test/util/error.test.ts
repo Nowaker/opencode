@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { errorData, errorFormat, errorMessage } from "../../src/util/error"
+import { errorData, errorDetails, errorFormat, errorMessage, errorSize, errorTitle } from "../../src/util/error"
 
 describe("util.error", () => {
   test("formats native Error instances", () => {
@@ -20,6 +20,21 @@ describe("util.error", () => {
     const data = errorData(err)
     expect(data.message).toBe("bad input")
     expect(data.code).toBe("E_BAD")
+  })
+
+  test("titles an error with its first sentence, out of a JSON envelope", () => {
+    const stored = (message: string) => ({ name: "UnknownError", data: { message } })
+    expect(errorTitle(stored('{"type":"api_error","message":"It broke. Try again later."}'))).toBe("It broke")
+    expect(errorTitle(stored('{"type":"error","error":{"message":"Overloaded"}}'))).toBe("Overloaded")
+    expect(errorTitle(stored("Invalid value: 'tools.defer_loading'\nmore"))).toBe("Invalid value: 'tools.defer_loading'")
+    expect(errorTitle(stored("x".repeat(400)))).toHaveLength(160)
+  })
+
+  test("details keep the message as it came and every other field", () => {
+    const details = errorDetails({ name: "APIError", data: { message: '{"a":1}', statusCode: 502, responseBody: "<html>" } })
+    expect(details).toStartWith('{"a":1}\n\n')
+    for (const kept of ["APIError", "502", "<html>"]) expect(details).toContain(kept)
+    expect(errorSize({ name: "ab", data: { list: ["cd", { e: "f" }], n: 1, none: null } })).toBe(23)
   })
 
   test("never returns bare {} for opaque object errors", () => {

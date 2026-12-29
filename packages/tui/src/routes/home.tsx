@@ -1,4 +1,4 @@
-import { Prompt, type PromptRef } from "../component/prompt"
+import { Prompt, PromptSpace, type PromptRef } from "../component/prompt"
 import { createEffect, createMemo, createSignal, onMount, Show } from "solid-js"
 import { Logo } from "../component/logo"
 import { logo } from "../logo"
@@ -166,14 +166,15 @@ export function Home() {
             setPromptHeight(this.height)
           }}
         >
-          <pluginRuntime.Slot name="home_prompt" mode="replace" ref={bind}>
-            <Prompt
-              ref={bind}
-              space={promptSpace()}
-              right={<pluginRuntime.Slot name="home_prompt_right" />}
-              placeholders={TuiLayout.HomePlaceholders}
-            />
-          </pluginRuntime.Slot>
+          <PromptSpace.Provider value={promptSpace}>
+            <pluginRuntime.Slot name="home_prompt" mode="replace" ref={bind}>
+              <Prompt
+                ref={bind}
+                right={<pluginRuntime.Slot name="home_prompt_right" />}
+                placeholders={TuiLayout.HomePlaceholders}
+              />
+            </pluginRuntime.Slot>
+          </PromptSpace.Provider>
         </box>
         <Show when={!stack().tipsAbove}>{tips()}</Show>
         <box height={0} flexGrow={position() === "bottom" ? 0 : 1} />

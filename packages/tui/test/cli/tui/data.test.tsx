@@ -92,6 +92,59 @@ test("refreshes resources into reactive getters", async () => {
   }
 })
 
+test("keeps the lists of a folder whose location was never refreshed", async () => {
+  const events = createEventSource()
+  const lists = ["agent", "command", "integration", "model", "provider", "reference", "skill"] as const
+  let names = ["first", "second"]
+  const calls = createFetch((url) => {
+    const folder = url.searchParams.get("location[directory]")
+    const list = lists.find((list) => url.pathname === `/api/${list}`)
+    if (!list || !folder?.startsWith("/elsewhere/")) return
+    return json({ location: { directory: folder, project: { id: "proj_other", directory: folder } }, data: names.map((id) => ({ id })) })
+  }, events)
+  let data!: ReturnType<typeof useData>
+  const mounted = Promise.withResolvers<void>()
+
+  function Probe() {
+    data = useData()
+    onMount(mounted.resolve)
+    return <box />
+  }
+
+  const app = await testRender(() => (
+    <TestTuiContexts>
+      <SDKProvider url="http://test" directory={directory} events={events.source} fetch={calls.fetch}>
+        <ProjectProvider>
+          <DataProvider>
+            <Probe />
+          </DataProvider>
+        </ProjectProvider>
+      </SDKProvider>
+    </TestTuiContexts>
+  ))
+  const ids = (list: (typeof lists)[number], folder: string) =>
+    data.location[list].list({ directory: folder })?.map((item) => ("id" in item ? item.id : undefined))
+
+  try {
+    await mounted.promise
+    // A folder of its own for each list, so that none finds an entry another one made.
+    const failed: string[] = []
+    for (const list of lists)
+      await data.location[list].refresh({ directory: `/elsewhere/${list}` }).catch(() => failed.push(list))
+    expect(failed).toEqual([])
+    for (const list of lists) expect(ids(list, `/elsewhere/${list}`)).toEqual(["first", "second"])
+
+    // A second list leaves the first alone, and a newer answer replaces its list.
+    await data.location.provider.refresh({ directory: "/elsewhere/model" })
+    names = ["third"]
+    await data.location.model.refresh({ directory: "/elsewhere/model" })
+    expect(ids("provider", "/elsewhere/model")).toEqual(["first", "second"])
+    expect(ids("model", "/elsewhere/model")).toEqual(["third"])
+  } finally {
+    app.renderer.destroy()
+  }
+})
+
 test("refreshes integrations after integration updates", async () => {
   const events = createEventSource()
   const requests = { integration: 0, model: 0, provider: 0 }

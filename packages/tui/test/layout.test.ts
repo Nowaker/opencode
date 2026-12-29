@@ -26,6 +26,10 @@ describe("prompt sizes", () => {
     expect(TuiLayout.promptRows({ min: 5, max: "50%", terminalHeight: 30, space: 20 })).toEqual({ min: 5, max: 10 })
     expect(TuiLayout.promptRows({ min: "25%", max: "80%", terminalHeight: 30, space: 20 })).toEqual({ min: 5, max: 16 })
     expect(TuiLayout.promptRows({ min: 30, terminalHeight: 30, space: 20 })).toEqual({ min: 10, max: 10 })
+    // A percentage is of the whole space; the rows the transcript keeps only cap it.
+    expect(TuiLayout.promptRows({ max: 999, terminalHeight: 30, space: 21, keep: 4 })).toEqual({ min: 1, max: 17 })
+    expect(TuiLayout.promptRows({ max: "50%", terminalHeight: 30, space: 20, keep: 4 })).toEqual({ min: 1, max: 10 })
+    expect(TuiLayout.promptRows({ min: 6, terminalHeight: 14, space: 5, keep: 4 })).toEqual({ min: 1, max: 1 })
     // Too little room still leaves one row to type in.
     expect(TuiLayout.promptRows({ terminalHeight: 8, space: -3 })).toEqual({ min: 1, max: 1 })
   })

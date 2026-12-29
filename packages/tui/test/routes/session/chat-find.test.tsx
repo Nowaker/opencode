@@ -194,6 +194,32 @@ test("Find highlights loaded tool summaries and exact result counters", async ()
   })
 })
 
+test("a click closes tool output that Find opened, until Find goes to another match", async () => {
+  await withApp({ width: 120, height: 60 }, async (rig) => {
+    await rig.ready("second answer")
+    const part = completedTool("msg_0004", "bash", { command: "bun test" }, { output: "3 passed\n4 passed" })
+    rig.emit({ id: "evt_output", type: "message.part.updated", properties: { sessionID, time: part.state.time.end, part } })
+    await rig.until("the output", () => rig.frame().includes("3 passed"))
+    rig.api.keymap.dispatchCommand("session.transcript_filter")
+    await rig.until("the filter", () => rig.frame().includes("[x] Tool outputs"))
+    await rig.click("Tool outputs")
+    await rig.until("the outputs unticked", () => rig.frame().includes("[ ] Tool outputs"))
+    rig.api.ui.dialog.clear()
+    const closed = () => rig.frame().includes("▸ Tool output") && !rig.frame().includes("3 passed")
+    const open = () => rig.frame().includes("▾ Tool output") && rig.frame().includes("3 passed")
+    await rig.until("the closed output", () => closed() && !rig.frame().includes("[ ]"))
+    await openFind(rig)
+    await rig.press("passed")
+    await rig.until("both matches", () => findStatus(rig).includes("2 matches"))
+    await rig.press(ENTER)
+    await rig.until("the output opened by Find", open)
+    await rig.click("▾ Tool output")
+    await rig.until("the output closed by the click", closed)
+    await rig.click("Prev")
+    await rig.until("the output opened for the other match", open)
+  })
+})
+
 function unindexedPatch(messageID: string) {
   return completedTool(messageID, "apply_patch", {}, {
     files: [{ type: "delete", filePath: `${directory}/unsupported-patch-detail`, relativePath: "unsupported-patch-detail", patch: "", deletions: 1 }],

@@ -60,3 +60,55 @@ test("a changed body never keeps stale offsets or drops unrelated prepared chat"
     syntax.destroy()
   }
 }, 2_000)
+
+test("an error too large for the search is left out without building its details", async () => {
+  const app = await createTestRenderer({ width: 40, height: 10, useThread: false })
+  const syntax = SyntaxStyle.fromStyles({})
+  const failed: FindMessageBody = {
+    info: {
+      id: "failed",
+      sessionID: "session",
+      role: "assistant",
+      parentID: "first",
+      mode: "build",
+      agent: "build",
+      providerID: "test",
+      modelID: "test",
+      path: { cwd: "/", root: "/" },
+      cost: 0,
+      tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+      time: { created: 200, completed: 201 },
+      error: { name: "UnknownError", data: { message: "x".repeat(600 * 1024) } },
+    },
+    parts: [],
+  }
+  const state = { built: 0 }
+  const test = createRoot((dispose) => {
+    const corpus = createFindCorpus({ order: () => (left, right) => left.messageID.localeCompare(right.messageID) })
+    const [coverage, setCoverage] = createSignal<string>()
+    const preparation = { renderer: app.renderer, syntax, subtleSyntax: syntax, conceal: true }
+    indexLoadedFindBodies({
+      open: () => true,
+      messages: () => [prompt("first", "question"), failed],
+      localizeUser: () => false,
+      turnError: () => ({ title: "Down", details: () => `built ${++state.built}` }),
+      preparation: () => preparation,
+      register: corpus.registerProjected,
+      projectionCoverage: setCoverage,
+    })
+    const ready = Promise.withResolvers<void>()
+    createEffect(() => {
+      if (coverage() === "partial") ready.resolve()
+    })
+    return { dispose, ready: ready.promise, corpus }
+  })
+  try {
+    await test.ready
+    expect(test.corpus.snapshot().records.map((record) => record.text).toSorted()).toEqual(["Down", "question"])
+    expect(state.built).toBe(0)
+  } finally {
+    test.dispose()
+    app.renderer.destroy()
+    syntax.destroy()
+  }
+}, 2_000)
