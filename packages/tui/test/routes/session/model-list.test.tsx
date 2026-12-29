@@ -223,9 +223,77 @@ test("Next turn: model: Enter in the same burst as the search takes the first ma
   const fake = owner()
   await withApp({ width: 120, height: 60, providers, nextTurn: fake.source }, async (rig) => {
     await open(rig, NEXT)
-    await rig.press(`${DOWN}${DOWN}${DOWN}prior opus${ENTER}`)
+    // The search finds three, so a cursor left on the second row would save the wrong model.
+    await rig.press(`${DOWN}opus${ENTER}`)
     await rig.until("the way back to the override's screen", () => !rig.frame().includes(NEXT))
-    expect(fake.writes).toEqual([{ model: favorite }])
+    expect(fake.writes).toEqual([{ model: { providerID: "anthropic-cybersec", modelID: "claude-opus-5-6" } }])
+  })
+})
+
+// The server lists its providers again; the cursor is on the second row, whose place in the list then changes.
+const refreshes = pickers.flatMap((picker) =>
+  ["opus", ""].map((words) => {
+    const chosen = words && picker === NEXT ? "acct-blue/claude-opus-20261101" : "anthropic-cybersec/claude-opus-5-6"
+    return [picker, words, chosen] as const
+  }),
+)
+
+// A highlighted match is drawn apart from the rest of its line, so this looks at the text before it.
+const cursorOn = (rig: Rig, id: string) => rig.hasBackground(id.split("opus")[0], id, rig.theme().primary)
+
+async function refreshing(
+  [picker, words, chosen]: (typeof refreshes)[number],
+  body: (rig: Rig, refresh: (next: typeof providers, done: () => boolean) => Promise<void>, saved: () => string | undefined) => Promise<void>,
+) {
+  const fake = owner()
+  const catalog = [...providers]
+  await withApp({ width: 120, height: 60, providers: catalog, nextTurn: fake.source, config: byID }, async (rig) => {
+    await open(rig, picker)
+    if (words) await search(rig, picker, words)
+    // Without a search the cursor starts on the last model or, for the next turn, on the session's own choice.
+    await rig.press(words ? DOWN : `${DOWN}${DOWN}`)
+    await rig.until(`the cursor on ${chosen}`, () => cursorOn(rig, chosen))
+    await body(
+      rig,
+      async (next, done) => {
+        catalog.splice(0, catalog.length, ...next)
+        rig.emit({ id: "evt_refresh", type: "server.instance.disposed", properties: { directory: "/" } })
+        await rig.until("the refreshed list", done)
+      },
+      () => {
+        if (picker === MAIN) return rig.frame().match(/Build · (\S+)/g)?.at(-1)?.slice("Build · ".length)
+        const model = fake.writes[0]?.model
+        return model && `${model.providerID}/${model.modelID}`
+      },
+    )
+  })
+}
+
+test.each(refreshes)("%s: a refresh that adds a match above the cursor (%p) keeps it on its model", async (picker, words, chosen) => {
+  await refreshing([picker, words, chosen], async (rig, refresh, saved) => {
+    const added = { id: "aaa", name: "Aaa", models: [{ id: "claude-opus-6", name: "Claude Opus 6", release_date: "2027-01-01" }] }
+    await refresh([added, ...providers], () => rig.frame().includes("aaa/claude-opus-6"))
+    await rig.until("the cursor still on it", () => cursorOn(rig, chosen))
+    await rig.press(ENTER)
+    await rig.until(`${chosen} saved`, () => !rig.frame().includes(picker) && saved() === chosen)
+  })
+})
+
+test.each(refreshes)("%s: a refresh that drops the model under the cursor (%p) takes a second Enter", async (picker, words, chosen) => {
+  await refreshing([picker, words, chosen], async (rig, refresh, saved) => {
+    const left = providers.map((provider) => ({ ...provider, models: provider.models.filter((model) => `${provider.id}/${model.id}` !== chosen) }))
+    const before = saved()
+    await refresh(left, () => !rig.frame().includes(chosen))
+    const first = list(rig, picker).find((line) => line.includes("/"))?.match(/\S+\/\S+/)?.[0]
+    if (!first) throw new Error(rig.frame())
+    await rig.until("the cursor on the first row", () => cursorOn(rig, first))
+    await rig.press(ENTER)
+    expect(rig.api.ui.dialog.open).toBe(true)
+    expect(rig.frame()).toContain(picker)
+    expect(saved()).toBe(before)
+    await rig.press(ENTER)
+    // Without a search, the first row of the next turn's list is the session's own choice, which saves no model.
+    await rig.until("the first row taken", () => !rig.frame().includes(picker) && (!words && picker === NEXT ? saved() === undefined : saved() === first))
   })
 })
 

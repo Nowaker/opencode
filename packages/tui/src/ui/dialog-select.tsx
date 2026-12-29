@@ -42,7 +42,11 @@ export interface DialogSelectProps<T> {
   renderFilter?: boolean
   locked?: boolean
   preserveSelection?: boolean
-  /** Puts the cursor on the first match as soon as the filter changes, so an Enter typed right behind it takes that one. */
+  /**
+   * Puts the cursor on the first match as soon as the filter changes, so an Enter typed right behind it takes that one.
+   * When only the options change, the cursor stays on its value; if that is gone, it goes to the first row, and the
+   * next Enter takes nothing, as it may have been meant for the row that was there.
+   */
   selectFirstMatch?: boolean
   /** Keeps the row of an option object that is still listed after the filter changed, instead of drawing it anew. */
   keepRows?: boolean
@@ -135,13 +139,13 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
   let resetSelection = false
   let visibilityGeneration = 0
   let restoringCursor = props.initialCursor !== undefined
+  let selectionGone = false
 
   createEffect(
     on(
       () => props.current,
       (current) => {
-        // The first match keeps the cursor when the current value changes under a search.
-        if (current && !(props.selectFirstMatch && store.filter.length > 0)) {
+        if (current && !props.selectFirstMatch) {
           const currentIndex = flat().findIndex((opt) => isDeepEqual(opt.value, current))
           if (currentIndex >= 0) {
             setStore("selected", currentIndex)
@@ -329,7 +333,37 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
   })
 
   createEffect(
-    on([() => store.filter, () => props.current], ([filter, current], previous) => {
+    on([() => store.filter, flat], ([filter, options], previous) => {
+      if (!props.selectFirstMatch) return
+      const find = (value: T | undefined) =>
+        value === undefined ? -1 : options.findIndex((option) => isDeepEqual(option.value, value))
+      if (selection && filter === previous?.[0]) {
+        const kept = find(selection.value)
+        if (kept < 0) selectionGone = true
+        const index = Math.max(kept, 0)
+        setStore("selected", index)
+        selection = options[index] ?? selection
+        const generation = ++visibilityGeneration
+        requestAnimationFrame(() => {
+          requestAnimationFrame(() => {
+            if (generation === visibilityGeneration) scrollToSelection(false)
+          })
+        })
+        return
+      }
+      // A restored cursor wins its first pass over the first match and over `current`.
+      const restored = restoringCursor ? find(props.initialCursor) : -1
+      restoringCursor = false
+      select(restored >= 0 ? restored : filter.length > 0 ? 0 : Math.max(find(props.current), 0))
+      // The cursor is where it belongs, and a key can move it before the rows are drawn, so this only scrolls to it.
+      const timer = setTimeout(() => scrollToSelection(true), 0)
+      onCleanup(() => clearTimeout(timer))
+    }),
+  )
+
+  createEffect(
+    on([() => store.filter, () => props.current], ([filter, current]) => {
+      if (props.selectFirstMatch) return
       if (filter.length > 0) resetSelection = true
       // A restored cursor wins its first pass over the first match and over `current`.
       const cursor = restoringCursor ? props.initialCursor : undefined
@@ -337,19 +371,6 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
       // The restored row is selected at once, so an Enter before the deferred pass below lands on it; that pass
       // centers it once the rows are drawn.
       const restored = cursor === undefined ? -1 : flat().findIndex((opt) => isDeepEqual(opt.value, cursor))
-      if (props.selectFirstMatch) {
-        const next = () => {
-          if (restored >= 0) return restored
-          if (filter.length > 0) return filter === previous?.[0] ? -1 : 0
-          return current ? flat().findIndex((opt) => isDeepEqual(opt.value, current)) : -1
-        }
-        const index = next()
-        if (index >= 0) select(index, restored >= 0 || filter.length === 0)
-        // The cursor is where it belongs, and a key can move it before the rows are drawn, so this only scrolls to it.
-        const timer = setTimeout(() => scrollToSelection(true), 0)
-        onCleanup(() => clearTimeout(timer))
-        return
-      }
       if (restored >= 0) moveTo(restored)
       setTimeout(() => {
         const cursorIndex = cursor === undefined ? -1 : flat().findIndex((opt) => isDeepEqual(opt.value, cursor))
@@ -375,7 +396,8 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
     scrollToSelection(center)
   }
 
-  function select(next: number, preserve: boolean) {
+  function select(next: number, preserve = true) {
+    selectionGone = false
     setFocusedAction(undefined)
     setStore("selected", next)
     const option = selected()
@@ -426,6 +448,10 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
     if (index !== undefined) {
       const item = actionItems()[index]
       if (item) triggerAction(item)
+      return
+    }
+    if (selectionGone) {
+      selectionGone = false
       return
     }
     const option = selected()
