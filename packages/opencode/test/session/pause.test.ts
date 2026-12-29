@@ -1551,6 +1551,54 @@ for (const guarded of [false, true]) {
     120_000,
   )
 
+  for (const [name, item] of [
+    ["fails", (gate: Promise<void>) => httpError(400, { error: { message: "refused" } }, gate)],
+    ["ends the turn", (gate: Promise<void>) => reply().wait(gate).text("finished").stop()],
+  ] as const) it.instance(
+    `${action} gives its selection to the prompt that waits also when another one is sent on the old model before the step ${name}`,
+    () =>
+      Effect.gen(function* () {
+        const ctx = yield* setup()
+        const sessionID = ctx.chat.id
+        const gate = yield* Deferred.make<void>()
+        yield* ctx.llm.push(item(Effect.runPromise(Deferred.await(gate))))
+        yield* ctx.llm.text("answered the waiting prompt")
+        yield* ctx.llm.text("answered the later prompt")
+        const active = text(sessionID, "active question")
+        const turn = yield* ctx.prompt.prompt(active).pipe(Effect.forkChild)
+        yield* awaitWithTimeout(ctx.llm.wait(1), "the first step never reached the model", "60 seconds")
+        const { pause } = yield* ctx.prompt.pause({ sessionID })
+        const waiting = text(sessionID, "waiting question")
+        yield* ctx.prompt.prompt(waiting)
+        yield* ctx.prompt.unpause({
+          sessionID,
+          ...(guarded && { expectedPauseAt: pause.at, expectedPauseSource: pause.source }),
+          selection: { agent: "plan", model: other },
+        })
+        const later = text(sessionID, "later question")
+        const sent = yield* ctx.prompt.prompt(later).pipe(Effect.forkChild)
+        yield* pollWithTimeout(ctx.sessions.messages({ sessionID }).pipe(Effect.map((messages) =>
+          messages.some(({ info }) => info.id === later.messageID) || undefined)), "the later prompt was never stored")
+        yield* Deferred.succeed(gate, undefined)
+        yield* settledWithin(ctx, sessionID, Fiber.await(turn), "the first turn never ended")
+        yield* settledWithin(ctx, sessionID, Fiber.await(sent), "the later prompt was never answered")
+        yield* idle(sessionID)
+
+        const history = yield* ctx.sessions.messages({ sessionID })
+        expect(
+          history.flatMap(({ info }) => (info.role === "assistant" ? [[info.parentID, info.agent, info.modelID]] : [])),
+        ).toEqual([
+          [active.messageID, "build", ref.modelID],
+          [waiting.messageID, "plan", other.modelID],
+          [later.messageID, "build", ref.modelID],
+        ])
+        // The later prompt chose for the session.
+        expect(yield* ctx.sessions.get(sessionID)).toMatchObject({ agent: "build", model: { id: ref.modelID } })
+      }),
+    { git: true },
+    120_000,
+  )
+
   for (const withdraw of [false, true]) {
     it.instance(
       `${action} during a step that fails leaves no selection behind when ${withdraw ? "the prompt that waited is withdrawn" : "no prompt waits"}`,

@@ -4,7 +4,7 @@
 
 - Status: active
 - Integration branch: `dev-nowaker`
-- Development branch(es): `fix/model-choice-after-failed-step`, `fix/moved-prompt-keeps-choice`
+- Development branch(es): `fix/model-choice-after-failed-step`, `fix/moved-prompt-keeps-choice`, `fix/waiting-prompt-choice-follow-up`
 - First local commit: `4853b704c3`
 - Current local commit(s): `4853b704c3`
 - Upstream base when introduced: `3220680687` (fork)
@@ -19,13 +19,14 @@ Found while building this request of 2026-12-25, in `ses_d53094934ffelXtLzkvjBJn
 ## Goals
 
 - An unpause names an agent and model while a step is still running. If that step then fails, the prompts that waited behind it run on the chosen agent and model.
+- The same holds when the step ends the turn without an error, as after a rejected permission.
+- A prompt sent on the old model after the unpause takes nothing from the one that waited: that one is answered first, as chosen, and the later one on its own model.
 - A newer unpause replaces an older choice, also when it comes just as the next run begins.
 - The choice ends with the run that looks at it, a newer choice, a Stop, or the session coming to rest. No later prompt gets it.
 
 ## Non-goals
 
 - A step that Meridian's routing refuses. It takes the park way out and pauses the session, and hands no choice on.
-- A prompt sent after the unpause on another model, before the step fails: it is read together with the waiting prompt, is the last of the two, and the choice is dropped. The same happens when the step succeeds. Known gap.
 
 ## Rationale and constraints
 
@@ -42,6 +43,7 @@ Found while building this request of 2026-12-25, in `ses_d53094934ffelXtLzkvjBJn
 | `4853b704c3` | 2026-12-29 | The failed run leaves the choice for the run that follows | `LeftSelection` in `src/session/left-selection.ts`; `leaveSelection` and `takeSelection` in `src/session/prompt.ts`; `LeftSelection.rest` in `src/session/run-state.ts` |
 | `4853b704c3` | 2026-12-29 | A run that has just begun takes over a choice whose pause names no work | `needsResume` in `clearPause` and `releaseGuarded`, `src/session/prompt.ts` |
 | "keep the choice of a moved prompt", the commit that adds this row | 2026-12-29 | A prompt stored under a new ID keeps the choice made for it | `storedNow` in `src/session/prompt.ts` |
+| "a waiting prompt keeps its choice", the commit that adds this row | 2026-12-29 | Every end of a run hands an unread choice on, and the choice goes to the newest unanswered prompt it was meant for | `leaveSelection` and `meantIn` in `src/session/prompt.ts` |
 
 ## Verification
 
@@ -50,6 +52,7 @@ Found while building this request of 2026-12-25, in `ses_d53094934ffelXtLzkvjBJn
 - `bun turbo typecheck` in the pre-push hook - 30 of 30 packages.
 - Outside review of `4853b704c3` by `ses_d3f17933affe6G8dyOmqH8wS3T` - clear.
 - The two tests of a moved prompt - red on the merge `de0e95f096`, green with the change after it.
+- The five tests of a later prompt and of a rejected permission - red on `d946b1799e`, green with the change after it.
 - Manual surface: none yet.
 
 ## Timeline

@@ -9408,6 +9408,35 @@ for (const [name, input] of [
   )
 }
 
+it.instance("a prompt behind a rejected permission is answered on the agent an unpause chose for it", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig((url) => takeoverConfig(url, "next_step"))
+    const permission = yield* Permission.Service
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const { id: sessionID } = yield* sessions.create({
+      title: "Pinned",
+      permission: [...allowAll, { permission: "glob", pattern: "*", action: "ask" }],
+    })
+    yield* llm.push(reply().tool("glob", { pattern: "**/*.txt" }).usage({ input: 100, output: 10 }))
+    yield* llm.text("the answer")
+    const turn = yield* prompt.prompt(typedInput(sessionID, "rejected work")).pipe(Effect.forkChild)
+    const request = yield* pollWithTimeout(
+      permission.list().pipe(Effect.map((items) => items.find((item) => item.sessionID === sessionID))),
+      "permission was never asked",
+    )
+    yield* prompt.pause({ sessionID })
+    yield* prompt.prompt(typedInput(sessionID, "the waiting prompt"))
+    yield* prompt.unpause({ sessionID, selection: planSelection })
+    yield* permission.reply({ requestID: request.id, reply: "reject" })
+    yield* Fiber.await(turn)
+
+    expect(yield* finalAnswer(sessions.messages({ sessionID }), "the answer")).toMatchObject({ role: "assistant", agent: "plan" })
+    expect(yield* profileOf(sessionID, "the waiting prompt")).toEqual(["plan", ref.modelID])
+  }),
+  30_000,
+)
+
 it.instance("a prompt for another model after a rejected permission is not sent behind the rejected work", () =>
   Effect.gen(function* () {
     const { llm, prompt, sessionID, requests } = yield* rejectedTurn()
