@@ -582,8 +582,9 @@ export function Autocomplete(props: {
     select(aliased(name))
   }
 
+  // The project can have a command with the name of one of the TUI's: the one the popup lists first is meant.
   const named = (name: string) =>
-    commands().find((item) => [name, `${name}:mcp`].includes(item.display.trimEnd()))
+    rank("/", name.slice(1), commands().filter((item) => [name, `${name}:mcp`].includes(item.display.trimEnd()))).at(0)
   const aliased = (name: string) => commands().find((item) => item.aliases?.includes(name))
   const firstMatch = (name: string) => rank("/", name.slice(1), commands()).at(0)
 

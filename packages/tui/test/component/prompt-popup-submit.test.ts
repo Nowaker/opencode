@@ -35,7 +35,7 @@ async function handOver(rig: Rig, text: string, popup = true) {
   const empty = rig.api.prompt.snapshot()
   expect(rig.api.prompt.replace({ ...empty, correlationId: "write", text }).status).toBe("accepted")
   await reaches(rig, () => rig.api.prompt.snapshot().reason === (popup ? "syncing" : "ready"))
-  expect(rig.api.prompt.submit({ ...rig.api.prompt.snapshot(), correlationId: "submit" }).status).toBe("submitted")
+  expect(rig.api.prompt.submit({ ...rig.api.prompt.snapshot(), correlationId: "submit", typed: true }).status).toBe("submitted")
 }
 
 test("text ending in an @ word is sent as it is, with nothing picked from the popup", async () => {

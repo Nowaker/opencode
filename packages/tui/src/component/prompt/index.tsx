@@ -188,7 +188,7 @@ export type PromptRef = {
     readonly disabled: boolean
     readonly ready: boolean
     readonly busy?: boolean
-    submit?(expected: { input: string; parts: number }): void
+    submit?(expected: { input: string; parts: number }, typed?: boolean): void
     presetPromptOptions?(take: TakePromptOptions): void
     caret?(): TuiComposerCaret
     place?(caret: TuiComposerCaret): void
@@ -1563,11 +1563,11 @@ export function Prompt(props: PromptProps) {
           move.creating() ||
           admission.entries().some((entry) => entry.state !== "readback-exhausted") ||
           startupNotice()?.type === "queued",
-        submit(expected: ExpectedPrompt) {
+        submit(expected: ExpectedPrompt, typed = false) {
           auto()?.close()
-          // A command runs as if picked in the popup, once the server's commands are known, and a name nothing has is
-          // not sent to the model: the same as for an Enter pressed while OpenCode loaded.
-          if (store.mode === "normal" && expected.input.startsWith("/")) {
+          // A person's Enter handed over runs a command as if picked in the popup, once the server's commands are known,
+          // and a name nothing has is not sent to the model: the same as for an Enter pressed while OpenCode loaded.
+          if (typed && store.mode === "normal" && expected.input.startsWith("/")) {
             checkedCommand = { edits: edits() }
             return queueMountedEnter(startupSelection())
           }

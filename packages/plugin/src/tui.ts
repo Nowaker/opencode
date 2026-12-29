@@ -245,7 +245,7 @@ export type TuiPromptRef = {
     readonly popup?: boolean
     /** Work already started can still change the prompt; a provider without it cannot be sealed. */
     readonly busy?: boolean
-    submit?(expected: { input: string; parts: number }): void
+    submit?(expected: { input: string; parts: number }, typed?: boolean): void
     presetPromptOptions?(take: () => NonNullable<Parameters<TuiComposerApi["replace"]>[0]["promptOptions"]> | undefined): void
     caret?(): TuiComposerCaret
     place?(caret: TuiComposerCaret): void
