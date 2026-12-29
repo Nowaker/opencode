@@ -52,6 +52,7 @@ import {
   addDefaultParsers,
   TextAttributes,
   RGBA,
+  MouseButton,
   type MouseEvent,
   type KeyEvent,
   Renderable,
@@ -3358,7 +3359,11 @@ function ActionsButton(props: { messageID: string; partID?: string }) {
       flexShrink={0}
       onMouseOver={() => setHover(true)}
       onMouseOut={() => setHover(false)}
-      onMouseDown={click.onMouseDown}
+      onMouseDown={(event: MouseEvent) => {
+        click.onMouseDown(event)
+        // Else OpenTUI begins a selection here, and a drag from the button copies what it passes.
+        if (event.button === MouseButton.LEFT) event.preventDefault()
+      }}
       onMouseUp={(event: MouseEvent) => {
         // The row around it expands, collapses or opens something of its own on click.
         event.stopPropagation()
