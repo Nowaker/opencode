@@ -44,8 +44,9 @@ export interface DialogSelectProps<T> {
   preserveSelection?: boolean
   /**
    * Puts the cursor on the first match as soon as the filter changes, so an Enter typed right behind it takes that one.
-   * When only the options change, the cursor stays on its value; if that is gone, it goes to the first row, and the
-   * next Enter takes nothing, as it may have been meant for the row that was there.
+   * Until someone moves the cursor or types, it follows `current`. When only the options change, it stays on its value;
+   * while that is gone, it is on the first row, and the next Enter takes nothing, as it may have been meant for the
+   * row that was there.
    */
   selectFirstMatch?: boolean
   /** Keeps the row of an option object that is still listed after the filter changed, instead of drawing it anew. */
@@ -140,6 +141,8 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
   let visibilityGeneration = 0
   let restoringCursor = props.initialCursor !== undefined
   let selectionGone = false
+  let cursorOwned = props.initialCursor !== undefined || !!props.initialFilter
+  let followed = props.current
 
   createEffect(
     on(
@@ -333,16 +336,23 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
   })
 
   createEffect(
-    on([() => store.filter, flat], ([filter, options], previous) => {
+    on([() => store.filter, flat, () => props.current], ([filter, options, current], previous) => {
       if (!props.selectFirstMatch) return
       const find = (value: T | undefined) =>
         value === undefined ? -1 : options.findIndex((option) => isDeepEqual(option.value, value))
+      if (previous && filter !== previous[0]) cursorOwned = true
       if (selection && filter === previous?.[0]) {
-        const kept = find(selection.value)
-        if (kept < 0) selectionGone = true
-        const index = Math.max(kept, 0)
-        setStore("selected", index)
-        selection = options[index] ?? selection
+        // A new current value that is not listed yet is followed once it is.
+        const next = cursorOwned || isDeepEqual(current, followed) ? -1 : find(current)
+        if (next >= 0) {
+          followed = current
+          select(next)
+        } else {
+          // The value is remembered while it is gone, so the cursor is back on it as soon as it is.
+          const kept = find(selection.value)
+          selectionGone = kept < 0
+          setStore("selected", Math.max(kept, 0))
+        }
         const generation = ++visibilityGeneration
         requestAnimationFrame(() => {
           requestAnimationFrame(() => {
@@ -354,7 +364,7 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
       // A restored cursor wins its first pass over the first match and over `current`.
       const restored = restoringCursor ? find(props.initialCursor) : -1
       restoringCursor = false
-      select(restored >= 0 ? restored : filter.length > 0 ? 0 : Math.max(find(props.current), 0))
+      select(restored >= 0 ? restored : filter.length > 0 ? 0 : Math.max(find(current), 0))
       // The cursor is where it belongs, and a key can move it before the rows are drawn, so this only scrolls to it.
       const timer = setTimeout(() => scrollToSelection(true), 0)
       onCleanup(() => clearTimeout(timer))
@@ -392,6 +402,7 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
   }
 
   function moveTo(next: number, center = false, preserve = true) {
+    cursorOwned = true
     select(next, preserve)
     scrollToSelection(center)
   }
@@ -450,9 +461,10 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
       if (item) triggerAction(item)
       return
     }
+    // The first row is the chosen one from here on.
     if (selectionGone) {
-      selectionGone = false
-      return
+      cursorOwned = true
+      return select(store.selected)
     }
     const option = selected()
     if (!option) return

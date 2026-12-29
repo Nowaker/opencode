@@ -97,7 +97,8 @@ export function DialogNextTurn(props: Props) {
   function pickModel() {
     dialog.replace(() => (
       <ModelSelect
-        current={pending().model}
+        // Read from the owner's state: `pending` ends with the screen this picker replaces.
+        current={props.state()?.pending?.model}
         onSelect={(model) => {
           // A variant the new model does not have would make the turn fail, so it goes with the old model.
           const next = without("model", model)

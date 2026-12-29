@@ -2,7 +2,7 @@ import { expect, setDefaultTimeout, test } from "bun:test"
 import { TextAttributes } from "@opentui/core"
 import { json } from "../../fixture/tui-sdk"
 import { ENTER, rgb, sessionID, withApp, type Rig } from "../../fixture/apply-revert"
-import type { NextTurnProfile, NextTurnSource } from "../../../src/component/prompt/next-turn"
+import type { NextTurnProfile, NextTurnSource, NextTurnState } from "../../../src/component/prompt/next-turn"
 import { contrast } from "../../../src/util/contrast"
 
 // The first test in the file also pays for starting the whole app.
@@ -41,17 +41,29 @@ const favorite = { providerID: "acct-blue", modelID: "claude-opus-20261101" }
 
 function owner() {
   const writes: (NextTurnProfile | null)[] = []
-  const state = { sessionID, ownerEpoch: "epoch-1", revision: "1" }
+  const listeners = new Set<(sessionID: string) => void>()
+  let state: NextTurnState = { sessionID, ownerEpoch: "epoch-1", revision: "1" }
   const source: NextTurnSource = {
     read: async () => state,
     write: async (input) => {
       writes.push(input.profile)
       return input.profile ? { ...state, revision: "2", pending: input.profile } : state
     },
-    subscribe: () => () => {},
+    subscribe: (listener) => {
+      listeners.add(listener)
+      return () => listeners.delete(listener)
+    },
     applied: () => undefined,
   }
-  return { source, writes }
+  return {
+    source,
+    writes,
+    /** Another client sets the override. */
+    change(pending: NextTurnProfile) {
+      state = { ...state, revision: `${state.revision}+`, pending }
+      listeners.forEach((listener) => listener(sessionID))
+    },
+  }
 }
 
 const MAIN = "Select model"
@@ -241,6 +253,13 @@ const refreshes = pickers.flatMap((picker) =>
 // A highlighted match is drawn apart from the rest of its line, so this looks at the text before it.
 const cursorOn = (rig: Rig, id: string) => rig.hasBackground(id.split("opus")[0], id, rig.theme().primary)
 
+const marked = (rig: Rig, id: string) => rig.frame().split("\n").some((line) => line.includes("●") && line.includes(id))
+
+function relist(rig: Rig, catalog: typeof providers, next: typeof providers) {
+  catalog.splice(0, catalog.length, ...next)
+  rig.emit({ id: "evt_refresh", type: "server.instance.disposed", properties: { directory: "/" } })
+}
+
 async function refreshing(
   [picker, words, chosen]: (typeof refreshes)[number],
   body: (rig: Rig, refresh: (next: typeof providers, done: () => boolean) => Promise<void>, saved: () => string | undefined) => Promise<void>,
@@ -256,8 +275,7 @@ async function refreshing(
     await body(
       rig,
       async (next, done) => {
-        catalog.splice(0, catalog.length, ...next)
-        rig.emit({ id: "evt_refresh", type: "server.instance.disposed", properties: { directory: "/" } })
+        relist(rig, catalog, next)
         await rig.until("the refreshed list", done)
       },
       () => {
@@ -269,9 +287,10 @@ async function refreshing(
   })
 }
 
+const added = { id: "aaa", name: "Aaa", models: [{ id: "claude-opus-6", name: "Claude Opus 6", release_date: "2027-01-01" }] }
+
 test.each(refreshes)("%s: a refresh that adds a match above the cursor (%p) keeps it on its model", async (picker, words, chosen) => {
   await refreshing([picker, words, chosen], async (rig, refresh, saved) => {
-    const added = { id: "aaa", name: "Aaa", models: [{ id: "claude-opus-6", name: "Claude Opus 6", release_date: "2027-01-01" }] }
     await refresh([added, ...providers], () => rig.frame().includes("aaa/claude-opus-6"))
     await rig.until("the cursor still on it", () => cursorOn(rig, chosen))
     await rig.press(ENTER)
@@ -294,6 +313,58 @@ test.each(refreshes)("%s: a refresh that drops the model under the cursor (%p) t
     await rig.press(ENTER)
     // Without a search, the first row of the next turn's list is the session's own choice, which saves no model.
     await rig.until("the first row taken", () => !rig.frame().includes(picker) && (!words && picker === NEXT ? saved() === undefined : saved() === first))
+  })
+})
+
+test.each(refreshes)("%s: a model under the cursor (%p) that goes and comes back is taken by the first Enter", async (picker, words, chosen) => {
+  await refreshing([picker, words, chosen], async (rig, refresh, saved) => {
+    // With a search nothing is left to list; without one the rows of the rig's own provider are.
+    await refresh([], () => !rig.frame().includes(chosen) && (!words || rig.frame().includes("No results found")))
+    await refresh(providers, () => rig.frame().includes(chosen))
+    await rig.until("the cursor back on it", () => cursorOn(rig, chosen))
+    await rig.press(ENTER)
+    await rig.until(`${chosen} saved`, () => !rig.frame().includes(picker) && saved() === chosen)
+  })
+})
+
+test("Next turn: model: a cursor nobody moved follows what another client sets, and a refresh alone does not move it", async () => {
+  const fake = owner()
+  const catalog = [...providers]
+  await withApp({ width: 120, height: 60, providers: catalog, nextTurn: fake.source, config: byID }, async (rig) => {
+    await open(rig, NEXT)
+    const red = "anthropic-cybersec/claude-opus-5-6"
+    const blue = "acct-blue/claude-opus-20261101"
+    fake.change({ model: { providerID: "anthropic-cybersec", modelID: "claude-opus-5-6" } })
+    await rig.until("the cursor on the first choice", () => marked(rig, red) && cursorOn(rig, red))
+    fake.change({ model: favorite })
+    await rig.until("the cursor on the second choice", () => marked(rig, blue) && cursorOn(rig, blue))
+    relist(rig, catalog, [{ ...added, id: "bbb" }, ...providers])
+    await rig.until("the cursor still on it", () => rig.frame().includes("bbb/claude-opus-6") && cursorOn(rig, blue))
+    // The other client can choose a model before this one has it in its list.
+    fake.change({ model: { providerID: "aaa", modelID: "claude-opus-6" } })
+    await rig.until("a choice that is not listed", () => !marked(rig, blue))
+    expect(cursorOn(rig, blue)).toBe(true)
+    relist(rig, catalog, [added, ...providers])
+    await rig.until("the cursor on the choice now listed", () => cursorOn(rig, "aaa/claude-opus-6"))
+    await rig.press(ENTER)
+    await rig.until("the way back to the override's screen", () => !rig.frame().includes(NEXT))
+    expect(fake.writes).toEqual([{ model: { providerID: "aaa", modelID: "claude-opus-6" } }])
+  })
+})
+
+test.each([
+  ["moved", DOWN, "test/model"],
+  ["moved and moved back", `${DOWN}\x10`, "Session's model"],
+  ["put there by a search", "opus", "anthropic-cybersec/claude-opus-5-6"],
+] as const)("Next turn: model: a cursor someone %s stays when another client sets the model", async (_, keys, row) => {
+  const fake = owner()
+  await withApp({ width: 120, height: 60, providers, nextTurn: fake.source, config: byID }, async (rig) => {
+    await open(rig, NEXT)
+    await rig.press(keys)
+    await rig.until(`the cursor on ${row}`, () => cursorOn(rig, row))
+    fake.change({ model: favorite })
+    await rig.until("the other client's choice", () => marked(rig, "acct-blue/claude-opus-20261101"))
+    expect(cursorOn(rig, row)).toBe(true)
   })
 })
 
