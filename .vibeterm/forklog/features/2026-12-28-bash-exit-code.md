@@ -4,9 +4,9 @@
 
 - Status: active
 - Integration branch: `dev-nowaker`
-- Development branch(es): `bash-exit-code` (on `bb46d4af7d`)
+- Development branch(es): `bash-exit-code` (on `bb46d4af7d`), `signal-keeps-output` on top of it
 - First local commit: `f1a3064268`
-- Current local commit(s): `f1a3064268`
+- Current local commit(s): `f1a3064268`, `9befeb36d4`
 - Upstream base when introduced: `v1.19.6`
 - Last checked against upstream: `v1.19.6`
 
@@ -33,6 +33,7 @@ The forks coordinator, [`ses_d63d4bd4cffe1wuhnRs1HsBQAu`](https://portal.vibeter
 | Commit | Workday | Change | Stable seam |
 |---|---|---|---|
 | `f1a3064268` | 2026-12-28 | "Exit code: N" or "Ended by signal X" at the end of a failed command's result | `failure` in `packages/opencode/src/tool/shell.ts`; `exitSignal` in `packages/core/src/cross-spawn-spawner.ts` |
+| `9befeb36d4` | 2026-12-29 | The end by a signal waits for the last output like any other end | `Effect.catch` on `handle.exitCode` in `packages/opencode/src/tool/shell.ts` |
 
 ## Verification
 
@@ -43,6 +44,7 @@ The forks coordinator, [`ses_d63d4bd4cffe1wuhnRs1HsBQAu`](https://portal.vibeter
 ## Timeline
 
 - 2026-12-28 [`ses_d6257f984ffe1e43hIaaUKY5Sq`](../sessions/2026-12-28-bash-exit-code.md) - introduce.
+- 2026-12-29 [`ses_d6257f984ffe1e43hIaaUKY5Sq`](../sessions/2026-12-29-signal-keeps-output.md) - a command ended by a signal keeps its last output (`9befeb36d4`).
 
 ## Current maintenance notes
 
