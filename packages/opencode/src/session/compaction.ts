@@ -290,7 +290,8 @@ export interface Interface {
     sizes: SummaryRequest.Sizes
   }) => Effect.Effect<{ readonly bytes: number; readonly limit: number; readonly due: boolean }>
   readonly prune: (input: { sessionID: SessionID }) => Effect.Effect<void>
-  readonly process: (input: ProcessInput) => Effect.Effect<"continue" | "stop", MachineProvenance.ExecutionError>
+  /** `superseded`: another engine compacted for the same request meanwhile and was first, so that one goes on. */
+  readonly process: (input: ProcessInput) => Effect.Effect<"continue" | "stop" | "superseded", MachineProvenance.ExecutionError>
   readonly create: (input: {
     sessionID: SessionID
     agent: string
@@ -921,9 +922,11 @@ const layer = Layer.effect(
           Effect.provideService(Plugin.Service, plugin),
           Effect.provideService(Provider.Service, provider),
         )
-      yield* Effect.gen(function* () {
-        yield* writeBoundary(input.owes ? "owed" : undefined).pipe(Effect.tap(() => Effect.sync(() => { committed = true })))
+      return yield* Effect.gen(function* () {
+        const outcome = yield* writeBoundary(input.owes ? "owed" : undefined).pipe(Effect.tap(() => Effect.sync(() => { committed = true })))
+        if (outcome === "superseded") return outcome
         yield* events.publish(Event.Compacted, { sessionID: input.sessionID })
+        return "continue" as const
       }).pipe(Effect.onInterrupt(() => Effect.gen(function* () {
         const abort = yield* SessionAbort.metadata
         if (!committed && abort?.cause === "cancel") yield* writeBoundary("canceled").pipe(Effect.orDie)
@@ -933,7 +936,6 @@ const layer = Layer.effect(
         committed || Cause.hasInterrupts(cause)
           ? Effect.void
           : session.updatePart(closedPart(open))))
-      return "continue" as const
     })
 
     const create = Effect.fn("SessionCompaction.create")(function* (input: {

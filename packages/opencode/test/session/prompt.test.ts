@@ -54,7 +54,6 @@ import { SessionProcessor } from "../../src/session/processor"
 import { SessionPrompt } from "../../src/session/prompt"
 import { SessionRevert } from "../../src/session/revert"
 import { SessionRunState } from "../../src/session/run-state"
-import { Engine } from "../../src/owner/engine"
 import { MessageID, PartID, SessionID } from "../../src/session/schema"
 import { SessionStatus } from "../../src/session/status"
 import { SessionV2 } from "@opencode-ai/core/session"
@@ -72,6 +71,7 @@ import { Ripgrep } from "@opencode-ai/core/ripgrep"
 import { Format } from "../../src/format"
 import { TestInstance } from "../fixture/fixture"
 import { MeridianRouting } from "@/provider/meridian-routing"
+import { otherEngine } from "../fixture/other-engine"
 import { awaitWithTimeout, pollWithTimeout, testEffect } from "../lib/effect"
 import { httpError, reply, TestLLMServer, raw } from "../lib/llm-server"
 import { RuntimeFlags } from "@/effect/runtime-flags"
@@ -10451,22 +10451,9 @@ for (const cancels of [1, 2]) {
   )
 }
 
-/**
- * The mark of a compaction that another engine is making, with a process that is there. It lives, may live, or is gone and
- * the process only has its number. Off Linux, `failingPs` makes it one that may live.
- */
-const openElsewhere = Effect.fn("test.openElsewhere")(function* (engine: "lives" | "may live" | "gone") {
-  const other = yield* Effect.acquireRelease(
-    Effect.sync(() => Bun.spawn(["sleep", "60"])),
-    (child) => Effect.sync(() => child.kill()),
-  )
-  const boot = engine === "may live" ? undefined : Engine.bootOf(other.pid)
-  const gone = engine === "gone"
-  return { compaction_open: {
-    owner: "another engine", pid: other.pid, host: os.hostname(), startedAt: Date.now() - (gone ? 3_600_000 : 0),
-    ...(boot && { boot: { ...boot, startTicks: boot.startTicks - (gone ? 1 : 0) } }),
-  } }
-})
+/** The mark of a compaction that another engine is making. */
+const openElsewhere = (engine: "lives" | "may live" | "gone") =>
+  otherEngine(engine).pipe(Effect.map((identity) => ({ compaction_open: identity })))
 
 /** Puts a `ps` first on the path that fails, as on a machine out of processes. */
 const failingPs = Effect.acquireRelease(
@@ -10756,6 +10743,106 @@ it.instance("when a continuation cannot be stored, the next run summarizes again
     expect(occurrences(sent[1]!, "the queued prompt")).toBe(1)
     expect(occurrences(sent[1]!, "the new prompt")).toBe(1)
     expect(yield* summaries).toEqual([["the lost summary", "MessageAbortedError", undefined, true], ["the summary", undefined, "stop", true]])
+  }),
+  30_000,
+)
+
+/**
+ * What another engine stores that compacted for the same request and was first: its summary, the continuation, and its name
+ * on the request. Answers how it stores its last step.
+ */
+const compactElsewhere = Effect.fn("test.compactElsewhere")(function* (sessionID: SessionID, engine?: "lives" | "gone") {
+  const sessions = yield* Session.Service
+  const step = Effect.fnUntraced(function* (parentID: MessageID, text: string, summary?: true) {
+    const time = yield* MessageV2.nextTime(sessionID)
+    const info = yield* sessions.createMessage({
+      id: MessageID.ascending(), sessionID, role: "assistant", parentID, finish: "stop", summary,
+      mode: summary ? "compaction" : "build", agent: summary ? "compaction" : "build", modelID: ref.modelID, providerID: ref.providerID,
+      cost: 0, path: { cwd: "/", root: "/" }, tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+      time: { created: time, completed: time },
+    })
+    yield* sessions.updatePart({ id: PartID.ascending(), messageID: info.id, sessionID, type: "text", text })
+  })
+  const request = (yield* sessions.messages({ sessionID })).find((msg) => msg.parts.some((part) => part.type === "compaction"))!.info.id
+  yield* step(request, "the other summary", true)
+  const continuation = yield* sessions.createMessage({
+    id: MessageID.ascending(), sessionID, role: "user", agent: "build", model: ref, time: { created: yield* MessageV2.nextTime(sessionID) },
+  })
+  yield* sessions.updatePart({
+    id: PartID.ascending(), messageID: continuation.id, sessionID, type: "text", text: goOn, synthetic: true,
+    metadata: { compaction_continue: true },
+  })
+  if (engine) yield* sessions.updatePart({
+    id: PartID.ascending(), messageID: request, sessionID, type: "text", text: "", synthetic: true, ignored: true,
+    metadata: { compaction_closed: true, compaction_finished_by: yield* otherEngine(engine) },
+  })
+  return { answer: (text: string) => step(continuation.id, text) }
+})
+
+for (const [name, engine, answers] of [
+  ["gets the answer that one has by then", "lives", "before"],
+  ["waits for the answer of that one", "lives", "later"],
+  ["goes on when that one is gone before its answer", "gone", undefined],
+  ["ends with an error when that one left no name", undefined, undefined],
+] as const) {
+  it.instance(`a turn whose compaction another engine finished first ${name}`, () =>
+    Effect.gen(function* () {
+      const release = yield* Deferred.make<void>()
+      const { llm, sessions, sessionID, turn, sent, open, summaries } = yield* summaryWithoutBoundary(Deferred.await(release))
+      const other = yield* compactElsewhere(sessionID, engine)
+      if (answers === "before") yield* other.answer("answered there")
+      const users = Effect.map(sessions.messages({ sessionID }), (msgs) => msgs.flatMap(({ info }) => info.role === "user" ? [info.id] : []))
+      const before = yield* users
+      yield* llm.text(engine === "gone" ? "answered here" : "unexpected extra response")
+      yield* Deferred.succeed(release, undefined)
+      if (answers === "later") {
+        yield* pollWithTimeout(summaries.pipe(Effect.map((all) => all[0]?.[1] !== undefined || undefined)),
+          "this engine never saw the other summary", "10 seconds")
+        expect(turn.pollUnsafe()).toBeUndefined()
+        yield* other.answer("answered there")
+      }
+      const result = yield* awaitWithTimeout(Fiber.join(turn), "the turn never ended", "20 seconds")
+
+      // No second continuation, and the queued prompt is not stored again.
+      expect(yield* users).toEqual(before)
+      expect(yield* summaries).toEqual([["the lost summary", "MessageAbortedError", undefined, true], ["the other summary", undefined, "stop", true]])
+      expect(yield* open).toEqual([])
+      const requests = yield* sent
+      expect(requests).toHaveLength(engine === "gone" ? 1 : 0)
+      for (const body of requests) {
+        expect(body).toContain("the other summary")
+        expect(body).not.toContain("the lost summary")
+        expect(occurrences(body, "the queued prompt")).toBe(1)
+        expect(occurrences(body, goOn)).toBe(1)
+      }
+      if (engine) expect(result.parts.flatMap((part) => part.type === "text" ? [part.text] : [])).toEqual([engine === "gone" ? "answered here" : "answered there"])
+      else expect(result.info.role === "assistant" && result.info.error?.name).toBe("MessageAbortedError")
+    }),
+    40_000,
+  )
+}
+
+it.instance("a prompt sent during a compaction that another engine finished first is still answered", () =>
+  Effect.gen(function* () {
+    const other = yield* Deferred.make<void>()
+    const { llm, prompt, sessions, sessionID, turn, sent } = yield* summaryWithoutBoundary(Deferred.await(other))
+    yield* (yield* compactElsewhere(sessionID, "lives")).answer("answered there")
+    const late = yield* prompt.prompt(typedInput(sessionID, "the late prompt")).pipe(Effect.forkChild)
+    yield* pollWithTimeout(
+      sessions.messages({ sessionID }).pipe(Effect.map((msgs) => msgs.some((msg) =>
+        msg.parts.some((part) => part.type === "text" && part.text === "the late prompt")) || undefined)),
+      "the late prompt was never stored", "10 seconds")
+    for (const text of ["the late answer", "unexpected extra response"]) yield* llm.text(text)
+    yield* Deferred.succeed(other, undefined)
+    yield* awaitWithTimeout(Fiber.await(turn), "the turn never ended", "20 seconds")
+    const result = yield* awaitWithTimeout(Fiber.join(late), "the late prompt was never answered", "20 seconds")
+
+    expect(result.parts.some((part) => part.type === "text" && part.text === "the late answer")).toBe(true)
+    const requests = yield* sent
+    expect(requests).toHaveLength(1)
+    expect(occurrences(requests[0]!, "the late prompt")).toBe(1)
+    expect(requests[0]).toContain("the other summary")
+    expect(requests[0]).not.toContain("the lost summary")
   }),
   30_000,
 )

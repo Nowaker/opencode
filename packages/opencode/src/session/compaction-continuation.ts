@@ -1,6 +1,8 @@
 import { Database } from "@opencode-ai/core/database/database"
 import { DatabaseTransaction } from "@opencode-ai/core/database/transaction"
+import { MessageTable } from "@opencode-ai/core/session/sql"
 import type { SessionV1 } from "@opencode-ai/core/v1/session"
+import { and, eq, gte, ne, sql } from "drizzle-orm"
 import { Cause, Effect, Schema } from "effect"
 import { Engine } from "@/owner/engine"
 import { isRecord } from "@/util/record"
@@ -115,6 +117,18 @@ export function openPart(input: { sessionID: SessionID; messageID: MessageID }):
  */
 export function closedPart(mark: SessionV1.TextPart): SessionV1.TextPart {
   return { ...mark, metadata: { compaction_closed: true } }
+}
+
+/** The mark once its engine finished the compaction, and so goes on with the turn. */
+function finishedPart(mark: SessionV1.TextPart): SessionV1.TextPart {
+  return { ...mark, metadata: { compaction_closed: true, compaction_finished_by: Engine.self() } }
+}
+
+const isFinishedMark = Schema.is(Schema.Struct({ compaction_finished_by: Engine.Identity }))
+
+/** The engine that finished a request's compaction, by the parts of that request. One from before the name leaves none. */
+export function finishedBy(parts: readonly SessionV1.Part[]) {
+  return parts.flatMap((part) => part.type === "text" && isFinishedMark(part.metadata) ? [part.metadata.compaction_finished_by] : [])[0]
 }
 
 const isOpenMark = Schema.is(Schema.Struct({ compaction_open: Engine.Identity }))
@@ -289,6 +303,33 @@ const promptsAfter = Effect.fnUntraced(function* (sessionID: SessionID, after: M
   return queued
 })
 
+/** Whether the request of this summary already has another one that finished, which only another engine can have stored. */
+const summarizedElsewhere = Effect.fnUntraced(function* (summary: SessionV1.Assistant) {
+  const { db } = yield* Database.Service
+  const other = yield* db
+    .select({ id: MessageTable.id })
+    .from(MessageTable)
+    .where(and(
+      eq(MessageTable.session_id, summary.sessionID),
+      // Every attempt is stored behind its request, so only what came since is read.
+      gte(MessageTable.time_created, sql`(select time_created from message where id = ${summary.parentID})`),
+      ne(MessageTable.id, summary.id),
+      sql`json_extract(${MessageTable.data}, '$.parentID') = ${summary.parentID}`,
+      sql`json_extract(${MessageTable.data}, '$.summary') = 1`,
+      sql`json_extract(${MessageTable.data}, '$.finish') is not null`,
+      sql`json_extract(${MessageTable.data}, '$.error') is null`,
+    ))
+    .limit(1)
+    .get()
+    .pipe(Effect.orDie)
+  return other !== undefined
+})
+
+/**
+ * Stores what follows a compaction. `idle`: nothing was to be stored. `superseded`: another engine compacted the session at
+ * the same time and was first. Its summary counts and it goes on with the turn, so this one stores only that its own is over:
+ * with a second continuation both would do the work, and prompts the other one moved would be answered twice.
+ */
 export const settleContinuation = Effect.fnUntraced(function* (input: Input) {
   const database = yield* Database.Service
   const session = yield* Session.Service
@@ -340,15 +381,20 @@ export const settleContinuation = Effect.fnUntraced(function* (input: Input) {
     const tailStart = boundary.kind === "summarized" ? boundary.tailStart : undefined
     if (carry || replay || requeue.length || tailStart) input.claim?.(queue, true)
 
-    yield* DatabaseTransaction.batch(database.db, Effect.gen(function* () {
+    return yield* DatabaseTransaction.batch(database.db, Effect.gen(function* () {
       yield* session.requireExecutionHome(sessionID)
       const committed = input.onCommit
       if (committed) yield* DatabaseTransaction.afterCommit(Effect.sync(committed))
+      if (boundary.kind === "summarized" && (yield* summarizedElsewhere(boundary.summary))) {
+        yield* session.updateMessage(MessageV2.cutOffSummary(boundary.summary, "Another OpenCode process finished this compaction first"))
+        if (input.open) yield* session.updatePart(closedPart(input.open))
+        return "superseded" as const
+      }
       if (boundary.kind === "summarized") {
         for (const note of boundary.notes) yield* session.updatePart(note)
         yield* session.updateMessage(boundary.summary)
       }
-      if (input.open) yield* session.updatePart(closedPart(input.open))
+      if (input.open) yield* session.updatePart(finishedPart(input.open))
       if (tailStart) yield* session.updatePart({ ...tailStart.part, tail_start_id: tailStart.id })
       const copies = new Map<string, MessageID>()
       const created = yield* MessageV2.nextTime(sessionID)
@@ -389,15 +435,17 @@ export const settleContinuation = Effect.fnUntraced(function* (input: Input) {
           held: pause.held.map((item) => ({ ...item, messageID: copies.get(item.messageID) ?? item.messageID })),
         })
       }
+      return "written" as const
     })).pipe(Effect.catchTag("SqlError", Effect.die), Effect.uninterruptible)
-    return "written" as const
   }))
   const prepared = yield* write()
-  if (typeof prepared === "string") return prepared === "written"
+  if (typeof prepared === "string") return prepared
+  // Only a write that does not know yet whether to go on asks for that.
+  const settle = (enabled: boolean) => write(enabled).pipe(Effect.map((outcome) => typeof outcome === "string" ? outcome : "idle" as const))
   const model = yield* provider.getModel(prepared.restore.model.providerID, prepared.restore.model.modelID).pipe(
     Effect.catchIf(Provider.ModelNotFoundError.isInstance, () => Effect.void),
   )
-  if (!model) return (yield* write(false)) === "written"
+  if (!model) return yield* settle(false)
   const info = yield* provider.getProvider(model.providerID)
   const output = yield* plugin.trigger("experimental.compaction.autocontinue", {
     sessionID, model, agent: prepared.restore.agent,
@@ -411,7 +459,7 @@ export const settleContinuation = Effect.fnUntraced(function* (input: Input) {
         Effect.as({ enabled: true }),
       )),
   )
-  return (yield* write(output.enabled)) === "written"
+  return yield* settle(output.enabled)
 })
 
 const copyPrompt = Effect.fnUntraced(function* (
