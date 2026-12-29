@@ -51,6 +51,7 @@ function send(rig: Rig, part: Part) {
 /** A turn still running that holds `parts`. */
 async function turn(rig: Rig, parts: Part[], shown: string) {
   await rig.ready("second answer")
+  rig.emit({ id: "evt_busy", type: "session.status", properties: { sessionID, status: { type: "busy" } } })
   rig.emit({
     id: `evt_${messageID}`,
     type: "message.updated",
