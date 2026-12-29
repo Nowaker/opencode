@@ -591,7 +591,7 @@ function timeout(ms: number) {
   })
 }
 
-function waitStreamingRequest(pathname: string) {
+function waitStreamingRequest(pathname: string, delta: Record<string, unknown> = { role: "assistant" }) {
   const request = deferred<Capture>()
   const requestAborted = deferred<void>()
   const responseCanceled = deferred<void>()
@@ -612,7 +612,7 @@ function waitStreamingRequest(pathname: string) {
                   `data: ${JSON.stringify({
                     id: "chatcmpl-abort",
                     object: "chat.completion.chunk",
-                    choices: [{ delta: { role: "assistant" } }],
+                    choices: [{ delta }],
                   })}`,
                 ].join("\n\n") + "\n\n",
               ),
@@ -1224,6 +1224,93 @@ describe("session.llm.stream", () => {
           expect(Cause.hasInterrupts(inner.cause)).toBe(true)
         }
         yield* Effect.promise(() => Promise.race([pending.requestAborted, timeout(500)]).catch(() => undefined))
+      }),
+    {
+      config: () => ({
+        enabled_providers: [alibabaQwenFixture.providerID],
+        provider: {
+          [alibabaQwenFixture.providerID]: {
+            options: { apiKey: "test-key", baseURL: `${state.server!.url.origin}/v1` },
+          },
+        },
+      }),
+    },
+  )
+
+  it.instance(
+    "two calls that end after the stream was stopped throw nothing",
+    () =>
+      Effect.gen(function* () {
+        const names = ["first", "second"]
+        const pending = waitStreamingRequest("/chat/completions", {
+          role: "assistant",
+          tool_calls: names.map((name, index) => ({
+            index,
+            id: `call_${name}`,
+            type: "function",
+            function: { name, arguments: "{}" },
+          })),
+        })
+        const calls = names.map((name) => ({
+          name,
+          began: Promise.withResolvers<AbortSignal | undefined>(),
+          result: Promise.withResolvers<{ output: string }>(),
+        }))
+        const resolved = yield* Provider.use.getModel(
+          ProviderV2.ID.make(alibabaQwenFixture.providerID),
+          ModelV2.ID.make(loadFixture(alibabaQwenFixture.providerID, alibabaQwenFixture.modelID).model.id),
+        )
+        const sessionID = SessionID.make("session-test-late-calls")
+        const agent = {
+          name: "test",
+          mode: "primary",
+          options: {},
+          permission: [{ permission: "*", pattern: "*", action: "allow" }],
+        } satisfies Agent.Info
+        const fiber = yield* drain({
+          user: {
+            id: MessageID.make("msg_user-late-calls"),
+            sessionID,
+            role: "user",
+            time: { created: Date.now() },
+            agent: agent.name,
+            model: { providerID: ProviderV2.ID.make(alibabaQwenFixture.providerID), modelID: resolved.id },
+          },
+          sessionID,
+          model: resolved,
+          agent,
+          system: ["You are a helpful assistant."],
+          messages: [{ role: "user", content: "Hello" }],
+          tools: Object.fromEntries(
+            calls.map((call) => [
+              call.name,
+              tool({
+                description: call.name,
+                inputSchema: z.object({}),
+                execute: (_, options) => {
+                  call.began.resolve(options.abortSignal)
+                  return call.result.promise
+                },
+              }),
+            ]),
+          ),
+        }).pipe(Effect.exit, Effect.forkScoped)
+
+        yield* Effect.promise(() => pending.request)
+        const signals = yield* Effect.promise(() =>
+          Promise.race([Promise.all(calls.map((call) => call.began.promise)), timeout(5_000)]),
+        )
+        yield* Fiber.interrupt(fiber)
+        expect(signals.map((signal) => signal?.aborted)).toEqual([true, true])
+
+        // The SDK closes its stream at the first late result, and threw at the second: an error that fails this test.
+        const settled = Effect.promise(async () => {
+          for (let turn = 0; turn < 50; turn++) await new Promise((resolve) => setImmediate(resolve))
+        })
+        calls[0].result.reject(new Error("stopped"))
+        yield* settled
+        calls[1].result.resolve({ output: "late" })
+        yield* settled
       }),
     {
       config: () => ({
