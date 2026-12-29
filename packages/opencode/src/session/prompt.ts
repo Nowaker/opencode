@@ -2006,12 +2006,12 @@ const layer = Layer.effect(
           }
           const held = input.noReply !== true && heldWhilePaused(input) && (yield* hold(input.sessionID, message))
           // Written here rather than after the commit, where a wait for the writer left an accepted prompt with no run
-          // to show or stop. A new profile, a cleared pause or a held prompt has already updated the session's time.
+          // to show or stop. A new profile, a pause action or a held prompt has already updated the session's time.
           const permission = Object.entries(input.tools ?? {}).map(
             ([permission, enabled]): PermissionV1.Rule => ({ permission, action: enabled ? "allow" : "deny", pattern: "*" }),
           )
           if (permission.length > 0) yield* sessions.setPermission({ sessionID: input.sessionID, permission })
-          else if (!profiled && !cleared && !held) yield* sessions.touch(input.sessionID)
+          else if (!profiled && !cleared && !held && !pauseNotice) yield* sessions.touch(input.sessionID)
           return { message, held, cleared }
         }).pipe((write) =>
           expectedPause
