@@ -97,8 +97,7 @@ function acquireOmoIdle() {
   return acquireResult(() => {
     assertNativeIdle()
     const proof = probeOmoIdle()
-    if (proof.status === "unknown") return { status: "unknown" } as const
-    if (proof.status === "busy") throw new Busy({ active: proof.active })
+    if (proof.status !== "idle") return proof
     assertNativeIdle()
     return { status: "acquired", lease: disposableLease(holdSeal({ revision: proof.revision, valid: true })) } as const
   })
@@ -223,7 +222,10 @@ export function openOmoIdleSlot() {
     control: {
       ...control,
       status: (): ReturnType<typeof pluginStatus> => (slot.isReady() ? pluginStatus() : status()),
-      acquireOmoIdle: () => (slot.isReady() ? acquireOmoIdle() : ({ status: "unknown" } as const)),
+      acquireOmoIdle: () =>
+        slot.isReady()
+          ? acquireOmoIdle()
+          : ({ status: "unknown", reason: slot.blocker() ?? "its plugins are not ready" } as const),
     },
   }
 }

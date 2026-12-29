@@ -117,7 +117,11 @@ export type PluginInput = {
     readonly sessionTransferFence?: 4
     readonly status: () => Readonly<OwnerQuiescenceStatus> & { readonly omoIdle?: OmoIdleProof }
     readonly acquire: () => OwnerQuiescenceAcquire
-    readonly acquireOmoIdle?: () => OwnerQuiescenceAcquire | { readonly status: "unknown" }
+    /** `reason` says in words what the counts are, or what keeps them from being known. */
+    readonly acquireOmoIdle?: () =>
+      | OwnerQuiescenceAcquire
+      | { readonly status: "busy"; readonly active: number; readonly reason: string }
+      | { readonly status: "unknown"; readonly reason: string }
     readonly omoIdleV1?: OmoIdleParticipant
     readonly release: (capability: Readonly<OwnerQuiescenceCapability>) => boolean
     readonly commit: (capability: Readonly<OwnerQuiescenceCapability>) => boolean

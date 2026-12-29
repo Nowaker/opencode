@@ -152,10 +152,8 @@ async function idleIdentity(load: PluginLoader.Loaded, id?: string): Promise<Idl
     const start = dirname(realpathSync(resolved))
     for await (const file of Filesystem.up({ targets: ["package.json"], start })) {
       const pkg = await Filesystem.readJson<unknown>(file)
-      if (isRecord(pkg) && typeof pkg.name === "string" && pkg.name.trim()) {
-        if (omoNames.has(pkg.name.trim())) return "omo"
-        break
-      }
+      if (isRecord(pkg) && typeof pkg.name === "string" && pkg.name.trim())
+        return omoNames.has(pkg.name.trim()) ? "omo" : "other"
     }
   } catch {
     return "unknown"
@@ -163,7 +161,7 @@ async function idleIdentity(load: PluginLoader.Loaded, id?: string): Promise<Idl
   return id ? "other" : "unknown"
 }
 
-type InvokePlugin = (identity: IdleIdentity, invoke: (input: PluginInput) => Promise<Hooks>) => Promise<Hooks>
+type InvokePlugin = (identity: IdleIdentity, name: string, invoke: (input: PluginInput) => Promise<Hooks>) => Promise<Hooks>
 
 // The plugin each hooks object came from, so a hook's busy span can say whose code is running.
 const pluginNames = new WeakMap<Hooks, string>()
@@ -182,7 +180,9 @@ async function applyPlugin(load: PluginLoader.Loaded, invoke: InvokePlugin, hook
     await resolvePluginId(load.source, load.spec, load.target, id, load.pkg)
     const server = getServerPlugin(plugin)
     if (!server) throw new TypeError(`Plugin ${load.spec} has no callable server`)
-    const result = await invoke(await idleIdentity(load, id), (input) => Reflect.apply(server, plugin, [input, load.options]))
+    const result = await invoke(await idleIdentity(load, id), pluginName(load, id), (input) =>
+      Reflect.apply(server, plugin, [input, load.options]),
+    )
     pluginNames.set(result, pluginName(load, id))
     hooks.push(result)
     return
@@ -190,7 +190,7 @@ async function applyPlugin(load: PluginLoader.Loaded, invoke: InvokePlugin, hook
 
   const servers = getLegacyPlugins(load.mod)
   for (const { server, id } of servers) {
-    const result = await invoke(await idleIdentity(load, id), (input) => server(input, load.options))
+    const result = await invoke(await idleIdentity(load, id), pluginName(load, id), (input) => server(input, load.options))
     pluginNames.set(result, pluginName(load, id))
     hooks.push(result)
   }
@@ -218,6 +218,8 @@ const layer = Layer.effect(
         let teardownComplete = false
         let omoInvocations = 0
         let identifiedInvocations = true
+        // Why this instance can never prove its background work idle, for whoever asks it to.
+        const unaccounted: string[] = []
         let omoHooks: Hooks | undefined
         const omoIdle = yield* Effect.acquireRelease(
           Effect.sync(OwnerQuiescence.openOmoIdleSlot),
@@ -342,8 +344,11 @@ const layer = Layer.effect(
         })
         const input = makeInput(omoIdle.control)
         const omoInput = makeInput({ ...omoIdle.control, omoIdleV1: omoIdle.participant })
-        const invokePlugin: InvokePlugin = async (identity, invoke) => {
-          if (identity === "unknown") identifiedInvocations = false
+        const invokePlugin: InvokePlugin = async (identity, name, invoke) => {
+          if (identity === "unknown") {
+            identifiedInvocations = false
+            unaccounted.push(`plugin ${name} has neither an id nor a package.json that names it`)
+          }
           if (identity !== "omo" || ++omoInvocations > 1) return invoke(input)
           const result = await invoke(omoInput)
           omoHooks = result
@@ -383,8 +388,11 @@ const layer = Layer.effect(
               start(candidate) {},
               missing(candidate, _retry, message) {},
               error(candidate, _retry, stage, error, resolved) {
-                if (stage === "load") trustworthyLoad = false
                 const spec = candidate.plan.spec
+                if (stage === "load") {
+                  trustworthyLoad = false
+                  unaccounted.push(`plugin ${spec} failed to load`)
+                }
                 const cause = error instanceof Error ? (error.cause ?? error) : error
                 const message = stage === "load" ? errorMessage(error) : errorMessage(cause)
 
@@ -419,6 +427,7 @@ const layer = Layer.effect(
             try: () => OwnerQuiescence.runPromise(() => applyPlugin(load, invokePlugin, hooks)),
             catch: (err) => {
               trustworthyLoad = false
+              unaccounted.push(`plugin ${load.spec} failed to start`)
               const message = errorMessage(err)
               return message
             },
@@ -484,7 +493,10 @@ const layer = Layer.effect(
           })
         })
         initialized = true
-        if (trustworthyLoad && identifiedInvocations && omoInvocations === 1) omoIdle.ready()
+        if (omoInvocations !== 1)
+          unaccounted.push(omoInvocations ? `OMO is loaded ${omoInvocations} times` : "OMO is not loaded")
+        if (unaccounted.length) omoIdle.withhold(unaccounted.join("; "))
+        else omoIdle.ready()
 
         return { hooks }
       }),

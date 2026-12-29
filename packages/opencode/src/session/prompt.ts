@@ -2446,6 +2446,10 @@ const layer = Layer.effect(
       yield* sessions.setAgentModel({ sessionID: user.sessionID, agent: selection.agent, model, time: Date.now() })
     })
 
+    // A compaction, and canceled work taken up again, store what waits behind them under new IDs.
+    const storedNow = (session: Session.Info, ids: ReadonlySet<MessageID>): ReadonlySet<MessageID> =>
+      new Set([...ids].map((id) => MovedPromptAliases.resolve(session.metadata, id) ?? id))
+
     // A newer choice ends what an older one left for the next run, also when it finds no prompt to rewrite itself.
     const supersedeLeft = (sessionID: SessionID) =>
       DatabaseTransaction.afterCommit(Effect.sync(() => LeftSelection.drop(sessionID)))
@@ -3789,16 +3793,18 @@ const layer = Layer.effect(
             const committed = yield* Deferred.await(resume.committed)
             if (run.resume !== resume) continue
             run.resume = undefined
-            if (committed && resume.eligible.has(lastUser.id)) {
-              yield* takeSelection(lastUser.id, resume.selection, resume.eligible)
+            const eligible = storedNow(stepSession, resume.eligible)
+            if (committed && eligible.has(lastUser.id)) {
+              yield* takeSelection(lastUser.id, resume.selection, eligible)
               if (!rule.turnEnd) nextInput = lastUser.id
             }
             continue
           }
           const left = LeftSelection.get(sessionID)
-          if (left?.inputs.has(lastUser.id)) {
+          const inputs = left && storedNow(stepSession, left.inputs)
+          if (left && inputs?.has(lastUser.id)) {
             // A newer choice can be committed while this waits for the writer.
-            yield* takeSelection(lastUser.id, left.selection, left.inputs, () => LeftSelection.get(sessionID) === left)
+            yield* takeSelection(lastUser.id, left.selection, inputs, () => LeftSelection.get(sessionID) === left)
             LeftSelection.drop(sessionID)
             if (!rule.turnEnd) nextInput = lastUser.id
             continue
