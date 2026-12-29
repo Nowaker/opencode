@@ -1,6 +1,6 @@
 import { expect, setDefaultTimeout, test } from "bun:test"
 import { json } from "../../fixture/tui-sdk"
-import { ENTER, autoSwitchPath, sessionID, withApp } from "../../fixture/apply-revert"
+import { ENTER, autoSwitchPath, rgb, sessionID, withApp } from "../../fixture/apply-revert"
 
 type Rig = Parameters<Parameters<typeof withApp>[1]>[0]
 import type { AutoSwitchStatus } from "../../../src/component/prompt/auto-switch"
@@ -45,8 +45,10 @@ const ESC = "\x1b"
 
 // Picks `value` for the session row showing `shown`: a click opens its choices, typing filters them.
 async function choose(rig: Rig, row: "Auto-switch" | "Auto-return", shown: string, value: "Inherit" | "On" | "Off") {
-  await rig.click(shown, row)
-  await rig.until(`the ${row} choices`, () => rig.frame().includes("Inherit") && !rig.frame().includes("This session") && rig.filterFocused())
+  // The list scrolls into place and focuses its filter a tick after it shows; a click before that can miss the row.
+  await rig.until("the options to settle", rig.filterFocused)
+  await rig.click(row, shown)
+  await rig.until(`the ${row} choices`, () => rig.filterFocused() && rig.frame().includes("Inherit") && !rig.frame().includes("This session"))
   await rig.press(value)
   await rig.press(ENTER)
 }

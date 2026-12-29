@@ -31,7 +31,8 @@ const SESSION = ""
 
 // The next-turn override's own screen, opened from its row in the advanced options: each part (agent, model,
 // variant) is set or left to the session's choice, and Clear drops the whole override. Every choice is saved
-// through the owner at once and comes back here, so the screen always shows what the owner holds.
+// through the owner at once and comes back here, so the screen always shows what the owner holds. Escape steps
+// back one screen: from a part's choices to here, on that part, and from here to the advanced options.
 export function DialogNextTurn(props: Props) {
   const local = useLocal()
   const sync = useSync()
@@ -116,7 +117,7 @@ export function DialogNextTurn(props: Props) {
         title="Next turn: variant"
         current={pending().variant ?? SESSION}
         options={[
-          { title: "Model's default", value: SESSION },
+          { title: "Not set", value: SESSION },
           ...variants(variantModel()).map((variant) => ({ title: variant, value: variant })),
         ]}
         onSelect={(option) => save(without("variant", option.value || undefined), "variant")}
@@ -143,7 +144,7 @@ export function DialogNextTurn(props: Props) {
         footer: value.model ? `${value.model.providerID}/${value.model.modelID}` : "Session's model",
       },
       ...(variants(variantModel()).length > 0 || value.variant
-        ? [{ title: "Variant", value: "variant" as Field, footer: value.variant ?? "Model's default" }]
+        ? [{ title: "Variant", value: "variant" as Field, footer: value.variant ?? "Not set" }]
         : []),
       ...(hasProfile(value)
         ? [{ title: "Clear", value: "clear" as Field, footer: <span style={{ fg: theme.textMuted }}>Use the session's choice</span> }]

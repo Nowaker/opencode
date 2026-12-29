@@ -8,7 +8,7 @@ function send() {
   const input = {
     local: {
       agent: { current: () => ({ name: "build" }) },
-      model: { current: () => ({ providerID: "p", modelID: "m" }), variant: { current: () => undefined } },
+      model: { current: () => ({ providerID: "p", modelID: "m" }), variant: { submitted: () => undefined } },
     },
     admission: { submit: (entry: { body: { parts: unknown[] } }) => submitted.push(entry) },
     sync: { session: { get: () => undefined } },

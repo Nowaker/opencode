@@ -1,16 +1,19 @@
-import type { TuiPromptOptions, TuiSessionOptionRow, TuiSessionOptions } from "@opencode-ai/plugin/tui"
+import type { TuiPromptOptions, TuiSessionModelDefaultWrite, TuiSessionOptionRow, TuiSessionOptions } from "@opencode-ai/plugin/tui"
 import { useTerminalDimensions } from "@opentui/solid"
-import { createMemo, type Accessor } from "solid-js"
+import { createEffect, createMemo, type Accessor } from "solid-js"
 import { useLocal } from "../context/local"
 import { useTheme } from "../context/theme"
 import { DialogSelect, type DialogSelectRef } from "../ui/dialog-select"
 import { useSessionDialog } from "../ui/session-dialog"
 import { Locale } from "../util/locale"
 import { DialogNextTurn } from "./dialog-next-turn"
+import { DialogSessionModelDefault } from "./dialog-session-model-default"
 import type { NextTurnProfile, NextTurnState } from "./prompt/next-turn"
 import {
+  SpawnModelKey,
   advancedRows,
   PriorityChoices,
+  readyModelDefaults,
   turnChoices,
   type AdvancedRow,
   type DefaultPromptPriority,
@@ -27,6 +30,9 @@ type Props = {
   catalog: Accessor<TuiSessionOptions | undefined>
   onChoose: (choice: Choice) => void
   onSession: (row: TuiSessionOptionRow, value: string) => void
+  writeModelDefault?: (input: Omit<TuiSessionModelDefaultWrite, "sessionID">) => Promise<boolean>
+  /** The session's owner is still answering what `writeModelDefault` may change. */
+  modelDefaultsReading?: Accessor<boolean>
   /** The session's next-turn override; absent when its owner offers none, which leaves the row out. */
   nextTurn?: {
     state: Accessor<NextTurnState | undefined>
@@ -71,8 +77,6 @@ export function DialogAdvancedOptions(props: Props) {
   const reopen = (cursor: string, filter = "") =>
     dialog.replace(() => <DialogAdvancedOptions {...props} cursor={cursor} filter={filter} />)
 
-  // Every row's edit goes through here, so a picker for a row that is read-only today (the models) drops in as
-  // choices from the host, or as one more branch.
   function open(row: AdvancedRow) {
     const filter = list?.filter
     // A step back finds the list as it was left; after a choice it starts over, on the row that changed.
@@ -92,6 +96,33 @@ export function DialogAdvancedOptions(props: Props) {
         done()
       })
     }
+    const defaults = () => props.catalog()?.extensions?.modelDefaults?.state
+    const state = defaults()
+    const writeDefault = props.writeModelDefault
+    if (!state && writeDefault && props.modelDefaultsReading?.() && row.row.key === SpawnModelKey) {
+      dialog.replace(() => (
+        <DialogLoading title={row.title} loading={props.modelDefaultsReading!} onLoaded={() => open(row)} />
+      ), undefined, back)
+      return
+    }
+    if (state?.kind === "ready" && writeDefault) {
+      const selected = readyModelDefaults(props.catalog()).find((item) => item.key === row.row.key)
+      if (selected) {
+        dialog.replace(() => (
+          <DialogSessionModelDefault
+            row={() => {
+              const owner = defaults()
+              if (owner?.kind === "ready" && owner.ownerEpoch === state.ownerEpoch) {
+                return readyModelDefaults(props.catalog()).find((item) => item.key === selected.key)
+              }
+            }}
+            write={(value) => writeDefault({ key: selected.key, ifOwnerEpoch: state.ownerEpoch, ifRevision: state.revision, value })}
+            onBack={back}
+          />
+        ), undefined, back)
+        return
+      }
+    }
     const choices = row.row.editable ? (row.row.choices ?? []) : []
     if (choices.length > 0) {
       const current = choices.find((choice) => choice.value === row.row.value)?.label
@@ -108,6 +139,12 @@ export function DialogAdvancedOptions(props: Props) {
           ...(row.row.details ?? []).map((detail) => ({ title: detail.label, value: detail.label, footer: detail.value })),
         ]}
         onSelect={back}
+        footer={
+          // This tab started before an update of the host's options, so only a restart makes the row editable.
+          row.row.key === SpawnModelKey && state?.kind === "unsupported" && state.reason === "older-engine" ? (
+            <text fg={theme.warning}>Restart this tab to edit</text>
+          ) : undefined
+        }
       />
     ), undefined, back)
     dialog.setSize("large")
@@ -168,6 +205,25 @@ export function DialogAdvancedOptions(props: Props) {
         const row = rows().find((item) => rowKey(item) === option.value)
         if (row) open(row)
       }}
+    />
+  )
+}
+
+// Stands in for a row's own screen until the session's owner has answered.
+function DialogLoading(props: { title: string; loading: Accessor<boolean>; onLoaded: () => void }) {
+  const { theme } = useTheme()
+  createEffect(() => {
+    if (!props.loading()) props.onLoaded()
+  })
+  return (
+    <DialogSelect<string>
+      title={props.title}
+      options={[]}
+      emptyView={
+        <box paddingLeft={4} paddingRight={4} paddingTop={1}>
+          <text fg={theme.textMuted}>Loading…</text>
+        </box>
+      }
     />
   )
 }

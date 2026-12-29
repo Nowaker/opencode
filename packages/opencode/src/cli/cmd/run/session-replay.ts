@@ -1,3 +1,4 @@
+import { isShellInput } from "@opencode-ai/core/v1/derived-input"
 import type { Event, PermissionRequest, QuestionRequest } from "@opencode-ai/sdk/v2"
 import { bootstrapSessionData, createSessionData, reduceSessionData, type SessionData } from "./session-data"
 import { messagePrompt, type SessionMessages } from "./session.shared"
@@ -29,8 +30,6 @@ type ReplayMessage = {
   commits: StreamCommit[]
   patch?: FooterPatch
 }
-
-const SHELL_SYNTHETIC_USER_TEXT = "The following tool was executed by the user"
 
 function apply(data: SessionData, event: Event, sessionID: string, thinking: boolean, limits: Record<string, number>) {
   return reduceSessionData({
@@ -108,7 +107,7 @@ function isShellSyntheticUser(message: SessionMessages[number]) {
   return (
     !prompt.text.trim() &&
     prompt.parts.length === 0 &&
-    message.parts.some((part) => part.type === "text" && part.synthetic && part.text === SHELL_SYNTHETIC_USER_TEXT)
+    isShellInput(message.parts)
   )
 }
 

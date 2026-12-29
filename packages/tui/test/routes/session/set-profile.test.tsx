@@ -61,7 +61,7 @@ test("a profile naming some fields leaves the others as they were", async () => 
     // Back on build, its own model choice and that model's variant are still there.
     expect(set({ agent: "build" })).toEqual({ status: "applied", profile: { agent: "build", model: other, variant: "high" } })
     expect(set({ variant: null })).toEqual({ status: "applied", profile: { agent: "build", model: other, variant: null } })
-    expect(await typed(rig, "on the default variant")).toEqual({ agent: "build", model: other, variant: undefined })
+    expect(await typed(rig, "on the default variant")).toEqual({ agent: "build", model: other, variant: "default" })
   })
 })
 
