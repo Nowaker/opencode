@@ -86,6 +86,18 @@ const launch = Effect.fnUntraced(function* (input: {
       yield* waitForOutput(/\x1b\][02];OpenCode[\x07\x1b]/, since)
       terminal.write(`${prompt}\r`)
     }),
+    // The up arrow brings the last prompt back. Were it sent by itself, it would go out without what is typed after it.
+    recalledInNewSession: (typed: string) => Effect.gen(function* () {
+      const since = output.length
+      terminal.write("\x0e")
+      yield* waitForOutput(/\x1b\][02];OpenCode[\x07\x1b]/, since)
+      const home = output.length
+      terminal.write("\x1b[A")
+      yield* waitForOutput(new RegExp(prompt), home)
+      terminal.write("\x1b[F")
+      for (const char of typed) terminal.write(char)
+      terminal.write("\r")
+    }),
   }
 })
 
@@ -121,8 +133,12 @@ if (process.platform !== "win32") {
             expect(yield* llm.calls).toBe(1)
 
             yield* llm.text("tui-new-session-reply")
-            yield* tui.newSession
+            yield* tui.recalledInNewSession(" again")
             yield* tui.waitForOutput(/tui-new-session-reply/)
+            expect(
+              db.query<{ text: string }, []>("select json_extract(p.data, '$.text') as text from part p join message m on m.id = p.message_id where json_extract(m.data, '$.role') = 'user' and json_extract(p.data, '$.type') = 'text' order by m.time_created")
+                .all().map((part) => part.text),
+            ).toEqual([prompt, `${prompt} again`])
             expect(created(database).map((session) => session.title)).toEqual([title, defaultTitle])
             return initial
           }),

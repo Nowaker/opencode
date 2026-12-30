@@ -63,6 +63,8 @@ export async function withPrompt(
     // Runs as soon as plugins could, with the home screen shown before the server's data is there (OPENCODE_FAST_BOOT).
     // `press` types without waiting for a frame.
     starting?: (rig: { api: TuiPluginApi; press(bytes: string): void; render(): Promise<void> }) => Promise<void>
+    // The screen it starts on has no prompt to wait for.
+    noPrompt?: boolean
     plugins?: BuiltinTuiPlugin[]
     // The TUI plugins the host says it loaded.
     status?: TuiPluginStatus[]
@@ -165,7 +167,7 @@ export async function withPrompt(
     await options?.starting?.({ api, render, press: (bytes) => void setup.renderer.stdin.emit("data", Buffer.from(bytes)) })
     await wait(() => {
       void render()
-      return api.prompt.snapshot().ready
+      return options?.noPrompt || api.prompt.snapshot().ready
     })
     const press = async (bytes: string) => {
       setup.renderer.stdin.emit("data", Buffer.from(bytes))

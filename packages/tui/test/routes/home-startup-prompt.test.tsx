@@ -21,14 +21,15 @@ function launch() {
       await loaded.promise
       return json(agents)
     }
+    const created = { id: sessionID, title: "New", slug: sessionID, projectID: "proj_test", directory: "/", version: "0", time: { created: 1, updated: 1 } }
+    if (request.method === "GET" && url.pathname === `/session/${sessionID}`) return json(created)
+    if (request.method === "GET" && url.pathname.startsWith(`/session/${sessionID}/`)) return json([])
     if (request.method !== "POST") return
     if (url.pathname === "/session") {
       creating.asked = true
       await creating.wait
     }
-    if (url.pathname === "/session") return json({
-      id: sessionID, title: "New", slug: sessionID, projectID: "proj_test", directory: "/", version: "0", time: { created: 1, updated: 1 },
-    })
+    if (url.pathname === "/session") return json(created)
     if (!url.pathname.endsWith("/message")) return
     const body: { parts: { type: string; text?: string }[] } = await request.json()
     into.push(url.pathname.split("/")[2])
@@ -168,10 +169,12 @@ test("--prompt with --session is not sent once the session was left before it ha
   const run = launch()
   await withPrompt(async (rig) => {
     expect(await rig.settle()).toContain("was not sent")
+    expect(rig.text()).toBe("say hello")
     rig.api.route.navigate("session", { sessionID: opened })
     await wait(() => inSession(rig.api, opened))
     await rig.settle()
-    expect([rig.text(), run.creating.asked, run.sends]).toEqual(["", false, []])
+    // The box is the person's now: the text goes along, and waits for an Enter.
+    expect([rig.text(), run.creating.asked, run.sends]).toEqual(["say hello", false, []])
   }, {
     prompt: "say hello", args: { sessionID: opened }, fetch: run.fetch,
     async starting({ api }) {
@@ -206,6 +209,108 @@ test.each([true, false])("--prompt with --session and --fork goes into the fork,
       if (request.method === "GET" && url.pathname === `/session/${fork}`) return json(info)
       if (request.method === "GET" && url.pathname.startsWith(`/session/${fork}/`)) return json([])
       return run.fetch(url, request)
+    },
+  })
+})
+
+test.each([
+  { then: "typed on", bytes: [" more"], left: "say hello too more" },
+  { then: "emptied", bytes: ["\x15"], left: "" },
+])("an Enter while --prompt goes out sends nothing once the text was $then after it", async ({ bytes, left }) => {
+  const run = launch()
+  const created = Promise.withResolvers<void>()
+  run.creating.wait = created.promise
+  await withPrompt(async (rig) => {
+    await wait(() => run.creating.asked)
+    for (const char of " too") await rig.press(char)
+    await rig.press("\r")
+    for (const char of bytes.flatMap((text) => [...text])) await rig.press(char)
+    expect(rig.text()).toBe(left)
+    created.resolve()
+    await rig.settle()
+    expect([run.sends, rig.text()]).toEqual([[], left])
+  }, { prompt: "say hello", fetch: run.fetch, starting: async () => run.load() })
+})
+
+test.each([
+  ["the home screen", undefined],
+  ["a session", { sessionID: opened }],
+])("--prompt on %s is not sent again by Restart after a crash", async (_, args) => {
+  const run = launch()
+  await withPrompt(async (rig) => {
+    await wait(() => run.sends.length > 0)
+    rig.api.ui.dialog.replace(() => {
+      throw new Error("crashed on purpose")
+    })
+    expect(await rig.settle()).toContain("Restart")
+    await rig.press("r")
+    // The API of the rig is that of the start that crashed, so the screen tells.
+    const started = async () => {
+      const frame = await rig.settle()
+      return !frame.includes("Restart") && frame.includes("Build")
+    }
+    while (!(await started())) await Bun.sleep(10)
+    for (let turn = 0; turn < 5; turn++) await rig.settle()
+    expect(run.sends).toEqual(["say hello"])
+  }, { prompt: "say hello", args, fetch: run.fetch, starting: async () => run.load() })
+})
+
+test("--prompt whose home screen was left before OpenCode had loaded, and sent elsewhere with Enter, does not go out again by itself", async () => {
+  const run = launch()
+  await withPrompt(async (rig) => {
+    await wait(() => inSession(rig.api, opened))
+    expect([rig.text(), run.sends]).toEqual(["say hello", []])
+    await rig.press("\r")
+    await wait(() => run.sends.length > 0)
+    await home(rig.api)
+    await rig.settle()
+    for (const char of "say hello") await rig.press(char)
+    await rig.settle()
+    expect([rig.text(), run.sends, run.into]).toEqual(["say hello", ["say hello"], [opened]])
+  }, {
+    prompt: "say hello", fetch: run.fetch,
+    async starting({ api, render }) {
+      await holds(api, "say hello")
+      api.route.navigate("session", { sessionID: opened })
+      await wait(() => api.route.current.name === "session")
+      await turns(render)
+      run.load()
+    },
+  })
+})
+
+test("the up arrow after ctrl+n brings --prompt back without sending it", async () => {
+  const run = launch()
+  await withPrompt(async (rig) => {
+    await wait(() => run.sends.length > 0 && rig.api.route.current.name === "session")
+    await rig.press("\x0e")
+    await wait(() => rig.api.route.current.name === "home" && rig.api.prompt.snapshot().ready)
+    await rig.settle()
+    await rig.press("\x1b[A")
+    await wait(() => rig.text() === "say hello")
+    await rig.settle()
+    // One that went out by itself would be a message of its own before this one.
+    await rig.press("\x1b[F")
+    await rig.press("!")
+    await rig.press("\r")
+    await wait(() => run.sends.length > 1)
+    expect(run.sends).toEqual(["say hello", "say hello!"])
+  }, { prompt: "say hello", config: { keybinds: { session_new: "ctrl+n" } }, fetch: run.fetch, starting: async () => run.load() })
+})
+
+test("--prompt for a subagent's session, whose screen has no prompt, waits on the home screen for an Enter", async () => {
+  const run = launch()
+  await withPrompt(async (rig) => {
+    expect(await rig.settle()).toContain("was not sent. It is on")
+    await home(rig.api)
+    await wait(() => rig.text() === "say hello")
+    await rig.settle()
+    expect([run.creating.asked, run.sends]).toEqual([false, []])
+  }, {
+    prompt: "say hello", args: { sessionID: opened }, session: { parentID: "ses_parent" }, fetch: run.fetch, noPrompt: true,
+    starting: async ({ api }) => {
+      run.load()
+      await wait(() => api.route.current.name === "session")
     },
   })
 })

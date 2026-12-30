@@ -1,5 +1,5 @@
 import { Prompt, PromptSpace, type PromptRef } from "../component/prompt"
-import { createEffect, createMemo, createSignal, onMount, Show } from "solid-js"
+import { createEffect, createMemo, createSignal, onMount, Show, onCleanup } from "solid-js"
 import { Logo } from "../component/logo"
 import { logo } from "../logo"
 import { useSync } from "../context/sync"
@@ -18,7 +18,7 @@ import { useTheme } from "../context/theme"
 import { useExit } from "../context/exit"
 import { TuiLayout } from "../layout"
 import { isClick } from "../ui/click"
-import { startupPrompt } from "../prompt/startup"
+import { useStartupPrompt } from "../context/startup-prompt"
 
 export function Home() {
   const pluginRuntime = usePluginRuntime()
@@ -92,7 +92,7 @@ export function Home() {
       </box>
     </box>
   )
-  const startup = startupPrompt(args)
+  const startup = useStartupPrompt()
   let offeredIn: PromptRef | undefined
 
   onMount(() => {
@@ -117,6 +117,24 @@ export function Home() {
     offeredIn = r
     startup.offered = true
   }
+
+  // Left before it went out, its text goes along into the next prompt, for the person to send.
+  onCleanup(() => {
+    if (startup.offered) startup.done = true
+  })
+
+  // One that could not go out where it was meant to is shown here, unless something else is in the box.
+  createEffect(() => {
+    const r = ref()
+    if (!r || !args.prompt || !startup.returned()) return
+    // Once the prompt has put back the text it kept from the screen before.
+    const text = args.prompt
+    queueMicrotask(() => {
+      if (ref() !== r || r.current.input || r.current.parts.length > 0) return
+      startup.takeBack()
+      r.set({ input: text, parts: [] })
+    })
+  })
 
   // Sends --prompt once. The prompt turns a submit down without a word while it is locked, has no agent yet or is about
   // to move, so it is asked only when none of these holds, and each of them runs this again when it ends.

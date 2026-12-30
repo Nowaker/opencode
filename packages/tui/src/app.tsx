@@ -45,7 +45,7 @@ import type { NextTurnSource } from "./component/prompt/next-turn"
 import { StartupLoading } from "./component/startup-loading"
 import { mountInstantScreen } from "./component/instant-screen"
 import { InstantPrompt } from "./instant"
-import { startupPrompt } from "./prompt/startup"
+import { createStartupPrompt, StartupPromptProvider, useStartupPrompt } from "./context/startup-prompt"
 import { SyncProvider, useSync } from "./context/sync"
 import { DataProvider } from "./context/data"
 import { LocationProvider } from "./context/location"
@@ -294,6 +294,7 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
       const shutdown = yield* Deferred.make<unknown>()
       renderer.once("destroy", () => Deferred.doneUnsafe(shutdown, Effect.void))
       const pluginRuntime = createPluginRuntime()
+      const startupPrompt = createStartupPrompt()
 
       yield* Effect.tryPromise(async () => {
         // Prewarm palette before ThemeProvider mounts so `system` theme avoids a first-paint fallback flash.
@@ -344,6 +345,7 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
                         <ClipboardProvider value={input.clipboard}>
                           <OpencodeKeymapProvider keymap={keymap}>
                             <ArgsProvider {...input.args}>
+                              <StartupPromptProvider value={startupPrompt}>
                               <KVProvider>
                                 <ToastProvider>
                                   <ComposerSealProvider value={composerSeal}>
@@ -413,6 +415,7 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
                                   </ComposerSealProvider>
                                 </ToastProvider>
                               </KVProvider>
+                              </StartupPromptProvider>
                             </ArgsProvider>
                           </OpencodeKeymapProvider>
                         </ClipboardProvider>
@@ -647,6 +650,7 @@ function App(props: { instant: Accessor<boolean>; onSnapshot?: () => Promise<str
   })
 
   const args = useArgs()
+  const startupPrompt = useStartupPrompt()
   const [startupTarget, setStartupTarget] = createSignal(
     (args.fork || args.continue) ? undefined : args.sessionID ?? (route.data.type === "session" ? route.data.sessionID : null),
   )
@@ -664,7 +668,7 @@ function App(props: { instant: Accessor<boolean>; onSnapshot?: () => Promise<str
         local.model.set({ providerID, modelID }, { recent: true })
       }
       if (args.sessionID && !args.fork) {
-        startupPrompt(args).sessionID = args.sessionID
+        startupPrompt.sessionID = args.sessionID
         route.navigate({
           type: "session",
           sessionID: args.sessionID,
@@ -680,7 +684,7 @@ function App(props: { instant: Accessor<boolean>; onSnapshot?: () => Promise<str
       await (progress ? progress.track("Bind startup session", task) : task()).catch(toast.error)
     }
     setStartupTarget(sessionID)
-    startupPrompt(args).sessionID = sessionID
+    startupPrompt.sessionID = sessionID
     InstantPrompt.continueIn(sessionID)
     route.navigate({ type: "session", sessionID })
   }
@@ -694,11 +698,13 @@ function App(props: { instant: Accessor<boolean>; onSnapshot?: () => Promise<str
         if (forkID) return openStartupSession(forkID).then(() => finish?.())
         finish?.("error")
         progress?.fail()
+        startupPrompt.giveBack()
         toast.show({ message: "Failed to fork session", variant: "error" })
       })
       .catch((error) => {
         finish?.("error")
         progress?.fail()
+        startupPrompt.giveBack()
         toast.error(error)
       })
   }
