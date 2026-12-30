@@ -62,6 +62,19 @@ describe.skipIf(process.platform === "win32")("tool.shell drain", () => {
       const printed = yield* Deferred.make<void>()
       const child = yield* Deferred.make<ChildProcessHandle>()
       const never = yield* Deferred.make<never>()
+      const before = OwnerQuiescence.status().active
+      // A job that still waits for it would keep its place, and the owner busy, in every later test file.
+      yield* Effect.addFinalizer(() =>
+        Deferred.interrupt(never).pipe(
+          Effect.andThen(
+            pollWithTimeout(
+              Effect.sync(() => (OwnerQuiescence.status().active <= before ? true : undefined)),
+              "the job of the command kept its place after the test",
+            ),
+          ),
+          Effect.orDie,
+        ),
+      )
       const clock = yield* TestClock.make()
       const spawner = yield* ChildProcessSpawner
       const breaking = makeSpawner((command) =>
