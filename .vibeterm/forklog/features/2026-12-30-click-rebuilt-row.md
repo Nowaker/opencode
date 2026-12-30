@@ -34,6 +34,7 @@ None from a person. [`ses_d4e08dfe0ffeahK1BX096edaFy`](https://portal.vibeterm.m
 - An update that rebuilds a row removes the old one at once. The screen and OpenTUI's hit grid keep it until the next frame. A mouse event in between went to the removed row, which has no parent any more, or to nothing, so no handler of the app saw it.
 - `18a2ee3543` had only taught a test helper to wait for that frame. The helper clicks at once again.
 - The event waits for one frame, as do the mouse events after it. The first one always goes out with the next frame, so a row rebuilt on every frame cannot hold them for good. Keys do not wait.
+- Losing the focus drops what waits, as it cancels a press in progress. A handler that throws is reported and ends neither the frame nor the events behind it.
 
 ## Changes
 
@@ -43,12 +44,12 @@ None from a person. [`ses_d4e08dfe0ffeahK1BX096edaFy`](https://portal.vibeterm.m
 
 ## Verification
 
-- `test/ui/click-rebuilt-row.test.tsx`: a click, a release and a wheel turn on a row rebuilt since the last frame. All three fail without the fix.
+- `test/ui/click-rebuilt-row.test.tsx`: a click, a release and a wheel turn on a row rebuilt since the last frame, focus lost while a press waits, and a handler that throws. All five fail without the change they are for.
 - All of `packages/tui`: 2,214 pass, 0 fail.
 
 ## Timeline
 
-- 2026-12-30 [`ses_d8364b730ffe2xuuSleKn2rg0g`](https://portal.vibeterm.desktop.ts.nowaker.net/session/ses_d8364b730ffe2xuuSleKn2rg0g) - introduced.
+- 2026-12-30 [`ses_d8364b730ffe2xuuSleKn2rg0g`](https://portal.vibeterm.desktop.ts.nowaker.net/session/ses_d8364b730ffe2xuuSleKn2rg0g) - introduced. Two follow-ups from an outside review: lost focus and throwing handlers.
 
 ## Follow-ups
 
