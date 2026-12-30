@@ -1,5 +1,10 @@
 import { expect, setDefaultTimeout, spyOn, test } from "bun:test"
+import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs"
+import path from "node:path"
 import type { TuiPluginApi } from "@opencode-ai/plugin/tui"
+import { InstantPrompt } from "../../src/instant"
+import { transfer, type StartupDraft } from "../../src/instant/startup-draft"
+import { tmpdir } from "../fixture/fixture"
 import { wait, withPrompt } from "../fixture/prompt-app"
 import { json } from "../fixture/tui-sdk"
 
@@ -373,4 +378,71 @@ test.each([
   } finally {
     read.mockRestore()
   }
+})
+
+// OpenCode takes no draft from Vibeterm at a start with `--prompt`: this is what holds if the two ever meet.
+async function withDraft(
+  target: string | null,
+  body: (give: (last: Partial<StartupDraft>) => Promise<string>) => Promise<void>,
+) {
+  await using tmp = await tmpdir()
+  const offer: StartupDraft = {
+    version: 1, handoffID: "handoff", phase: "offer", revision: 0, sessionID: target, draftID: "draft", text: "a draft", caret: 7, submit: false,
+  }
+  const state = transfer(tmp.path, target)
+  const transfers = [state]
+  const claimDraft = spyOn(InstantPrompt, "claimDraft").mockImplementation((id) => (id === target ? transfers.shift() : undefined))
+  try {
+    await body(async (last) => {
+      const draft = { ...offer, ...last }
+      writeFileSync(path.join(tmp.path, ".request"), JSON.stringify(draft), { mode: 0o600 })
+      renameSync(path.join(tmp.path, ".request"), path.join(tmp.path, "startup-draft.request.json"))
+      const receipt = path.join(tmp.path, "startup-draft.receipt.json")
+      const read = () => existsSync(receipt) ? JSON.parse(readFileSync(receipt, "utf8")) : undefined
+      await wait(() => read()?.phase === draft.phase)
+      return read().status
+    })
+  } finally {
+    claimDraft.mockRestore()
+  }
+}
+
+test("--prompt on the home screen wins over a draft Vibeterm hands over, which stays with Vibeterm", async () => {
+  const run = launch()
+  await withDraft(null, (give) => withPrompt(async (rig) => {
+    await wait(() => run.sends.length > 0)
+    await rig.settle()
+    expect([run.sends, run.into]).toEqual([["say hello"], [sessionID]])
+  }, {
+    prompt: "say hello", fetch: run.fetch,
+    async starting({ api }) {
+      await holds(api, "say hello")
+      expect(await give({})).toBe("conflict")
+      expect(api.prompt.read().input).toBe("say hello")
+      run.load()
+    },
+  }))
+})
+
+test("--prompt with --session joins a draft Vibeterm hands over, and neither is sent without an Enter", async () => {
+  const run = launch()
+  const both = "say hello\n\n--\n\na draft"
+  await withDraft(opened, (give) => withPrompt(async (rig) => {
+    await wait(() => rig.text() === both)
+    await wait(() => rig.frame().includes("was not sent"))
+    // Vibeterm hears that its last text was not taken and keeps it.
+    expect(await give({ phase: "commit", revision: 1, text: "a draft, finished", caret: 17, submit: true })).toBe("conflict")
+    await rig.settle()
+    expect([rig.text(), run.sends]).toEqual([both, []])
+    await rig.press("\r")
+    await wait(() => run.sends.length > 0)
+    expect([run.sends, run.into]).toEqual([[both], [opened]])
+  }, {
+    prompt: "say hello", args: { sessionID: opened }, fetch: run.fetch,
+    async starting({ api }) {
+      await wait(() => api.route.current.name === "session" && api.prompt.snapshot().visible)
+      expect(await give({})).toBe("accepted")
+      run.load()
+    },
+  }))
 })
