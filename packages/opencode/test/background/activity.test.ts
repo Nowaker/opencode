@@ -734,9 +734,9 @@ describe("background activity", () => {
       const handle = (record: ShellJobRecord.Record, stop: string) =>
         Bun.write(
           path.join(record.dir, "handle.json"),
-          JSON.stringify({ version: 2, ready: true, attach: ["true"], stop: ["sh", "-c", stop, record.dir] }),
+          JSON.stringify({ version: 3, attach: ["true"], stop: ["sh", "-c", stop, record.dir] }),
         )
-      const result = JSON.stringify({ version: 2, kind: "exit", endedAt: 6_000, stopped: true })
+      const result = JSON.stringify({ version: 3, kind: "exit", endedAt: 6_000, stopped: true })
       const [ends, stays] = [yield* recorded("bash_ends"), yield* recorded("bash_stays")]
       yield* Effect.promise(() => handle(ends, `echo '${result}' > "$0/result.json"`))
       yield* Effect.promise(() => handle(stays, "exit 1"))
