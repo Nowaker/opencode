@@ -2373,6 +2373,71 @@
             "source": "import { createOpencodeClient } from \"@opencode-ai/sdk\n\nconst client = createOpencodeClient()\nawait client.experimental.session.background({\n  ...\n})"
           }
         ]
+      },
+      "get": {
+        "tags": ["experimental"],
+        "operationId": "experimental.background.list",
+        "parameters": [
+          {
+            "name": "sessionID",
+            "in": "path",
+            "schema": {
+              "type": "string",
+              "pattern": "^ses"
+            },
+            "required": true
+          },
+          {
+            "name": "directory",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          },
+          {
+            "name": "workspace",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "What runs outside the session's turn",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/BackgroundItem"
+                  },
+                  "description": "What runs outside the session's turn"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BadRequestError"
+                }
+              }
+            }
+          }
+        },
+        "description": "List what runs for a session outside its turn: its own background commands and whatever plugins run, such as subagents and monitors. An ended item is listed until the model has read its result.",
+        "summary": "List background items",
+        "x-codeSamples": [
+          {
+            "lang": "js",
+            "source": "import { createOpencodeClient } from \"@opencode-ai/sdk\n\nconst client = createOpencodeClient()\nawait client.experimental.background.list({\n  ...\n})"
+          }
+        ]
       }
     },
     "/experimental/session/{sessionID}/background/running": {
@@ -2439,7 +2504,7 @@
             }
           }
         },
-        "description": "The bash commands and other tool calls a session runs in the background, oldest first, then the subagents that work for it in the background. Of several subagents a plugin started with one call it finds only the one that call names, and none that went on in a new session after a failed model. Ask after an abort what still runs.",
+        "description": "The bash commands and other tool calls a session runs in the background, oldest first, then the subagents that work for it in the background. What else plugins run comes last, such as monitors and subagents that wait in a queue. Ask after an abort what still runs.",
         "summary": "List background work",
         "x-codeSamples": [
           {
@@ -2482,7 +2547,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Every call it told to stop, and whether it has ended for certain",
+            "description": "Every call it told to stop, and every ID in `calls`, and whether it has ended",
             "content": {
               "application/json": {
                 "schema": {
@@ -2490,7 +2555,7 @@
                   "items": {
                     "$ref": "#/components/schemas/BackgroundCallStopped"
                   },
-                  "description": "Every call it told to stop, and whether it has ended for certain"
+                  "description": "Every call it told to stop, and every ID in `calls`, and whether it has ended"
                 }
               }
             }
@@ -2513,7 +2578,7 @@
             }
           }
         },
-        "description": "Stop the calls that moved to the background by themselves during the turn a person then stopped (`leftByStop`). Work somebody put in the background on purpose goes on, and once another turn has begun nothing is stopped. With `calls`, stop exactly those instead, whoever put them in the background; a subagent stops together with those it launched.",
+        "description": "Stop the calls that moved to the background by themselves during the turn a person then stopped (`leftByStop`). Work somebody put in the background on purpose goes on, and once another turn has begun nothing is stopped. With `calls`, stop exactly those instead, whoever put them in the background; a subagent stops together with those it launched, and what a plugin runs is stopped by that plugin.",
         "summary": "Stop what a stopped turn left running",
         "requestBody": {
           "content": {
@@ -2537,6 +2602,203 @@
           {
             "lang": "js",
             "source": "import { createOpencodeClient } from \"@opencode-ai/sdk\n\nconst client = createOpencodeClient()\nawait client.experimental.session.stopLeft({\n  ...\n})"
+          }
+        ]
+      }
+    },
+    "/experimental/session/{sessionID}/background/changed": {
+      "post": {
+        "tags": ["experimental"],
+        "operationId": "experimental.background.changed",
+        "parameters": [
+          {
+            "name": "sessionID",
+            "in": "path",
+            "schema": {
+              "type": "string",
+              "pattern": "^ses"
+            },
+            "required": true
+          },
+          {
+            "name": "directory",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          },
+          {
+            "name": "workspace",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Viewers were told",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "boolean",
+                  "description": "Viewers were told"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BadRequestError"
+                }
+              }
+            }
+          }
+        },
+        "description": "For the plugin that runs background items: publish session.background.changed, so viewers list the session's items again.",
+        "summary": "Report changed background items",
+        "x-codeSamples": [
+          {
+            "lang": "js",
+            "source": "import { createOpencodeClient } from \"@opencode-ai/sdk\n\nconst client = createOpencodeClient()\nawait client.experimental.background.changed({\n  ...\n})"
+          }
+        ]
+      }
+    },
+    "/experimental/session/{sessionID}/background/{itemID}/wake": {
+      "post": {
+        "tags": ["experimental"],
+        "operationId": "experimental.background.wake",
+        "parameters": [
+          {
+            "name": "sessionID",
+            "in": "path",
+            "schema": {
+              "type": "string",
+              "pattern": "^ses"
+            },
+            "required": true
+          },
+          {
+            "name": "itemID",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          },
+          {
+            "name": "directory",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          },
+          {
+            "name": "workspace",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "What the item's result does now",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BackgroundWakeSwitched"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "BadRequest | InvalidRequestError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/effect_HttpApiError_BadRequest"
+                    },
+                    {
+                      "$ref": "#/components/schemas/InvalidRequestError"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "NotFoundError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NotFoundError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "SendNowRefusedError | OwnerSealed | ProtectedMessageHistoryError | ConflictError | ExecutionHomeElsewhereError | AmbiguousSessionAuthorityError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/SendNowRefusedError"
+                    },
+                    {
+                      "$ref": "#/components/schemas/OwnerSealed"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ProtectedMessageHistoryError"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ConflictError"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ExecutionHomeElsewhereError"
+                    },
+                    {
+                      "$ref": "#/components/schemas/AmbiguousSessionAuthorityError"
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "description": "Choose whether an item's result starts a turn or is read with the next message. Answers with what will really happen; late is true when the result had already started a turn or been read. Switching a result that is already stored to start a turn starts it now. Fails with 404 when nobody delivers a result for the item, and with 409 when a stored result cannot start a turn because the session is paused or archived.",
+        "summary": "Switch what a background item's result does",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "wake": {
+                    "$ref": "#/components/schemas/BackgroundWake"
+                  }
+                },
+                "required": ["wake"],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "x-codeSamples": [
+          {
+            "lang": "js",
+            "source": "import { createOpencodeClient } from \"@opencode-ai/sdk\n\nconst client = createOpencodeClient()\nawait client.experimental.background.wake({\n  ...\n})"
           }
         ]
       }
@@ -19173,6 +19435,9 @@
             "$ref": "#/components/schemas/EventShellBackgroundExited"
           },
           {
+            "$ref": "#/components/schemas/EventSessionBackgroundChanged"
+          },
+          {
             "$ref": "#/components/schemas/EventVibetermSessionCybersec_preservationUpdated"
           },
           {
@@ -24787,6 +25052,32 @@
                   },
                   "type": {
                     "type": "string",
+                    "enum": ["session.background.changed"]
+                  },
+                  "properties": {
+                    "type": "object",
+                    "properties": {
+                      "sessionID": {
+                        "type": "string",
+                        "pattern": "^ses"
+                      }
+                    },
+                    "required": ["sessionID"],
+                    "additionalProperties": false
+                  }
+                },
+                "required": ["id", "type", "properties"],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "pattern": "^evt_"
+                  },
+                  "type": {
+                    "type": "string",
                     "enum": ["vibeterm.session.cybersec_preservation.updated"]
                   },
                   "properties": {
@@ -26966,7 +27257,7 @@
         "properties": {
           "id": {
             "type": "string",
-            "description": "The job, which `experimental.background.cancel` takes. For a subagent (`tool` is `task`), the ID its launch gave the model"
+            "description": "The job, which `experimental.background.cancel` takes. For a subagent (`tool` is `task`), the ID its launch gave the model. For what a plugin runs, the plugin's ID"
           },
           "tool": {
             "type": "string"
@@ -26991,7 +27282,7 @@
         "properties": {
           "id": {
             "type": "string",
-            "description": "The job, which `experimental.background.cancel` takes. For a subagent (`tool` is `task`), the ID its launch gave the model"
+            "description": "The job, which `experimental.background.cancel` takes. For a subagent (`tool` is `task`), the ID its launch gave the model. For what a plugin runs, the plugin's ID"
           },
           "tool": {
             "type": "string"
@@ -27009,10 +27300,214 @@
           },
           "ended": {
             "type": "boolean",
-            "description": "True for a command whose process is gone, for a call that had ended by itself and for a subagent whose turn is over. Otherwise it was only told to stop: a command or a subagent had not ended after 10 seconds, and another tool can ignore it"
+            "description": "True for a command whose process is gone, for a call that had ended by itself and for a subagent whose turn is over or that its plugin told to stop. Otherwise it was only told to stop: a command or a subagent had not ended after 10 seconds, and another tool can ignore it"
+          },
+          "unknown": {
+            "type": "boolean",
+            "enum": [true]
           }
         },
         "required": ["id", "tool", "command", "leftByStop", "ended"],
+        "additionalProperties": false
+      },
+      "BackgroundWake": {
+        "type": "string",
+        "enum": ["turn", "queue"]
+      },
+      "BackgroundItem": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "tool": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "childSessionID": {
+            "type": "string",
+            "pattern": "^ses"
+          },
+          "startedAt": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "endedAt": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "status": {
+            "type": "string",
+            "enum": ["running", "paused", "completed", "failed", "cancelled"]
+          },
+          "note": {
+            "type": "string"
+          },
+          "wake": {
+            "$ref": "#/components/schemas/BackgroundWake"
+          },
+          "wakeFixed": {
+            "type": "boolean"
+          },
+          "resultMessageID": {
+            "type": "string"
+          },
+          "failureStartsTurn": {
+            "type": "boolean"
+          }
+        },
+        "required": ["id", "tool", "title", "startedAt", "status"],
+        "additionalProperties": false
+      },
+      "BackgroundWakeSwitched": {
+        "type": "object",
+        "properties": {
+          "wake": {
+            "$ref": "#/components/schemas/BackgroundWake"
+          },
+          "late": {
+            "type": "boolean"
+          }
+        },
+        "required": ["wake", "late"],
+        "additionalProperties": false
+      },
+      "NotFoundError": {
+        "type": "object",
+        "required": ["name", "data"],
+        "properties": {
+          "name": {
+            "type": "string",
+            "enum": ["NotFoundError"]
+          },
+          "data": {
+            "type": "object",
+            "required": ["message"],
+            "properties": {
+              "message": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      },
+      "SendNowRefusedError": {
+        "type": "object",
+        "properties": {
+          "_tag": {
+            "type": "string",
+            "enum": ["SendNowRefusedError"]
+          },
+          "sessionID": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string",
+            "enum": ["busy", "empty", "paused", "archived"]
+          },
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": ["_tag", "sessionID", "reason", "message"],
+        "additionalProperties": false
+      },
+      "OwnerSealed": {
+        "type": "object",
+        "properties": {
+          "_tag": {
+            "type": "string",
+            "enum": ["OwnerSealed"]
+          },
+          "generation": {
+            "type": "number"
+          }
+        },
+        "required": ["_tag", "generation"],
+        "additionalProperties": false
+      },
+      "ProtectedMessageHistoryError": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "enum": ["ProtectedMessageHistoryError"]
+          },
+          "data": {
+            "type": "object",
+            "properties": {
+              "code": {
+                "type": "string",
+                "enum": ["protected-message-history"]
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": ["code", "message"],
+            "additionalProperties": false
+          }
+        },
+        "required": ["name", "data"],
+        "additionalProperties": false
+      },
+      "ExecutionHomeElsewhereError": {
+        "type": "object",
+        "properties": {
+          "code": {
+            "type": "string",
+            "enum": ["execution-home-elsewhere"]
+          },
+          "sessionId": {
+            "type": "string"
+          },
+          "machineId": {
+            "type": "string"
+          },
+          "machine": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "hostname": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": ["code", "sessionId", "machineId", "machine", "hostname", "message"],
+        "additionalProperties": false
+      },
+      "AmbiguousSessionAuthorityError": {
+        "type": "object",
+        "properties": {
+          "code": {
+            "type": "string",
+            "enum": ["ambiguous-session-authority"]
+          },
+          "sessionId": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": ["code", "sessionId", "message"],
         "additionalProperties": false
       },
       "McpResource": {
@@ -27968,25 +28463,6 @@
         "required": ["name", "data"],
         "additionalProperties": false
       },
-      "NotFoundError": {
-        "type": "object",
-        "required": ["name", "data"],
-        "properties": {
-          "name": {
-            "type": "string",
-            "enum": ["NotFoundError"]
-          },
-          "data": {
-            "type": "object",
-            "required": ["message"],
-            "properties": {
-              "message": {
-                "type": "string"
-              }
-            }
-          }
-        }
-      },
       "AutoSwitchRoute": {
         "type": "object",
         "properties": {
@@ -28637,102 +29113,6 @@
         "required": ["ms"],
         "additionalProperties": false
       },
-      "ExecutionHomeElsewhereError": {
-        "type": "object",
-        "properties": {
-          "code": {
-            "type": "string",
-            "enum": ["execution-home-elsewhere"]
-          },
-          "sessionId": {
-            "type": "string"
-          },
-          "machineId": {
-            "type": "string"
-          },
-          "machine": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "hostname": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "message": {
-            "type": "string"
-          }
-        },
-        "required": ["code", "sessionId", "machineId", "machine", "hostname", "message"],
-        "additionalProperties": false
-      },
-      "AmbiguousSessionAuthorityError": {
-        "type": "object",
-        "properties": {
-          "code": {
-            "type": "string",
-            "enum": ["ambiguous-session-authority"]
-          },
-          "sessionId": {
-            "type": "string"
-          },
-          "message": {
-            "type": "string"
-          }
-        },
-        "required": ["code", "sessionId", "message"],
-        "additionalProperties": false
-      },
-      "OwnerSealed": {
-        "type": "object",
-        "properties": {
-          "_tag": {
-            "type": "string",
-            "enum": ["OwnerSealed"]
-          },
-          "generation": {
-            "type": "number"
-          }
-        },
-        "required": ["_tag", "generation"],
-        "additionalProperties": false
-      },
-      "ProtectedMessageHistoryError": {
-        "type": "object",
-        "properties": {
-          "name": {
-            "type": "string",
-            "enum": ["ProtectedMessageHistoryError"]
-          },
-          "data": {
-            "type": "object",
-            "properties": {
-              "code": {
-                "type": "string",
-                "enum": ["protected-message-history"]
-              },
-              "message": {
-                "type": "string"
-              }
-            },
-            "required": ["code", "message"],
-            "additionalProperties": false
-          }
-        },
-        "required": ["name", "data"],
-        "additionalProperties": false
-      },
       "SessionTransferPendingError": {
         "type": "object",
         "properties": {
@@ -29138,27 +29518,6 @@
           }
         },
         "required": ["_tag", "sessionID", "messageID", "reason", "message"],
-        "additionalProperties": false
-      },
-      "SendNowRefusedError": {
-        "type": "object",
-        "properties": {
-          "_tag": {
-            "type": "string",
-            "enum": ["SendNowRefusedError"]
-          },
-          "sessionID": {
-            "type": "string"
-          },
-          "reason": {
-            "type": "string",
-            "enum": ["busy", "empty", "paused", "archived"]
-          },
-          "message": {
-            "type": "string"
-          }
-        },
-        "required": ["_tag", "sessionID", "reason", "message"],
         "additionalProperties": false
       },
       "SessionPauseResult": {
@@ -30275,6 +30634,9 @@
           },
           {
             "$ref": "#/components/schemas/ShellBackgroundExited"
+          },
+          {
+            "$ref": "#/components/schemas/SessionBackgroundChanged"
           }
         ]
       },
@@ -40182,6 +40544,54 @@
         "required": ["id", "type", "data"],
         "additionalProperties": false
       },
+      "SessionBackgroundChanged": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^evt_"
+          },
+          "metadata": {
+            "type": "object"
+          },
+          "type": {
+            "type": "string",
+            "enum": ["session.background.changed"]
+          },
+          "durable": {
+            "type": "object",
+            "properties": {
+              "aggregateID": {
+                "type": "string"
+              },
+              "seq": {
+                "type": "integer"
+              },
+              "version": {
+                "type": "integer"
+              }
+            },
+            "required": ["aggregateID", "seq", "version"],
+            "additionalProperties": false
+          },
+          "location": {
+            "$ref": "#/components/schemas/LocationRef"
+          },
+          "data": {
+            "type": "object",
+            "properties": {
+              "sessionID": {
+                "type": "string",
+                "pattern": "^ses"
+              }
+            },
+            "required": ["sessionID"],
+            "additionalProperties": false
+          }
+        },
+        "required": ["id", "type", "data"],
+        "additionalProperties": false
+      },
       "QuestionV2Request": {
         "type": "object",
         "properties": {
@@ -43450,6 +43860,32 @@
               }
             },
             "required": ["sessionID", "id", "command", "status", "durationMs", "outputPath", "output"],
+            "additionalProperties": false
+          }
+        },
+        "required": ["id", "type", "properties"],
+        "additionalProperties": false
+      },
+      "EventSessionBackgroundChanged": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^evt_"
+          },
+          "type": {
+            "type": "string",
+            "enum": ["session.background.changed"]
+          },
+          "properties": {
+            "type": "object",
+            "properties": {
+              "sessionID": {
+                "type": "string",
+                "pattern": "^ses"
+              }
+            },
+            "required": ["sessionID"],
             "additionalProperties": false
           }
         },

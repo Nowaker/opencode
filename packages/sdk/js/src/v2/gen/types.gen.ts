@@ -99,6 +99,7 @@ export type Event =
   | EventShellBackgroundKept
   | EventShellBackgroundLines
   | EventShellBackgroundExited
+  | EventSessionBackgroundChanged
   | EventVibetermSessionCybersecPreservationUpdated
   | EventServerInstanceDisposed
 
@@ -1834,6 +1835,13 @@ export type GlobalEvent = {
       }
     | {
         id: string
+        type: "session.background.changed"
+        properties: {
+          sessionID: string
+        }
+      }
+    | {
+        id: string
         type: "vibeterm.session.cybersec_preservation.updated"
         properties: {
           version: 1
@@ -2601,7 +2609,7 @@ export type GlobalSession = {
 
 export type BackgroundCall = {
   /**
-   * The job, which `experimental.background.cancel` takes. For a subagent (`tool` is `task`), the ID its launch gave the model
+   * The job, which `experimental.background.cancel` takes. For a subagent (`tool` is `task`), the ID its launch gave the model. For what a plugin runs, the plugin's ID
    */
   id: string
   tool: string
@@ -2618,7 +2626,7 @@ export type BackgroundCall = {
 
 export type BackgroundCallStopped = {
   /**
-   * The job, which `experimental.background.cancel` takes. For a subagent (`tool` is `task`), the ID its launch gave the model
+   * The job, which `experimental.background.cancel` takes. For a subagent (`tool` is `task`), the ID its launch gave the model. For what a plugin runs, the plugin's ID
    */
   id: string
   tool: string
@@ -2632,9 +2640,74 @@ export type BackgroundCallStopped = {
   leftByStop: boolean
   childSessionID?: string
   /**
-   * True for a command whose process is gone, for a call that had ended by itself and for a subagent whose turn is over. Otherwise it was only told to stop: a command or a subagent had not ended after 10 seconds, and another tool can ignore it
+   * True for a command whose process is gone, for a call that had ended by itself and for a subagent whose turn is over or that its plugin told to stop. Otherwise it was only told to stop: a command or a subagent had not ended after 10 seconds, and another tool can ignore it
    */
   ended: boolean
+  unknown?: true
+}
+
+export type BackgroundWake = "turn" | "queue"
+
+export type BackgroundItem = {
+  id: string
+  tool: string
+  title: string
+  childSessionID?: string
+  startedAt: number
+  endedAt?: number
+  status: "running" | "paused" | "completed" | "failed" | "cancelled"
+  note?: string
+  wake?: BackgroundWake
+  wakeFixed?: boolean
+  resultMessageID?: string
+  failureStartsTurn?: boolean
+}
+
+export type BackgroundWakeSwitched = {
+  wake: BackgroundWake
+  late: boolean
+}
+
+export type NotFoundError = {
+  name: "NotFoundError"
+  data: {
+    message: string
+  }
+}
+
+export type SendNowRefusedError = {
+  _tag: "SendNowRefusedError"
+  sessionID: string
+  reason: "busy" | "empty" | "paused" | "archived"
+  message: string
+}
+
+export type OwnerSealed = {
+  _tag: "OwnerSealed"
+  generation: number
+}
+
+export type ProtectedMessageHistoryError = {
+  name: "ProtectedMessageHistoryError"
+  data: {
+    code: "protected-message-history"
+    message: string
+  }
+}
+
+export type ExecutionHomeElsewhereError = {
+  code: "execution-home-elsewhere"
+  sessionId: string
+  machineId: string
+  machine: string | null
+  hostname: string | null
+  message: string
+}
+
+export type AmbiguousSessionAuthorityError = {
+  code: "ambiguous-session-authority"
+  sessionId: string
+  message: string
 }
 
 export type McpResource = {
@@ -2963,13 +3036,6 @@ export type ProviderAuthError1 = {
   }
 }
 
-export type NotFoundError = {
-  name: "NotFoundError"
-  data: {
-    message: string
-  }
-}
-
 export type AutoSwitchRoute = {
   agent: string
   providerID: string
@@ -3166,34 +3232,6 @@ export type SessionRuntime = {
   ms: number
 }
 
-export type ExecutionHomeElsewhereError = {
-  code: "execution-home-elsewhere"
-  sessionId: string
-  machineId: string
-  machine: string | null
-  hostname: string | null
-  message: string
-}
-
-export type AmbiguousSessionAuthorityError = {
-  code: "ambiguous-session-authority"
-  sessionId: string
-  message: string
-}
-
-export type OwnerSealed = {
-  _tag: "OwnerSealed"
-  generation: number
-}
-
-export type ProtectedMessageHistoryError = {
-  name: "ProtectedMessageHistoryError"
-  data: {
-    code: "protected-message-history"
-    message: string
-  }
-}
-
 export type SessionTransferPendingError = {
   _tag: "SessionTransferPendingError"
   sessionID: string
@@ -3321,13 +3359,6 @@ export type PromptNotQueuedError = {
   sessionID: string
   messageID: string
   reason: "idle" | "started"
-  message: string
-}
-
-export type SendNowRefusedError = {
-  _tag: "SendNowRefusedError"
-  sessionID: string
-  reason: "busy" | "empty" | "paused" | "archived"
   message: string
 }
 
@@ -3689,6 +3720,7 @@ export type V2Event =
   | ShellBackgroundKept
   | ShellBackgroundLines
   | ShellBackgroundExited
+  | SessionBackgroundChanged
 
 export type V2EventStream = string
 
@@ -7007,6 +7039,23 @@ export type ShellBackgroundExited = {
   }
 }
 
+export type SessionBackgroundChanged = {
+  id: string
+  metadata?: {
+    [key: string]: unknown
+  }
+  type: "session.background.changed"
+  durable?: {
+    aggregateID: string
+    seq: number
+    version: number
+  }
+  location?: LocationRef
+  data: {
+    sessionID: string
+  }
+}
+
 export type QuestionV2Request = {
   id: string
   sessionID: string
@@ -8043,6 +8092,14 @@ export type EventShellBackgroundExited = {
   }
 }
 
+export type EventSessionBackgroundChanged = {
+  id: string
+  type: "session.background.changed"
+  properties: {
+    sessionID: string
+  }
+}
+
 export type EventVibetermSessionCybersecPreservationUpdated = {
   id: string
   type: "vibeterm.session.cybersec_preservation.updated"
@@ -9006,6 +9063,37 @@ export type ExperimentalSessionListResponses = {
 
 export type ExperimentalSessionListResponse = ExperimentalSessionListResponses[keyof ExperimentalSessionListResponses]
 
+export type ExperimentalBackgroundListData = {
+  body?: never
+  path: {
+    sessionID: string
+  }
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/experimental/session/{sessionID}/background"
+}
+
+export type ExperimentalBackgroundListErrors = {
+  /**
+   * Bad request
+   */
+  400: BadRequestError
+}
+
+export type ExperimentalBackgroundListError = ExperimentalBackgroundListErrors[keyof ExperimentalBackgroundListErrors]
+
+export type ExperimentalBackgroundListResponses = {
+  /**
+   * What runs outside the session's turn
+   */
+  200: Array<BackgroundItem>
+}
+
+export type ExperimentalBackgroundListResponse =
+  ExperimentalBackgroundListResponses[keyof ExperimentalBackgroundListResponses]
+
 export type ExperimentalSessionBackgroundData = {
   body?: never
   path: {
@@ -9095,13 +9183,93 @@ export type ExperimentalSessionStopLeftError =
 
 export type ExperimentalSessionStopLeftResponses = {
   /**
-   * Every call it told to stop, and whether it has ended for certain
+   * Every call it told to stop, and every ID in `calls`, and whether it has ended
    */
   200: Array<BackgroundCallStopped>
 }
 
 export type ExperimentalSessionStopLeftResponse =
   ExperimentalSessionStopLeftResponses[keyof ExperimentalSessionStopLeftResponses]
+
+export type ExperimentalBackgroundChangedData = {
+  body?: never
+  path: {
+    sessionID: string
+  }
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/experimental/session/{sessionID}/background/changed"
+}
+
+export type ExperimentalBackgroundChangedErrors = {
+  /**
+   * Bad request
+   */
+  400: BadRequestError
+}
+
+export type ExperimentalBackgroundChangedError =
+  ExperimentalBackgroundChangedErrors[keyof ExperimentalBackgroundChangedErrors]
+
+export type ExperimentalBackgroundChangedResponses = {
+  /**
+   * Viewers were told
+   */
+  200: boolean
+}
+
+export type ExperimentalBackgroundChangedResponse =
+  ExperimentalBackgroundChangedResponses[keyof ExperimentalBackgroundChangedResponses]
+
+export type ExperimentalBackgroundWakeData = {
+  body?: {
+    wake: BackgroundWake
+  }
+  path: {
+    sessionID: string
+    itemID: string
+  }
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/experimental/session/{sessionID}/background/{itemID}/wake"
+}
+
+export type ExperimentalBackgroundWakeErrors = {
+  /**
+   * BadRequest | InvalidRequestError
+   */
+  400: EffectHttpApiErrorBadRequest | InvalidRequestError
+  /**
+   * NotFoundError
+   */
+  404: NotFoundError
+  /**
+   * SendNowRefusedError | OwnerSealed | ProtectedMessageHistoryError | ConflictError | ExecutionHomeElsewhereError | AmbiguousSessionAuthorityError
+   */
+  409:
+    | SendNowRefusedError
+    | OwnerSealed
+    | ProtectedMessageHistoryError
+    | ConflictError
+    | ExecutionHomeElsewhereError
+    | AmbiguousSessionAuthorityError
+}
+
+export type ExperimentalBackgroundWakeError = ExperimentalBackgroundWakeErrors[keyof ExperimentalBackgroundWakeErrors]
+
+export type ExperimentalBackgroundWakeResponses = {
+  /**
+   * What the item's result does now
+   */
+  200: BackgroundWakeSwitched
+}
+
+export type ExperimentalBackgroundWakeResponse =
+  ExperimentalBackgroundWakeResponses[keyof ExperimentalBackgroundWakeResponses]
 
 export type ExperimentalBackgroundCancelData = {
   body?: never
