@@ -150,6 +150,20 @@ Checks of `e198e8c94b` on desktop (Linux), 2026-12-29:
 - Through a running opencode with scratch data: a session changed a file, then the folder was replaced by a link by hand. Undo was refused before and now keeps the link and says so.
 - Not run on Windows, where a junction may behave differently.
 
+Checks of `b197ee886b` to `c19bef9b1e` on desktop (Linux), 2026-12-29:
+
+- `bun run typecheck` in `packages/opencode`: clean for each commit.
+- The new tests failed without the changes.
+- `test/snapshot`, `revert-compact`, `async-snapshot`, `snapshot-tool-race` and `snapshot-preflight`: 254 pass, 3 skip and 1 fail, the test that `c201357864` fixes. With that commit's change it passes. `recover.test.ts` passes.
+- Through a running opencode with scratch data and a stand-in for the model:
+
+| Case | `ec5a181f05` | `c19bef9b1e` |
+|---|---|---|
+| Session moved to a subfolder between undo and redo | the undone files outside it stay undone, no message | they come back; one edited since stays and is named |
+| Redo of one of two prompts while git fails | names the file only | also says that a redo of all tries again |
+| Content of one file gone from the store, another name has a line break | the file is deleted | the file stays, redo says so |
+| Undone step dropped the `.env` rule and replaced a link by a folder | the undo diff shows the content of `.env` | it does not |
+
 ## Build and install
 
 - Build command: not run
@@ -177,6 +191,12 @@ Checks of `e198e8c94b` on desktop (Linux), 2026-12-29:
 - `3120e231d5` - Leave the content of ignored files out of the undo diff
 - `429a82d995` - Keep a file that was once too large for a snapshot
 - `e198e8c94b` - A link in place of a folder no longer stops the snapshots
+- `b197ee886b` - A line break in one name no longer turns off the check for missing content
+- `aeccfc1f4e` - A redo of one of several prompts says when git put no file back
+- `a3b4f42f4c` - Redo brings back files outside the session's present folder
+- `076dd04b73` - The undo diff leaks no ignored content through links or colours
+- `43c19c877c` - `recover --delete --project` leaves an undo that has not finished
+- `c19bef9b1e` - A saved undo goes by its folder, not by the id in its record
 - Required trailer: `AI-Session-ID: ses_d6592fd18ffelC1AL9Kxpn221f`
 
 ## Unknowns and blocked verification
