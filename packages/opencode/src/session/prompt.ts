@@ -2834,7 +2834,7 @@ const layer = Layer.effect(
       requested.set(sessionID, pending)
       for (const request of requests) pending.add(request)
       const unmet = () => requests.some(({ messageID, run }) => !run?.seen.has(messageID) && !withdrawn(sessionID).has(messageID))
-      yield* drive(sessionID, undefined, unmet, true, undefined, queued, true).pipe(
+      yield* announced(sessionID, (start) => drive(sessionID, undefined, unmet, true, start, queued, true)).pipe(
         Effect.catchCause((cause) =>
           Effect.gen(function* () {
             yield* Effect.logError("send now failed", { sessionID, cause })
@@ -4802,6 +4802,15 @@ const layer = Layer.effect(
         Busy.track("session.start", { session: sessionID, root: true }),
       )
     })
+
+    // For a run nobody admitted a prompt for. Until it is registered, which reads the database and the disk first, a Stop
+    // finds only this.
+    const announced = <A, E, R>(sessionID: SessionID, begin: (start: Starting) => Effect.Effect<A, E, R>) =>
+      Effect.suspend(() => {
+        const start: Starting = { sessionID, stopped: false, idles: false }
+        starting.add(start)
+        return begin(start).pipe(Effect.ensuring(leaveStart(start)))
+      })
 
     // A pause release showed the session as busy for a run to come. One that never came leaves nobody else to end that.
     const leaveStart = (start: Starting) =>
@@ -6914,10 +6923,12 @@ const layer = Layer.effect(
     const loop: Interface["loop"] = Effect.fn("SessionPrompt.loop")(function* (
       input: LoopInput,
     ) {
-      yield* sessions.requireExecutionHome(input.sessionID)
-      // A caller that stored its own input first, like a compaction request, needs it answered like a prompt.
-      const newest = yield* sessions.findMessage(input.sessionID, (msg) => msg.info.role === "user").pipe(Effect.orDie)
-      return yield* drive(input.sessionID, Option.isSome(newest) ? newest.value.info.id : undefined)
+      return yield* announced(input.sessionID, Effect.fnUntraced(function* (start) {
+        yield* sessions.requireExecutionHome(input.sessionID)
+        // A caller that stored its own input first, like a compaction request, needs it answered like a prompt.
+        const newest = yield* sessions.findMessage(input.sessionID, (msg) => msg.info.role === "user").pipe(Effect.orDie)
+        return yield* drive(input.sessionID, Option.isSome(newest) ? newest.value.info.id : undefined, undefined, false, start)
+      }))
     })
 
     /*
@@ -7060,7 +7071,8 @@ const layer = Layer.effect(
 
         if (settled.wake) {
           announceArrival(settled.wake, false)
-          yield* OwnerQuiescence.fork(drive(sessionID, messageID).pipe(Effect.interruptible), scope)
+          yield* OwnerQuiescence.fork(
+            announced(sessionID, (start) => drive(sessionID, messageID, undefined, false, start)).pipe(Effect.interruptible), scope)
         }
         return settled.result
       },
