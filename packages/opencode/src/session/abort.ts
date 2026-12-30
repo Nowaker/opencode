@@ -43,15 +43,20 @@ function newestAhead(sessionID: SessionID | undefined, now: number) {
   storedAhead.delete(sessionID)
 }
 
+/** A cancel that comes now, of the run `state` belongs to or, with nothing read, of a session without one. */
+export function canceledNow(state: Pick<State, "sessionID" | "newest">, endsTurn: boolean): NonNullable<State["canceled"]> {
+  const at = Date.now()
+  // What came in while a step ran, such as a /compact, is behind what the run has read, and is canceled with it.
+  const newest = Math.max(state.newest ?? 0, newestAhead(state.sessionID, at) ?? 0)
+  return { at, ...(newest > 0 && { newest }), endsTurn }
+}
+
 /** Records a cancel, unless something stopped the run before it. */
 export function markCanceled(state: State, options: CancelOptions = {}) {
   if (state.metadata) return
   const { endsTurn = false, ...asked } = options
   state.metadata = { cause: "cancel", ...asked, ...(endsTurn && { endsTurn }) }
-  const at = Date.now()
-  // What came in while a step ran, such as a /compact, is behind what the run has read, and is canceled with it.
-  const newest = Math.max(state.newest ?? 0, newestAhead(state.sessionID, at) ?? 0)
-  state.canceled = { at, ...(newest > 0 && { newest }), endsTurn }
+  state.canceled = canceledNow(state, endsTurn)
 }
 
 /**

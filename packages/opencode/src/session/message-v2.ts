@@ -1076,6 +1076,21 @@ function resolveAnchor(db: Database.Interface["db"], sessionID: SessionID, value
   })
 }
 
+/** The IDs of the messages after `messageID`, oldest first, from the index alone. */
+export const idsAfter = Effect.fnUntraced(function* (input: { sessionID: SessionID; messageID: MessageID }) {
+  const { db } = yield* Database.Service
+  const rows = yield* db
+    .select({ id: MessageTable.id })
+    .from(MessageTable)
+    .where(
+      and(eq(MessageTable.session_id, input.sessionID), newer(yield* resolveAnchor(db, input.sessionID, input.messageID))),
+    )
+    .orderBy(asc(MessageTable.time_created), asc(MessageTable.id))
+    .all()
+    .pipe(Effect.orDie)
+  return rows.map((row) => row.id)
+})
+
 export function stream(sessionID: SessionID) {
   return scanNewest(sessionID)
 }

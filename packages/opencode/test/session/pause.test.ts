@@ -9,7 +9,7 @@ import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { expect, spyOn } from "bun:test"
-import { Cause, Clock, Context, Deferred, Duration, Effect, Exit, Fiber, Layer, Option, Schedule, Tracer } from "effect"
+import { Cause, Clock, Context, Deferred, Duration, Effect, Exit, Fiber, Layer, Option, Result, Schedule, Tracer } from "effect"
 import path from "path"
 import { Busy } from "@/busy"
 import { DatabaseTransaction } from "@opencode-ai/core/database/transaction"
@@ -128,10 +128,10 @@ const lsp = Layer.succeed(
 /*
  * A loop that stopped at its step boundary still finishes its step before its run ends: it waits for the step's
  * snapshots, which took 13s on m4max on 2026-11-16. `hold` keeps that settle open for a paused session that has
- * stopped, so a test can unpause it inside that window.
+ * stopped, so a test can unpause it inside that window. With `unpaused` it holds the next settle of any session.
  */
 const settleHold: {
-  current?: { readonly reached: Deferred.Deferred<void>; readonly release: Deferred.Deferred<void> }
+  current?: { readonly reached: Deferred.Deferred<void>; readonly release: Deferred.Deferred<void>; readonly unpaused?: true }
 } = {}
 // Completed when the loop waits for a session's snapshots while its pause is still pending.
 const settleWatch: { pending?: Deferred.Deferred<void> } = {}
@@ -151,7 +151,7 @@ const heldSettle = LayerNode.make({
             const hold = settleHold.current
             const pause = watch || hold ? yield* pauses.get(sessionID) : undefined
             if (watch && pause?.state === "pending") yield* Deferred.succeed(watch, undefined)
-            if (hold && pause?.stoppedAt !== undefined) {
+            if (hold && (hold.unpaused || pause?.stoppedAt !== undefined)) {
               settleHold.current = undefined
               yield* Deferred.succeed(hold.reached, undefined)
               yield* Deferred.await(hold.release)
@@ -305,6 +305,10 @@ const BeforeChildren = Context.Reference<(sessionID: SessionID) => Effect.Effect
 const BeforeFindMessage = Context.Reference("test/BeforeFindMessage", {
   defaultValue: () => Effect.void,
 })
+// A run reads its session right after it chose its input, before it uses up what a lifted pause left.
+const BeforeGet = Context.Reference("test/BeforeGet", {
+  defaultValue: () => Effect.void,
+})
 const heldReads = LayerNode.make({
   service: Session.Service,
   layer: Layer.effect(
@@ -317,6 +321,7 @@ const heldReads = LayerNode.make({
           Effect.flatMap(BeforeChildren, (beforeChildren) => beforeChildren(sessionID)).pipe(
             Effect.andThen(real.children(sessionID)),
           ),
+        get: (sessionID) => Effect.flatMap(BeforeGet, (beforeGet) => beforeGet).pipe(Effect.andThen(real.get(sessionID))),
         findMessage: (...args) =>
           Effect.flatMap(BeforeFindMessage, (beforeFindMessage) => beforeFindMessage).pipe(
             Effect.andThen(real.findMessage(...args)),
@@ -3291,9 +3296,7 @@ fileBacked.instance("unpaused inbox guard refuses a pause committed while admiss
     const ctx = yield* setup()
     const sessionID = ctx.chat.id
     const { db } = yield* Database.Service
-    const paths = yield* db.all<{ name: string; file: string }>(sql`PRAGMA database_list`)
-    const filename = paths.find((entry) => entry.name === "main")?.file
-    if (!filename) throw new Error("expected a file-backed admission database")
+    const filename = yield* databaseFile
     // Let the engine retry in Effect instead of blocking the main thread that holds the other connection.
     yield* db.run("PRAGMA busy_timeout = 0")
     const { Database: SqliteDatabase } = yield* Effect.promise(() => import("bun:sqlite"))
@@ -3874,7 +3877,18 @@ it.instance(
       yield* Effect.addFinalizer(() => Deferred.succeed(tail, undefined))
       yield* ctx.llm.push(reply().wait(Effect.runPromise(Deferred.await(tail))).tool("read", { filePath: note }))
       const childInput = text(active.id, "active child work")
-      const childTurn = yield* ctx.prompt.prompt(childInput).pipe(Effect.forkChild)
+      // A paused subagent also looks every 2 seconds whether its pause is gone. Never here: the unpause has to wake it.
+      const clock = yield* Clock.Clock
+      const childTurn = yield* ctx.prompt.prompt(childInput).pipe(
+        Effect.provideService(Clock.Clock, {
+          currentTimeMillis: clock.currentTimeMillis,
+          currentTimeNanos: clock.currentTimeNanos,
+          currentTimeMillisUnsafe: () => clock.currentTimeMillisUnsafe(),
+          currentTimeNanosUnsafe: () => clock.currentTimeNanosUnsafe(),
+          sleep: (duration) => (Duration.toMillis(duration) === 2_000 ? Effect.never : clock.sleep(duration)),
+        }),
+        Effect.forkChild,
+      )
       yield* awaitWithTimeout(ctx.llm.wait(3), "the grandchild did not reach its provider")
 
       yield* ctx.llm.push(httpError(429, refusalBody))
@@ -3899,7 +3913,11 @@ it.instance(
       const rootPause = yield* ctx.pauses.get(root)
       if (!rootPause) throw new Error("expected the root to remain parked")
       yield* ctx.prompt.unpause({ sessionID: root, expectedPauseAt: rootPause.at, expectedPauseSource: rootPause.source })
-      const answer = yield* awaitWithTimeout(Fiber.join(childTurn), "unpause did not finish the original grandchild turn")
+      const answer = yield* awaitWithTimeout(
+        Fiber.join(childTurn),
+        "unpause did not finish the original grandchild turn",
+        "60 seconds",
+      )
       expect(answer.info).toMatchObject({ role: "assistant", parentID: childInput.messageID })
       expect(answerTexts([answer])).toEqual(["grandchild recovered"])
       expect(toolParts(yield* ctx.sessions.messages({ sessionID: active.id })).map((part) => part.state.status)).toEqual([
@@ -4276,15 +4294,11 @@ it.instance(
  * event loop to other fibers between them holds the lock for as long as that other work takes: on a swapping m2pro
  * (2026-12-21/22) admission held it 56 s over 56 statements and an unpause 62 s over 45.
  */
-fileBacked.instance("prompt admission and unpause do not give the event loop away while they hold the writer", () =>
+fileBacked.instance("pause, unpause, prompt admission and run start do not give the event loop away while they hold the writer", () =>
   Effect.gen(function* () {
     const ctx = yield* setup()
     const sessionID = ctx.chat.id
-    const { db } = yield* Database.Service
-    const filename = (yield* db.all<{ name: string; file: string }>(sql`PRAGMA database_list`)).find(
-      (entry) => entry.name === "main",
-    )?.file
-    if (!filename) throw new Error("expected a file-backed admission database")
+    const filename = yield* databaseFile
 
     const { holds } = yield* writerDispatches(
       filename,
@@ -4301,69 +4315,224 @@ fileBacked.instance("prompt admission and unpause do not give the event loop awa
 
     const admission = holds.filter((hold) => hold.operation?.startsWith("SessionPrompt.createUserMessage"))
     const unpause = holds.filter((hold) => hold.operation?.startsWith("SessionPrompt.unpause"))
-    expect(admission.length).toBeGreaterThan(0)
-    expect(unpause.length).toBeGreaterThan(0)
-    expect([...admission, ...unpause].map((hold) => hold.dispatches)).toEqual([...admission, ...unpause].map(() => 0))
+    const pause = holds.filter((hold) => hold.operation?.startsWith("SessionPrompt.pause"))
+    const execution = holds.filter((hold) => hold.operation?.startsWith("Session.recordExecution"))
+    for (const operation of [admission, unpause, pause, execution]) {
+      expect(operation.length).toBeGreaterThan(0)
+      expect(operation.map((hold) => hold.dispatches)).toEqual(operation.map(() => 0))
+    }
   }),
   60_000,
 )
 
 /*
- * An unpause with a selection reads the history before it takes the writer. When the history moves on in between,
- * reading it again under the lock held the writer for as long as a long session takes to read; it is read again
- * outside the lock instead.
+ * Runs `work` against a second connection, standing in for another engine, that holds the writer whenever `work` asks
+ * for it. Each time the engine waits, the next of `moves` changes the session and lets the writer go; it is taken
+ * again the moment the engine's own transaction ends, so every retry meets the next move.
  */
-fileBacked.instance("unpause rereads a history that changed while it waited for the writer outside the lock", () =>
+const whileMoving = <A, E, R>(
+  moves: readonly ((writer: import("bun:sqlite").Database) => Effect.Effect<void>)[],
+  work: Effect.Effect<A, E, R>,
+) =>
   Effect.gen(function* () {
-    const ctx = yield* setup()
-    const sessionID = ctx.chat.id
     const { db } = yield* Database.Service
-    const filename = (yield* db.all<{ name: string; file: string }>(sql`PRAGMA database_list`)).find(
-      (entry) => entry.name === "main",
-    )?.file
-    if (!filename) throw new Error("expected a file-backed admission database")
-    yield* longHistory(sessionID, 1500, 100)
-    yield* ctx.prompt.pause({ sessionID, source: { kind: "tui" } })
-    const held = text(sessionID, "held")
-    yield* ctx.prompt.prompt(held)
-    yield* ctx.llm.text("resumed")
+    const filename = yield* databaseFile
     // Let the engine retry in Effect instead of blocking the main thread that holds the other connection.
     yield* db.run("PRAGMA busy_timeout = 0")
     const { Database: SqliteDatabase } = yield* Effect.promise(() => import("bun:sqlite"))
     using writer = new SqliteDatabase(filename, { create: false })
     const clock = yield* Clock.Clock
-    writer.run("BEGIN IMMEDIATE")
-
-    const { holds } = yield* underLock(
-      ctx.prompt.unpause({ sessionID, selection: { agent: "plan", model: other } }).pipe(
-        Effect.provideService(Clock.Clock, {
-          currentTimeMillis: clock.currentTimeMillis,
-          currentTimeNanos: clock.currentTimeNanos,
-          currentTimeMillisUnsafe: () => clock.currentTimeMillisUnsafe(),
-          currentTimeNanosUnsafe: () => clock.currentTimeNanosUnsafe(),
-          sleep: (duration) =>
-            Effect.sync(() => {
-              if (!writer.inTransaction) return
-              writer.run("UPDATE message SET time_updated = time_updated + 1 WHERE id = ?", [held.messageID])
-              writer.run("COMMIT")
-            }).pipe(Effect.andThen(clock.sleep(duration))),
-        }),
-      ),
-    )
-    yield* ctx.llm.wait(1)
-    yield* idle(sessionID)
-
-    expect(writer.inTransaction).toBe(false)
-    const unpause = holds.filter((hold) => hold.operation?.startsWith("SessionPrompt.unpause"))
-    expect(unpause.length).toBeGreaterThan(0)
-    expect(Math.max(...unpause.map((hold) => hold.statements))).toBeLessThanOrEqual(80)
-    expect((yield* MessageV2.get({ sessionID, messageID: held.messageID })).info).toMatchObject({
-      agent: "plan",
-      model: other,
+    const holds: WriteHold.Released[] = []
+    let moved = 0
+    const stop = WriteHold.observe((hold) => {
+      holds.push(hold)
+      if (moved < moves.length && !writer.inTransaction) writer.run("BEGIN IMMEDIATE")
     })
-  }),
+    writer.run("BEGIN IMMEDIATE")
+    const result = yield* work.pipe(
+      Effect.provideService(Clock.Clock, {
+        currentTimeMillis: clock.currentTimeMillis,
+        currentTimeNanos: clock.currentTimeNanos,
+        currentTimeMillisUnsafe: () => clock.currentTimeMillisUnsafe(),
+        currentTimeNanosUnsafe: () => clock.currentTimeNanosUnsafe(),
+        // A refused BEGIN backs off for some milliseconds; Effect.retry's own sleep between attempts lasts zero.
+        sleep: (duration) =>
+          Effect.suspend(() =>
+            writer.inTransaction && Duration.toMillis(duration) > 0 ? moves[moved++](writer) : Effect.void,
+          ).pipe(
+            Effect.provideService(Clock.Clock, clock),
+            Effect.andThen(clock.sleep(duration)),
+          ),
+      }),
+      Effect.result,
+      Effect.ensuring(Effect.sync(stop)),
+    )
+    return { result, holds, moved }
+  })
+
+// Another engine writes the session's newest message, so a history read before that is out of date.
+const touchNewest = (sessionID: SessionID) => (writer: import("bun:sqlite").Database) =>
+  Effect.sync(() => {
+    writer.run(
+      `UPDATE message SET time_updated = time_updated + 1 WHERE id =
+        (SELECT id FROM message WHERE session_id = ? ORDER BY time_created DESC, id DESC LIMIT 1)`,
+      [sessionID],
+    )
+    writer.run("COMMIT")
+  })
+
+const heldBy = (holds: readonly WriteHold.Released[], operation: string) =>
+  holds.filter((hold) => hold.operation?.startsWith(operation)).map((hold) => hold.statements)
+
+const pausedLongSession = Effect.gen(function* () {
+  const ctx = yield* setup()
+  const sessionID = ctx.chat.id
+  yield* longHistory(sessionID, 1500, 100)
+  yield* ctx.prompt.pause({ sessionID, source: { kind: "tui" } })
+  const held = text(sessionID, "held")
+  yield* ctx.prompt.prompt(held)
+  return { ...ctx, sessionID, held, selection: { agent: "plan", model: other } }
+})
+
+/*
+ * An unpause with a selection reads the history before it takes the writer. When the history moves on in between,
+ * reading it again under the lock held the writer, and since those transactions stopped yielding the whole engine,
+ * for as long as a long session takes to read. It is read again outside the lock, however many times it moves.
+ */
+for (const moves of [1, 3])
+  fileBacked.instance(
+    `unpause rereads a history that moved ${moves}x before it got the writer outside the lock`,
+    () =>
+      Effect.gen(function* () {
+        const ctx = yield* pausedLongSession
+        yield* ctx.llm.text("resumed")
+
+        const { result, holds, moved } = yield* whileMoving(
+          Array.from({ length: moves }, () => touchNewest(ctx.sessionID)),
+          ctx.prompt.unpause({ sessionID: ctx.sessionID, selection: ctx.selection }),
+        )
+        yield* ctx.llm.wait(1)
+        yield* idle(ctx.sessionID)
+
+        expect(result).toMatchObject({ _tag: "Success", success: { changed: true } })
+        expect(moved).toBe(moves)
+        const unpause = heldBy(holds, "SessionPrompt.unpause")
+        // One rolled-back transaction per move, then the one that released the pause.
+        expect(unpause).toHaveLength(moves + 1)
+        expect(Math.max(...unpause)).toBeLessThanOrEqual(80)
+        expect((yield* MessageV2.get({ sessionID: ctx.sessionID, messageID: ctx.held.messageID })).info).toMatchObject(
+          ctx.selection,
+        )
+      }),
+    120_000,
+  )
+
+fileBacked.instance(
+  "unpause gives up on a history that never stops moving and leaves the pause in place",
+  () =>
+    Effect.gen(function* () {
+      const ctx = yield* pausedLongSession
+      const pause = yield* ctx.pauses.get(ctx.sessionID)
+
+      const { result, holds, moved } = yield* whileMoving(
+        Array.from({ length: 50 }, () => touchNewest(ctx.sessionID)),
+        ctx.prompt.unpause({ sessionID: ctx.sessionID, selection: ctx.selection }),
+      )
+
+      expect(result).toMatchObject({ _tag: "Failure", failure: { _tag: "PauseChangedError" } })
+      if (Result.isFailure(result)) expect(result.failure).toBeInstanceOf(SessionPrompt.HistoryMoved)
+      expect(moved).toBeLessThan(50)
+      expect(Math.max(...heldBy(holds, "SessionPrompt.unpause"))).toBeLessThanOrEqual(80)
+      expect(yield* ctx.pauses.get(ctx.sessionID)).toEqual(pause)
+      expect((yield* MessageV2.get({ sessionID: ctx.sessionID, messageID: ctx.held.messageID })).info).toMatchObject({
+        agent: "build",
+        model: ref,
+      })
+      expect(yield* ctx.llm.calls).toBe(0)
+    }),
   120_000,
 )
+
+fileBacked.instance(
+  "an unpause that lands between another's attempts is the only one that resumes the turn",
+  () =>
+    Effect.gen(function* () {
+      const ctx = yield* pausedLongSession
+      yield* ctx.llm.text("resumed")
+      const competing = yield* Deferred.make<SessionPrompt.UnpauseResult>()
+
+      const { result, moved } = yield* whileMoving(
+        [
+          touchNewest(ctx.sessionID),
+          (writer) =>
+            Effect.gen(function* () {
+              writer.run("COMMIT")
+              yield* Deferred.succeed(
+                competing,
+                yield* ctx.prompt.unpause({ sessionID: ctx.sessionID, selection: ctx.selection }).pipe(Effect.orDie),
+              )
+            }),
+        ],
+        ctx.prompt.unpause({ sessionID: ctx.sessionID, selection: { agent: "build", model: ref } }),
+      )
+      yield* ctx.llm.wait(1)
+      yield* idle(ctx.sessionID)
+
+      expect(moved).toBe(2)
+      expect(yield* Deferred.await(competing)).toMatchObject({ changed: true })
+      expect(result).toMatchObject({ _tag: "Success", success: { changed: false, deferred: 0 } })
+      expect(yield* ctx.pauses.get(ctx.sessionID)).toBeUndefined()
+      expect((yield* MessageV2.get({ sessionID: ctx.sessionID, messageID: ctx.held.messageID })).info).toMatchObject(
+        ctx.selection,
+      )
+      expect(yield* ctx.llm.calls).toBe(1)
+    }),
+  120_000,
+)
+
+for (const moves of [1, 50])
+  fileBacked.instance(
+    `discard never reads a history that moved ${moves}x under the lock`,
+    () =>
+      Effect.gen(function* () {
+        const ctx = yield* pausedLongSession
+        const answer = (yield* ctx.sessions.messages({ sessionID: ctx.sessionID, limit: 10 })).findLast(
+          (msg) => msg.info.role === "assistant",
+        )
+        if (!answer) throw new Error("expected an assistant message")
+        const part = {
+          id: PartID.ascending(),
+          sessionID: ctx.sessionID,
+          messageID: answer.info.id,
+          type: "tool" as const,
+          tool: "bash",
+          callID: "call_deferred",
+          state: { status: "pending" as const, input: {}, raw: "", metadata: SessionPause.deferredResult(1).metadata },
+        }
+        yield* ctx.sessions.updatePart(part)
+
+        const { result, holds, moved } = yield* whileMoving(
+          Array.from({ length: moves }, () => touchNewest(ctx.sessionID)),
+          ctx.prompt.discard({ sessionID: ctx.sessionID }),
+        )
+
+        const discard = heldBy(holds, "SessionPrompt.discard")
+        expect(Math.max(...discard)).toBeLessThanOrEqual(80)
+        const stored = (yield* ctx.sessions.messages({ sessionID: ctx.sessionID })).flatMap((msg) => msg.parts)
+          .find((item) => item.id === part.id)
+        if (moves > 1) {
+          expect(result).toMatchObject({ _tag: "Failure", failure: { _tag: "PauseChangedError" } })
+          if (Result.isFailure(result)) expect(result.failure).toBeInstanceOf(SessionPrompt.HistoryMoved)
+          expect(moved).toBeLessThan(moves)
+          expect(stored).toMatchObject({ state: { status: "pending" } })
+          return
+        }
+        expect(result).toMatchObject({ _tag: "Success", success: { discarded: 1 } })
+        expect(discard).toHaveLength(2)
+        expect(stored).toMatchObject({ state: { status: "error", error: "not run: discarded by /discard" } })
+      }),
+    120_000,
+  )
 
 const databaseFile = Effect.gen(function* () {
   const { db } = yield* Database.Service
@@ -5049,6 +5218,645 @@ for (const step of ["kept", "dropped"] as const) {
     60_000,
   )
 }
+
+/** What a cancel marked in a session with one step and one compaction that was due. */
+const cancelMarks = (ctx: { sessions: Session.Interface }, sessionID: SessionID) =>
+  ctx.sessions.messages({ sessionID }).pipe(Effect.map((messages) => ({
+    ended: assistants(messages).map(({ info }) => info.role === "assistant" && info.ended),
+    compaction: messages.some((msg) => msg.parts.some(
+      (part) => part.type === "text" && part.metadata?.compaction_canceled !== undefined)),
+  })))
+
+fileBacked.instance("a Stop while another process keeps a run from being recorded ends the turn left between two steps", () =>
+  Effect.gen(function* () {
+    const ctx = yield* refusedAfterTool(() => Effect.void)
+    const { sessionID } = ctx
+    yield* ctx.pauses.write(sessionID, undefined)
+    yield* (yield* SessionCompaction.Service).create({ sessionID, agent: "build", model: ref, auto: true })
+    const calls = yield* ctx.llm.calls
+    const writer = yield* newSqlite(yield* databaseFile)
+    const waiting = yield* Deferred.make<void>()
+    const stop = DatabaseTransaction.observeWait(() => {
+      Effect.runSync(Deferred.succeed(waiting, undefined))
+      return () => {}
+    })
+    yield* Effect.addFinalizer(() => Effect.sync(stop))
+    const marked = yield* Effect.acquireRelease(
+      Effect.sync(() => spyOn(SessionAbort, "markCanceled")),
+      (spy) => Effect.sync(() => spy.mockRestore()),
+    )
+    writer.run("BEGIN IMMEDIATE")
+    const run = yield* ctx.prompt.loop({ sessionID }).pipe(Effect.forkScoped)
+    // Added after the fork, so a failed check frees the writer before the scope waits for the run.
+    yield* Effect.addFinalizer(() => Effect.sync(() => {
+      if (writer.inTransaction) writer.run("ROLLBACK")
+    }))
+    yield* awaitWithTimeout(Deferred.await(waiting), "the run never waited for the writer", "15 seconds")
+    const cancel = yield* ctx.prompt.cancel(sessionID, { requester: "tui", endsTurn: true }).pipe(Effect.forkScoped)
+    yield* pollWithTimeout(Effect.sync(() => marked.mock.calls.length > 0 || undefined), "the cancel never reached the run")
+    writer.run("ROLLBACK")
+    yield* awaitWithTimeout(Fiber.join(cancel), "Stop never returned", "15 seconds")
+    yield* awaitWithTimeout(Fiber.await(run), "the stopped run never ended", "15 seconds")
+    expect(yield* cancelMarks(ctx, sessionID)).toEqual({ ended: ["cancel"], compaction: true })
+    expect(yield* ctx.llm.calls).toBe(calls)
+  }),
+  { git: true },
+  60_000,
+)
+
+it.instance("a prompt after a Stop with nothing to mark does not wait for a background subagent to end", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const sessionID = ctx.chat.id
+    const background = yield* BackgroundJob.Service
+    const [running, ending, end] = yield* Effect.all([Deferred.make<void>(), Deferred.make<void>(), Deferred.make<void>()])
+    yield* background.start({
+      type: "task",
+      metadata: { parentSessionId: sessionID, background: true },
+      run: Deferred.succeed(running, undefined).pipe(
+        Effect.andThen(Effect.never),
+        Effect.onInterrupt(() => Deferred.succeed(ending, undefined).pipe(Effect.andThen(Deferred.await(end)))),
+      ),
+    })
+    yield* awaitWithTimeout(Deferred.await(running), "the background subagent never began", "15 seconds")
+    const stop = yield* ctx.prompt.cancel(sessionID, { requester: "tui", endsTurn: true }).pipe(Effect.forkScoped)
+    yield* Effect.gen(function* () {
+      yield* awaitWithTimeout(Deferred.await(ending), "Stop never reached the background subagent", "15 seconds")
+      yield* ctx.llm.text("the next answer")
+      const answer = yield* awaitWithTimeout(
+        ctx.prompt.prompt(text(sessionID, "do this instead")), "the next prompt waited for the subagent", "15 seconds")
+      expect(answerTexts([answer])).toEqual(["the next answer"])
+      expect(stop.pollUnsafe()).toBeUndefined()
+    }).pipe(Effect.ensuring(Deferred.succeed(end, undefined)))
+    yield* awaitWithTimeout(Fiber.join(stop), "Stop never returned", "15 seconds")
+  }),
+  { git: true },
+  60_000,
+)
+
+it.instance("a Stop stores its marks before the background subagents have ended", () =>
+  Effect.gen(function* () {
+    const ctx = yield* refusedAfterTool(() => Effect.void)
+    const { sessionID } = ctx
+    const background = yield* BackgroundJob.Service
+    const [running, ending, end, releasing, go] = yield* Effect.all([
+      Deferred.make<void>(), Deferred.make<void>(), Deferred.make<void>(), Deferred.make<void>(), Deferred.make<void>(),
+    ])
+    yield* background.start({
+      type: "task",
+      metadata: { parentSessionId: sessionID, background: true },
+      run: Deferred.succeed(running, undefined).pipe(
+        Effect.andThen(Effect.never),
+        Effect.onInterrupt(() => Deferred.succeed(ending, undefined).pipe(Effect.andThen(Deferred.await(end)))),
+      ),
+    })
+    yield* awaitWithTimeout(Deferred.await(running), "the background subagent never began", "15 seconds")
+    const lifting = yield* ctx.prompt.prompt(text(sessionID, "go on", { unpause: true })).pipe(
+      Effect.provideService(ChatMessageFixture, (parts) =>
+        isUnpauseNotice(parts)
+          ? Deferred.succeed(releasing, undefined).pipe(Effect.andThen(Deferred.await(go)))
+          : Effect.void,
+      ),
+      Effect.forkScoped,
+    )
+    yield* awaitWithTimeout(Deferred.await(releasing), "the pause was never released", "15 seconds")
+    const stop = yield* ctx.prompt.cancel(sessionID, { requester: "tui", endsTurn: true }).pipe(Effect.forkScoped)
+    yield* Effect.gen(function* () {
+      yield* awaitWithTimeout(Deferred.await(ending), "Stop never reached the background subagent", "15 seconds")
+      yield* Deferred.succeed(go, undefined)
+      yield* awaitWithTimeout(Fiber.join(lifting), "the stopped prompt never returned", "15 seconds")
+      const calls = yield* ctx.llm.calls
+      for (const words of ["the next answer", "unexpected"]) yield* ctx.llm.text(words)
+      const answer = yield* awaitWithTimeout(
+        ctx.prompt.prompt(text(sessionID, "do this instead")), "the next prompt waited for the subagent", "15 seconds")
+      expect(answerTexts([answer])).toEqual(["the next answer"])
+      expect((yield* cancelMarks(ctx, sessionID)).ended).toEqual(["cancel", undefined])
+      expect(yield* ctx.llm.calls).toBe(calls + 1)
+      expect(stop.pollUnsafe()).toBeUndefined()
+    }).pipe(Effect.ensuring(Effect.all([Deferred.succeed(go, undefined), Deferred.succeed(end, undefined)])))
+    yield* awaitWithTimeout(Fiber.join(stop), "Stop never returned", "15 seconds")
+  }),
+  { git: true },
+  60_000,
+)
+
+it.instance("an abort that does not end the turn leaves a person's Stop to store its marks", () =>
+  Effect.gen(function* () {
+    const ctx = yield* refusedAfterTool(() => Effect.void)
+    const { sessionID } = ctx
+    const [reading, read, releasing, go] = yield* Effect.all([
+      Deferred.make<void>(), Deferred.make<void>(), Deferred.make<void>(), Deferred.make<void>(),
+    ])
+    const lifting = yield* ctx.prompt.prompt(text(sessionID, "go on", { unpause: true })).pipe(
+      Effect.provideService(ChatMessageFixture, (parts) =>
+        isUnpauseNotice(parts)
+          ? Deferred.succeed(releasing, undefined).pipe(Effect.andThen(Deferred.await(go)))
+          : Effect.void,
+      ),
+      Effect.forkScoped,
+    )
+    yield* awaitWithTimeout(Deferred.await(releasing), "the pause was never released", "15 seconds")
+    const original = MessageV2.filterCompactedEffect
+    yield* Effect.acquireRelease(
+      Effect.sync(() => spyOn(MessageV2, "filterCompactedEffect").mockImplementationOnce((id) =>
+        Deferred.succeed(reading, undefined).pipe(Effect.andThen(Deferred.await(read)), Effect.andThen(original(id))))),
+      (spy) => Effect.sync(() => spy.mockRestore()),
+    )
+    const stop = yield* ctx.prompt.cancel(sessionID, { requester: "tui", endsTurn: true }).pipe(Effect.forkScoped)
+    yield* Effect.gen(function* () {
+      yield* awaitWithTimeout(Deferred.await(reading), "Stop never began to store its marks", "15 seconds")
+      yield* awaitWithTimeout(ctx.prompt.cancel(sessionID, { requester: "api" }), "the abort never returned", "15 seconds")
+      yield* Deferred.succeed(go, undefined)
+      yield* awaitWithTimeout(Fiber.join(lifting), "the stopped prompt never returned", "15 seconds")
+
+      // Nor does that abort end the wait for the marks of the Stop.
+      const calls = yield* ctx.llm.calls
+      yield* ctx.llm.text("the next answer")
+      const next = yield* ctx.prompt.prompt(text(sessionID, "do this instead")).pipe(Effect.forkScoped)
+      yield* pollWithTimeout(
+        Effect.sync(() => Busy.stage(sessionID)?.path.some((node) => node.name === "cancel.wait") || undefined),
+        "the next run never waited for the marks",
+        "10 seconds",
+      )
+      expect(yield* ctx.llm.calls).toBe(calls)
+      yield* Deferred.succeed(read, undefined)
+      yield* awaitWithTimeout(Fiber.join(stop), "Stop never returned", "15 seconds")
+      yield* awaitWithTimeout(Fiber.join(next), "the next prompt never returned", "15 seconds")
+      expect((yield* cancelMarks(ctx, sessionID)).ended).toEqual(["cancel", undefined])
+    }).pipe(Effect.ensuring(Effect.all([Deferred.succeed(go, undefined), Deferred.succeed(read, undefined)])))
+  }),
+  { git: true },
+  60_000,
+)
+
+it.instance("a Stop before a prompt's run stores its marks, though the run canceled before still saves its snapshots", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const sessionID = ctx.chat.id
+    const hold = { reached: yield* Deferred.make<void>(), release: yield* Deferred.make<void>(), unpaused: true as const }
+    const [ready, go, reading, read] = yield* Effect.all([
+      Deferred.make<void>(), Deferred.make<void>(), Deferred.make<void>(), Deferred.make<void>(),
+    ])
+    yield* ctx.llm.hang
+    const first = yield* ctx.prompt.prompt(text(sessionID, "canceled work")).pipe(Effect.forkScoped)
+    yield* ctx.llm.wait(1)
+    settleHold.current = hold
+    const abort = yield* ctx.prompt.cancel(sessionID, { requester: "api" }).pipe(Effect.forkScoped)
+    const released = Effect.suspend(() => {
+      settleHold.current = undefined
+      return Effect.all([hold.release, go, read].map((gate) => Deferred.succeed(gate, undefined)))
+    })
+    yield* Effect.gen(function* () {
+      yield* awaitWithTimeout(Deferred.await(hold.reached), "the canceled run never waited for its snapshots", "15 seconds")
+      yield* (yield* SessionCompaction.Service).create({ sessionID, agent: "build", model: ref, auto: true })
+      const second = yield* ctx.prompt.prompt(text(sessionID, "stopped before its run")).pipe(
+        Effect.provideService(BeforeRun, Deferred.succeed(ready, undefined).pipe(Effect.andThen(Deferred.await(go)))),
+        Effect.forkScoped,
+      )
+      yield* awaitWithTimeout(Deferred.await(ready), "the second prompt never reached its run", "15 seconds")
+      const original = MessageV2.filterCompactedEffect
+      yield* Effect.acquireRelease(
+        Effect.sync(() => spyOn(MessageV2, "filterCompactedEffect").mockImplementationOnce((id) =>
+          Deferred.succeed(reading, undefined).pipe(Effect.andThen(Deferred.await(read)), Effect.andThen(original(id))))),
+        (spy) => Effect.sync(() => spy.mockRestore()),
+      )
+      const stop = yield* ctx.prompt.cancel(sessionID, { requester: "tui", endsTurn: true }).pipe(Effect.forkScoped)
+      yield* awaitWithTimeout(Deferred.await(reading), "Stop never began to store its marks", "10 seconds")
+
+      const calls = yield* ctx.llm.calls
+      yield* ctx.llm.text("the next answer")
+      const next = yield* ctx.prompt.prompt(text(sessionID, "do this instead")).pipe(Effect.forkScoped)
+      yield* pollWithTimeout(
+        Effect.sync(() => Busy.stage(sessionID)?.path.some((node) => node.name === "cancel.wait") || undefined),
+        "the next run never waited for the marks",
+        "10 seconds",
+      )
+      expect(yield* ctx.llm.calls).toBe(calls)
+      yield* Deferred.succeed(read, undefined)
+      yield* awaitWithTimeout(Fiber.join(stop), "Stop never returned", "15 seconds")
+      expect((yield* cancelMarks(ctx, sessionID)).compaction).toBe(true)
+      const answer = yield* awaitWithTimeout(Fiber.join(next), "the next prompt never returned", "15 seconds")
+      expect(answerTexts([answer])).toEqual(["the next answer"])
+      yield* released
+      yield* awaitWithTimeout(
+        Effect.all([Fiber.join(abort), Fiber.await(first), Fiber.await(second)]), "the canceled work never ended", "15 seconds")
+    }).pipe(Effect.ensuring(released))
+  }),
+  { git: true },
+  60_000,
+)
+
+fileBacked.instance("a prompt waits for the marks of a run nobody sent, though the run canceled before still saves its snapshots", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const sessionID = ctx.chat.id
+    const hold = { reached: yield* Deferred.make<void>(), release: yield* Deferred.make<void>(), unpaused: true as const }
+    const [waiting, reading, read] = yield* Effect.all([Deferred.make<void>(), Deferred.make<void>(), Deferred.make<void>()])
+    yield* ctx.prompt.prompt({ ...text(sessionID, "canceled work"), noReply: true })
+    yield* ctx.llm.hang
+    const first = yield* ctx.prompt.loop({ sessionID }).pipe(Effect.forkScoped)
+    yield* ctx.llm.wait(1)
+    settleHold.current = hold
+    const abort = yield* ctx.prompt.cancel(sessionID, { requester: "api" }).pipe(Effect.forkScoped)
+    const writer = yield* newSqlite(yield* databaseFile)
+    const released = Effect.suspend(() => {
+      settleHold.current = undefined
+      if (writer.inTransaction) writer.run("ROLLBACK")
+      return Effect.all([hold.release, read].map((gate) => Deferred.succeed(gate, undefined)))
+    })
+    yield* Effect.gen(function* () {
+      yield* awaitWithTimeout(Deferred.await(hold.reached), "the canceled run never waited for its snapshots", "15 seconds")
+      yield* (yield* SessionCompaction.Service).create({ sessionID, agent: "build", model: ref, auto: true })
+      const stop = DatabaseTransaction.observeWait(() => {
+        Effect.runSync(Deferred.succeed(waiting, undefined))
+        return () => {}
+      })
+      yield* Effect.addFinalizer(() => Effect.sync(stop))
+      writer.run("BEGIN IMMEDIATE")
+      const second = yield* ctx.prompt.loop({ sessionID }).pipe(Effect.forkScoped)
+      yield* awaitWithTimeout(Deferred.await(waiting), "the second run never waited for the writer", "15 seconds")
+      const original = MessageV2.filterCompactedEffect
+      yield* Effect.acquireRelease(
+        Effect.sync(() => spyOn(MessageV2, "filterCompactedEffect").mockImplementationOnce((id) =>
+          Deferred.succeed(reading, undefined).pipe(Effect.andThen(Deferred.await(read)), Effect.andThen(original(id))))),
+        (spy) => Effect.sync(() => spy.mockRestore()),
+      )
+      const stopping = yield* ctx.prompt.cancel(sessionID, { requester: "tui", endsTurn: true }).pipe(Effect.forkScoped)
+      yield* awaitWithTimeout(Deferred.await(reading), "the second run never began to store the marks", "10 seconds")
+      writer.run("ROLLBACK")
+
+      yield* ctx.llm.text("the next answer")
+      const next = yield* ctx.prompt.prompt(text(sessionID, "do this instead")).pipe(Effect.forkScoped)
+      yield* pollWithTimeout(
+        Effect.sync(() => Busy.stage(sessionID)?.path.some((node) => node.name === "cancel.wait") || undefined),
+        "the next run never waited for the marks",
+        "10 seconds",
+      )
+      yield* Deferred.succeed(read, undefined)
+      const answer = yield* awaitWithTimeout(Fiber.join(next), "the next prompt never returned", "15 seconds")
+      expect(answerTexts([answer])).toEqual(["the next answer"])
+      expect((yield* cancelMarks(ctx, sessionID)).compaction).toBe(true)
+      yield* released
+      yield* awaitWithTimeout(
+        Effect.all([Fiber.join(abort), Fiber.join(stopping), Fiber.await(first), Fiber.await(second)]),
+        "the canceled work never ended",
+        "15 seconds",
+      )
+    }).pipe(Effect.ensuring(released))
+  }),
+  { git: true },
+  60_000,
+)
+
+fileBacked.instance("a Stop before a prompt's run is recorded waits a minute at most for a writer that never comes free", () =>
+  Effect.gen(function* () {
+    const ctx = yield* refusedAfterTool(() => Effect.void)
+    const { sessionID } = ctx
+    yield* ctx.pauses.write(sessionID, undefined)
+    const { writer, now, shifted } = yield* otherWriter()
+    const waiting = yield* Deferred.make<void>()
+    const turn = yield* ctx.prompt.prompt(text(sessionID, "go on")).pipe(
+      Effect.provideService(BeforeRun, Effect.sync(() => {
+        writer.run("BEGIN IMMEDIATE")
+        const stop = DatabaseTransaction.observeWait(() => {
+          stop()
+          Effect.runSync(Deferred.succeed(waiting, undefined))
+          return () => {}
+        })
+      })),
+      Effect.provideService(Clock.Clock, shifted),
+      Effect.forkScoped,
+    )
+    yield* Effect.addFinalizer(() => Effect.sync(() => {
+      if (writer.inTransaction) writer.run("ROLLBACK")
+    }))
+    yield* awaitWithTimeout(Deferred.await(waiting), "the run never waited for the writer", "15 seconds")
+    const stopped = now()
+    yield* awaitWithTimeout(
+      ctx.prompt.cancel(sessionID, { requester: "tui", endsTurn: true }).pipe(Effect.provideService(Clock.Clock, shifted)),
+      "Stop waited for the writer",
+      "30 seconds",
+    )
+    expect(writer.inTransaction).toBe(true)
+    expect(now() - stopped).toBeGreaterThanOrEqual(60_000)
+    expect(now() - stopped).toBeLessThan(75_000)
+    writer.run("ROLLBACK")
+    yield* awaitWithTimeout(Fiber.await(turn), "the stopped prompt never returned", "15 seconds")
+    yield* idle(sessionID)
+  }),
+  { git: true },
+  60_000,
+)
+
+it.instance("a Stop stores the marks of the step and of the compaction together or not at all", () =>
+  Effect.gen(function* () {
+    const ctx = yield* refusedAfterTool(() => Effect.void)
+    const { sessionID } = ctx
+    const { db } = yield* Database.Service
+    yield* (yield* SessionCompaction.Service).create({ sessionID, agent: "build", model: ref, auto: true })
+    const releasing = yield* Deferred.make<void>()
+    const go = yield* Deferred.make<void>()
+    const lifting = yield* ctx.prompt.prompt(text(sessionID, "go on", { unpause: true })).pipe(
+      Effect.provideService(ChatMessageFixture, (parts) =>
+        isUnpauseNotice(parts)
+          ? Deferred.succeed(releasing, undefined).pipe(Effect.andThen(Deferred.await(go)))
+          : Effect.void,
+      ),
+      Effect.forkScoped,
+    )
+    yield* Effect.addFinalizer(() => Deferred.succeed(go, undefined))
+    yield* awaitWithTimeout(Deferred.await(releasing), "the pause was never released", "15 seconds")
+    // The step is marked first, then the write of the compaction's mark fails.
+    yield* db.run(sql.raw(`CREATE TRIGGER refuse_mark BEFORE INSERT ON part WHEN NEW.data LIKE '%compaction_canceled%'
+      BEGIN SELECT RAISE(ABORT, 'mark refused'); END`))
+    yield* ctx.prompt.cancel(sessionID, { requester: "tui", endsTurn: true })
+    expect(yield* cancelMarks(ctx, sessionID)).toEqual({ ended: [undefined], compaction: false })
+    yield* db.run(sql.raw("DROP TRIGGER refuse_mark"))
+    yield* ctx.prompt.cancel(sessionID, { requester: "tui", endsTurn: true })
+    expect(yield* cancelMarks(ctx, sessionID)).toEqual({ ended: ["cancel"], compaction: true })
+    yield* Deferred.succeed(go, undefined)
+    yield* awaitWithTimeout(Fiber.join(lifting), "the stopped prompt never returned", "15 seconds")
+  }),
+  { git: true },
+  60_000,
+)
+
+it.instance("a Stop leaves the copy of a session that moved to another machine unmarked", () =>
+  Effect.gen(function* () {
+    const ctx = yield* refusedAfterTool(() => Effect.void)
+    const { sessionID } = ctx
+    yield* (yield* SessionCompaction.Service).create({ sessionID, agent: "build", model: ref, auto: true })
+    const releasing = yield* Deferred.make<void>()
+    const go = yield* Deferred.make<void>()
+    const lifting = yield* ctx.prompt.prompt(text(sessionID, "go on", { unpause: true })).pipe(
+      Effect.provideService(ChatMessageFixture, (parts) =>
+        isUnpauseNotice(parts)
+          ? Deferred.succeed(releasing, undefined).pipe(Effect.andThen(Deferred.await(go)))
+          : Effect.void,
+      ),
+      Effect.forkScoped,
+    )
+    yield* Effect.addFinalizer(() => Deferred.succeed(go, undefined))
+    yield* awaitWithTimeout(Deferred.await(releasing), "the pause was never released", "15 seconds")
+    yield* moveHome(sessionID)
+    yield* ctx.prompt.cancel(sessionID, { requester: "tui", endsTurn: true })
+    expect(yield* cancelMarks(ctx, sessionID)).toEqual({ ended: [undefined], compaction: false })
+    yield* Deferred.succeed(go, undefined)
+    yield* awaitWithTimeout(Fiber.await(lifting), "the stopped prompt never returned", "15 seconds")
+  }),
+  { git: true },
+  60_000,
+)
+
+it.instance("a Stop while an unpause releases a park that dropped its step keeps the session from going on", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const sessionID = ctx.chat.id
+    yield* ctx.llm.push(httpError(429, refusalBody))
+    yield* ctx.prompt.prompt(text(sessionID, "send it"))
+    const calls = yield* ctx.llm.calls
+    const releasing = yield* Deferred.make<void>()
+    const go = yield* Deferred.make<void>()
+    let started = false
+    const lifting = yield* ctx.prompt.unpause({ sessionID, source: { kind: "tui" } }).pipe(
+      Effect.provideService(ChatMessageFixture, (parts) =>
+        isUnpauseNotice(parts)
+          ? Deferred.succeed(releasing, undefined).pipe(Effect.andThen(Deferred.await(go)))
+          : Effect.void,
+      ),
+      Effect.provideService(BeforeRun, Effect.sync(() => {
+        started = true
+      })),
+      Effect.forkScoped,
+    )
+    yield* Effect.addFinalizer(() => Deferred.succeed(go, undefined))
+    yield* awaitWithTimeout(Deferred.await(releasing), "the pause was never released", "15 seconds")
+    yield* ctx.prompt.cancel(sessionID, { requester: "tui", endsTurn: true })
+    yield* ctx.llm.text("the next answer")
+    yield* Deferred.succeed(go, undefined)
+    yield* awaitWithTimeout(Fiber.join(lifting), "the unpause never returned", "15 seconds")
+
+    // The unpause leaves its run to a fiber of its own, which has begun by the time the next prompt is answered. That
+    // prompt would join its run, so its answer alone does not show that there was none.
+    const next = text(sessionID, "do this instead")
+    const answer = yield* awaitWithTimeout(ctx.prompt.prompt(next), "the next prompt never returned", "15 seconds")
+    expect(answer.info).toMatchObject({ role: "assistant", parentID: next.messageID })
+    expect(yield* ctx.llm.calls).toBe(calls + 1)
+    yield* idle(sessionID)
+    expect(started).toBe(false)
+  }),
+  { git: true },
+  60_000,
+)
+
+for (const stop of ["a Stop that still waits for its snapshots", "an exact abort", "an exact abort that still waits for its snapshots"] as const) {
+  it.instance(`the next prompt is answered alone when ${stop} ended an unpaused run before its first model call`, () =>
+    Effect.gen(function* () {
+      const machineId = "pause-exact-abort-owner"
+      const previous = process.env.VIBETERM_MACHINE_ID
+      yield* Effect.addFinalizer(() => Effect.sync(() => {
+        if (previous === undefined) delete process.env.VIBETERM_MACHINE_ID
+        else process.env.VIBETERM_MACHINE_ID = previous
+      }))
+      process.env.VIBETERM_MACHINE_ID = machineId
+      let joined = () => false
+      const make = Runner.make
+      yield* Effect.acquireRelease(
+        Effect.sync(() => spyOn(Runner, "make").mockImplementation((scope, options) => {
+          const runner = make(scope, options)
+          joined = () => runner.state._tag === "Running" && (runner.state.run.again.length > 0 || !!runner.state.run.next)
+          return runner
+        })),
+        (spy) => Effect.sync(() => spy.mockRestore()),
+      )
+      const ctx = yield* refusedAfterTool(() => Effect.void)
+      const { sessionID } = ctx
+      const runs = yield* SessionRunState.Service
+      const selected = yield* Deferred.make<Runner.ExactTarget>()
+      const hold = { reached: yield* Deferred.make<void>(), release: yield* Deferred.make<void>(), unpaused: true as const }
+      yield* ctx.prompt.unpause({ sessionID }).pipe(
+        Effect.provideService(BeforeGet, Effect.gen(function* () {
+          const target = yield* runs.exactTarget(sessionID)
+          if (!target || (yield* Deferred.isDone(selected))) return
+          yield* Deferred.succeed(selected, target)
+          yield* Effect.never
+        })),
+        Effect.forkScoped,
+      )
+      const target = yield* awaitWithTimeout(Deferred.await(selected), "the unpaused run never chose its input", "15 seconds")
+
+      const calls = yield* ctx.llm.calls
+      for (const words of ["the next answer", "unexpected"]) yield* ctx.llm.text(words)
+      const exact = stop !== "a Stop that still waits for its snapshots"
+      const held = stop !== "an exact abort"
+      if (held) settleHold.current = hold
+      const fence = { machineId, authority: { kind: "execution", epoch: 0 }, deadlineMs: Number.MAX_SAFE_INTEGER } as const
+      const stopping = yield* (exact
+        ? ctx.prompt.exactAbort(sessionID, target, fence)
+        : ctx.prompt.cancel(sessionID, { requester: "tui", endsTurn: true })
+      ).pipe(Effect.forkScoped)
+      yield* Effect.gen(function* () {
+        if (exact) expect(yield* Fiber.join(stopping)).toEqual({ kind: "accepted" })
+        if (!held) yield* idle(sessionID)
+        if (held) yield* awaitWithTimeout(Deferred.await(hold.reached), "the stopped run never waited for its snapshots", "15 seconds")
+        const next = text(sessionID, "do this instead")
+        const answering = yield* ctx.prompt.prompt(next).pipe(Effect.forkScoped)
+        // An exact abort keeps the session busy until its run has ended.
+        if (exact && held) {
+          yield* pollWithTimeout(Effect.sync(() => joined() || undefined), "the next prompt never joined the aborted run", "15 seconds")
+          expect(yield* ctx.llm.calls).toBe(calls)
+          yield* Deferred.succeed(hold.release, undefined)
+        }
+        const answer = yield* awaitWithTimeout(Fiber.join(answering), "the next prompt never returned", "15 seconds")
+        expect(answer.info).toMatchObject({ role: "assistant", parentID: next.messageID })
+        expect(answerTexts([answer])).toEqual(["the next answer"])
+        expect(yield* ctx.llm.calls).toBe(calls + 1)
+        if (!exact) expect(stopping.pollUnsafe()).toBeUndefined()
+      }).pipe(Effect.ensuring(Effect.suspend(() => {
+        settleHold.current = undefined
+        return Deferred.succeed(hold.release, undefined)
+      })))
+      yield* awaitWithTimeout(Fiber.join(stopping), "the Stop never returned", "15 seconds")
+    }),
+    { git: true },
+    60_000,
+  )
+}
+
+// A turn ended by an exact abort in the middle of its step, whose run still waits for its snapshots until `release`. The
+// prompts `send` brings in that time wait for a run of their own.
+const abortedWhileSaving = Effect.gen(function* () {
+  const machineId = "pause-exact-abort-owner"
+  const previous = process.env.VIBETERM_MACHINE_ID
+  yield* Effect.addFinalizer(() => Effect.sync(() => {
+    if (previous === undefined) delete process.env.VIBETERM_MACHINE_ID
+    else process.env.VIBETERM_MACHINE_ID = previous
+  }))
+  process.env.VIBETERM_MACHINE_ID = machineId
+  let waiting = () => 0
+  const make = Runner.make
+  yield* Effect.acquireRelease(
+    Effect.sync(() => spyOn(Runner, "make").mockImplementation((scope, options) => {
+      const runner = make(scope, options)
+      // The first one's own check is asked by nobody: its run is the one that waits.
+      waiting = () => (runner.state._tag === "Running" && runner.state.run.next ? 1 + runner.state.run.next.again.length : 0)
+      return runner
+    })),
+    (spy) => Effect.sync(() => spy.mockRestore()),
+  )
+  const ctx = yield* setup()
+  const sessionID = ctx.chat.id
+  const runs = yield* SessionRunState.Service
+  yield* ctx.llm.hang
+  const aborted = yield* ctx.prompt.prompt(text(sessionID, "aborted work")).pipe(Effect.forkScoped)
+  yield* ctx.llm.wait(1)
+  const hold = { reached: yield* Deferred.make<void>(), release: yield* Deferred.make<void>(), unpaused: true as const }
+  const release = Effect.suspend(() => {
+    settleHold.current = undefined
+    return Deferred.succeed(hold.release, undefined)
+  })
+  settleHold.current = hold
+  const target = yield* runs.exactTarget(sessionID)
+  if (!target) throw new Error("the running turn has no exact target")
+  const fence = { machineId, authority: { kind: "execution", epoch: 0 }, deadlineMs: Number.MAX_SAFE_INTEGER } as const
+  expect(yield* ctx.prompt.exactAbort(sessionID, target, fence)).toEqual({ kind: "accepted" })
+  yield* awaitWithTimeout(Deferred.await(hold.reached), "the aborted run never waited for its snapshots", "15 seconds")
+  const send = Effect.fnUntraced(function* (value: string) {
+    const input = text(sessionID, value)
+    const before = waiting()
+    const fiber = yield* ctx.prompt.prompt(input).pipe(Effect.forkScoped)
+    yield* pollWithTimeout(Effect.sync(() => waiting() > before || undefined), `"${value}" never waited for a run`, "15 seconds")
+    return { fiber, messageID: input.messageID, returned: awaitWithTimeout(Fiber.join(fiber), `"${value}" never returned`, "15 seconds") }
+  })
+  return { ...ctx, sessionID, aborted, release, send }
+})
+const whileAbortedSaves = <A, E, R>(use: (ctx: Effect.Success<typeof abortedWhileSaving>) => Effect.Effect<A, E, R>) =>
+  Effect.flatMap(abortedWhileSaving, (ctx) => use(ctx).pipe(Effect.ensuring(ctx.release)))
+
+for (const other of [false, true]) {
+  it.instance(`a prompt unqueued while an aborted run still ends ${other ? "leaves another one its own answer" : "does not start the aborted turn again"}`, () =>
+    whileAbortedSaves(Effect.fnUntraced(function* (ctx) {
+      for (const words of ["the next answer", "unexpected"]) yield* ctx.llm.text(words)
+      const taken = yield* ctx.send("never mind")
+      const kept = other ? yield* ctx.send("do this instead") : undefined
+      yield* ctx.prompt.unqueue({ sessionID: ctx.sessionID, messageID: taken.messageID })
+      yield* ctx.release
+      yield* taken.returned
+      if (kept) {
+        const answer = yield* kept.returned
+        expect(answer.info).toMatchObject({ role: "assistant", parentID: kept.messageID })
+        expect(answerTexts([answer])).toEqual(["the next answer"])
+      }
+      yield* awaitWithTimeout(Fiber.await(ctx.aborted), "the aborted prompt never returned", "15 seconds")
+      yield* idle(ctx.sessionID)
+      expect(yield* ctx.llm.calls).toBe(other ? 2 : 1)
+    })),
+    { git: true },
+    60_000,
+  )
+}
+
+it.instance("two prompts sent while an aborted run still ends are answered together", () =>
+  whileAbortedSaves(Effect.fnUntraced(function* (ctx) {
+    for (const words of ["the next answer", "unexpected"]) yield* ctx.llm.text(words)
+    const sent = [yield* ctx.send("do this instead"), yield* ctx.send("and this")]
+    expect(yield* ctx.llm.calls).toBe(1)
+    yield* ctx.release
+    for (const { returned } of sent) expect(answerTexts([yield* returned])).toEqual(["the next answer"])
+    yield* idle(ctx.sessionID)
+    expect(yield* ctx.llm.calls).toBe(2)
+    const input = JSON.stringify((yield* ctx.llm.inputs).at(-1))
+    for (const words of ["do this instead", "and this"]) expect(input).toContain(words)
+  })),
+  { git: true },
+  60_000,
+)
+
+it.instance("a Stop ends a prompt that waits for an aborted run at once, and the next one is answered", () =>
+  whileAbortedSaves(Effect.fnUntraced(function* (ctx) {
+    for (const words of ["the next answer", "unexpected"]) yield* ctx.llm.text(words)
+    const stopped = yield* ctx.send("stopped before its run")
+    const stop = yield* ctx.prompt.cancel(ctx.sessionID, { requester: "tui", endsTurn: true }).pipe(Effect.forkScoped)
+    // The aborted run still waits for its snapshots, and so does the Stop.
+    yield* stopped.returned
+    expect(stop.pollUnsafe()).toBeUndefined()
+    yield* ctx.release
+    yield* awaitWithTimeout(Fiber.join(stop), "the Stop never returned", "15 seconds")
+    yield* idle(ctx.sessionID)
+    expect(yield* ctx.llm.calls).toBe(1)
+
+    const next = text(ctx.sessionID, "do this instead")
+    const answer = yield* awaitWithTimeout(ctx.prompt.prompt(next), "the next prompt never returned", "15 seconds")
+    expect(answer.info).toMatchObject({ role: "assistant", parentID: next.messageID })
+    expect(answerTexts([answer])).toEqual(["the next answer"])
+    expect(yield* ctx.llm.calls).toBe(2)
+  })),
+  { git: true },
+  60_000,
+)
+
+it.instance("a pause holds a prompt that waits for an aborted run, and unpause answers it", () =>
+  whileAbortedSaves(Effect.fnUntraced(function* (ctx) {
+    for (const words of ["the next answer", "unexpected"]) yield* ctx.llm.text(words)
+    const paused = yield* ctx.send("do this instead")
+    yield* ctx.prompt.pause({ sessionID: ctx.sessionID, source: { kind: "tui" } })
+    yield* ctx.release
+    yield* paused.returned
+    yield* idle(ctx.sessionID)
+    expect((yield* ctx.pauses.get(ctx.sessionID))?.state).toBe("paused")
+    expect(yield* ctx.llm.calls).toBe(1)
+
+    yield* ctx.prompt.unpause({ sessionID: ctx.sessionID })
+    yield* awaitWithTimeout(ctx.llm.wait(2), "the unpause never went on with the prompt", "15 seconds")
+    yield* idle(ctx.sessionID)
+    const answers = assistants(yield* ctx.sessions.messages({ sessionID: ctx.sessionID }))
+      .filter(({ info }) => info.role === "assistant" && info.parentID === paused.messageID)
+    expect(answerTexts(answers)).toEqual(["the next answer"])
+    expect(yield* ctx.llm.calls).toBe(2)
+  })),
+  { git: true },
+  60_000,
+)
 
 it.instance("a prompt that is still releasing a pause shows as busy, and Stop ends it without a model call", () =>
   Effect.gen(function* () {

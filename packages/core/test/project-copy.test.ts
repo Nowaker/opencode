@@ -422,14 +422,19 @@ describe("ProjectCopy", () => {
     Effect.gen(function* () {
       const input = yield* setup()
       const copy = yield* ProjectCopy.Service
-      const targets = Array.from({ length: 20 }, (_, index) => abs(`${input.root.path}-copy-many-${index}`))
-      yield* Effect.addFinalizer(() =>
-        Effect.promise(() => Promise.all(targets.map((target) => fs.rm(target, { recursive: true, force: true })))).pipe(
-          Effect.ignore,
-        ),
-      )
-      for (const target of targets)
-        yield* Effect.promise(() => $`git worktree add --detach ${target} HEAD`.cwd(input.root.path).quiet())
+      // Plain directories listed by their own strategy: 20 real worktrees took git most of the test's time under load.
+      const parent = path.join(input.sourceDirectory, "copies")
+      const targets = Array.from({ length: 20 }, (_, index) => abs(path.join(parent, `${index}`)))
+      yield* Effect.promise(() => Promise.all(targets.map((target) => fs.mkdir(target, { recursive: true }))))
+      yield* copy.register({
+        id: ProjectCopy.StrategyID.make("test/listed"),
+        create: () => Effect.die("unused"),
+        remove: () => Effect.die("unused"),
+        list: () =>
+          Effect.promise(async () =>
+            (await fs.readdir(parent)).map((name) => ({ directory: abs(path.join(parent, name)), type: "copy" as const })),
+          ),
+      })
 
       const first = yield* underLock(copy.refresh({ projectID: input.projectID }))
       expect(first.result.updated).toHaveLength(targets.length)
@@ -439,9 +444,9 @@ describe("ProjectCopy", () => {
       expect(unchanged.result).toEqual({ updated: [], removed: [] })
       expect(unchanged.holds).toEqual([])
 
-      yield* Effect.promise(() => $`git worktree remove --force ${targets[0]}`.cwd(input.root.path).quiet())
+      yield* Effect.promise(() => fs.rm(targets[0], { recursive: true }))
       const pruned = yield* underLock(copy.refresh({ projectID: input.projectID }))
-      expect(pruned.result).toEqual({ updated: [], removed: [first.result.updated[0]] })
+      expect(pruned.result).toEqual({ updated: [], removed: [targets[0]] })
       expect(pruned.holds.map((hold) => hold.statements)).toEqual([3])
     }),
     30_000,

@@ -728,6 +728,7 @@ function sourceOf(source: SessionPauseEvent.NoticeSource | undefined): SessionPa
 
 export interface Interface {
   readonly cancel: (sessionID: SessionID, options?: SessionAbort.CancelOptions) => Effect.Effect<void>
+  readonly exactAbort: SessionRunState.Interface["exactAbort"]
   readonly prompt: (
     input: PromptInput,
     admission?: Deferred.Deferred<void, AdmissionError>,
@@ -789,14 +790,17 @@ export class AdmissionRejected extends Schema.TaggedErrorClass<AdmissionRejected
 }) {}
 
 class SupersededPauseNotice extends AdmissionRejected {}
-// The history moved between its read and the write lock; the unpause reads it again outside the lock and retries.
-class HistoryMoved extends SessionPause.ChangedError {}
-const HISTORY_OBSERVATIONS = 3
+/** The session changed each time between the read of its history and the write lock (`withObservedHistory`). */
+export class HistoryMoved extends SessionPause.ChangedError {}
+const HISTORY_OBSERVATIONS = 5
 const REJECTED_STEP = "another tool call of its step was rejected"
 // One wait for the write lock takes up to a minute. The subagents of one unpause share these: how long it goes on
 // without releasing any, and how long at all.
 const RELEASE_STALL_MS = 60_000
 const RELEASE_LIMIT_MS = 5 * 60_000
+
+/** From a cancel on, how long a new run of the session waits for its marks: as long as they are tried to be stored. */
+const MARKS_WAIT_MS = 60_000
 type PauseIdentity = Pick<SessionPause.Info, "at" | "source">
 // A receipt an unpause reopened and is still handing to a run, and whether a run waited for it then.
 type Reopened = { readonly sessionID: SessionID; readonly waiterID: string; readonly waited: boolean }
@@ -926,37 +930,110 @@ const layer = Layer.effect(
       } satisfies TaskPromptOps
     })
 
-    // Admitted prompts whose run has not started yet: Stop finds no run to end for them, so it marks them.
+    // Admitted prompts and unpauses whose run has not started yet: Stop finds no run to end for them, so it marks them.
     // `idles`: a pause release showed the session as busy, and whoever is left without a run has to end that.
-    const starting = new Set<{ readonly sessionID: SessionID; stopped: boolean; idles: boolean }>()
+    type Starting = { readonly sessionID: SessionID; stopped: boolean; idles: boolean }
+    const starting = new Set<Starting>()
+    // Cancels whose marks may still be stored. A run that read the history before them would take the canceled work up.
+    // `tried`: marks that cover this cancel's were stored since it came, or at least tried.
+    type Marking = NonNullable<SessionAbort.State["canceled"]> & {
+      readonly sessionID: SessionID
+      readonly run: Run | undefined
+      readonly done: Deferred.Deferred<void>
+      tried: boolean
+    }
+    const marking = new Set<Marking>()
+    const marksDone = (which: (entry: Marking) => boolean) =>
+      Effect.suspend(() => {
+        const ended = [...marking].filter(which)
+        for (const entry of ended) marking.delete(entry)
+        return Effect.forEach(ended, (entry) => Deferred.succeed(entry.done, undefined), { discard: true })
+      })
+
+    // A person's Stop of a run that something else had stopped first, as a program's abort does. The run stores the marks
+    // that one asked for, so the Stop stores its own once the run writes no steps any more.
+    const outranksRun = ({ endsTurn, run, tried }: Marking) =>
+      endsTurn && !tried && !!run && !run.drained && !!run.abort?.metadata && !run.abort.canceled?.endsTurn
+
+    // Asked by a run once it is recorded, before its first read. Its prompt is stored by then, and Stop can end the wait.
+    const marksStored = Effect.fnUntraced(function* (sessionID: SessionID) {
+      const open = [...marking].filter((entry) => entry.sessionID === sessionID)
+      if (!open.length) return
+      const now = yield* Clock.currentTimeMillis
+      // A clock that was set back since the cancel does not make the wait longer.
+      const left = Math.min(MARKS_WAIT_MS, Math.max(...open.map((entry) => entry.at)) + MARKS_WAIT_MS - now)
+      yield* Effect.forEach(open, (entry) => Deferred.await(entry.done), { discard: true }).pipe(
+        Effect.timeoutOrElse({
+          duration: Math.max(0, left),
+          orElse: () => Effect.logWarning("run started before the marks of a cancel were stored", { "session.id": sessionID }),
+        }),
+        Busy.track("cancel.wait", { session: sessionID }),
+      )
+    })
 
     const cancel = Effect.fn("SessionPrompt.cancel")(function* (
       sessionID: SessionID,
       options?: SessionAbort.CancelOptions,
     ) {
       yield* Effect.logInfo("cancel", { "session.id": sessionID })
+      const done = yield* Deferred.make<void>()
       // The run this ends may not have taken its entry yet, and whoever started it may be gone.
       const pause = takingUp.get(sessionID)
       const starts = [...starting].filter((start) => start.sessionID === sessionID)
       for (const start of starts) start.stopped = true
-      const run = runs.get(sessionID)
-      const canceled = { at: Date.now(), endsTurn: options?.endsTurn === true }
+      const current = runs.get(sessionID)
+      // One that is only finishing its snapshots stores no marks any more.
+      const run = current?.closing ? undefined : current
+      const canceled = SessionAbort.canceledNow({ sessionID, newest: current?.abort?.newest }, options?.endsTurn === true)
       // The input a lifted pause was to go on with. Left here, it would hide the next prompt from its own run, which can
       // start as soon as the session is free and so before the canceled run has ended.
       releasedInput.delete(sessionID)
       // Nor does a selection outlive a Stop, which can come before the run it was handed to has read what it is for.
       LeftSelection.drop(sessionID)
-      if (run) run.resume = undefined
-      yield* state.cancel(sessionID, options)
-      yield* dropTakingUp(sessionID, pause)
-      // A run stores what the cancel ended as it stops. Before one began, nobody else does.
-      if ((run && !run.drained) || (!pause && !starts.length)) return
-      // Its writes share a minute, as the closing writes of a run do. It has logged what it could not store.
-      yield* storeCanceled(sessionID, canceled).pipe(
-        Effect.provideService(DatabaseTransaction.Deadline, SessionRunState.runDeadline(() => true)),
-        Effect.catchCause(() => Effect.void),
+      if (current) current.resume = undefined
+      // Before the session is free, and only when there may be marks to wait for: a run that ended by itself and is saving
+      // its snapshots has none, but behind a canceled one another run may be waiting to begin.
+      const entry: Marking = { sessionID, ...canceled, run, done, tried: false }
+      if (!current?.closing || current.abort?.metadata || pause || starts.length) marking.add(entry)
+      yield* cancelAndMark(sessionID, options, { entry, pause, starts: starts.length }).pipe(
+        Effect.ensuring(marksDone((open) => open === entry)),
       )
     }, Effect.uninterruptible)
+
+    // As for `cancel`: a run ended before its first model call has not used up the input a lifted pause left for it.
+    const exactAbort: Interface["exactAbort"] = (sessionID, target, fence) =>
+      state.exactAbort(sessionID, target, fence, () => releasedInput.delete(sessionID))
+
+    const cancelAndMark = (
+      sessionID: SessionID,
+      options: SessionAbort.CancelOptions | undefined,
+      { entry, pause, starts }: {
+        readonly entry: Marking
+        readonly pause: SessionPause.Info | undefined
+        readonly starts: number
+      },
+    ) => {
+      const mark = Effect.gen(function* () {
+        yield* dropTakingUp(sessionID, pause)
+        if (entry.run && outranksRun(entry)) {
+          // The cleanup of a tool may never end. Marks stored before it does could hit a step the run still writes.
+          const closed = yield* Deferred.await(entry.run.closed).pipe(Effect.timeoutOption(MARKS_WAIT_MS))
+          if (Option.isNone(closed))
+            return yield* Effect.logWarning("canceled work not marked: its run does not end", { "session.id": sessionID })
+        }
+        // A run stores what the cancel ended as it stops. Before one began, nobody else does.
+        else if ((entry.run && !entry.run.drained) || (!pause && !starts)) return
+        // One that was still waiting to be recorded has tried. With a stuck writer, a second try is another minute.
+        if (entry.tried) return
+        // Its writes share a minute, as the closing writes of a run do. It has logged what it could not store.
+        yield* storeCanceled(sessionID, entry).pipe(
+          Effect.provideService(DatabaseTransaction.Deadline, SessionRunState.runDeadline(() => true)),
+          Effect.catchCause(() => Effect.void),
+        )
+      })
+      // As soon as the session's own run has stopped: neither the marks nor the next prompt wait for its subagents to end.
+      return state.cancel(sessionID, options, mark.pipe(Effect.ensuring(marksDone((open) => open === entry))))
+    }
 
     const resolvePromptParts = Effect.fn("SessionPrompt.resolvePromptParts")(function* (template: string) {
       const ctx = yield* InstanceState.context
@@ -2208,8 +2285,14 @@ const layer = Layer.effect(
       resume?: PendingResume
       drained?: boolean
       pauseRead?: boolean
+      /** Its work is over and any marks of a cancel are stored; only its snapshots are left. `closed` tells when. */
+      closing?: boolean
+      readonly closed: Deferred.Deferred<void>
+      readonly abort: SessionAbort.State | undefined
     }
     const runs = new Map<SessionID, Run>()
+    // What the last run of each session that began has read, also once it has ended.
+    const latestRun = new Map<SessionID, Pick<Run, "seen" | "withdrawn">>()
     // Unqueued prompts per session, shared by every run of it. A deletion can commit after the run that accepted
     // it ended, and a read the next run started before that commit still returns the row; the set is never pruned
     // for that reason (it holds only IDs a person unqueued).
@@ -2222,11 +2305,17 @@ const layer = Layer.effect(
       return fresh
     }
 
+    // Whether the marks of `canceled` are also those of an earlier cancel. An abort that does not end the turn stores less
+    // than a person's Stop.
+    const coveredBy = (sessionID: SessionID, canceled: NonNullable<SessionAbort.State["canceled"]>) => (entry: Marking) =>
+      entry.sessionID === sessionID && entry.at <= canceled.at && (canceled.endsTurn || !entry.endsTurn)
+
     // Marks the work a cancel ended, so that input which comes in later does not bring it back.
     const storeCanceled = Effect.fnUntraced(function* (
       sessionID: SessionID,
       canceled: NonNullable<SessionAbort.State["canceled"]>,
     ) {
+      for (const entry of marking) if (coveredBy(sessionID, canceled)(entry)) entry.tried = true
       const stored = yield* MessageV2.filterCompactedEffect(sessionID).pipe(Effect.provideService(Database.Service, database))
       // The session was free for a new turn as soon as the cancel came. What that has stored since is not this run's.
       const until = SessionAbort.canceledUntil(canceled, stored.map(({ info }) => info.time))
@@ -2234,17 +2323,31 @@ const layer = Layer.effect(
       // A step that was cut off has an error to tell. One that ended before the cancel came has nothing, nor does the step of
       // a command that was stopped.
       const last = newestStep(history).assistant
-      if (canceled.endsTurn && last && !last.error && history.some((msg) => msg.info.id === last.id && hasOutstandingTurn(msg)))
-        yield* live.guard(sessionID, sessions.updateMessage({ ...last, ended: "cancel" }))
+      const cut = canceled.endsTurn && last && !last.error &&
+        history.some((msg) => msg.info.id === last.id && hasOutstandingTurn(msg)) ? last : undefined
       // Canceled between two steps, a compaction that was due would still run on the next wake and bring the
       // canceled work back with it. One asked for since the cancel is not part of the canceled turn.
       const resume = leftUnfinished(history)
-      for (const { info } of pendingCompactions(history, until))
-        yield* live.guard(sessionID, sessions.updatePart(canceledPart({ sessionID, messageID: info.id, resume })))
-    }, (work, sessionID) => work.pipe(Effect.tapCause((cause) =>
-      Effect.logWarning("canceled work not marked; the next input can bring it back", {
-        "session.id": sessionID, cause: Cause.pretty(cause),
-      }))))
+      const due = pendingCompactions(history, until)
+      if (!cut && !due.length) return
+      yield* live.guard(sessionID, DatabaseTransaction.boundedBatch(db, Effect.gen(function* () {
+        // Moved to another machine while this waited for the writer: the marks would only change the copy left here.
+        if (Option.isNone(yield* sessions.requireExecutionHome(sessionID).pipe(Effect.option))) return
+        // Read again: a run stopped before this one may have closed the step since, or a revert removed it.
+        const step = cut && (yield* MessageV2.get({ sessionID, messageID: cut.id }).pipe(
+          Effect.provideService(Database.Service, database),
+          Effect.option,
+        )).pipe(Option.getOrUndefined)?.info
+        if (step?.role === "assistant" && !step.error) yield* sessions.updateMessage({ ...step, ended: "cancel" })
+        for (const { info } of due) yield* sessions.updatePart(canceledPart({ sessionID, messageID: info.id, resume }))
+      }))).pipe(Effect.catchTag("SqlError", Effect.die))
+    }, (work, sessionID, canceled) => work.pipe(
+      Effect.tapCause((cause) =>
+        Effect.logWarning("canceled work not marked; the next input can bring it back", {
+          "session.id": sessionID, cause: Cause.pretty(cause),
+        })),
+      Effect.ensuring(marksDone(coveredBy(sessionID, canceled))),
+    ))
 
     // The run is over, so no other engine is to wait for it any more. One that does goes on with the turn, unless a person
     // stopped it or it is paused: then whoever asks for more, or unpauses, starts the next run.
@@ -2264,9 +2367,12 @@ const layer = Layer.effect(
       sessionID: SessionID,
       work: (run: Run) => Effect.Effect<SessionV1.WithParts, MachineProvenance.ExecutionError>,
     ) =>
-      Effect.suspend(() => {
-        const run: Run = { seen: new Set(), withdrawn: withdrawn(sessionID), finished: [] }
+      Effect.flatMap(SessionAbort.Current, (abort) => {
+        const run: Run = {
+          seen: new Set(), withdrawn: withdrawn(sessionID), finished: [], closed: Deferred.makeUnsafe<void>(), abort,
+        }
         runs.set(sessionID, run)
+        latestRun.set(sessionID, { seen: run.seen, withdrawn: run.withdrawn })
         return work(run).pipe(
           Effect.onInterrupt(() => Effect.gen(function* () {
             const canceled = (yield* SessionAbort.Current)?.canceled
@@ -2279,6 +2385,11 @@ const layer = Layer.effect(
               if (stored?.type !== "text") return
               yield* sessions.updatePart(waitForPrompt(stored))
             }))
+          })),
+          Effect.ensuring(Effect.suspend(() => {
+            run.closing = true
+            return marksDone((entry) => entry.run === run && !outranksRun(entry)).pipe(
+              Effect.andThen(Deferred.succeed(run.closed, undefined)))
           })),
           // The session stays busy until its background snapshots are recorded, including after an abort or a failure, so
           // revert and the next turn never see a finished step without its snapshot hashes. That can take seconds, and
@@ -2654,18 +2765,29 @@ const layer = Layer.effect(
 
     /*
      * A long session's history takes seconds to read: one unpause on m4max held the machine's shared write lock for
-     * 78 s while it read 15.8k messages (2026-12-18), and every other session's writes waited behind it. History is
-     * read before the lock and only checked inside it (`currentHistory`). A caller that can retry reads it again
-     * outside the lock (`rereadUnderLock: false`) when it moved in between.
+     * 78 s while it read 15.8k messages (2026-12-18), and every other session's writes waited behind it. These
+     * transactions no longer yield either, so such a read would also stop this whole engine. History is therefore
+     * only ever read before the lock and checked inside it (`currentHistory`).
      */
-    const observeHistory = Effect.fnUntraced(function* (sessionID: SessionID, rereadUnderLock = true) {
+    const observeHistory = Effect.fnUntraced(function* (sessionID: SessionID) {
       const pause = yield* pauses.get(sessionID)
       const mark = yield* historyMark(sessionID)
       const history = yield* MessageV2.filterCompactedEffect(sessionID).pipe(
         Effect.provideService(Database.Service, database),
       )
-      return { pause, mark, history, rereadUnderLock }
+      return { pause, mark, history }
     })
+
+    // Runs `work`, a write transaction, on a history read before it. When the history moved in between, `work` rolls
+    // back and gets a new read. One that moves every time fails as PauseChangedError with nothing changed.
+    const withObservedHistory = <A, E, R>(
+      sessionID: SessionID,
+      work: (observed: Effect.Success<ReturnType<typeof observeHistory>>) => Effect.Effect<A, E, R>,
+    ) =>
+      observeHistory(sessionID).pipe(
+        Effect.flatMap(work),
+        Effect.retry({ while: (error) => error instanceof HistoryMoved, times: HISTORY_OBSERVATIONS - 1 }),
+      )
 
     // The newest message and its parts, from indexes: a written or removed tail changes it.
     const historyMark = Effect.fnUntraced(function* (sessionID: SessionID) {
@@ -2687,7 +2809,7 @@ const layer = Layer.effect(
       return `${newest.id}:${newest.updated}:${parts?.count ?? 0}:${parts?.updated ?? 0}`
     })
 
-    // Inside the write lock: the observed history while its pause and newest message are unchanged, else a fresh read.
+    // Inside the write lock: the observed history, once its pause and newest message are known to be unchanged.
     const currentHistory = Effect.fnUntraced(function* (
       sessionID: SessionID,
       pause: SessionPause.Info | undefined,
@@ -2695,11 +2817,7 @@ const layer = Layer.effect(
     ) {
       if (JSON.stringify(observed.pause) === JSON.stringify(pause) && observed.mark === (yield* historyMark(sessionID)))
         return observed.history
-      if (!observed.rereadUnderLock) return yield* new HistoryMoved({ sessionID })
-      yield* Effect.logInfo("history changed after it was observed; reading it under the write lock", {
-        "session.id": sessionID,
-      })
-      return yield* MessageV2.filterCompactedEffect(sessionID).pipe(Effect.provideService(Database.Service, database))
+      return yield* new HistoryMoved({ sessionID })
     })
 
     // Whether a pause has something to stop here: a turn, held calls, or a prompt that waits. No run of this engine does
@@ -3262,22 +3380,18 @@ const layer = Layer.effect(
       if (!input.selection) return yield* clearPause(input)
       const selection = { ...input.selection, agent: yield* effectivePrimaryAgent(input.selection) }
       const rule = queueRule(yield* config.get())
-      // The last attempt reads a moved history under the lock, so a session written to constantly still unpauses.
-      for (let attempt = 1; ; attempt++) {
-        const observed = yield* observeHistory(input.sessionID, attempt >= HISTORY_OBSERVATIONS)
-        const committed = yield* Deferred.make<boolean>()
-        const cleared = yield* live.guard(
-          input.sessionID,
-          DatabaseTransaction.boundedBatch(db, clearPause({ ...input, selection }, { kind: "selection", committed, rule, observed })).pipe(
-            Effect.catchTag("SqlError", Effect.die),
-            Effect.onExit((exit) => Deferred.succeed(committed, Exit.isSuccess(exit))),
-          ),
-        ).pipe(
-          Effect.map((pause) => ({ pause })),
-          Effect.catchIf((error) => error instanceof HistoryMoved, () => Effect.succeed(undefined)),
-        )
-        if (cleared) return cleared.pause
-      }
+      return yield* withObservedHistory(input.sessionID, (observed) =>
+        Effect.gen(function* () {
+          const committed = yield* Deferred.make<boolean>()
+          return yield* live.guard(
+            input.sessionID,
+            DatabaseTransaction.boundedBatch(db, clearPause({ ...input, selection }, { kind: "selection", committed, rule, observed })).pipe(
+              Effect.catchTag("SqlError", Effect.die),
+              Effect.onExit((exit) => Deferred.succeed(committed, Exit.isSuccess(exit))),
+            ),
+          )
+        }),
+      )
     })
 
     /*
@@ -3444,18 +3558,49 @@ const layer = Layer.effect(
       const input = request.selection && (yield* storedLinkedTurn(request.sessionID)) ? { ...request, selection: undefined } : request
       const guarded = hasPauseExpectation(input) ? yield* releaseGuarded(input) : undefined
       const current = guarded ? guarded.pause : yield* release(input)
-      const reopened = reopening.has(input.sessionID)
-      const { orphans, ...result } = yield* finishRelease(input, current).pipe(
-        Effect.tap(() => letGoOn(input.sessionID)),
-        Effect.onError(() => dropTakingUp(input.sessionID, current)),
-      )
       if (!current) {
+        const { orphans, ...result } = yield* finishRelease(input, current)
+        yield* letGoOn(input.sessionID)
         yield* resumeOrphans(orphans)
         return { sessionID: input.sessionID, deferred: 0, ...result }
       }
-      const deferred = guarded?.deferred ?? (yield* deferredParts(input.sessionID).pipe(
-        Effect.onError(() => dropTakingUp(input.sessionID, current)),
-      )).length
+      const start = { sessionID: input.sessionID, stopped: false, idles: false }
+      starting.add(start)
+      const { drives, orphans, unread, ...result } = yield* prepareResume(input, guarded, current).pipe(
+        Effect.onError(() => dropTakingUp(input.sessionID, current).pipe(Effect.andThen(leaveStart(start)))),
+      )
+      if (drives)
+        yield* startReleased(
+          input.sessionID,
+          drive(input.sessionID, undefined, unread, guarded !== undefined, start).pipe(
+            Effect.ignore,
+            Effect.ensuring(dropTakingUp(input.sessionID, current)),
+            Effect.ensuring(leaveStart(start)),
+          ),
+          (run) => {
+            const forked = OwnerQuiescence.fork(run, scope)
+            return input.selection ? expectingFork(input.sessionID, forked) : forked
+          },
+        )
+      else {
+        if (!orphans.includes(input.sessionID)) yield* dropTakingUp(input.sessionID, current)
+        yield* leaveStart(start)
+      }
+      yield* resumeOrphans(start.stopped ? orphans.filter((id) => id !== input.sessionID) : orphans, guarded !== undefined)
+      return { sessionID: input.sessionID, ...result }
+      // A caller that goes away halfway, as Portal on a phone does, would leave subagents paused and their work idle.
+    }, handingOver, (work, input) => input.selection ? expectingRun(input.sessionID, work) : work, Effect.uninterruptible)
+
+    // Releases the subagents, and tells whether the session itself has work left that a run must go on with.
+    const prepareResume = Effect.fnUntraced(function* (
+      input: UnpauseInput,
+      guarded: { readonly deferred: number } | undefined,
+      current: SessionPause.Info,
+    ) {
+      const reopened = reopening.has(input.sessionID)
+      const { orphans, ...result } = yield* finishRelease(input, current)
+      yield* letGoOn(input.sessionID)
+      const deferred = guarded?.deferred ?? (yield* deferredParts(input.sessionID)).length
       // A pending pause is just cancelled: the loop still running carries on. Otherwise the loop goes again only
       // when the pause left work: deferred calls, held prompts, or a turn it cut at a step boundary. A loop that
       // stopped at the boundary is still finishing its step (its snapshots took 13s on m4max, 2026-11-16) and has
@@ -3467,28 +3612,10 @@ const layer = Layer.effect(
       const over = current.stoppedAt !== undefined || !run || run.drained === true
       const unreadHeld = () => !!current.held?.some(({ messageID }) =>
         !run?.seen.has(MessageID.make(messageID)) && !run?.withdrawn.has(MessageID.make(messageID)))
-      if (
-        needsResume(current, deferred) &&
-        !orphans.includes(input.sessionID) &&
-        !(reopened && !reopening.has(input.sessionID) && !run) &&
-        (over || !!current.held?.length)
-      )
-        yield* startReleased(
-          input.sessionID,
-          drive(input.sessionID, undefined, over ? () => true : unreadHeld, guarded !== undefined).pipe(
-            Effect.ignore,
-            Effect.ensuring(dropTakingUp(input.sessionID, current)),
-          ),
-          (run) => {
-            const forked = OwnerQuiescence.fork(run, scope)
-            return input.selection ? expectingFork(input.sessionID, forked) : forked
-          },
-        )
-      else if (!orphans.includes(input.sessionID)) yield* dropTakingUp(input.sessionID, current)
-      yield* resumeOrphans(orphans, guarded !== undefined)
-      return { sessionID: input.sessionID, deferred, ...result }
-      // A caller that goes away halfway, as Portal on a phone does, would leave subagents paused and their work idle.
-    }, handingOver, (work, input) => input.selection ? expectingRun(input.sessionID, work) : work, Effect.uninterruptible)
+      const drives = needsResume(current, deferred) && !orphans.includes(input.sessionID) &&
+        !(reopened && !reopening.has(input.sessionID) && !run) && (over || !!current.held?.length)
+      return { ...result, orphans, deferred, drives, unread: over ? () => true : unreadHeld }
+    })
 
     const neverRun = Effect.fnUntraced(function* (parts: DeferredToolPart[], reason: string, at: number) {
       for (const part of parts)
@@ -3505,17 +3632,18 @@ const layer = Layer.effect(
     })
 
     const discard = Effect.fn("SessionPrompt.discard")(function* (input: DiscardInput) {
-      const observed = yield* observeHistory(input.sessionID)
-      const { count, at } = yield* pauses.mutate(input, (current) =>
-        Effect.gen(function* () {
-          if (runs.has(input.sessionID)) return yield* new Session.BusyError({ sessionID: input.sessionID })
-          const parts = (yield* currentHistory(input.sessionID, current, observed)).flatMap((msg) =>
-            msg.parts.filter(isDeferredToolPart),
-          )
-          const at = Date.now()
-          yield* neverRun(parts, "discarded by /discard", at)
-          return { count: parts.length, at }
-        }),
+      const { count, at } = yield* withObservedHistory(input.sessionID, (observed) =>
+        pauses.mutate(input, (current) =>
+          Effect.gen(function* () {
+            if (runs.has(input.sessionID)) return yield* new Session.BusyError({ sessionID: input.sessionID })
+            const parts = (yield* currentHistory(input.sessionID, current, observed)).flatMap((msg) =>
+              msg.parts.filter(isDeferredToolPart),
+            )
+            const at = Date.now()
+            yield* neverRun(parts, "discarded by /discard", at)
+            return { count: parts.length, at }
+          }),
+        ),
       )
       const source = sourceOf(input.source)
       yield* notice(
@@ -4268,9 +4396,7 @@ const layer = Layer.effect(
       }).pipe(
         Effect.mapError(MachineProvenance.afterAdmission),
         Effect.onExit((exit) => driven ? dropUnlessLeft(exit) : dropTakingUp(sessionID, cleared)),
-        Effect.ensuring(Effect.sync(() => starting.delete(start))),
-        // The release showed the session as busy for a run to come. One that never came leaves nobody else to end that.
-        Effect.ensuring(Effect.suspend(() => (start.idles ? idleWithoutRun(sessionID) : Effect.void))),
+        Effect.ensuring(leaveStart(start)),
         // The sender has its answer. Giving up on a write from here on would leave the prompt stored and never run,
         // unless a Stop came: then what is left shares a minute, as the closing writes of a run do.
         Effect.provideService(DatabaseTransaction.Deadline, SessionRunState.runDeadline(() => start.stopped)),
@@ -4290,6 +4416,13 @@ const layer = Layer.effect(
         Busy.track("session.start", { session: sessionID, root: true }),
       )
     })
+
+    // A pause release showed the session as busy for a run to come. One that never came leaves nobody else to end that.
+    const leaveStart = (start: Starting) =>
+      Effect.suspend(() => {
+        starting.delete(start)
+        return start.idles ? idleWithoutRun(start.sessionID) : Effect.void
+      })
 
     const idleWithoutRun = Effect.fnUntraced(function* (sessionID: SessionID) {
       // Another prompt still on its way to a run keeps the session busy, and ends that in turn if none comes.
@@ -6335,6 +6468,9 @@ const layer = Layer.effect(
      *
      * A Stop can mark `start` before its run exists. That run then ends before it records or reads anything, and takes
      * the mark off: a prompt sent after the Stop may have joined it, and the same work runs again to answer that one.
+     *
+     * A run that waited for an aborted one to end can lose its prompt meanwhile (unqueued). It ends the same way: going on,
+     * it would find the aborted turn as the newest one and start it again.
      */
     const drive = Effect.fnUntraced(function* (
       sessionID: SessionID,
@@ -6348,18 +6484,23 @@ const layer = Layer.effect(
       yield* reconcileChild(sessionID)
       if (start?.stopped) return yield* lastAssistant(sessionID)
       const unanswered = again ?? (messageID ? unread(sessionID, messageID) : undefined)
+      let asked = messageID
       return yield* state.ensureRunning(
         sessionID,
         lastAssistant(sessionID),
-        tracked(sessionID, (run) => runLoop(sessionID, run).pipe(
+        tracked(sessionID, (run) => marksStored(sessionID).pipe(Effect.andThen(runLoop(sessionID, run)),
           Effect.provideService(AutoSwitch.Providers, provider),
           Busy.track("session.turn", { session: sessionID, root: true }),
         )),
         unanswered && (() => !start?.stopped && unanswered()),
         executionRecorded,
         () => {
-          if (!start?.stopped) return false
-          start.stopped = false
+          if (start?.stopped) {
+            start.stopped = false
+            return true
+          }
+          if (!asked || !withdrawn(sessionID).has(asked)) return false
+          asked = undefined
           return true
         },
         // Stopped while it still waits to be recorded, which can take minutes: `tracked` has not begun by then.
@@ -6368,11 +6509,11 @@ const layer = Layer.effect(
       )
     })
 
-    // Asked when the joined run ends. A run between being started and its first read has no entry yet; it would
-    // read the prompt, but going again costs one history read, so that rare case is not told apart.
-    const unread = (sessionID: SessionID, messageID: MessageID) => {
-      const joined = runs.get(sessionID)
-      return () => !joined || (!joined.seen.has(messageID) && !joined.withdrawn.has(messageID))
+    // Asked when the joined run ends. One that still waited to begin when the prompt joined it, behind a shell or to be
+    // recorded, is known only by then. Going again without need is not free: a step that failed would be sent again.
+    const unread = (sessionID: SessionID, messageID: MessageID) => () => {
+      const ended = latestRun.get(sessionID)
+      return !ended || (!ended.seen.has(messageID) && !ended.withdrawn.has(messageID))
     }
 
     const receiptApprovedAction: Interface["receiptApprovedAction"] = Effect.fn("SessionPrompt.receiptApprovedAction")(
@@ -6746,6 +6887,7 @@ const layer = Layer.effect(
 
     return Service.of({
       cancel,
+      exactAbort,
       prompt,
       settleApprovedAction: (input) => OwnerQuiescence.activity(settleApprovedAction(input)),
       receiptApprovedAction,

@@ -7483,6 +7483,53 @@ for (const scenario of ["post-hook gap", "early abort", "retry ID reuse", "late 
     }), 30_000)
 }
 
+it.instance(
+  "prompts that waited behind a shell are not sent again after the run that read them all failed",
+  () =>
+    Effect.gen(function* () {
+      const { directory } = yield* TestInstance
+      const { llm } = yield* useServerConfig(providerCfg)
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const { id: sessionID } = yield* sessions.create({
+        title: "Pinned",
+        permission: [{ permission: "*", pattern: "*", action: "allow" }],
+      })
+      yield* llm.error(400, { error: { message: "invalid request" } })
+      yield* llm.text("sent again")
+
+      let joined = () => false
+      const make = Runner.make
+      yield* Effect.acquireRelease(
+        Effect.sync(() => spyOn(Runner, "make").mockImplementation((scope, options) => {
+          const runner = make(scope, options)
+          joined = () => runner.state._tag === "ShellThenRun" && runner.state.run.again.length > 0
+          return runner
+        })),
+        (spy) => Effect.sync(() => spy.mockRestore()),
+      )
+      const marker = path.join(directory, "release")
+      const sh = yield* prompt
+        .shell({ sessionID, agent: "build", command: `while [ ! -f '${marker}' ]; do sleep 0.05; done` })
+        .pipe(Effect.forkChild)
+      yield* waitForBusy(sessionID)
+      const sent = yield* Effect.forEach(["first", "second"], (words) =>
+        prompt.prompt(typedInput(sessionID, words)).pipe(Effect.forkChild))
+      yield* pollWithTimeout(Effect.sync(() => joined() || undefined), "no prompt joined the run of the other", "10 seconds")
+      expect(yield* llm.calls).toBe(0)
+      yield* writeText(marker, "")
+      yield* Fiber.join(sh)
+      yield* Effect.forEach(sent, (fiber) => Fiber.await(fiber))
+
+      const [request] = yield* llm.inputs
+      expect(JSON.stringify(request)).toContain("first")
+      expect(JSON.stringify(request)).toContain("second")
+      expect(yield* llm.calls).toBe(1)
+    }),
+  { git: true },
+  30_000,
+)
+
 unixNoLLMServer(
   "cancel interrupts loop queued behind shell",
   () =>
@@ -9614,7 +9661,13 @@ for (const [name, options, ended] of [
   )
 }
 
-for (const unread of [false, true]) it.instance(`a cancel that is still ending its run${unread ? ", which had read nothing ahead of the clock," : ""} leaves the turn started since alone`, () =>
+for (const [name, mode, unread = false] of [
+  ["a prompt sent while a cancel still stores its marks waits for them, and its turn is not marked", "wait"],
+  ["a prompt sent while a cancel still stores its marks goes on after a minute, and its turn is not marked", "expired"],
+  ["a prompt sent while a cancel still stores its marks waits a minute at most, though the clock was set back", "set back"],
+  ["a prompt that waited a minute for the marks of a run which had read nothing ahead of the clock is not marked", "expired", true],
+  ["Stop ends a prompt that waits for the marks of the cancel before it", "stop"],
+] as const) it.instance(name, () =>
   Effect.gen(function* () {
     const { llm, prompt, sessions, sessionID, release, turn } = yield* heldBetweenSteps({}, unread)
     const reading = yield* Deferred.make<void>()
@@ -9638,18 +9691,178 @@ for (const unread of [false, true]) it.instance(`a cancel that is still ending i
     const gate = yield* Deferred.make<void>()
     yield* llm.push(reply().tool("first", { value: "b" }))
     yield* llm.push(reply().text("the answer").wait(deferredAsPromise(gate)).stop())
-    const next = yield* prompt.prompt(typedInput(sessionID, "do this instead")).pipe(Effect.forkChild)
-    yield* llm.wait(3)
-    yield* Deferred.succeed(read, undefined)
-    yield* Fiber.join(cancel)
-    yield* Fiber.await(turn)
-    yield* Deferred.succeed(gate, undefined)
-    yield* Fiber.join(next)
+    const clock = yield* Clock.Clock
+    const now = () => clock.currentTimeMillisUnsafe() + (mode === "expired" ? 61_000 : mode === "set back" ? -3_600_000 : 0)
+    const next = yield* prompt.prompt(typedInput(sessionID, "do this instead")).pipe(
+      Effect.provideService(Clock.Clock, {
+        currentTimeMillis: Effect.sync(now),
+        currentTimeNanos: Effect.sync(() => BigInt(now()) * 1_000_000n),
+        currentTimeMillisUnsafe: now,
+        currentTimeNanosUnsafe: () => BigInt(now()) * 1_000_000n,
+        // With the clock set back, the minute of that wait passes at once. Any longer one does not.
+        sleep: (duration) =>
+          mode === "set back" && Duration.toMillis(duration) === 60_000 ? Effect.void : clock.sleep(duration),
+      }),
+      Effect.forkChild,
+    )
+    yield* Effect.gen(function* () {
+      if (mode === "wait" || mode === "stop") {
+        yield* pollWithTimeout(
+          Effect.sync(() => Busy.stage(sessionID)?.path.some((node) => node.name === "cancel.wait") || undefined),
+          "the next run never waited for the marks",
+          "10 seconds",
+        )
+        expect(JSON.stringify(yield* sessions.messages({ sessionID }))).toContain("do this instead")
+        expect(yield* llm.calls).toBe(1)
+      }
+      if (mode === "stop") {
+        yield* awaitWithTimeout(prompt.cancel(sessionID, { requester: "tui", endsTurn: true }), "Stop waited for the marks", "10 seconds")
+        yield* awaitWithTimeout(Fiber.await(next), "the stopped prompt never returned", "10 seconds")
+        yield* Deferred.succeed(read, undefined)
+        yield* Fiber.join(cancel)
+        yield* Fiber.await(turn)
+        expect(yield* llm.calls).toBe(1)
+        return
+      }
+      // One that waited goes on only once the marks are stored; one whose wait expired goes on without them.
+      if (mode === "wait") yield* Deferred.succeed(read, undefined)
+      yield* awaitWithTimeout(llm.wait(3), "the next run waited on for the marks", "10 seconds")
+      yield* Deferred.succeed(read, undefined)
+      yield* Fiber.join(cancel)
+      yield* Fiber.await(turn)
+      yield* Deferred.succeed(gate, undefined)
+      yield* Fiber.join(next)
 
+      const steps = (yield* sessions.messages({ sessionID })).flatMap(({ info }) => (info.role === "assistant" ? [info] : []))
+      expect(steps.map((step) => [step.finish, step.ended])).toEqual([
+        unread ? ["stop", undefined] : ["tool-calls", "cancel"], ["tool-calls", undefined], ["stop", undefined],
+      ])
+      // Released before the test ends: the cancel waits for this, and the end of the test waits for the cancel.
+    }).pipe(Effect.ensuring(Deferred.succeed(read, undefined).pipe(Effect.andThen(Deferred.succeed(gate, undefined)))))
+  }),
+  30_000,
+)
+
+it.instance("a person's Stop right after a program's abort still marks the turn as ended, before the next one runs", () =>
+  Effect.gen(function* () {
+    const { llm, prompt, sessions, sessionID, release, turn } = yield* heldBetweenSteps()
+    const background = yield* BackgroundJob.Service
+    const listed = yield* Effect.acquireRelease(
+      Effect.sync(() => spyOn(background, "list")),
+      (spy) => Effect.sync(() => spy.mockRestore()),
+    )
+    // The run reads its history for the marks of the abort, then the Stop reads it for its own.
+    const reads = yield* Effect.forEach(["abort", "Stop"], (by) =>
+      Effect.all({ by: Effect.succeed(by), reached: Deferred.make<void>(), go: Deferred.make<void>() }))
+    const original = MessageV2.filterCompactedEffect
+    const held = ({ reached, go }: (typeof reads)[number]) => (id: SessionID) =>
+      Deferred.succeed(reached, undefined).pipe(Effect.andThen(Deferred.await(go)), Effect.andThen(original(id)))
+    const reached = (read: (typeof reads)[number]) =>
+      awaitWithTimeout(Deferred.await(read.reached), `the marks of the ${read.by} were never stored`, "10 seconds")
+    yield* Effect.acquireRelease(
+      Effect.sync(() => spyOn(MessageV2, "filterCompactedEffect")
+        .mockImplementationOnce(held(reads[0])).mockImplementationOnce(held(reads[1]))),
+      (spy) => Effect.sync(() => spy.mockRestore()),
+    )
+    yield* Effect.gen(function* () {
+      const abort = yield* prompt.cancel(sessionID, { requester: "api" }).pipe(Effect.forkChild)
+      yield* reached(reads[0])
+      yield* Deferred.succeed(release, undefined)
+      // A cancel looks for the jobs of its session once it has taken note of the run.
+      const before = listed.mock.calls.length
+      const stop = yield* prompt.cancel(sessionID, { requester: "tui", endsTurn: true }).pipe(Effect.forkChild)
+      yield* pollWithTimeout(Effect.sync(() => listed.mock.calls.length > before || undefined), "the Stop never began")
+      yield* Deferred.succeed(reads[0].go, undefined)
+      yield* reached(reads[1])
+
+      yield* llm.text("the answer")
+      const next = yield* prompt.prompt(typedInput(sessionID, "do this instead")).pipe(Effect.forkChild)
+      yield* pollWithTimeout(
+        Effect.sync(() => Busy.stage(sessionID)?.path.some((node) => node.name === "cancel.wait") || undefined),
+        "the next run never waited for the marks",
+        "10 seconds",
+      )
+      yield* Deferred.succeed(reads[1].go, undefined)
+      yield* Effect.all([Fiber.join(abort), Fiber.join(stop), Fiber.await(turn), Fiber.join(next)])
+    }).pipe(Effect.ensuring(Effect.forEach(reads, ({ go }) => Deferred.succeed(go, undefined))))
     const steps = (yield* sessions.messages({ sessionID })).flatMap(({ info }) => (info.role === "assistant" ? [info] : []))
-    expect(steps.map((step) => [step.finish, step.ended])).toEqual([
-      unread ? ["stop", undefined] : ["tool-calls", "cancel"], ["tool-calls", undefined], ["stop", undefined],
-    ])
+    expect(steps.map((step) => [step.finish, step.ended])).toEqual([["tool-calls", "cancel"], ["stop", undefined]])
+  }),
+  30_000,
+)
+
+// Stop, a new prompt, and Stop again while the first run still closes its step: the marks of the second Stop are for that
+// step too, and what the first run stored can land between their read and their write.
+for (const [name, change] of [
+  ["keeps the error of a step that another run closed after the marks were read", "closed"],
+  ["does not bring back a step that was removed after the marks were read", "removed"],
+  ["marks the step as it is by then", "counted"],
+] as const) it.instance(`a Stop ${name}`, () =>
+  Effect.gen(function* () {
+    const { sessions, sessionID, cancel, lastStep } = yield* heldBetweenSteps()
+    const step = yield* lastStep
+    const aborted = new SessionV1.AbortedError({ message: "Aborted" }).toObject()
+    const store: Effect.Effect<unknown> = change === "removed"
+      ? sessions.removeMessage({ sessionID, messageID: step.id })
+      : sessions.updateMessage({ ...step, ...(change === "closed" ? { error: aborted } : { cost: 7 }), time: { ...step.time, completed: 1 } })
+    const original = MessageV2.filterCompactedEffect
+    const read = yield* Effect.acquireRelease(
+      Effect.sync(() => spyOn(MessageV2, "filterCompactedEffect").mockImplementationOnce((id) =>
+        original(id).pipe(Effect.tap(() => store)))),
+      (spy) => Effect.sync(() => spy.mockRestore()),
+    )
+    yield* cancel({ requester: "tui", endsTurn: true })
+    expect(read).toHaveBeenCalled()
+    const stored = (yield* sessions.messages({ sessionID })).find(({ info }) => info.id === step.id)?.info
+    if (change === "removed") return expect(stored).toBeUndefined()
+    expect(stored).toMatchObject({ time: { completed: 1 }, ...(change === "closed" ? { error: aborted } : { cost: 7, ended: "cancel" }) })
+    if (change === "closed") expect(stored).not.toHaveProperty("ended")
+  }),
+  30_000,
+)
+
+it.instance("a person's Stop returns within a minute though a run aborted before never ends", () =>
+  Effect.gen(function* () {
+    const { prompt, sessionID, lastStep, release, turn } = yield* heldBetweenSteps()
+    const [ending, end] = yield* Effect.all([Deferred.make<void>(), Deferred.make<void>()])
+    // Stands for a cleanup that never ends: the aborted run stays in the read for its own marks.
+    const original = MessageV2.filterCompactedEffect
+    yield* Effect.acquireRelease(
+      Effect.sync(() => spyOn(MessageV2, "filterCompactedEffect").mockImplementationOnce((id) =>
+        Deferred.succeed(ending, undefined).pipe(Effect.andThen(Deferred.await(end)), Effect.andThen(original(id))))),
+      (spy) => Effect.sync(() => spy.mockRestore()),
+    )
+    const marked = yield* Effect.acquireRelease(
+      Effect.sync(() => spyOn(SessionAbort, "markCanceled")),
+      (spy) => Effect.sync(() => spy.mockRestore()),
+    )
+    const abort = yield* prompt.cancel(sessionID, { requester: "api" }).pipe(Effect.forkChild)
+    yield* pollWithTimeout(Effect.sync(() => marked.mock.calls.length > 0 || undefined), "the abort never came")
+    yield* Deferred.succeed(release, undefined)
+    yield* Effect.gen(function* () {
+      yield* awaitWithTimeout(Deferred.await(ending), "the abort never reached the run", "10 seconds")
+      const clock = yield* Clock.Clock
+      const waits: number[] = []
+      yield* awaitWithTimeout(
+        prompt.cancel(sessionID, { requester: "tui", endsTurn: true }).pipe(Effect.provideService(Clock.Clock, {
+          currentTimeMillis: clock.currentTimeMillis,
+          currentTimeNanos: clock.currentTimeNanos,
+          currentTimeMillisUnsafe: () => clock.currentTimeMillisUnsafe(),
+          currentTimeNanosUnsafe: () => clock.currentTimeNanosUnsafe(),
+          // The minute passes at once.
+          sleep: (duration) => Effect.suspend(() => {
+            waits.push(Duration.toMillis(duration))
+            return Duration.toMillis(duration) === 60_000 ? Effect.void : clock.sleep(duration)
+          }),
+        })),
+        "the Stop waited for the run that never ends",
+        "10 seconds",
+      )
+      expect(waits).toContain(60_000)
+      expect(abort.pollUnsafe()).toBeUndefined()
+      expect((yield* lastStep).ended).toBeUndefined()
+    }).pipe(Effect.ensuring(Deferred.succeed(end, undefined)))
+    yield* Effect.all([Fiber.join(abort), Fiber.await(turn)])
   }),
   30_000,
 )

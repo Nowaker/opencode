@@ -296,47 +296,43 @@ const layer = Layer.effect(
       }
     })
 
+    /*
+     * Prompt admission runs this inside its write transaction, which does not yield: it reads the reverted tail's IDs
+     * and none of its messages. The removals stay in that transaction, about 8 statements per message, because a prompt
+     * refused there must leave the whole tail in place for unrevert.
+     */
     const cleanup = Effect.fn("SessionRevert.cleanup")(function* (session: Session.Info) {
       if (!session.revert) return
       const sessionID = session.id
-      const messageID = session.revert.messageID
-      // Prompt admission runs this inside its write transaction, so it reads only the reverted tail, not the history.
-      const target = Option.getOrUndefined(
-        yield* MessageV2.get({ sessionID, messageID }).pipe(
-          Effect.provideService(Database.Service, database),
-          Effect.option,
-        ),
+      const { messageID, partID } = session.revert
+      const newer = yield* MessageV2.idsAfter({ sessionID, messageID }).pipe(
+        Effect.provideService(Database.Service, database),
+        Effect.option,
       )
-      const remove = target ? [...(session.revert.partID ? [] : [target]), ...(yield* newerThan(sessionID, messageID))] : []
-      const removedIDs = new Set(remove.map(({ info }) => info.id))
-      // A linked input is stored behind its original, so the tail has it already. Should a copy of the session have brought one in
-      // front of it, its receipt names it: left behind, it would fail every later turn of the session. A fork has no receipts,
-      // but refuses such a row. Only the rows since that input are asked for replies, never the whole history.
-      const journal = ParkedChildResubmission.receipts(session)
-      const strays = target ? journal?.filter(({ sourceID, messageID }) => removedIDs.has(sourceID) && !removedIDs.has(messageID)) ?? [] : []
-      for (const receipt of strays) {
-        const rows = yield* database.db.select({ id: MessageTable.id }).from(MessageTable).where(and(
-          ParkedChildRecovery.storedSince(sessionID, receipt),
-          or(eq(MessageTable.id, receipt.messageID), sql`json_extract(${MessageTable.data}, '$.parentID') = ${receipt.messageID}`),
-        )).all().pipe(Effect.orDie)
-        for (const { id } of rows) removedIDs.add(id)
-      }
-      for (const id of removedIDs) {
-        yield* sessions.removeMessage({ sessionID, messageID: id })
-      }
-      if (journal?.some(({ messageID }) => removedIDs.has(messageID)))
-        yield* ParkedChildResubmission.write(sessions, yield* sessions.get(sessionID).pipe(Effect.orDie),
-          journal.filter(({ messageID }) => !removedIDs.has(messageID)))
-      if (session.revert.partID && target) {
-        const partID = session.revert.partID
-        const idx = target.parts.findIndex((part) => part.id === partID)
-        if (idx >= 0) {
-          const removeParts = target.parts.slice(idx)
-          target.parts = target.parts.slice(0, idx)
-          for (const part of removeParts) {
-            yield* sessions.removePart({ sessionID, messageID: target.info.id, partID: part.id })
-          }
+      if (Option.isSome(newer)) {
+        const removedIDs = new Set(partID ? newer.value : [messageID, ...newer.value])
+        // A linked input is stored behind its original, so the tail has it already. Should a copy of the session have brought one in
+        // front of it, its receipt names it: left behind, it would fail every later turn of the session. A fork has no receipts,
+        // but refuses such a row. Only the rows since that input are asked for replies, never the whole history.
+        const journal = ParkedChildResubmission.receipts(session)
+        const strays = journal?.filter(({ sourceID, messageID }) => removedIDs.has(sourceID) && !removedIDs.has(messageID)) ?? []
+        for (const receipt of strays) {
+          const rows = yield* database.db.select({ id: MessageTable.id }).from(MessageTable).where(and(
+            ParkedChildRecovery.storedSince(sessionID, receipt),
+            or(eq(MessageTable.id, receipt.messageID), sql`json_extract(${MessageTable.data}, '$.parentID') = ${receipt.messageID}`),
+          )).all().pipe(Effect.orDie)
+          for (const { id } of rows) removedIDs.add(id)
         }
+        for (const id of removedIDs) yield* sessions.removeMessage({ sessionID, messageID: id })
+        if (journal?.some(({ messageID }) => removedIDs.has(messageID)))
+          yield* ParkedChildResubmission.write(sessions, yield* sessions.get(sessionID).pipe(Effect.orDie),
+            journal.filter(({ messageID }) => !removedIDs.has(messageID)))
+        const parts = partID
+          ? yield* MessageV2.parts(messageID).pipe(Effect.provideService(Database.Service, database))
+          : []
+        const index = parts.findIndex((part) => part.id === partID)
+        for (const part of index >= 0 ? parts.slice(index) : [])
+          yield* sessions.removePart({ sessionID, messageID, partID: part.id })
       }
       yield* sessions.clearRevert(sessionID)
     })
