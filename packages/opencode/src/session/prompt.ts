@@ -1032,12 +1032,16 @@ const layer = Layer.effect(
     // `idles`: a pause release showed the session as busy, and whoever is left without a run has to end that.
     // `shell`: a `!` command, which a Stop ends without ending a turn that rests beside it.
     // `reached`: who stopped it, a person who ended the work or a program's abort, also once the run has taken `stopped` off.
+    // `resumed`: a subagent's turn that an unpause takes up. No job or call of its parent stands for it here, so a Stop of
+    // the parent finds only this. `withParent`: it was ended that way, and the parent is told nothing.
     type Starting = {
       readonly sessionID: SessionID
       readonly shell?: true
       stopped: boolean
       reached: false | "abort" | "end"
       idles: boolean
+      resumed?: boolean
+      withParent?: true
     }
     const starting = new Set<Starting>()
     const announce = (sessionID: SessionID, kind: Partial<Omit<Starting, "sessionID">> = {}) => {
@@ -1143,8 +1147,20 @@ const layer = Layer.effect(
       }
       const starts = all.filter((start) => !start.shell).length
       const begun = beginCancel(sessionID, options?.endsTurn === true, { done, starts, free: idle && starts === all.length, paused })
-      yield* state.cancel(sessionID, options, markCanceled(sessionID, begun)).pipe(Effect.ensuring(endCancel(begun)))
+      yield* Effect.all([
+        state.cancel(sessionID, options, markCanceled(sessionID, begun)).pipe(Effect.ensuring(endCancel(begun))),
+        stopResumed(sessionID, options),
+      ], { concurrency: "unbounded", discard: true })
     }, Effect.uninterruptible)
+
+    // The subagents of the session that `resumed` says, as its background jobs end with it.
+    const stopResumed = (parentID: SessionID, options?: SessionAbort.CancelOptions): Effect.Effect<void> =>
+      Effect.suspend(() => Effect.forEach([...starting].filter((start) => start.resumed), Effect.fnUntraced(function* (start) {
+        const child = yield* sessions.get(start.sessionID).pipe(Effect.option)
+        if (Option.isNone(child) || child.value.parentID !== parentID) return
+        start.withParent = true
+        yield* cancel(start.sessionID, options)
+      }), { concurrency: "unbounded", discard: true }))
 
     // Unlike `cancel` it leaves prompts alone whose run has not begun: that is another run.
     const cancelRun: Interface["cancelRun"] = Effect.fn("SessionPrompt.cancelRun")(function* (sessionID, run, options) {
@@ -1160,7 +1176,10 @@ const layer = Layer.effect(
           begun = beginCancel(sessionID, options?.endsTurn === true, { done, starts: 0, free: false, paused, waits })
         },
         stopped: Effect.suspend(() => (begun ? markCanceled(sessionID, begun) : Effect.void)),
-      }).pipe(Effect.ensuring(Effect.suspend(() => (begun ? endCancel(begun) : Effect.void))))
+      }).pipe(
+        Effect.tap((canceled) => (canceled ? stopResumed(sessionID, options) : Effect.void)),
+        Effect.ensuring(Effect.suspend(() => (begun ? endCancel(begun) : Effect.void))),
+      )
     }, Effect.uninterruptible)
 
     // As for `cancel`: a run ended before its first model call has not used up the input a lifted pause left for it.
@@ -3645,7 +3664,8 @@ const layer = Layer.effect(
         return yield* (guarded ? live.guard(id, release) : release).pipe(
           Effect.map((pause) => {
             if (!pause) return true
-            const start = pause.held?.length || pause.stoppedAt !== undefined ? announce(id) : undefined
+            const start = pause.held?.length || pause.stoppedAt !== undefined
+              ? announce(id, { resumed: pause.stoppedAt !== undefined }) : undefined
             // A step that a killed engine ran is over as well, though its pause still says "pending". One whose engine
             // lives, or is not known, is not: that engine reads what the pause held.
             const over = pause.state === "paused" || (pause.runner !== undefined && gone(pause.runner))
@@ -3843,6 +3863,7 @@ const layer = Layer.effect(
       if (!record || (Exit.isFailure(exit) && (
         Cause.hasInterruptsOnly(exit.cause) || MachineProvenance.isExecutionError(Cause.squash(exit.cause))
       ))) return
+      if (start.withParent) return
       // A person stopped it and nothing came in since, so the parent has no result to go on with.
       if (Exit.isSuccess(exit) && exit.value.info.role === "assistant" && exit.value.info.ended === "cancel") return
       // Stopped before its first step, it comes back with an answer from before the pause, or with its own prompt. A person
@@ -4029,6 +4050,9 @@ const layer = Layer.effect(
           },
         ).pipe(orLeave(() => [start, ...orphans]))
       else if (!orphaned) yield* dropTakingUp(input.sessionID, current).pipe(Effect.andThen(leaveStart(start)))
+      if (orphaned) start.resumed = true
+      // A Stop that came while subagents were still being released found only the ones before.
+      if (start.reached) yield* stopResumed(input.sessionID, { endsTurn: start.reached === "end" })
       yield* resumeOrphans(orphaned ? [start, ...orphans] : orphans, guarded !== undefined)
       return { sessionID: input.sessionID, ...result }
       // A caller that goes away halfway, as Portal on a phone does, would leave subagents paused and their work idle.
