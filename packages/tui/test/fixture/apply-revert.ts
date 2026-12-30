@@ -1,7 +1,7 @@
 import { expect, mock } from "bun:test"
 import type { TuiPluginApi } from "@opencode-ai/plugin/tui"
 import type { GlobalEvent, Session } from "@opencode-ai/sdk/v2"
-import { InputRenderable, Renderable, TextAttributes } from "@opentui/core"
+import { InputRenderable, TextAttributes } from "@opentui/core"
 import { createTestRenderer } from "@opentui/core/testing"
 import { Effect } from "effect"
 import { Global } from "@opencode-ai/core/global"
@@ -412,20 +412,10 @@ function createRig(input: {
     },
     // `row` picks the line by another text on it, for a label that shows on more than one line.
     async click(label: string, row?: string) {
-      const find = () => {
-        const lines = frame().split("\n")
-        const y = lines.findIndex((line) => line.includes(label) && (row === undefined || line.includes(row)))
-        return y === -1 ? undefined : { x: lines[y].indexOf(label) + 1, y }
-      }
-      if (!find()) throw new Error(`"${label}" is not on screen:\n${frame()}`)
-      // An update that rebuilds the row removes the old one at once, and the frame shows it until the next one is
-      // drawn. A click in between hits nothing.
-      await until(`something to click under "${label}"`, () => {
-        const at = find()
-        return at !== undefined && Renderable.renderablesByNumber.has(renderer.hitTest(at.x, at.y))
-      })
-      const { x, y } = find()!
-      await input.setup.mockMouse.click(x, y, undefined, { delayMs: 0 })
+      const lines = frame().split("\n")
+      const y = lines.findIndex((line) => line.includes(label) && (row === undefined || line.includes(row)))
+      if (y === -1) throw new Error(`"${label}" is not on screen:\n${frame()}`)
+      await input.setup.mockMouse.click(lines[y].indexOf(label) + 1, y, undefined, { delayMs: 0 })
     },
     /** Opens Message Actions from the button in the footer of the message or tool call `text` belongs to. */
     async actions(text: string) {
