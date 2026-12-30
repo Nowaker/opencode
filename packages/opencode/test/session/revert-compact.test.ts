@@ -1850,6 +1850,8 @@ describe("revert + compact workflow", () => {
     ),
   )
 
+  const notFinished =
+    "The redo is not finished, so the undo stays open. Redo again to bring back the rest."
   const undosOf = (sid: SessionID) =>
     Effect.promise(async () => (await listRemoved()).filter((item) => item.session?.id === sid))
   const recoverAll = (undo: Undo) => Effect.promise(() => recoverRemoved(undo, undo.files))
@@ -2018,9 +2020,8 @@ describe("revert + compact workflow", () => {
 
           expect(yield* read(at("main.ts"))).toBe("THE USER'S")
           expect(yield* read(at("new.ts"))).toBe("NEW")
-          const note = "The redo is not finished, so the undo stays open. Redo again to bring back the rest."
           expect(errors).toEqual([
-            `Redo kept 1 file as is because a copy to bring it back later could not be made: main.ts\n${note}`,
+            `Redo kept 1 file as is because a copy to bring it back later could not be made: main.ts\n${notFinished}`,
           ])
           expect((yield* session.get(sid)).revert?.messageID).toBe(one.u.id)
 
@@ -2068,7 +2069,7 @@ describe("revert + compact workflow", () => {
           yield* offUpdated
 
           expect(refused.revert?.messageID).toBe(one.u.id)
-          expect(errors).toEqual(["The redo is not finished, so the undo stays open. Redo again to bring back the rest."])
+          expect(errors).toEqual([notFinished])
           // A client that already shows the undo as gone puts it back.
           expect(updated).toHaveLength(1)
           expect(yield* read(file)).toBe("0")
@@ -2113,8 +2114,7 @@ describe("revert + compact workflow", () => {
 
           expect(partial.revert?.messageID).toBe(one.u.id)
           expect(yield* read(at("main.ts"))).toBe("1")
-          const note = "The redo is not finished, so the undo stays open. Redo again to bring back the rest."
-          expect(errors).toEqual([`Redo kept 1 file as is because the change failed: locked/new.ts\n${note}`])
+          expect(errors).toEqual([`Redo kept 1 file as is because the change failed: locked/new.ts\n${notFinished}`])
 
           expect((yield* revert.unrevert({ sessionID: sid })).revert).toBeUndefined()
           expect(yield* read(at("locked/new.ts"))).toBe("NEW")
@@ -2163,46 +2163,51 @@ describe("revert + compact workflow", () => {
     ),
   )
 
-  it.live(
-    "a redo keeps a file whose earlier content is gone and brings back the others",
-    provideTmpdirInstance(
-      (dir) =>
-        Effect.gen(function* () {
-          const session = yield* Session.Service
-          const revert = yield* SessionRevert.Service
-          const events = yield* EventV2Bridge.Service
-          const errors: string[] = []
-          const off = yield* events.listen((evt) => {
-            if (evt.type === Session.Event.Error.type)
-              errors.push((evt.data as { error: { data: { message: string } } }).error.data.message)
-            return Effect.void
-          })
-          yield* Effect.addFinalizer(() => off)
-          const at = (name: string) => path.join(dir, name)
-          yield* write(at("main.ts"), "0")
-          yield* write(at("other.ts"), "0")
-          const sid = (yield* session.create({})).id
-          const one = yield* prompt(sid, dir)
-          yield* fileStep(one.a, at("main.ts"), { next: "1", also: () => fs.writeFile(at("other.ts"), "2") })
-          yield* revert.revert({ sessionID: sid, messageID: one.u.id })
-          const store = yield* storeOf(dir)
-          yield* Effect.promise(async () => {
-            const { snapshot } = (await Effect.runPromise(session.get(sid))).revert!
-            const id = (await $`git --git-dir ${store} rev-parse ${`${snapshot}:main.ts`}`.quiet().text()).trim()
-            await fs.rm(path.join(store, "objects", id.slice(0, 2), id.slice(2)))
-          })
+  const lineBreak = "line\nbreak.ts"
+  for (const [gone, other] of [
+    ["main.ts", "other.ts"],
+    ...(process.platform === "win32" ? [] : [["main.ts", lineBreak] as const, [lineBreak, "main.ts"] as const]),
+  ] as const)
+    it.live(
+      `a redo keeps ${JSON.stringify(gone)}, whose earlier content is gone, and brings back ${JSON.stringify(other)}`,
+      provideTmpdirInstance(
+        (dir) =>
+          Effect.gen(function* () {
+            const session = yield* Session.Service
+            const revert = yield* SessionRevert.Service
+            const events = yield* EventV2Bridge.Service
+            const errors: string[] = []
+            const off = yield* events.listen((evt) => {
+              if (evt.type === Session.Event.Error.type)
+                errors.push((evt.data as { error: { data: { message: string } } }).error.data.message)
+              return Effect.void
+            })
+            yield* Effect.addFinalizer(() => off)
+            const at = (name: string) => path.join(dir, name)
+            yield* write(at(gone), "0")
+            yield* write(at(other), "0")
+            const sid = (yield* session.create({})).id
+            const one = yield* prompt(sid, dir)
+            yield* fileStep(one.a, at(gone), { next: "1", also: () => fs.writeFile(at(other), "2") })
+            yield* revert.revert({ sessionID: sid, messageID: one.u.id })
+            const store = yield* storeOf(dir)
+            yield* Effect.promise(async () => {
+              const { snapshot } = (await Effect.runPromise(session.get(sid))).revert!
+              const id = (await $`git --git-dir ${store} rev-parse ${`${snapshot}:${gone}`}`.quiet().text()).trim()
+              await fs.rm(path.join(store, "objects", id.slice(0, 2), id.slice(2)))
+            })
 
-          expect((yield* revert.unrevert({ sessionID: sid })).revert).toBeUndefined()
+            expect((yield* revert.unrevert({ sessionID: sid })).revert).toBeUndefined()
 
-          expect(yield* read(at("main.ts"))).toBe("0")
-          expect(yield* read(at("other.ts"))).toBe("2")
-          expect(errors).toEqual([
-            "Redo kept 1 file as is because the snapshot store no longer has the earlier version: main.ts",
-          ])
-        }),
-      { git: true },
-    ),
-  )
+            expect(yield* read(at(gone))).toBe("0")
+            expect(yield* read(at(other))).toBe("2")
+            expect(errors).toEqual([
+              `Redo kept 1 file as is because the snapshot store no longer has the earlier version: ${gone}`,
+            ])
+          }),
+        { git: true },
+      ),
+    )
 
   for (const next of ["a redo", "a second revert"] as const)
     it.live(

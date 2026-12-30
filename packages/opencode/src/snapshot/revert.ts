@@ -593,12 +593,27 @@ export const restoreFiles = Effect.fnUntraced(function* (
 
 /** Those of the files whose content in the snapshot is gone from the store. */
 const missingContent = Effect.fnUntraced(function* (input: Pick<Input, "git">, snapshot: string, files: readonly string[]) {
-  // The answers come one a line, in the order asked for.
-  if (!files.length || files.some((rel) => rel.includes("\n"))) return new Set<string>()
-  const names = files.map((rel) => `${snapshot}:${rel}\n`).join("")
-  const result = yield* input.git([], ["cat-file", "--batch-check"], names)
-  const lines = result.code === 0 ? result.text.split("\n") : []
-  return new Set(files.filter((_, index) => lines[index]?.endsWith(" missing")))
+  // Asked for by id, because a name can have a line break in it.
+  const ids = new Map<string, string>()
+  for (const chunk of chunks([...files]))
+    for (const { rel, id } of yield* blobs(input, snapshot, chunk)) ids.set(rel, id)
+  if (!ids.size) return new Set<string>()
+  const result = yield* input.git([], ["cat-file", "--batch-check"], [...new Set(ids.values())].join("\n") + "\n")
+  const gone = new Set(
+    result.code === 0
+      ? result.text.split("\n").flatMap((line) => (line.endsWith(" missing") ? [line.slice(0, -" missing".length)] : []))
+      : [],
+  )
+  return new Set(files.filter((rel) => gone.has(ids.get(rel) ?? "")))
+})
+
+/** The files and links among the names in a snapshot. */
+const blobs = Effect.fnUntraced(function* (input: Pick<Input, "git">, snapshot: string, names: string[]) {
+  const tree = yield* input.git(literal, ["ls-tree", "-z", snapshot, "--", ...names])
+  return tree.text.split("\0").flatMap((line) => {
+    const match = /^(\d+) blob ([0-9a-f]+)\t([^]+)$/.exec(line)
+    return match ? [{ rel: match[3]!, id: match[2]!, link: match[1] === "120000" }] : []
+  })
 })
 
 const unsaved = (input: Pick<Input, "refused">, rel: string) => (input.refused.has(rel) ? "space" : "unsaved")
@@ -622,13 +637,8 @@ const undoneVersions = Effect.fnUntraced(function* (
     }
   for (const [hash, list] of Map.groupBy([...first.keys()], (rel) => first.get(rel)!))
     for (const chunk of chunks(list)) {
-      const tree = yield* input.git(literal, ["ls-tree", "-z", hash, "--", ...chunk])
-      const ids = new Map(
-        tree.text.split("\0").flatMap((line) => {
-          const match = /^100\d+ blob ([0-9a-f]+)\t([^]+)$/.exec(line)
-          return match ? [[match[2]!, match[1]!] as const] : []
-        }),
-      )
+      const files = (yield* blobs(input, hash, chunk)).filter((item) => !item.link)
+      const ids = new Map(files.map((item) => [item.rel, item.id]))
       const known = chunk.filter((rel) => ids.has(rel))
       if (!known.length) continue
       // If one cannot be read, all of the chunk count as edited.
