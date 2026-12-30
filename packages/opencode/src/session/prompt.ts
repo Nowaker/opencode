@@ -872,6 +872,24 @@ const layer = Layer.effect(
     // `idles`: a pause release showed the session as busy, and whoever is left without a run has to end that.
     const starting = new Set<{ readonly sessionID: SessionID; stopped: boolean; idles: boolean }>()
 
+    /** What is left once `run` was canceled: the entry it had not taken yet, and what nobody else stores. */
+    const afterCancel = Effect.fnUntraced(function* (
+      sessionID: SessionID,
+      run: ReturnType<typeof runs.get>,
+      pause: ReturnType<typeof takingUp.get>,
+      starting: boolean,
+      canceled: { readonly at: number; readonly endsTurn: boolean },
+    ) {
+      yield* dropTakingUp(sessionID, pause)
+      // A run stores what the cancel ended as it stops. Before one began, nobody else does.
+      if ((run && !run.drained) || (!pause && !starting)) return
+      // Its writes share a minute, as the closing writes of a run do. It has logged what it could not store.
+      yield* storeCanceled(sessionID, canceled).pipe(
+        Effect.provideService(DatabaseTransaction.Deadline, SessionRunState.runDeadline(() => true)),
+        Effect.catchCause(() => Effect.void),
+      )
+    })
+
     const cancel = Effect.fn("SessionPrompt.cancel")(function* (
       sessionID: SessionID,
       options?: SessionAbort.CancelOptions,
@@ -892,30 +910,29 @@ const layer = Layer.effect(
       // Only before: the next turn can begin while the canceled run still ends.
       if (canceled.endsTurn) ToolBackground.stopTurn(sessionID)
       yield* state.cancel(sessionID, options)
-      yield* dropTakingUp(sessionID, pause)
-      // A run stores what the cancel ended as it stops. Before one began, nobody else does.
-      if ((run && !run.drained) || (!pause && !starts.length)) return
-      // Its writes share a minute, as the closing writes of a run do. It has logged what it could not store.
-      yield* storeCanceled(sessionID, canceled).pipe(
-        Effect.provideService(DatabaseTransaction.Deadline, SessionRunState.runDeadline(() => true)),
-        Effect.catchCause(() => Effect.void),
-      )
+      yield* afterCancel(sessionID, run, pause, starts.length > 0, canceled)
     }, Effect.uninterruptible)
 
     // Unlike `cancel` it leaves prompts alone whose run has not begun: that is another run.
     const cancelRun: Interface["cancelRun"] = Effect.fn("SessionPrompt.cancelRun")(function* (sessionID, run, options) {
       yield* Effect.logInfo("cancel", { "session.id": sessionID, run })
-      return yield* state.cancelRun(sessionID, run, {
+      const canceled = { at: Date.now(), endsTurn: options?.endsTurn === true }
+      let pause: ReturnType<typeof takingUp.get>
+      let running: ReturnType<typeof runs.get>
+      const stopped = yield* state.cancelRun(sessionID, run, {
         ...options,
         taken: () => {
+          pause = takingUp.get(sessionID)
+          running = runs.get(sessionID)
           releasedInput.delete(sessionID)
           LeftSelection.drop(sessionID)
-          const running = runs.get(sessionID)
           if (running) running.resume = undefined
-          if (options?.endsTurn === true) ToolBackground.stopTurn(sessionID)
+          if (canceled.endsTurn) ToolBackground.stopTurn(sessionID)
         },
       })
-    })
+      if (stopped) yield* afterCancel(sessionID, running, pause, false, canceled)
+      return stopped
+    }, Effect.uninterruptible)
 
     const resolvePromptParts = Effect.fn("SessionPrompt.resolvePromptParts")(function* (template: string) {
       const ctx = yield* InstanceState.context

@@ -184,7 +184,10 @@ export const stop = Effect.fn("BackgroundTask.stop")(function* (
       }).pipe(Effect.forkDetach({ startImmediately: true }))
       const stopped = yield* Fiber.join(stopping).pipe(Effect.timeoutOption(wait))
       const ended = (yield* services.status.get(task.childSessionID)).type === "idle"
-      return { ...task, ended, ...(!ended && Option.isSome(stopped) && !stopped.value && { continued: true }) }
+      // Another stop can have ended the named run, which then has no name while it closes.
+      const now = yield* services.runs.current(task.childSessionID)
+      const continued = Option.isSome(stopped) && !stopped.value && now !== undefined && now !== run
+      return { ...task, ended, ...(!ended && continued && { continued }) }
     }),
     { concurrency: "unbounded" },
   )

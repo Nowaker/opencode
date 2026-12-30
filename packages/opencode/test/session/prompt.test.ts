@@ -11735,8 +11735,29 @@ describe.skipIf(process.platform === "win32")("tool_background", () => {
         expect(second.context.abort.aborted).toBe(false)
         expect(yield* listed).toEqual([after])
         expect(yield* stop(after.run)).toEqual([{ ...after, ended: true }])
-        yield* awaitWithTimeout(Fiber.join(again), "the stopped run did not end", "10 seconds")
+        const answer = yield* awaitWithTimeout(Fiber.join(again), "the stopped run did not end", "10 seconds")
         expect(second.context.abort.aborted).toBe(true)
+
+        // A run that takes long to close was told to stop. Asking again finds no other one.
+        const closed = yield* Deferred.make<void>()
+        const slow = yield* services.runs
+          .ensureRunning(
+            child.sessionID,
+            Effect.succeed(answer),
+            Effect.never.pipe(Effect.onInterrupt(() => Deferred.await(closed))),
+          )
+          .pipe(Effect.forkChild)
+        const last = yield* pollWithTimeout(
+          listed.pipe(Effect.map(([task]) => task)),
+          "the slow run never began",
+        )
+        const { run: name, ...unnamed } = last
+        const impatient = stop(name).pipe(Effect.provideService(ToolBackground.StopWait, 100))
+        expect(yield* impatient).toEqual([{ ...last, ended: false }])
+        expect(yield* impatient).toEqual([{ ...unnamed, ended: false }])
+        yield* Deferred.succeed(closed, undefined)
+        yield* awaitWithTimeout(Fiber.join(slow), "the slow run did not end", "10 seconds")
+        expect(yield* listed).toEqual([])
       }),
     { git: true },
     30_000,
