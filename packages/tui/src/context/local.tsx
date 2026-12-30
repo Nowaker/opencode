@@ -35,10 +35,23 @@ export function parseModel(model: string) {
   }
 }
 
+/**
+ * A model whose requests Meridian writes to a file instead of sending (`x-meridian-debug: capture`):
+ * it answers nothing real, so it never becomes the model a session without one starts on.
+ */
+export function capturesOnly(headers: Record<string, string> | undefined) {
+  return Object.entries(headers ?? {}).some(
+    ([name, value]) => name.toLowerCase() === "x-meridian-debug" && value.trim().toLowerCase() === "capture",
+  )
+}
+
+/** `recent` with `model` first. A capture model is left out: the first valid entry is the default model. */
 export function recentModels(
   model: { providerID: string; modelID: string },
   recent: { providerID: string; modelID: string }[],
+  captures = false,
 ) {
+  if (captures) return recent
   const seen = new Set<string>()
   return [model, ...recent]
     .filter((item) => {
@@ -266,6 +279,11 @@ export const {
         pending: false,
       }
 
+      function recentsWith(model: { providerID: string; modelID: string }) {
+        const info = sync.data.provider.find((item) => item.id === model.providerID)?.models[model.modelID]
+        return recentModels(model, modelStore.recent, capturesOnly(info?.headers))
+      }
+
       function save() {
         if (!modelStore.ready) {
           state.pending = true
@@ -464,7 +482,7 @@ export const {
           if (!a) return
           picked = true
           setModel(a.name, next)
-          setModelStore("recent", recentModels(next, modelStore.recent))
+          setModelStore("recent", recentsWith(next))
           save()
         },
         /** Whether a person chose the model since the last prompt, also the one it already was; asking clears it. */
@@ -488,7 +506,7 @@ export const {
             setModel(a.name, model)
             if (options?.picked) picked = true
             if (options?.recent) {
-              setModelStore("recent", recentModels(model, modelStore.recent))
+              setModelStore("recent", recentsWith(model))
               save()
             }
           })
