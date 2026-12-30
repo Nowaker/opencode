@@ -2614,6 +2614,7 @@ export type BackgroundCall = {
    */
   leftByStop: boolean
   childSessionID?: string
+  run?: string
 }
 
 export type BackgroundCallStopped = {
@@ -2631,10 +2632,12 @@ export type BackgroundCallStopped = {
    */
   leftByStop: boolean
   childSessionID?: string
+  run?: string
   /**
    * True for a command whose process is gone, for a call that had ended by itself and for a subagent whose turn is over. Otherwise it was only told to stop: a command or a subagent had not ended after 10 seconds, and another tool can ignore it
    */
   ended: boolean
+  continued?: boolean
 }
 
 export type McpResource = {
@@ -9071,7 +9074,13 @@ export type ExperimentalSessionRunningResponse =
 
 export type ExperimentalSessionStopLeftData = {
   body?: {
-    calls?: Array<string>
+    calls?: Array<
+      | string
+      | {
+          id: string
+          run?: string
+        }
+    >
   }
   path: {
     sessionID: string

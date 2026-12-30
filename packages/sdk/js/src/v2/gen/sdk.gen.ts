@@ -992,7 +992,13 @@ export class Session extends HeyApiClient {
       sessionID: string
       directory?: string
       workspace?: string
-      calls?: Array<string>
+      calls?: Array<
+        | string
+        | {
+            id: string
+            run?: string
+          }
+      >
     },
     options?: Options<never, ThrowOnError>,
   ) {
