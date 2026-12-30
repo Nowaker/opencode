@@ -11578,11 +11578,17 @@ describe.skipIf(process.platform === "win32")("tool_background", () => {
         // Somebody was shown another call, so this stop is not meant for this one.
         expect(yield* ToolBackground.stopLeft(jobs, sessionID, new Set(["job_earlier"]))).toEqual([])
         expect(call.context.abort.aborted).toBe(false)
+        const running = yield* jobs.list()
         // A tool can ignore its signal, as this one does, so nothing says that it has ended.
         expect(yield* ToolBackground.stopLeft(jobs, sessionID, new Set([started.id]))).toMatchObject([
           { id: started.id, ended: false },
         ])
         expect(yield* ToolBackground.stopLeft(jobs, sessionID)).toEqual([])
+        // Nor for a stop that had seen it running just before the first one told it to end.
+        const together = { ...jobs, list: () => Effect.succeed(running) }
+        expect(yield* ToolBackground.stopLeft(together, sessionID, new Set([started.id]))).toMatchObject([
+          { id: started.id, ended: false },
+        ])
         expect(call.context.abort.aborted).toBe(true)
         const [ended] = yield* held.ended()
         expect(ended).toMatchObject({ id: started.id, status: "cancelled", turnStopped: true })
@@ -11609,10 +11615,13 @@ describe.skipIf(process.platform === "win32")("tool_background", () => {
         const status = yield* SessionStatus.Service
         const services = { sessions: yield* Session.Service, status, db }
         // What oh-my-openagent's task tool leaves on its call.
-        const launched = (sessionId: string, run_in_background: boolean) => ({
-          output: "launched",
-          metadata: { sessionId, run_in_background, ...(run_in_background && { backgroundTaskId: `bg_${sessionId}` }) },
+        const launch = (sessionId: string, run_in_background: boolean) => ({
+          sessionId,
+          run_in_background,
+          backgroundTaskId: `bg_${sessionId}`,
         })
+        const launched = (...args: Parameters<typeof launch>) =>
+          ({ output: "launched", metadata: launch(...args) }) as ToolResult
         const start = Effect.fnUntraced(function* (name: string, tool: string, parentID?: SessionID) {
           yield* held.llm.push(reply().tool(tool, { name }))
           const run = yield* work(parentID)
@@ -11625,14 +11634,26 @@ describe.skipIf(process.platform === "win32")("tool_background", () => {
         const nested = yield* start("nested", "held_look", child.sessionID)
         const waited = yield* start("waited", "held_look", parent.sessionID)
         expect(yield* BackgroundTask.running(services, parent.sessionID)).toEqual([])
+        // It watches some subagents while it waits for them. They have a task ID, but only a handover puts them in the
+        // background, and that ends the call.
+        parent.call.context.metadata({ metadata: launch(child.sessionID, false) })
+        yield* pollWithTimeout(
+          held.tools(parent.sessionID).pipe(
+            Effect.map(([tool]) =>
+              tool.state.status === "running" && tool.state.metadata?.backgroundTaskId ? true : undefined,
+            ),
+          ),
+          "the waiting call never named its subagent",
+        )
+        expect(yield* BackgroundTask.running(services, parent.sessionID)).toEqual([])
 
         const answer = yield* Deferred.make<void>()
         const waiting = () => reply().wait(deferredAsPromise(answer)).text("no").stop()
         yield* held.llm.push(waiting())
-        parent.call.finish(launched(child.sessionID, true) as ToolResult)
+        parent.call.finish(launched(child.sessionID, false))
         yield* held.llm.wait(5)
         yield* held.llm.push(waiting())
-        child.call.finish(launched(nested.sessionID, true) as ToolResult)
+        child.call.finish(launched(nested.sessionID, true))
         yield* held.llm.wait(6)
         yield* parent.prompt.cancel(parent.sessionID, { requester: "tui", endsTurn: true })
         yield* parent.turn

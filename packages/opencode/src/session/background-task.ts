@@ -105,6 +105,11 @@ const backgroundCall = (db: Database.Interface["db"], parentID: SessionID, child
       Effect.map((row) => {
         if (!row) return undefined
         const part = { ...row.data, id: row.id, sessionID: row.session_id, messageID: row.message_id } as SessionV1.Part
+        // A plugin can give a call that waits for its subagent a task ID as well. Handing it over ends that call.
+        if (part.type === "tool" && part.state.status === "running") {
+          const metadata = part.state.metadata
+          if (metadata?.background !== true && !metadata?.run_in_background) return undefined
+        }
         return fromToolPart(childID, part)
       }),
       Effect.orDie,
@@ -117,6 +122,9 @@ interface Running extends ToolBackground.Running {
 /**
  * The subagents that work for the session in the background, oldest first, each under the ID its launch gave the model. A
  * stop of the session ends the engine's own; those a plugin launched go on.
+ *
+ * A call's result names one session. Of several subagents a plugin started with one call only that one is found, and none
+ * that took over in a new session after its call had returned. Only the plugin knows those.
  */
 export const running = Effect.fn("BackgroundTask.running")(function* (services: Services, parentID: SessionID) {
   const statuses = yield* services.status.list()

@@ -75,7 +75,8 @@ export function times(
   tool: { readonly id: string; readonly background?: false },
 ): Times | undefined {
   const general = enabled(config)
-  if (!general) return
+  // All of a question's call is the wait for a person, which no clock counts.
+  if (!general || tool.id === "question") return
   const own = general.tools && Object.hasOwn(general.tools, tool.id) ? general.tools[tool.id] : undefined
   if (own === false || (!own && tool.background === false)) return
   return {
@@ -309,9 +310,10 @@ export const stopLeft = Effect.fn("ToolBackground.stopLeft")(function* (
       const stopping = yield* jobs.cancel(call.id).pipe(Effect.forkDetach({ startImmediately: true }))
       if (ending) return { ...call, ended: Option.isSome(yield* Deferred.await(ending).pipe(Effect.timeoutOption(wait))) }
       // Another tool can ignore its signal, and nothing waits for it any more. Only one that a cancel no longer found
-      // running has ended for certain.
+      // running has ended for certain, unless another stop had just told it to.
       const told = yield* Fiber.join(stopping).pipe(Effect.timeoutOption(wait))
-      return { ...call, ended: Option.isSome(told) && told.value === undefined }
+      const gone = Option.isSome(told) && told.value === undefined
+      return { ...call, ended: gone && (yield* jobs.get(call.id))?.status !== "cancelled" }
     }),
     { concurrency: "unbounded" },
   )

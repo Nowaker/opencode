@@ -17,6 +17,8 @@ describe("tool.background", () => {
       expect(times({ after: 5, tools: { slow: { after_message: 2 } } }, false)).toEqual({ after_message: 2, after: 5 })
       expect(times({ tools: { slow: false } })).toBeUndefined()
       expect(times({ tools: { other: false } })).toEqual({ after_message: 10_000, after: 60_000 })
+      const question = { tool_background: { tools: { question: { after: 5 } } } }
+      expect(ToolBackground.times(question, { id: "question", background: false })).toBeUndefined()
     }),
   )
 
