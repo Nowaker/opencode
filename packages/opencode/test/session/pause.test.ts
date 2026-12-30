@@ -4647,6 +4647,7 @@ for (const [endsTurn, by] of [[true, "a person's Stop"], [false, "an abort"]] as
   it.instance(`${by} of a resumed subagent while its deferred call runs ${endsTurn ? "tells the parent nothing" : "tells the parent that it was stopped"}`, () =>
     Effect.gen(function* () {
       const ctx = yield* setup()
+      const baseline = OwnerQuiescence.status().active
       const root = ctx.chat.id
       const child = yield* launched(ctx)
       const gate = yield* Deferred.make<void>()
@@ -4659,7 +4660,6 @@ for (const [endsTurn, by] of [[true, "a person's Stop"], [false, "an abort"]] as
       yield* awaitWithTimeout(Fiber.join(turn), "the paused turn never ended", "30 seconds")
       yield* idle(child)
 
-      const baseline = OwnerQuiescence.status().active
       for (const words of ["parent ack", "unexpected"]) yield* ctx.llm.text(words)
       yield* ctx.prompt.unpause({ sessionID: child })
       yield* pollWithTimeout(
