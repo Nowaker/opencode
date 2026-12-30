@@ -9,7 +9,7 @@
 - Integration branch: `feat/v2-phase8-omo`, after the outside review; unchanged so far
 - Development branch: `feat/v2-foreground-wait` (local), pushed as `review/v2-foreground-wait`
 - Upstream base: unchanged since the [v2.6.4 merge](./2026-12-19-v2-merge-upstream-264.md)
-- Source result commits: `a7f64352e2` (round 1), `324c718337` (round 2), `c946f5f874` (round 3), `bd195c5342` (follow-ups)
+- Source result commits: `a7f64352e2` (round 1), `324c718337` (round 2), `c946f5f874` (round 3), `bd195c5342` and `4ca95dd80a` (follow-ups)
 - Forklog commit: this file's introducing commit
 
 ## User requests
@@ -48,7 +48,7 @@ The fork coordinator's decisions on the outside review of round 2, which did not
 |---|---|---|---|---|
 | `forks/oh-my-openagent` | `review/v2-foreground-wait` | `a7f64352e2` | `324c718337` | commit, fast-forward push |
 | `forks/oh-my-openagent` | `review/v2-foreground-wait` | `324c718337` | `c946f5f874` | commit, fast-forward push |
-| `forks/oh-my-openagent` | `review/v2-foreground-wait` | `c946f5f874` | `bd195c5342` | commit, fast-forward push |
+| `forks/oh-my-openagent` | `review/v2-foreground-wait` | `c946f5f874` | `4ca95dd80a` | two commits, fast-forward pushes |
 | `forks/oh-my-openagent` | `feat/v2-phase8-omo` | `bdc5fde013` | `bdc5fde013` | unchanged |
 
 ## What changed
@@ -62,7 +62,7 @@ The state after round 3 and its follow-ups:
 - Only an interrupt with reason `user` counts as a stop: it cancels the child without a notice. An aborted call waits at most 60 s for that event. After any other abort, a shutdown included, the child runs on and its end is reported.
 - After the handover, a stopped or archived parent gets the notice without being woken, a moved one is looked up when the notice is sent, and a deleted one settles the debt.
 - One failed parent lookup at start no longer skips the debts after it, and a deleted parent is recognised by the older engine's error tag too.
-- A child whose launch ended before the engine admitted it never runs, so its debt is dropped: the call is stored as ended, and the child has neither the engine's `subagentNotice` mark nor messages of its own, all read successfully. Missing messages alone would also match an admitted child that has not started yet.
+- The debt of a child whose launch ended before the engine admitted it is never dropped; it costs one wait and one lookup per start. `bd195c5342` dropped it and `4ca95dd80a` took that out again: `v2-nowaker` `168e030634` doesn't mark an admitted child, so one that was shut down before its first step looks the same and would have gone unreported.
 
 ## Engine changes in the merge that Vibeterm has to know
 
@@ -85,7 +85,8 @@ Round 3, on the NAS:
 
 - `c946f5f874`: plugin-v2 unit tests 278/0; both typechecks clean.
 - `c946f5f874` on real engines (`hrd_my8oz3vjd0520dd4da`): the whole parity suite on the merge build 35 covered, 0 failed, 9 skipped; 61 probes pass and one is skipped (`baseline-native-glob-rejection`, no baseline bundle given). The six foreground probes pass on the merge build; on the pre-merge build five pass and `foreground-restart` is skipped, because that engine doesn't continue foreground children after a restart.
-- `bd195c5342`: typechecks, unit tests, real engines and the whole parity suite: TBD (`hrd_my9fjx1y44da06e5ff`).
+- `4ca95dd80a`: typechecks, unit tests, real engines and the whole parity suite: TBD (`hrd_my9gn77p17d44cbca2`).
+- `bd195c5342` (`hrd_my9fjx1y44da06e5ff`): both typechecks clean, unit tests 286/0, six foreground probes pass on the merge build, parity 35 covered, 0 failed, 9 skipped. None of these tests caught the fault the review found by reading.
 - An earlier run (`hrd_my8ifobbd663c2eb9f`) is void: the copied bundle folder lacked `node_modules`, so OMO never loaded.
 
 Round 2, on hania-arch:
@@ -105,19 +106,21 @@ Round 2, on hania-arch:
 - `a7f64352e2` - returns a foreground task's answer on background-only engines
 - `324c718337` - reports a foreground task exactly once, whatever ends the wait
 - `c946f5f874` - keeps a foreground task's debt until its answer is stored
-- `bd195c5342` - ends every foreground debt that nobody can report
+- `bd195c5342` - settles debts of deleted parents and survives a failed lookup; its clean-up of never-admitted children is taken out by the next commit
+- `4ca95dd80a` - keeps the debt of a child that was never admitted
 - Required trailer: `AI-Session-ID: ses_d6f311996fferXJQdQtb7X6i9I`
 
 ## Historical evidence carried forward
 
-- This replaces the [v2.6.4 merge record](./2026-12-19-v2-merge-upstream-264.md)'s statement that a machine needs `a7f64352e2` before it runs the merge: it needs `bd195c5342`, or the commit the review settles on.
+- This replaces the [v2.6.4 merge record](./2026-12-19-v2-merge-upstream-264.md)'s statement that a machine needs `a7f64352e2` before it runs the merge: it needs `4ca95dd80a`, or the commit the review settles on.
 
 ## Unknowns and blocked verification
 
-- Outside review: round 2 not cleared, five points, all addressed in round 3. Round 3 (`c946f5f874`) is clear, by reading only. Review of the difference to `bd195c5342`: TBD.
-- The review of round 3 left three follow-ups. A debt that never ends is fixed in `bd195c5342`. Both engines give plugins `storage` whenever they announce `subagentOptions` (checked in the source of `168e030634` and `2c6a77b797`). Debts that a build at `324c718337` left in a child's metadata are not read; that build was never installed.
+- Outside review: round 2 not cleared, five points, all addressed in round 3. Round 3 (`c946f5f874`) is clear, by reading only. `bd195c5342` was not cleared, for the clean-up above only. Review of `4ca95dd80a`: TBD.
+- The review of round 3 left three follow-ups. A debt that never ends is accepted, see above. Both engines give plugins `storage` whenever they announce `subagentOptions` (checked in the source of `168e030634` and `2c6a77b797`). Debts that a build at `324c718337` left in a child's metadata are not read; that build was never installed.
 - The review's claim that the `within-handoff` probe set no limit was wrong: it ran with 600 s. The case where the limit runs out was missing; `foreground-past-handoff` and `foreground-stop-past-handoff` cover it.
 - The engine has no cancel for a single tool call, only a stop of the whole session.
 - A notice sent while the engine is still carrying out the parent's stop can wake the parent once. From reading the code, the engine's own notices have the same gap.
 - The pre-merge engine never continues an unfinished foreground child after a restart, so there its end stays unreported.
 - Vibeterm's pause on v2 was checked by reading code only: nothing found in the engine interrupts a run for it.
+- For the later v2.6.7 merge: two ways to end the debt of a never-admitted child without losing a report. Either the engine announces a capability of its own, such as `subagentNoticeMark`, and also writes the mark on a child that is already running. Or OMO records the admission itself in the `prompt` session hook, which both engines run before they admit a prompt (seen in the source, not tried).
