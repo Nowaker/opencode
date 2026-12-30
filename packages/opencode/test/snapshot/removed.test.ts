@@ -242,9 +242,12 @@ test("an undo that removed nothing leaves no copies, and one that removed a part
   await part.save(["x.txt"])
   const saved = await part.save(["y.txt"])
   // Before it is finished, a crash still leaves everything named.
-  expect((await listRemoved())[0]!.files.map((file) => file.path)).toEqual(["x.txt", "y.txt"])
+  const [open] = await listRemoved()
+  expect(open!.files.map((file) => file.path)).toEqual(["x.txt", "y.txt"])
+  expect(open!.finished).toBeUndefined()
   await part.finish(new Set([saved.get("y.txt")!.item]))
   const [undo] = await listRemoved()
+  expect(undo!.finished).toBe(true)
   expect(undo!.files.map((file) => file.path)).toEqual(["y.txt"])
   expect((await fs.readdir(path.join(store, part.id))).toSorted()).toEqual([undo!.files[0]!.copy!, "undo.json"])
 })

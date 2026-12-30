@@ -4,6 +4,7 @@ import path from "path"
 import {
   deleteUndo,
   listRemoved,
+  mayGoOn,
   recoverDays,
   recoverRemoved,
   spaceLimit,
@@ -48,9 +49,8 @@ export const RecoverCommand = effectCmd({
         return yield* fail("--delete takes whole undos: either one id, or --project for all of this project")
       const chosen = args.project ? yield* Effect.promise(() => ofProject(undos)) : undos.filter((undo) => undo.id === args.id)
       if (args.id && !chosen.length) return yield* fail(unknownUndo(args.id))
-      // An undo saves its files right before it takes them away.
-      const recent = args.project ? chosen.filter((undo) => undo.time > Date.now() - 60_000) : []
-      const deleted = chosen.filter((undo) => !recent.includes(undo))
+      const open = args.project ? chosen.filter(mayGoOn) : []
+      const deleted = chosen.filter((undo) => !open.includes(undo))
       for (const undo of deleted) {
         yield* Effect.promise(() => deleteUndo(undo))
         console.log(describe(undo, false))
@@ -61,7 +61,7 @@ export const RecoverCommand = effectCmd({
           `Deleted ${deleted.length === 1 ? "1 undo" : `${deleted.length} undos`}, which frees ${freed}. ${deleted.length === 1 ? "Its" : "Their"} files can no longer be brought back.`,
         )
       else console.log("No undo of this project was deleted.")
-      for (const undo of recent) console.log(`Left ${undo.id}, which is less than a minute old and may still be going on.`)
+      for (const undo of open) console.log(`Left ${undo.id}, which has not finished and may still be going on.`)
       return
     }
     if (!args.id) {
