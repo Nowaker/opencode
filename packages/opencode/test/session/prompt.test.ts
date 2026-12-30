@@ -11782,7 +11782,8 @@ describe.skipIf(process.platform === "win32")("tool_background", () => {
     yield* Effect.addFinalizer(() => off)
     yield* llm.push(
       reply().tool("bash", {
-        command: `${first}while [ -e kept.txt ]; do echo written > kept.txt; sleep 0.02; done`,
+        // Written in place: `>` empties the file first, and a stop in that moment would leave it empty.
+        command: `${first}while [ -e kept.txt ]; do echo written 1<> kept.txt; sleep 0.02; done`,
         workdir: dir,
       }),
       reply().text("the answer").stop(),
