@@ -44,6 +44,8 @@ const it = testEffectShared(
 )
 
 const setup = Effect.fnUntraced(function* () {
+  // Test files of one run share this folder, and run in no fixed order.
+  rmSync(path.join(Global.Path.data, "shell-jobs"), { recursive: true, force: true })
   const dir = yield* tmpdirScoped({ config: { shell: "/bin/sh" } })
   const store = yield* InstanceStore.Service
   yield* Effect.addFinalizer(() => store.disposeDirectory(dir))
