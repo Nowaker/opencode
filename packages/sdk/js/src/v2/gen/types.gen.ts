@@ -1819,6 +1819,7 @@ export type GlobalEvent = {
           turnStopped?: boolean
           reportedBy?: "background_cancel"
           exitCode?: number
+          neverStarted?: true
           durationMs: number
           endedAt?: number
           wake?: "turn" | "queue"
@@ -6993,6 +6994,7 @@ export type ShellBackgroundExited = {
     turnStopped?: boolean
     reportedBy?: "background_cancel"
     exitCode?: number
+    neverStarted?: true
     durationMs: number
     endedAt?: number
     wake?: "turn" | "queue"
@@ -8029,6 +8031,7 @@ export type EventShellBackgroundExited = {
     turnStopped?: boolean
     reportedBy?: "background_cancel"
     exitCode?: number
+    neverStarted?: true
     durationMs: number
     endedAt?: number
     wake?: "turn" | "queue"

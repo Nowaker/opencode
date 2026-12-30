@@ -211,10 +211,10 @@ export const experimentalHandlers = HttpApiBuilder.group(InstanceHttpApi, "exper
               matches: (job) => backgroundCall(job) && job.metadata?.parentSessionId === sessionID,
             },
       )
-      if (stopped?.type !== ShellID.ToolID) return stopped !== undefined
-      // A command that could not be ended yet, or had ended by itself, is reported to its session when it is over.
-      const info = yield* ShellJobRecord.find(stopped.id)
-      return info === undefined || info.ended?.status === "cancelled"
+      if (stopped?.type !== ShellID.ToolID || stopped.metadata?.recorded !== true) return stopped !== undefined
+      // Only a record says that nothing of such a command runs. One that could not be ended yet, had ended by itself or
+      // whose record cannot be read is not confirmed as stopped; its session hears of it when it is over.
+      return (yield* ShellJobRecord.find(stopped.id))?.ended?.status === "cancelled"
     })
 
     const sessionRunning = Effect.fn("ExperimentalHttpApi.sessionRunning")(function* (ctx: {

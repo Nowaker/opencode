@@ -296,7 +296,7 @@ const layer = Layer.effect(
         }
         const makeInput = (ownerQuiescence: NonNullable<PluginInput["ownerQuiescence"]>): PluginInput => ({
           promptOrigin: 1,
-          ...(process.platform === "win32" ? {} : { shellJobs: 1 as const }),
+          ...(process.platform === "win32" ? {} : { shellJobs: 2 as const }),
           transformHistoricalPrompts: 1,
           taskModelDefaults: {
             version: 2,

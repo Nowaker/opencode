@@ -20,6 +20,9 @@ const { OPENCODE_SHELL_JOB_DIR: _dir, ...env } = process.env
 // A follower that dies of a signal before it listens for one.
 if (mode === "--attach" && existsSync(at("deaf"))) await Bun.sleep(60_000)
 
+// `: late` stands for a machine so busy that the command's start waits, here for a file beside its record.
+if (mode === "-c" && value!.startsWith(": late")) while (!existsSync(at("late")) && existsSync(dir)) await Bun.sleep(20)
+
 if (mode === "-c") {
   const out = openSync(at("out"), "w")
   const child = spawn("/bin/sh", ["-c", `( ${value}\n); echo $? > '${at("code")}'`], {
@@ -30,7 +33,7 @@ if (mode === "-c") {
   closeSync(out)
   child.unref()
   writeFileSync(at("pid"), String(child.pid))
-  put("handle.json", { version: 2, ready: true, attach: [import.meta.path, "--attach", dir], stop: [import.meta.path, "--stop", dir] })
+  put("handle.json", { version: 3, attach: [import.meta.path, "--attach", dir], stop: [import.meta.path, "--stop", dir] })
 }
 
 /** The command's exit code, once its line is whole. */
@@ -53,7 +56,7 @@ while (true) {
     sent = bytes.length
   }
   if (done !== undefined) {
-    put("result.json", { version: 2, kind: "exit", exitCode: done, endedAt: Date.now() })
+    put("result.json", { version: 3, kind: "exit", exitCode: done, endedAt: Date.now() })
     process.exit(done)
   }
   const pid = Number(readFileSync(at("pid"), "utf8"))
@@ -65,8 +68,10 @@ while (true) {
     process.kill(-pid, ending ? "SIGKILL" : 0)
   } catch {
     if (code() !== undefined) continue
+    // Whoever ended the command before wrote down how; the first word counts.
+    if (existsSync(at("result.json"))) process.exit(130)
     const stopped = existsSync(at("stop"))
-    put("result.json", { version: 2, ...(stopped ? { kind: "exit", signal: 9, stopped } : { kind: "lost" }), endedAt: Date.now() })
+    put("result.json", { version: 3, ...(stopped ? { kind: "exit", signal: 9, stopped } : { kind: "lost" }), endedAt: Date.now() })
     process.exit(stopped ? 137 : 130)
   }
   await Bun.sleep(20)
