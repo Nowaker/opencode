@@ -721,10 +721,11 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
               sessionID: error.sessionID,
               messageID: error.messageID,
               reason: error.reason,
-              message:
-                error.reason === "started"
-                  ? "The running turn has already picked up this prompt"
-                  : "This prompt is not queued behind a running turn",
+              message: {
+                started: "The running turn has already picked up this prompt",
+                unqueued: "This prompt is already being unqueued",
+                idle: "This prompt is not queued behind a running turn",
+              }[error.reason],
             }),
           ),
         ),

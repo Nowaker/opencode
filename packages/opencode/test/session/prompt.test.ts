@@ -2338,7 +2338,8 @@ const leftRows = Effect.fn("test.leftRows")(function* (sessionID: SessionID) {
 for (const [how, ended] of [
   ["an ESC between two steps", { ended: "cancel" }],
   ["a rejected tool", { ended: "reject" }],
-  ["an ESC during a step", { finish: undefined, error: new SessionV1.AbortedError({ message: "Aborted", cause: "cancel" }).toObject() }],
+  ["an ESC during a step", { finish: undefined, ended: "cancel", error: new SessionV1.AbortedError({ message: "Aborted", cause: "cancel" }).toObject() }],
+  ["an ESC during a step of an older engine", { finish: undefined, error: new SessionV1.AbortedError({ message: "Aborted", cause: "cancel" }).toObject() }],
 ] as const) {
   it.instance(`a turn ended by ${how} does not come back when a waiting command runs before a /compact`, () =>
     Effect.gen(function* () {
@@ -2362,6 +2363,29 @@ for (const [how, ended] of [
       expect(occurrences(last, goOn)).toBe(0)
       expect(last).toContain("the command's result")
       expect(last).toContain("Summarize the task tool output above")
+    }),
+    { git: true },
+    30_000,
+  )
+}
+
+for (const [how, ended] of [["a person's Stop", "cancel"], ["an abort nobody asked for", undefined]] as const) {
+  it.instance(`an automatic compaction after ${how} in the middle of a step ${ended ? "does not go on with the turn" : "goes on with the turn"}`, () =>
+    Effect.gen(function* () {
+      const { llm } = yield* useServerConfig(twoModelCfg)
+      const prompt = yield* SessionPrompt.Service
+      const { id: sessionID } = yield* (yield* Session.Service).create({ title: "Pinned", permission: allowAll })
+      const rows = yield* leftRows(sessionID)
+      yield* rows.step(yield* rows.prompt("the work"), {
+        finish: undefined, ended, error: new SessionV1.AbortedError({ message: "Aborted", cause: "cancel" }).toObject(),
+      })
+      yield* rows.compact({ auto: true })
+      yield* llm.pushMatch(isSummaryHit, reply().text("the summary").stop())
+      yield* llm.textMatch(notSummaryHit, "reply")
+      yield* awaitWithTimeout(prompt.loop({ sessionID }), "the run never ended", "20 seconds")
+      const hits = yield* llm.hits
+      expect(hits.map(isSummaryHit)).toEqual(ended ? [true] : [true, false])
+      if (!ended) expect(occurrences(JSON.stringify(hits[1]?.body), goOn)).toBe(1)
     }),
     { git: true },
     30_000,
@@ -3017,6 +3041,34 @@ for (const requester of [undefined, "tui", "api"] as const) {
   )
 }
 
+for (const [name, options, ended] of [
+  ["a person's Stop in the TUI", { requester: "tui", endsTurn: true }, "cancel"],
+  ["a person's Stop in Portal", { requester: "api", endsTurn: true }, "cancel"],
+  ["an abort that does not say a person asked", { requester: "api" }, undefined],
+] as const) {
+  it.instance(`${name} in the middle of a step ${ended ? "marks that step" : "leaves the step unmarked"}, and the next prompt is answered alone`, () =>
+    Effect.gen(function* () {
+      const { llm } = yield* useServerConfig(providerCfg)
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const { id: sessionID } = yield* sessions.create({ title: "Pinned" })
+      yield* llm.hang
+      const turn = yield* prompt.prompt(typedInput(sessionID, "canceled work")).pipe(Effect.forkChild)
+      yield* llm.wait(1)
+      yield* prompt.cancel(sessionID, options)
+      yield* Fiber.await(turn)
+      for (const words of ["the answer", "unexpected"]) yield* llm.text(words)
+      const answer = yield* prompt.prompt(typedInput(sessionID, "do this instead"))
+      const steps = (yield* sessions.messages({ sessionID })).flatMap(({ info }) => (info.role === "assistant" ? [info] : []))
+      expect(steps.map((step) => [step.error?.name, step.ended])).toEqual([["MessageAbortedError", ended], [undefined, undefined]])
+      expect(steps[0]?.error?.data).toEqual({ message: "Aborted", cause: "cancel", ...options })
+      expect(answer.info.id).toBe(steps[1]!.id)
+      expect(yield* llm.calls).toBe(2)
+    }),
+    30_000,
+  )
+}
+
 raceNoLLMServer.instance(
   "finalizes assistant when cancelled before processor creation completes",
   () =>
@@ -3044,7 +3096,7 @@ raceNoLLMServer.instance(
       const first = yield* prompt.loop({ sessionID: chat.id }).pipe(Effect.forkChild)
       yield* Effect.promise(() => firstCreate.promise)
 
-      yield* prompt.cancel(chat.id, { requester: "tui-revert" })
+      yield* prompt.cancel(chat.id, { requester: "tui-revert", endsTurn: true })
       const firstExit = yield* Fiber.await(first)
       expect(Exit.isSuccess(firstExit)).toBe(true)
 
@@ -3057,8 +3109,9 @@ raceNoLLMServer.instance(
         expect(firstInterrupted.info.time.completed).toBeNumber()
         expect(firstInterrupted.info.error).toEqual({
           name: "MessageAbortedError",
-          data: { message: "Aborted", cause: "cancel", requester: "tui-revert" },
+          data: { message: "Aborted", cause: "cancel", requester: "tui-revert", endsTurn: true },
         })
+        expect(firstInterrupted.info.ended).toBe("cancel")
       }
 
       yield* prompt.prompt({
@@ -9797,14 +9850,25 @@ for (const [name, change] of [
   ["keeps the error of a step that another run closed after the marks were read", "closed"],
   ["does not bring back a step that was removed after the marks were read", "removed"],
   ["marks the step as it is by then", "counted"],
+  ["does not mark a step that another run finished after the marks were read", "finished"],
+  ["keeps the mark of a step that a rejection ended after the marks were read", "rejected"],
 ] as const) it.instance(`a Stop ${name}`, () =>
   Effect.gen(function* () {
     const { sessions, sessionID, cancel, lastStep } = yield* heldBetweenSteps()
     const step = yield* lastStep
     const aborted = new SessionV1.AbortedError({ message: "Aborted" }).toObject()
-    const store: Effect.Effect<unknown> = change === "removed"
-      ? sessions.removeMessage({ sessionID, messageID: step.id })
-      : sessions.updateMessage({ ...step, ...(change === "closed" ? { error: aborted } : { cost: 7 }), time: { ...step.time, completed: 1 } })
+    const changed = {
+      closed: { error: aborted }, counted: { cost: 7 }, finished: { finish: "stop" }, rejected: { ended: "reject" as const }, removed: {},
+    }[change]
+    const store = Effect.gen(function* () {
+      if (change === "removed") return yield* sessions.removeMessage({ sessionID, messageID: step.id })
+      yield* sessions.updateMessage({ ...step, ...changed, time: { ...step.time, completed: 1 } })
+      if (change !== "finished") return
+      // A finished step has no tool call whose result nobody read.
+      for (const { info, parts } of yield* sessions.messages({ sessionID }))
+        for (const part of parts)
+          if (info.id === step.id && part.type === "tool") yield* sessions.removePart({ sessionID, messageID: step.id, partID: part.id })
+    }).pipe(Effect.orDie)
     const original = MessageV2.filterCompactedEffect
     const read = yield* Effect.acquireRelease(
       Effect.sync(() => spyOn(MessageV2, "filterCompactedEffect").mockImplementationOnce((id) =>
@@ -9815,8 +9879,9 @@ for (const [name, change] of [
     expect(read).toHaveBeenCalled()
     const stored = (yield* sessions.messages({ sessionID })).find(({ info }) => info.id === step.id)?.info
     if (change === "removed") return expect(stored).toBeUndefined()
-    expect(stored).toMatchObject({ time: { completed: 1 }, ...(change === "closed" ? { error: aborted } : { cost: 7, ended: "cancel" }) })
-    if (change === "closed") expect(stored).not.toHaveProperty("ended")
+    expect(stored).toMatchObject({ time: { completed: 1 }, ...changed })
+    expect(stored?.role === "assistant" && stored.ended).toBe(
+      change === "counted" ? "cancel" : change === "rejected" ? "reject" : undefined)
   }),
   30_000,
 )
