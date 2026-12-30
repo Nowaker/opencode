@@ -117,6 +117,7 @@ export type PluginInput = {
   readonly approvedAction?: ApprovedAction
   readonly ownerQuiescence?: {
     readonly sessionTransferFence?: 4
+    readonly linkedResubmissionRecovery?: 1
     readonly status: () => Readonly<OwnerQuiescenceStatus> & { readonly omoIdle?: OmoIdleProof }
     readonly acquire: () => OwnerQuiescenceAcquire
     /** `reason` says in words what the counts are, or what keeps them from being known. */
@@ -356,8 +357,10 @@ export interface Hooks {
       model?: { providerID: string; modelID: string }
       messageID?: string
       variant?: string
+      /** Owner attempt correlation from prompt_async; not proof of authorship. */
+      vibetermInboxPromptAttempt?: string
     },
-    output: { message: UserMessage; parts: Part[] },
+    output: { message: UserMessage; parts: Part[]; vibetermPausePromptOrigin?: "machine" },
   ) => Promise<void>
   /**
    * Modify parameters sent to LLM

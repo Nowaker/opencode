@@ -133,7 +133,7 @@ export function receipt(input: { readonly info: SessionV1.User; readonly pending
     id,
     role: "user",
     sessionID: input.info.sessionID,
-    time: { created: Date.now() },
+    time: { created: Math.max(Date.now(), input.info.time.created) },
     agent: input.info.agent,
     model: input.info.model,
     promptOptions: input.pending.profile,

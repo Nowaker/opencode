@@ -7,6 +7,7 @@ import { AutoSwitchSchema } from "@/session/auto-switch-schema"
 import { CybersecPreservation } from "@/session/cybersec-preservation"
 import { NextTurn } from "@/session/next-turn"
 import { ExactOwnerFence } from "@/session/exact-owner-fence"
+import { ParkedChildResubmissionBody } from "@/session/parked-child-resubmission"
 import { MessageV2 } from "@/session/message-v2"
 import { SessionPrompt } from "@/session/prompt"
 import { SessionRevert } from "@/session/revert"
@@ -90,7 +91,7 @@ export const AbortQuery = Schema.Struct({
   }),
   endsTurn: Schema.optional(QueryBoolean).annotate({
     description:
-      "A person asked for this turn to end, so nothing automatic takes its work up again. Implied by requester 'tui' and 'tui-revert'. Omit it for an abort whose caller goes on with the turn, such as a restart or a recovery.",
+      "A person asked for this turn to end, so nothing automatic takes its work up again. Recorded as error.data.endsTurn on the assistant message it aborts, or as ended 'cancel' on the last one when it comes between two steps. Implied by requester 'tui' and 'tui-revert'. Omit it for an abort whose caller goes on with the turn, such as a restart or a recovery.",
   }),
 })
 const ExactAbortTarget = Schema.Struct({
@@ -103,6 +104,26 @@ export const ExactAbortPayload = Schema.Struct({
   ...ExactAbortTarget.fields,
   fence: ExactOwnerFence,
 })
+
+export const ExactResubmitPayload = Schema.Struct({ version: Schema.Literal(1), ...ParkedChildResubmissionBody.fields })
+const ExactResubmitResult = Schema.Union([
+  Schema.Struct({ kind: Schema.Literal("accepted"), messageID: MessageID, dispatch: Schema.Literals(["pending", "claimed"]) }),
+  Schema.Struct({
+    kind: Schema.Literal("refused"),
+    code: Schema.Literals(["stale", "unsafe", "competing-input", "unsupported-route", "conflict", "wrong-home", "expired", "unverified", "source-changed"]),
+  }),
+])
+export const ExactRecoverPayload = Schema.Struct({ version: Schema.Literal(1), fence: ExactOwnerFence })
+const ExactRecoverResult = Schema.Union([
+  Schema.Struct({
+    kind: Schema.Literal("paused"),
+    recovery: Schema.Literals(["never-dispatched", "outcome-unknown", "source-changed"]),
+    pauseAt: Schema.Finite,
+    resendable: Schema.Boolean,
+  }),
+  Schema.Struct({ kind: Schema.Literals(["idle", "running"]) }),
+  Schema.Struct({ kind: Schema.Literal("refused"), code: Schema.Literals(["owner-alive", "wrong-home", "expired", "unverified"]) }),
+])
 const ExactAbortResult = Schema.Union([
   Schema.Struct({ kind: Schema.Literal("accepted") }),
   Schema.Struct({
@@ -182,6 +203,8 @@ export const SessionPaths = {
   fork: `${root}/:sessionID/fork`,
   abort: `${root}/:sessionID/abort`,
   exactAbort: `${root}/:sessionID/exact-abort`,
+  exactResubmit: `${root}/:sessionID/exact-resubmit`,
+  exactRecover: `${root}/:sessionID/exact-recover`,
   share: `${root}/:sessionID/share`,
   init: `${root}/:sessionID/init`,
   summarize: `${root}/:sessionID/summarize`,
@@ -487,6 +510,26 @@ export const SessionApi = HttpApi.make("session")
             description: "Accepted means this exact turn was claimed for interruption, not that it has settled.",
           }),
         ),
+        HttpApiEndpoint.get("exactResubmitCapability", SessionPaths.exactResubmit, {
+          params: { sessionID: SessionID },
+          query: WorkspaceRoutingQuery,
+          success: Schema.Struct({ version: Schema.Literal(1), supported: Schema.Boolean }),
+          error: HttpApiError.BadRequest,
+        }),
+        HttpApiEndpoint.post("exactResubmit", SessionPaths.exactResubmit, {
+          params: { sessionID: SessionID },
+          query: WorkspaceRoutingQuery,
+          payload: ExactResubmitPayload,
+          success: ExactResubmitResult,
+          error: [HttpApiError.BadRequest, HttpApiError.InternalServerError],
+        }),
+        HttpApiEndpoint.post("exactRecover", SessionPaths.exactRecover, {
+          params: { sessionID: SessionID },
+          query: WorkspaceRoutingQuery,
+          payload: ExactRecoverPayload,
+          success: ExactRecoverResult,
+          error: [HttpApiError.BadRequest, HttpApiError.InternalServerError],
+        }),
         HttpApiEndpoint.post("init", SessionPaths.init, {
           params: { sessionID: SessionID },
           query: WorkspaceRoutingQuery,

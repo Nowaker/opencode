@@ -6,6 +6,7 @@ import { SessionProjector } from "@opencode-ai/core/session/projector"
 import { Cause, Deferred, Effect, Exit, Fiber } from "effect"
 import { Agent } from "../../src/agent/agent"
 import { BackgroundJob } from "@/background/job"
+import { BackgroundTask } from "@/session/background-task"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { Config } from "@/config/config"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
@@ -826,6 +827,45 @@ describe("tool.task", () => {
       expect(result.metadata.background).toBe(true)
       expect(result.output).toContain(`state="running"`)
       expect(job?.status).toBe("running")
+    }),
+  )
+
+  background.instance("a background result names the step it came from, not a summary stored behind it", () =>
+    Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const { chat, assistant } = yield* seed()
+      const def = yield* (yield* TaskTool).init()
+      const injected = yield* Deferred.make<SessionPrompt.PromptInput>()
+      let step: MessageID | undefined
+      const promptOps: TaskPromptOps = {
+        ...stubOps(),
+        prompt: (input) => {
+          if (input.sessionID === chat.id) return Deferred.succeed(injected, input).pipe(Effect.as(reply(input, "injected")))
+          return Effect.gen(function* () {
+            const answer = reply(input, "the result")
+            step = answer.info.id
+            yield* sessions.updateMessage(answer.info)
+            const summary = reply(input, "the summary").info
+            if (summary.role === "assistant") yield* sessions.updateMessage({ ...summary, summary: true })
+            return answer
+          })
+        },
+      }
+      yield* def.execute(
+        { description: "inspect bug", prompt: "look into the cache key path", subagent_type: "general", background: true },
+        {
+          sessionID: chat.id,
+          messageID: assistant.id,
+          agent: "build",
+          abort: new AbortController().signal,
+          extra: { promptOps },
+          messages: [],
+          metadata: () => Effect.void,
+          ask: () => Effect.void,
+        },
+      )
+      const part = (yield* Deferred.await(injected)).parts[0]
+      expect(part?.type === "text" && part.metadata?.[BackgroundTask.RESULT_KEY]).toMatchObject({ messageID: step })
     }),
   )
 

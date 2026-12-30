@@ -295,7 +295,9 @@ export type UserMessage = {
   role: "user"
   promptOrigin?: PromptOrigin
   promptOptions?: PromptOptions
+  resubmittedFrom?: string
   noReply?: boolean
+  profileChosen?: true
   time: {
     created: number
   }
@@ -347,6 +349,7 @@ export type MessageAbortedError = {
     cause?: "cancel" | "dispose" | "killed"
     dispose?: "exit" | "reload" | "config" | "api"
     requester?: "tui" | "tui-revert" | "api"
+    endsTurn?: boolean
   }
 }
 
@@ -799,15 +802,28 @@ export type SessionPause = {
   }
   held?: Array<SessionPauseHeld>
   error?: SessionPauseRefusal
+  recovery?: "never-dispatched" | "outcome-unknown" | "source-changed"
   waiter?: {
     owner: string
     pid: number
     host: string
+    machineId?: string
+    startedAt?: number
+    boot?: {
+      id: string
+      startTicks: number
+    }
   }
   runner?: {
     owner: string
     pid: number
     host: string
+    machineId?: string
+    startedAt?: number
+    boot?: {
+      id: string
+      startTicks: number
+    }
   }
 }
 
@@ -11789,6 +11805,10 @@ export type SessionForkData = {
      */
     title?: string
     permission?: PermissionRuleset
+    /**
+     * What asks for the copy, such as tui:fork-dialog, kept in the copy's metadata. Defaults to http.
+     */
+    route?: string
   }
   path: {
     sessionID: string

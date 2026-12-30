@@ -38,7 +38,7 @@ import { PluginRouteMissing } from "./component/plugin-route-missing"
 import { ProjectProvider, useProject } from "./context/project"
 import { EditorContextProvider } from "./context/editor"
 import { useEvent } from "./context/event"
-import { SDKProvider, useSDK, type BindSessionOwner, type EventSource } from "./context/sdk"
+import { SDKProvider, useSDK, type BindSessionOwner, type EventSource, type HumanSubmissionFetch } from "./context/sdk"
 import type { BashBackgroundOwner } from "./routes/session/bash-background-action"
 import type { ApprovedActivitySource } from "./routes/session/approved-action"
 import type { NextTurnSource } from "./component/prompt/next-turn"
@@ -173,6 +173,8 @@ export type TuiInput = {
   events?: EventSource
   bashBackground?: BashBackgroundOwner
   bindSessionOwner?: BindSessionOwner
+  /** Only for an engine in this process: a claim that a person submitted a prompt must not travel in a request. */
+  humanSubmissionFetch?: HumanSubmissionFetch
   approvedAction?: ApprovedActivitySource
   /** Replaces the engine's own next-turn override source (`engineNextTurn`). */
   nextTurn?: NextTurnSource
@@ -186,6 +188,7 @@ export type TuiInput = {
 export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
   const global = yield* Global.Service
   const exit = { epilogue: undefined as string | undefined, reason: undefined as unknown }
+  let promptsStored: Promise<void> | undefined
   const result = yield* Effect.scoped(
     Effect.gen(function* () {
       const rendererStarted = input.startupProgress?.start("Initialize terminal renderer")
@@ -355,6 +358,7 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
                                           <SDKProvider
                                             bashBackground={input.bashBackground}
                                             bindSessionOwner={input.bindSessionOwner}
+                                            humanSubmissionFetch={input.humanSubmissionFetch}
                                             approvedAction={input.approvedAction}
                                             nextTurn={input.nextTurn}
                                             url={input.url}
@@ -373,7 +377,7 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
                                                           <DialogProvider>
                                                             <FrecencyProvider>
                                                               <PromptHistoryProvider>
-                                                                <PromptAdmissionProvider>
+                                                                <PromptAdmissionProvider onLeave={(stored) => (promptsStored = stored)}>
                                                                   <PromptRefProvider>
                                                                     <EditorContextProvider>
                                                                       <LocationProvider>
@@ -418,6 +422,8 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
         }, renderer)
       })
       yield* Deferred.await(shutdown)
+      // This can resume before the destroyed renderer has disposed the tree, which is what sets the promise.
+      yield* Effect.promise(() => Promise.resolve().then(() => promptsStored))
       return { epilogue: exit.epilogue, reason: exit.reason }
     }),
   )
@@ -678,7 +684,7 @@ function App(props: { instant: Accessor<boolean>; onSnapshot?: () => Promise<str
   function forkStartupSession(sessionID: string) {
     const finish = startup.progress?.start("Fork startup session")
     void sdk.client.session
-      .fork({ sessionID })
+      .fork({ sessionID, route: "tui:startup-fork" })
       .then((result) => {
         const forkID = result.data?.id
         if (forkID) return openStartupSession(forkID).then(() => finish?.())

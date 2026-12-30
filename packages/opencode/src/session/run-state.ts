@@ -113,7 +113,7 @@ const layer = Layer.effect(
       let run: string | undefined
       const next = Runner.make<SessionV1.WithParts, MachineProvenance.ExecutionError>(data.scope, {
         prepare: (work) => {
-          abort = { metadata: data.disposal.metadata }
+          abort = { sessionID, metadata: data.disposal.metadata }
           run = crypto.randomUUID()
           return work.pipe(
             Effect.provideService(SessionAbort.Current, abort),

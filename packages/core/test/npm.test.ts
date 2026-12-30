@@ -23,6 +23,39 @@ const writePackage = (dir: string, pkg: Record<string, unknown>) =>
 const npmLayer = (cache: string) =>
   AppNodeBuilder.build(Npm.node, [[Global.node, Global.layerWith({ cache, state: path.join(cache, "state") })]])
 
+/** A project whose one package stays held back: its archive, or the list it is found in, until `release`. */
+const heldPackage = async (root: string, during: "the download of a package" | "the read of the package list") => {
+  const requested = Promise.withResolvers<void>()
+  const stopped = Promise.withResolvers<void>()
+  const registry = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    idleTimeout: 0,
+    async fetch(request, server) {
+      const held = request.url.endsWith(".tgz") === (during === "the download of a package")
+      if (!held)
+        return Response.json({
+          name: "held-pkg",
+          "dist-tags": { latest: "1.0.0" },
+          versions: {
+            "1.0.0": { name: "held-pkg", version: "1.0.0", dist: { tarball: `${server.url}held-pkg-1.0.0.tgz` } },
+          },
+        })
+      requested.resolve()
+      await stopped.promise
+      return new Response("gone", { status: 404 })
+    },
+  })
+  const dir = path.join(root, "project")
+  await fs.mkdir(dir)
+  await writePackage(dir, { name: "fixture", dependencies: { "held-pkg": "1.0.0" } })
+  await Bun.write(
+    path.join(dir, ".npmrc"),
+    `registry=${registry.url}\nfetch-retries=0\ncache=${root}/npm-cache\n`,
+  )
+  return { dir, registry, requested: requested.promise, release: () => stopped.resolve() }
+}
+
 describe("Npm.sanitize", () => {
   test("keeps normal scoped package specs unchanged", () => {
     expect(Npm.sanitize("@opencode/acme")).toBe("@opencode/acme")
@@ -162,34 +195,8 @@ describe("Npm.install", () => {
       `a process told to stop with ${signal} during ${during} stops, although it has other work`,
       async () => {
         await using tmp = await tmpdir()
-        const requested = Promise.withResolvers<void>()
-        const stopped = Promise.withResolvers<void>()
-        using registry = Bun.serve({
-          hostname: "127.0.0.1",
-          port: 0,
-          idleTimeout: 0,
-          async fetch(request, server) {
-            const held = request.url.endsWith(".tgz") === (during === "the download of a package")
-            if (!held)
-              return Response.json({
-                name: "held-pkg",
-                "dist-tags": { latest: "1.0.0" },
-                versions: {
-                  "1.0.0": { name: "held-pkg", version: "1.0.0", dist: { tarball: `${server.url}held-pkg-1.0.0.tgz` } },
-                },
-              })
-            requested.resolve()
-            await stopped.promise
-            return new Response("gone", { status: 404 })
-          },
-        })
-        const dir = path.join(tmp.path, "project")
-        await fs.mkdir(dir)
-        await writePackage(dir, { name: "fixture", dependencies: { "held-pkg": "1.0.0" } })
-        await Bun.write(
-          path.join(dir, ".npmrc"),
-          `registry=${registry.url}\nfetch-retries=0\ncache=${tmp.path}/npm-cache\n`,
-        )
+        const held = await heldPackage(tmp.path, during)
+        using _ = held.registry
         const proc = Bun.spawn(
           [
             process.execPath,
@@ -197,7 +204,7 @@ describe("Npm.install", () => {
             `
         import { Npm } from ${JSON.stringify(path.join(import.meta.dir, "../src/npm.ts"))}
         setInterval(() => {}, 1_000)
-        await Npm.install(${JSON.stringify(dir)}).catch(() => {})
+        await Npm.install(${JSON.stringify(held.dir)}).catch(() => {})
         console.log("the install ended")
       `,
           ],
@@ -208,13 +215,63 @@ describe("Npm.install", () => {
             stderr: "pipe",
           },
         )
-        await requested.promise
+        await held.requested
         proc.kill(signal)
-        stopped.resolve()
+        held.release()
         const ended = await Promise.race([proc.exited.then(() => true), Bun.sleep(10_000).then(() => false)])
         if (!ended) proc.kill("SIGKILL")
         expect({ ended, signal: proc.signalCode }).toEqual({ ended: true, signal })
       },
       30_000,
     )
+
+  test.skipIf(win)(
+    "a program that began to handle the signal during the install gets it once",
+    async () => {
+      await using tmp = await tmpdir()
+      const held = await heldPackage(tmp.path, "the download of a package")
+      using _ = held.registry
+      const proc = Bun.spawn(
+        [
+          process.execPath,
+          "-e",
+          `
+        import { Npm } from ${JSON.stringify(path.join(import.meta.dir, "../src/npm.ts"))}
+        // Of two waiting signals the one with the lower number comes first, so this tells that no other SIGINT is left.
+        process.on("SIGTERM", () => process.exit(0))
+        setInterval(() => {}, 1_000)
+        const install = Npm.install(${JSON.stringify(held.dir)}).catch(() => {})
+        for await (const _ of process.stdin) break
+        process.on("SIGINT", () => console.log("heard"))
+        console.log("listening")
+        await install
+        process.kill(process.pid, "SIGTERM")
+      `,
+        ],
+        {
+          cwd: path.join(import.meta.dir, ".."),
+          env: { ...process.env, XDG_CACHE_HOME: path.join(tmp.path, "cache") },
+          stdin: "pipe",
+          stdout: "pipe",
+          stderr: "pipe",
+        },
+      )
+      await held.requested
+      proc.stdin.write("now\n")
+      proc.stdin.flush()
+      const lines: string[] = []
+      let rest = ""
+      for await (const chunk of proc.stdout.pipeThrough(new TextDecoderStream())) {
+        const parts = (rest + chunk).split("\n")
+        rest = parts.pop() ?? ""
+        for (const line of parts) {
+          lines.push(line)
+          if (line === "listening") proc.kill("SIGINT")
+          if (line === "heard") held.release()
+        }
+      }
+      expect({ lines, code: await proc.exited }).toEqual({ lines: ["listening", "heard"], code: 0 })
+    },
+    30_000,
+  )
 })

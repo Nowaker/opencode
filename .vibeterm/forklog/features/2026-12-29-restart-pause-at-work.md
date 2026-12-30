@@ -40,6 +40,7 @@ From the Meridian coordinator `ses_fe8a27c6effe6KEx3TRNvOLgUo`, 2026-12-29:
 - A write that leaves `time_updated` alone looks like a stranger's to Vibeterm's continuation journal, which then never applies the claim waiting there. A session with `metadata.vibeterm.continuationAuthority` therefore gets a new time as before.
 - The pause above counts only if that session lives on this machine. The machine it lives on could not lift a copy taken here.
 - When OpenCode is killed while a step runs, the pause stays `pending`, and only an engine that is gone could have changed it. The record therefore names the engine (`runner`). A prompt held in such a subagent starts after the unpause only once that engine's process is gone. If it lives, it reads the prompt itself; if it isn't named, as in a record of an older engine, the prompt is left alone, as two engines could otherwise run it.
+- The record says when the engine started, by the boot on Linux, so a process number that went to another process does not keep the prompt waiting. An engine of another machine counts as gone only once this machine is the session's recorded home, because the move here has fenced it. Without a recorded home that cannot be told, and the prompt is left alone.
 - A new subagent's prompt is not held at admission. Its sender, often the parent's `task` call, would get the prompt back as the answer. The run starts and waits at its first step instead.
 
 ## Changes

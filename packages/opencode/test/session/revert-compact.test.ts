@@ -10,6 +10,7 @@ import { Session } from "@/session/session"
 import { SessionSummary } from "@/session/summary"
 
 import { SessionRevert } from "../../src/session/revert"
+import { ParkedChildResubmission } from "../../src/session/parked-child-resubmission"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { Global } from "@opencode-ai/core/global"
 import { Hash } from "@opencode-ai/core/util/hash"
@@ -91,6 +92,52 @@ const text = Effect.fn("test.text")(function* (sessionID: SessionID, messageID: 
     text: content,
   })
 })
+
+const receipt = (messageID: MessageID, sourceID: MessageID, admittedAt: number): ParkedChildResubmission.Receipt => ({
+  operationID: `op-${messageID}`, fingerprint: messageID, messageID, retryUserID: sourceID, sourceID,
+  selection: { agent: "default", model: { providerID: ProviderV2.ID.make("openai"), modelID: ModelV2.ID.make("gpt-4") } },
+  sourceDigest: "digest", constraintsDigest: "constraints", waiterID: "waiter", state: "settled", admittedAt,
+  fence: { machineId: "revert-fixture", authority: { kind: "execution", epoch: 0 }, deadlineMs: 1 },
+})
+
+it.instance("applying a source revert removes a linked input and its replies even when their recorded time predates the source", () =>
+  Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const revert = yield* SessionRevert.Service
+    const session = yield* sessions.create({ title: "Linked history" })
+    const keep = yield* userAt(session.id, "msg_aaa", 1)
+    const source = yield* userAt(session.id, "msg_bbb", 3)
+    const link = yield* sessions.createMessage({ ...source, id: MessageID.make("msg_ccc"), time: { created: 2 }, resubmittedFrom: source.id })
+    const reply = yield* assistant(session.id, link.id, session.directory)
+    yield* sessions.updateMessage({ ...reply, time: { created: 2 } })
+    yield* ParkedChildResubmission.write(sessions, yield* sessions.get(session.id), [receipt(link.id, source.id, 2)])
+
+    yield* revert.revert({ sessionID: session.id, messageID: source.id, files: false })
+    yield* revert.apply({ sessionID: session.id })
+
+    expect((yield* sessions.messages({ sessionID: session.id })).map(({ info }) => info.id)).toEqual([keep.id])
+    expect(ParkedChildResubmission.receipts(yield* sessions.get(session.id))).toEqual([])
+  }),
+)
+
+it.instance("applying a revert drops the resubmission receipts of the messages it removed", () =>
+  Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const revert = yield* SessionRevert.Service
+    const session = yield* sessions.create({ title: "Linked receipts" })
+    const keep = yield* userAt(session.id, "msg_aaa", 1)
+    const kept = yield* sessions.createMessage({ ...keep, id: MessageID.make("msg_aab"), time: { created: 2 }, resubmittedFrom: keep.id })
+    const source = yield* userAt(session.id, "msg_bbb", 3)
+    const link = yield* sessions.createMessage({ ...source, id: MessageID.make("msg_ccc"), time: { created: 4 }, resubmittedFrom: source.id })
+    yield* ParkedChildResubmission.write(sessions, yield* sessions.get(session.id),
+      [receipt(kept.id, keep.id, 2), receipt(link.id, source.id, 4)])
+
+    yield* revert.revert({ sessionID: session.id, messageID: source.id, files: false })
+    yield* revert.apply({ sessionID: session.id })
+
+    expect(ParkedChildResubmission.receipts(yield* sessions.get(session.id))?.map(({ messageID }) => messageID)).toEqual([kept.id])
+  }),
+)
 
 const tool = Effect.fn("test.tool")(function* (
   sessionID: SessionID,

@@ -3,6 +3,7 @@
 This directory is the tracked source of truth for local OpenCode behavior on
 `dev-nowaker`. It answers two different questions through linked views:
 
+- [A prompt goes out once, also when the session is ahead of the clock](./features/2026-12-28-answers-ahead-of-clock.md)
 - [A slash command with a space after it runs](./features/2026-12-26-slash-typed-out.md)
 - [The model, agent and command lists of a folder are kept, whichever answer comes first](./features/2026-12-28-location-lists-kept.md)
 - [Listed questions show what became of them](./features/2026-12-25-open-question-marks.md)
@@ -39,6 +40,7 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Active features
 
+- [A forked session keeps what asked for it](./features/2026-12-25-fork-names-its-maker.md)
 - [The model is told how a failed bash command ended](./features/2026-12-28-bash-exit-code.md)
 - [A process told to stop during a package install stops](./features/2026-12-29-stop-during-package-install.md)
 - [What ChatGPT's safety filter refused is not sent again](./features/2026-12-30-chatgpt-refusal-is-final.md)
@@ -59,6 +61,8 @@ carries every feature forward unchanged. That commit includes the full
 - [Temporary files go to $TMPDIR, on every machine](./features/2026-12-28-private-temp-folder.md)
 - [Background notices that carry no marker in their text](./features/2026-12-26-background-notice-form.md)
 - [A Claude fast mode step shows and costs the speed it really ran at](./features/2026-12-26-fast-mode-effective-speed.md)
+- [The notice of /pause, /unpause and /discard says whether a person's key was proven](./features/2026-12-26-tui-pause-origin.md)
+- [The notice of an unpause by a prompt says whether a person or a machine sent it](./features/2026-12-21-unpause-prompt-origin.md)
 - [A stored command or /compact waits until a step answers it](./features/2026-12-23-stored-tasks-wait.md)
 - [An agent or model picked by hand stays until a prompt is sent on it](./features/2026-12-24-hand-pick-stays.md)
 - [TUI plugins can require() their own modules](./features/2026-12-23-plugin-require.md)
@@ -75,6 +79,7 @@ carries every feature forward unchanged. That commit includes the full
 - [A retry after a tool ran goes on in a new step](./features/2026-12-23-retry-after-tool-ran.md)
 - [The model keeps the tool calls of a step that ended with an error](./features/2026-12-23-errored-step-tool-history.md)
 - [Work a person ended stays ended, and work a pause cut goes on](./features/2026-12-23-ended-and-cut-turns.md)
+- [Prompts and tools an interruption left behind are settled](./features/2026-12-23-interrupted-turn-followups.md)
 - [A session update that leaves the metadata as it is doesn't write it](./features/2026-12-29-unchanged-metadata-not-written.md)
 - [A Meridian restart pauses only what is at work](./features/2026-12-29-restart-pause-at-work.md)
 - [An unpause releases only the subagents its own pause stopped](./features/2026-12-23-inherited-pause-identity.md)

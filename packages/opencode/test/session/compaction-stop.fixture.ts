@@ -144,10 +144,16 @@ export function compactionStopCase(options: {
       const messages = yield* session.messages({ sessionID: chat.id })
       const summary = messages.find((message) => message.info.role === "assistant" && message.info.summary)
       const text = summary?.parts.find((part): part is SessionV1.TextPart => part.type === "text")
+      const synthetic = messages.flatMap(({ parts }) => parts.filter((part) => part.type === "text" && part.synthetic))
+      const isMark = (part: SessionV1.Part) => part.type === "text" &&
+        (part.metadata?.compaction_open !== undefined || part.metadata?.compaction_closed !== undefined)
       return {
         result,
         messages,
         summary,
+        /** What the compaction wrote into the conversation, without the mark on its request. */
+        synthetic: synthetic.filter((part) => !isMark(part)),
+        marks: synthetic.filter(isMark).map((part) => part.type === "text" && part.metadata),
         text,
         deltas,
         seen,

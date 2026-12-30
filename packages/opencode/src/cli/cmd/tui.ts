@@ -9,7 +9,7 @@ import { withTimeout } from "@/util/timeout"
 import { withNetworkOptions, resolveNetworkOptionsNoConfig, hasArg } from "@/cli/network"
 import { Filesystem } from "@/util/filesystem"
 import type { GlobalEvent } from "@opencode-ai/sdk/v2"
-import type { EventSource } from "@opencode-ai/tui/context/sdk"
+import type { EventSource, HumanSubmissionFetch } from "@opencode-ai/tui/context/sdk"
 import type { UpdateNotice, UpdateSource } from "@opencode-ai/tui"
 import { InstallationBaseVersion } from "@opencode-ai/core/installation/version"
 import { writeHeapSnapshot } from "v8"
@@ -26,16 +26,30 @@ declare global {
 
 type RpcClient = ReturnType<typeof Rpc.client<typeof rpc>>
 
-function createWorkerFetch(client: RpcClient): typeof fetch {
+export function createWorkerFetch(
+  client: Pick<RpcClient, "call">,
+  submission?: Parameters<HumanSubmissionFetch>[0],
+): typeof fetch {
+  const acted = submission && "pauseAction" in submission ? submission : undefined
+  const measurement = crypto.randomUUID()
+  const humanSubmission: Parameters<typeof rpc.fetch>[0]["humanSubmission"] =
+    submission && "pauseAction" in submission
+      ? { sessionID: submission.sessionID, pauseAction: submission.pauseAction, measurement }
+      : submission
   const fn = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     const request = new Request(input, init)
     const body = request.body ? await request.text() : undefined
-    const result = await client.call("fetch", {
+    const answer = client.call("fetch", {
       url: request.url,
       method: request.method,
       headers: Object.fromEntries(request.headers.entries()),
       body,
+      humanSubmission,
     })
+    // The action is on its way; what was measured of its key or click follows. If the worker is gone by then, so is
+    // the request.
+    void acted?.origin.then((origin) => client.call("pauseOrigin", { measurement, origin })).catch(() => {})
+    const result = await answer
     return new Response(result.body, {
       status: result.status,
       headers: result.headers,
@@ -381,6 +395,7 @@ export const TuiThreadCommand = cmd({
           async bindSessionOwner(sessionID) {
             return await client.call("bindSessionOwner", { sessionID })
           },
+          humanSubmissionFetch: external ? undefined : (submission) => createWorkerFetch(client, submission),
           bashBackground: {
             available: async (target) => await client.call("bashBackgroundAvailable", target),
             move: async (target) => await client.call("bashBackgroundMove", target),

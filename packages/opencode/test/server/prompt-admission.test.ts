@@ -337,6 +337,23 @@ for (const kind of ["manual pause", "route park"] as const) {
   }, 60_000)
 }
 
+test("an async prompt whose run is refused after it was accepted reports the refusal as a session error", async () => {
+  await using server = await fixture()
+  using db = new Database(server.databasePath)
+  db.run("PRAGMA busy_timeout = 5000")
+  // A journal that does not read back: the run refuses the prompt after its admission succeeded.
+  db.run("UPDATE session SET metadata = json_set(coalesce(metadata, '{}'), '$.parkedChildResubmissions', json('{}')) WHERE id = ?", [
+    server.sessionID,
+  ])
+  const events = await server.events()
+  const response = await server.request("/prompt_async", { parts: [{ type: "text", text: "accepted, then refused" }] })
+  expect(response.status).toBe(204)
+  const { properties } = await events.until((event) =>
+    event.type === "session.error" && event.properties.sessionID === server.sessionID)
+  await events.close()
+  expect(properties.error).toMatchObject({ name: "UnknownError", data: { message: "Parked child handoff delivery is unconfirmed" } })
+}, 60_000)
+
 test("pause and unpause each update the session metadata once", async () => {
   await using server = await fixture()
   using db = new Database(server.databasePath)

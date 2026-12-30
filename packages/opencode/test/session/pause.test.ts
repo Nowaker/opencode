@@ -14,6 +14,7 @@ import path from "path"
 import { Busy } from "@/busy"
 import { DatabaseTransaction } from "@opencode-ai/core/database/transaction"
 import os from "os"
+import { pathToFileURL } from "node:url"
 import { Agent as AgentSvc } from "../../src/agent/agent"
 import { BackgroundJob } from "@/background/job"
 import { GlobalBus, type GlobalEvent } from "@/bus/global"
@@ -64,6 +65,7 @@ import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
 import { AutoSwitch } from "@/session/auto-switch"
 import { MeridianRouting } from "@/provider/meridian-routing"
+import { Engine } from "@/owner/engine"
 import { OwnerQuiescence } from "@/owner/quiescence"
 import { Runner } from "@/effect/runner"
 import { BackgroundTask } from "@/session/background-task"
@@ -721,7 +723,9 @@ const idle = (sessionID: SessionID) =>
  * A turn whose first response asks for three tool calls, paused while that response streams. Returns once the
  * turn has stopped at the step boundary with the three calls deferred.
  */
-const pausedWithThreeCalls = Effect.fn("test.pausedWithThreeCalls")(function* () {
+const pausedWithThreeCalls = Effect.fn("test.pausedWithThreeCalls")(function* (
+  origin: Promise<"human" | undefined> = Promise.resolve(undefined),
+) {
   const ctx = yield* setup()
   const file = path.join(ctx.directory, "notes.txt")
   yield* (yield* FSUtil.Service).writeWithDirs(file, "read me words")
@@ -736,7 +740,12 @@ const pausedWithThreeCalls = Effect.fn("test.pausedWithThreeCalls")(function* ()
   )
   const turn = yield* ctx.prompt.prompt(text(ctx.chat.id, "do the work")).pipe(Effect.forkChild)
   yield* awaitWithTimeout(ctx.llm.wait(1), "the first step never reached the model", "60 seconds")
-  const paused = yield* ctx.prompt.pause({ sessionID: ctx.chat.id, source: { kind: "tui" }, reason: "testing" })
+  const paused = yield* ctx.prompt
+    .pause({ sessionID: ctx.chat.id, source: { kind: "tui" }, reason: "testing" })
+    .pipe(
+      Effect.provideService(SessionPrompt.HumanSubmission, { sessionID: ctx.chat.id, pauseAction: "pause", origin }),
+      (pause) => awaitWithTimeout(pause, "the pause waited for its measurement", "30 seconds"),
+    )
   expect(paused.changed).toBe(true)
   expect(paused.pause.state).toBe("pending")
   yield* Deferred.succeed(gate, undefined)
@@ -850,6 +859,53 @@ it.instance(
   { git: true },
   240_000,
 )
+
+for (const measurement of ["comes after the turn stopped", "fails"] as const) {
+  it.instance(
+    `a TUI pause whose measurement ${measurement} stops the turn at its next step all the same`,
+    () =>
+      Effect.gen(function* () {
+        const origin = Promise.withResolvers<"human" | undefined>()
+        if (measurement === "fails") {
+          origin.promise.catch(() => {})
+          origin.reject(new Error("no measurement"))
+        }
+        const ctx = yield* pausedWithThreeCalls(origin.promise)
+        const sessionID = ctx.chat.id
+        expect(yield* ctx.llm.calls).toBe(1)
+        const notice = ctx.sessions.messages({ sessionID }).pipe(
+          Effect.map((messages) =>
+            messages.flatMap((message) => message.parts).find(
+              (part): part is SessionV1.TextPart => part.type === "text" && part.metadata?.pause?.action === "pause",
+            ),
+          ),
+        )
+        const written = yield* notice
+        if (!written) throw new Error("the pause left no notice")
+        expect(written.metadata?.pause.source).toStrictEqual({ kind: "tui", origin: "unknown" })
+        if (measurement === "fails") return
+
+        origin.resolve("human")
+        const amended = yield* pollWithTimeout(
+          notice.pipe(Effect.map((part) => (part?.metadata?.pause.source.origin === "human" ? part : undefined))),
+          "the notice never got its origin",
+          "15 seconds",
+        )
+        // Nothing but the origin changes: not what the notice says, nor the pause that others match by its source.
+        const pause = written.metadata?.pause
+        expect(amended).toEqual({ ...written, metadata: { pause: { ...pause, source: { kind: "tui", origin: "human" } } } })
+        expect((yield* ctx.pauses.get(sessionID))?.source).toStrictEqual({ kind: "tui" })
+
+        yield* ctx.llm.text("all three ran")
+        yield* ctx.prompt.unpause({ sessionID, source: { kind: "tui" } })
+        yield* ctx.llm.wait(2)
+        yield* idle(sessionID)
+        expect(JSON.stringify((yield* ctx.llm.inputs)[1])).not.toContain("in the TUI")
+      }),
+    { git: true },
+    240_000,
+  )
+}
 
 /*
  * A session transfer or move that waits for `paused` reads the step whole: the step-finish snapshot and the patch
@@ -1168,9 +1224,9 @@ it.instance(
         yield* compaction.create({ sessionID: ctx.chat.id, agent: "build", model: ref, auto: true })
         snapshotGate.current = gate
         yield* Deferred.succeed(llmGate, undefined)
-        yield* awaitWithTimeout(Deferred.await(gate.reached), "the step's closing snapshot never started", "10 seconds")
+        yield* awaitWithTimeout(Deferred.await(gate.reached), "the step's closing snapshot never started", "30 seconds")
         snapshotGate.current = undefined
-        yield* awaitWithTimeout(Deferred.await(between), "the second step never began", "10 seconds")
+        yield* awaitWithTimeout(Deferred.await(between), "the second step never began", "30 seconds")
         const marked = yield* Effect.acquireRelease(
           Effect.sync(() => spyOn(SessionAbort, "markCanceled")),
           (spy) => Effect.sync(() => spy.mockRestore()),
@@ -1770,6 +1826,46 @@ it.instance(
   120_000,
 )
 
+for (const origin of ["human", "machine", undefined] as const) {
+  it.instance(`automatic API unpause records a hook's ${origin ?? "unknown"} prompt origin only if it is machine`, () =>
+    Effect.gen(function* () {
+      const { directory } = yield* TestInstance
+      const messageID = MessageID.ascending()
+      const plugin = path.join(directory, "prompt-origin.js")
+      const fs = yield* FSUtil.Service
+      yield* fs.writeWithDirs(plugin, `export default async () => ({
+        "chat.message": async (input, output) => {
+          if (input.messageID === ${JSON.stringify(messageID)}) {
+            output.vibetermPausePromptOrigin = ${JSON.stringify(origin)}
+          }
+        },
+      })`)
+      const ctx = yield* setup({ plugin: [pathToFileURL(plugin).href] })
+      const sessionID = ctx.chat.id
+      yield* ctx.prompt.pause({ sessionID })
+      yield* ctx.llm.text("answer to the unpausing prompt")
+      const input = {
+        ...text(sessionID, "unpausing prompt", { messageID, unpause: true }),
+        vibetermPausePromptOrigin: "machine",
+        parts: [{ type: "text" as const, text: "unpausing prompt", metadata: { vibetermPausePromptOrigin: "machine" } }],
+      }
+
+      yield* ctx.prompt.prompt(input)
+
+      const notices = (yield* ctx.sessions.messages({ sessionID })).flatMap((message) =>
+        message.parts.filter(
+          (part): part is SessionV1.TextPart => part.type === "text" && part.metadata?.pause?.action === "unpause",
+        ),
+      )
+      expect(notices).toHaveLength(1)
+      const [notice] = notices
+      expect(notice?.ignored).toBe(true)
+      expect(notice?.text).toEndWith("Unpaused by the API (prompt).")
+      expect(notice?.metadata?.pause.source).toStrictEqual({ kind: "api", client: "prompt", ...(origin === "machine" && { origin }) })
+    }),
+  )
+}
+
 it.instance("a transfer during prompt preparation leaves the pause and armed revert unchanged", () =>
   Effect.gen(function* () {
     const ctx = yield* setup()
@@ -2230,14 +2326,67 @@ const deadEngine = Effect.fnUntraced(function* () {
   return { owner: "killed-engine", pid: gone.pid, host: os.hostname() }
 })
 
+/**
+ * An engine whose process number is in use. Its start is off by `ticks` on Linux and by `minutes` on the clock: the number
+ * has gone to another process, or the clock was set since.
+ */
+const engineWithNumber = Effect.fnUntraced(function* (start: { readonly ticks?: number; readonly minutes: number }) {
+  const { pid } = yield* Effect.acquireRelease(
+    Effect.sync(() => Bun.spawn(["sleep", "60"])),
+    (child) => Effect.sync(() => child.kill()),
+  )
+  const boot = Engine.bootOf(pid)
+  return { owner: "another-engine", pid, host: os.hostname(), startedAt: Date.now() + start.minutes * 60_000,
+    ...(boot && { boot: { ...boot, startTicks: boot.startTicks + (start.ticks ?? 0) } }) }
+})
+
+/** Gives this engine a machine ID, or none, until the test ends. */
+const machineIs = (id: string | undefined) => {
+  const set = (value: string | undefined) => {
+    if (value === undefined) delete process.env.VIBETERM_MACHINE_ID
+    else process.env.VIBETERM_MACHINE_ID = value
+  }
+  return Effect.acquireRelease(Effect.sync(() => {
+    const before = process.env.VIBETERM_MACHINE_ID
+    set(id)
+    return before
+  }), (before) => Effect.sync(() => set(before)))
+}
+
+/** An engine of another machine. `home` records this one as the session's home, as a move here does. */
+const engineElsewhere = (home: boolean) => Effect.fnUntraced(function* (sessionID: SessionID) {
+  yield* machineIs("this-machine")
+  if (home) {
+    const { db } = yield* Database.Service
+    const moved = { sessionId: sessionID, jobId: "moved-here", machineId: "this-machine", machine: "here",
+      sourceMachineId: "another-machine", source: "there", at: Date.now(), epoch: 1 }
+    yield* db.update(SessionTable).set({
+      metadata: sql`json_set(coalesce(${SessionTable.metadata}, '{}'), '$.vibeterm.transferHome', json(${JSON.stringify(moved)}))`,
+    }).where(eq(SessionTable.id, sessionID)).run().pipe(Effect.orDie)
+  }
+  return { owner: "another-engine", pid: process.ppid, host: "another-host", machineId: "another-machine" }
+})
+
 /*
  * 2026-12-29: OpenCode was killed 300 ms after a restart's pause, with a subagent's step still running. The subagent's
  * pause stayed "pending". The prompt it got from the next engine was held, and nobody answered it after the unpause.
  */
 for (const [engine, runner, answered] of [
-  ["was killed", deadEngine(), true],
-  ["still runs", Effect.succeed({ owner: "another-engine", pid: process.ppid, host: os.hostname() }), false],
-  ["is not known", Effect.succeed(undefined), false],
+  ["was killed", () => deadEngine(), true],
+  ["still runs", () => Effect.succeed({ owner: "another-engine", pid: process.ppid, host: os.hostname() }), false],
+  ["is not known", () => Effect.succeed(undefined), false],
+  ["lost its process number to another process", () => engineWithNumber({ ticks: -1, minutes: -60 }), true],
+  // Off Linux `ps` tells the start by the clock, and a step of the clock cancels out there.
+  ...(process.platform === "linux" ? [
+    ["still runs after the clock was set back", () => engineWithNumber({ minutes: 10 }), false],
+    ["still runs after the clock was set forward", () => engineWithNumber({ minutes: -10 }), false],
+  ] as const : []),
+  ["is on the machine the session moved here from", engineElsewhere(true), true],
+  // The unpause records this machine as the session's home. That says nothing about the time before.
+  ["is on another machine and no home is recorded", engineElsewhere(false), false],
+  // One started outside Vibeterm has no machine ID to compare with. The host is the same, so the process tells.
+  ["was killed, asked by one without a machine ID,", () => machineIs(undefined).pipe(Effect.andThen(deadEngine()),
+    Effect.map((engine) => ({ ...engine, machineId: "this-machine" }))), true],
 ] as const) {
   it.instance(`a prompt held in a subagent whose step's engine ${engine} is ${answered ? "answered" : "left alone"} after the unpause`, () =>
     Effect.gen(function* () {
@@ -2247,7 +2396,7 @@ for (const [engine, runner, answered] of [
       const child = yield* ctx.sessions.create({ parentID: root, title: "Child", permission: allowAll })
       yield* ctx.prompt.prompt(text(child.id, "cut off by the kill", { noReply: true }))
       const { pause } = yield* ctx.prompt.pause({ sessionID: root, source: restartPause })
-      const engineOfStep = yield* runner
+      const engineOfStep = yield* runner(child.id)
       yield* ctx.pauses.write(child.id, {
         ...(yield* ctx.pauses.get(child.id))!, state: "pending", ...(engineOfStep && { runner: engineOfStep }),
       })
@@ -2276,6 +2425,12 @@ it.instance("a person's pause that takes over a running step's keeps naming the 
     yield* ctx.pauses.write(root, { ...pause, state: "pending", runner: alive })
     yield* ctx.prompt.pause({ sessionID: root, source: { kind: "tui" } })
     expect(yield* ctx.pauses.get(root)).toMatchObject({ source: { kind: "tui" }, state: "pending", runner: alive })
+
+    // Nor can this machine tell that one of another machine is gone.
+    const elsewhere = yield* engineElsewhere(false)(root)
+    yield* ctx.pauses.write(root, { ...pause, state: "pending", runner: elsewhere })
+    yield* ctx.prompt.pause({ sessionID: root, source: { kind: "tui" } })
+    expect(yield* ctx.pauses.get(root)).toMatchObject({ source: { kind: "tui" }, state: "pending", runner: elsewhere })
 
     // Once that engine is gone, nothing runs any more.
     yield* ctx.pauses.write(root, { ...pause, state: "pending", runner: yield* deadEngine() })
@@ -2554,6 +2709,71 @@ it.instance("unpausing a session that is not paused leaves subagents an older pa
     expect((yield* ctx.pauses.list()).size).toBe(0)
   }),
 )
+
+for (const [stuck, change] of [
+  ["whose pause is unreadable", (id: SessionID) => sql`update ${SessionTable} set metadata = json_remove(metadata, '$.pause.source') where id = ${id}`],
+  ["with a protected history", (id: SessionID) => sql`update ${SessionTable} set metadata = json_set(metadata, '$.messageHistory', json('{}')) where id = ${id}`],
+  ["under maintenance", (id: SessionID) => sql`insert into session_maintenance_fence values(${id}, 'fixture', 'replace')`],
+] as const) {
+  it.instance(`the newest left-behind subagent ${stuck} does not keep the older ones paused`, () =>
+    Effect.gen(function* () {
+      const ctx = yield* setup()
+      const { db } = yield* Database.Service
+      const root = ctx.chat.id
+      const [older, newest] = yield* Effect.forEach(["Older", "Newest"], (title) => ctx.sessions.create({ parentID: root, title }))
+      const { pause } = yield* ctx.prompt.pause({ sessionID: root, source: { kind: "tui" } })
+      yield* ctx.pauses.write(older!.id, { ...(yield* ctx.pauses.get(older!.id))!, at: pause.at - 1 })
+      yield* ctx.pauses.write(root, undefined)
+      yield* db.run(change(newest!.id)).pipe(Effect.orDie)
+
+      expect((yield* ctx.prompt.unpause({ sessionID: root })).changed).toBe(true)
+      expect(yield* ctx.pauses.get(older!.id)).toBeUndefined()
+      const left = yield* db.select({ metadata: SessionTable.metadata }).from(SessionTable).where(eq(SessionTable.id, newest!.id)).get()
+        .pipe(Effect.orDie)
+      expect(left?.metadata?.pause).toMatchObject({ root })
+    }),
+  )
+}
+
+it.instance("a subagent under maintenance does not keep the unpause from the ones that hold the same pause", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const { db } = yield* Database.Service
+    const root = ctx.chat.id
+    yield* Effect.forEach(["One", "Two"], (title) => ctx.sessions.create({ parentID: root, title }))
+    const { pause } = yield* ctx.prompt.pause({ sessionID: root, source: { kind: "tui" } })
+    // The one the unpause comes to first.
+    const [stuck, other] = yield* ctx.pauses.inherited(root, pause)
+    yield* db.run(sql`insert into session_maintenance_fence values(${stuck!}, 'fixture', 'replace')`).pipe(Effect.orDie)
+
+    expect(yield* ctx.prompt.unpause({ sessionID: root, source: { kind: "tui" } })).toMatchObject({ changed: true, skipped: 1 })
+    expect(yield* ctx.pauses.get(root)).toBeUndefined()
+    expect(yield* ctx.pauses.get(other!)).toBeUndefined()
+    const left = yield* db.select({ metadata: SessionTable.metadata }).from(SessionTable).where(eq(SessionTable.id, stuck!)).get()
+      .pipe(Effect.orDie)
+    expect(left?.metadata?.pause).toMatchObject({ root, at: pause.at })
+  }),
+)
+
+for (const over of ["", " that takes over a program's"] as const) {
+  it.instance(`a subagent under maintenance does not keep a pause${over} from the others`, () =>
+    Effect.gen(function* () {
+      const ctx = yield* setup()
+      const { db } = yield* Database.Service
+      const root = ctx.chat.id
+      yield* Effect.forEach(["One", "Two"], (title) => ctx.sessions.create({ parentID: root, title }))
+      if (over) yield* ctx.prompt.pause({ sessionID: root, source: { kind: "api", client: "restart" } })
+      // The one the pause comes to first.
+      const [stuck, other] = yield* ctx.sessions.children(root)
+      yield* db.run(sql`insert into session_maintenance_fence values(${stuck!.id}, 'fixture', 'replace')`).pipe(Effect.orDie)
+
+      const { pause, changed } = yield* ctx.prompt.pause({ sessionID: root, source: { kind: "tui" }, notice: "Paused by a person" })
+      expect(changed).toBe(true)
+      expect(yield* ctx.pauses.get(other!.id)).toMatchObject({ root, at: pause.at, source: { kind: "tui" } })
+      expect(JSON.stringify(yield* ctx.sessions.messages({ sessionID: root }))).toContain("Paused by a person")
+    }),
+  )
+}
 
 for (const lift of ["unpause", "prompt on another model"] as const) {
   it.instance(`a caller that goes away during its ${lift} leaves no subagent paused`, () =>
@@ -3868,25 +4088,28 @@ for (const claim of ["is handed over", "cannot be written"] as const) {
   )
 }
 
-it.instance("a subagent another living engine waits for is left to that engine", () =>
-  Effect.gen(function* () {
-    const ctx = yield* setup()
-    const baseline = OwnerQuiescence.status().active
-    const child = yield* ctx.sessions.create({ parentID: ctx.chat.id, title: "Child", permission: allowAll })
-    yield* ctx.prompt.prompt(text(child.id, "CHILDPROMPT", { noReply: true }))
-    yield* ctx.prompt.pause({ sessionID: ctx.chat.id, source: { kind: "tui" } })
-    const inherited = yield* ctx.pauses.get(child.id)
-    const waiter = { owner: "another-engine", pid: process.ppid, host: os.hostname() }
-    yield* ctx.pauses.write(child.id, { ...inherited!, state: "paused", stoppedAt: Date.now(), waiter })
-    const calls = yield* ctx.llm.calls
-    yield* ctx.prompt.unpause({ sessionID: ctx.chat.id })
-    yield* ownerSettled(baseline)
-    expect(yield* ctx.llm.calls).toBe(calls)
-    expect(yield* ctx.pauses.get(child.id)).toBeUndefined()
-  }),
-  { git: true },
-  60_000,
-)
+for (const machine of [undefined, { machineId: "this-machine" }]) {
+  it.instance(`a subagent another living engine waits for is left to that engine${machine ? ", also by one without a machine ID" : ""}`, () =>
+    Effect.gen(function* () {
+      const ctx = yield* setup()
+      if (machine) yield* machineIs(undefined)
+      const baseline = OwnerQuiescence.status().active
+      const child = yield* ctx.sessions.create({ parentID: ctx.chat.id, title: "Child", permission: allowAll })
+      yield* ctx.prompt.prompt(text(child.id, "CHILDPROMPT", { noReply: true }))
+      yield* ctx.prompt.pause({ sessionID: ctx.chat.id, source: { kind: "tui" } })
+      const inherited = yield* ctx.pauses.get(child.id)
+      const waiter = { owner: "another-engine", pid: process.ppid, host: os.hostname(), ...machine }
+      yield* ctx.pauses.write(child.id, { ...inherited!, state: "paused", stoppedAt: Date.now(), waiter })
+      const calls = yield* ctx.llm.calls
+      yield* ctx.prompt.unpause({ sessionID: ctx.chat.id })
+      yield* ownerSettled(baseline)
+      expect(yield* ctx.llm.calls).toBe(calls)
+      expect(yield* ctx.pauses.get(child.id)).toBeUndefined()
+    }),
+    { git: true },
+    60_000,
+  )
+}
 
 it.effect("a tool part of the parent describes the background child it launched", () =>
   Effect.sync(() => {

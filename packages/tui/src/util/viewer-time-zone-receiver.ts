@@ -96,7 +96,7 @@ function socketPath(path: string) {
   )
 }
 
-function tmuxScope(tmux: string | undefined, pane: string | undefined) {
+export function tmuxScope(tmux: string | undefined, pane: string | undefined) {
   if (!tmux || !pane?.startsWith("%") || decimal(pane.slice(1)) === undefined) return
   const sessionSeparator = tmux.lastIndexOf(",")
   const pidSeparator = tmux.lastIndexOf(",", sessionSeparator - 1)
