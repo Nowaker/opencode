@@ -1248,16 +1248,27 @@ export function hasOutstandingTurn(msg: SessionV1.WithParts) {
   )
 }
 
+/** Whether an engine that shut down cut this step off: its turn is not over. */
+export function isShutDown(info: Assistant) {
+  return AbortedError.isInstance(info.error) && info.error.data.cause === "dispose"
+}
+
 /** Whether a person stopped this step, rather than an engine that shut down or a request that broke off. */
 export function isCanceled(info: Assistant) {
   return AbortedError.isInstance(info.error) && info.error.data.cause === "cancel"
 }
 
-/** A summary whose engine died, in the state of one whose engine shut down: over, without a result, to be made again. */
-export function cutOffSummary({ finish: _, ...info }: Assistant): Assistant {
+/**
+ * A summary that is over without a result, in the state of one whose engine shut down: by default because its engine died,
+ * and then it is made again.
+ */
+export function cutOffSummary(
+  { finish: _, ...info }: Assistant,
+  message = "OpenCode stopped before this compaction was complete",
+): Assistant {
   return {
     ...info,
-    error: new AbortedError({ message: "OpenCode stopped before this compaction was complete" }).toObject(),
+    error: new AbortedError({ message }).toObject(),
     time: { ...info.time, completed: info.time.completed ?? Date.now() },
   }
 }
@@ -1539,7 +1550,7 @@ export function endedInputs(msgs: readonly WithParts[]) {
     if (reply?.info.role !== "assistant") continue
     const step = reply.info
     if (step.error) {
-      if (!(AbortedError.isInstance(step.error) && step.error.data.cause === "dispose")) ended.add(info.id)
+      if (!isShutDown(step)) ended.add(info.id)
       continue
     }
     if (step.finish && (step.summary || !hasOutstandingTurn(reply) || ranSubtask(reply, msgs, () => msg))) ended.add(info.id)

@@ -18,6 +18,12 @@ export function find(metadata: Readonly<Record<string, unknown>> | undefined, id
   return resolve(metadata, id) ?? (Object.values(aliases).includes(id) ? id : undefined)
 }
 
+/** The old IDs of the prompts that were moved and may still be asked for. */
+export function sources(metadata: Readonly<Record<string, unknown>> | undefined) {
+  const aliases = metadata?.movedPromptAliases
+  return isRecord(aliases) ? Object.keys(aliases).flatMap((id) => Option.toArray(decodeID(id))) : []
+}
+
 export function advance(metadata: Readonly<Record<string, unknown>> | undefined, moves: ReadonlyMap<string, MessageID>) {
   const previous = metadata?.movedPromptAliases
   const entries = new Map<string, MessageID>()
