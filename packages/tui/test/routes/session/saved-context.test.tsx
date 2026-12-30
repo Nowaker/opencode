@@ -100,15 +100,15 @@ test("a click closes what find opened, until find goes to another match", async 
     await answer(rig, written, true)
     await rig.until("the line", () => closed(rig))
     await find(rig, "wish", "2 matches")
-    await rig.until("the match", () => open(rig))
+    await rig.until("the first match", () => open(rig) && rig.frame().includes("1 of 2"))
     await rig.click("▾ Saved context")
     await rig.until("the line again", () => closed(rig))
     await rig.click("▸ Saved context")
     await rig.until("the record by hand", () => open(rig))
     await rig.click("▾ Saved context")
     await rig.until("the line once more", () => closed(rig))
-    // The other match is in the same record.
-    await rig.click("Prev")
+    // The other match is in the same record. Not Prev: find goes round to the last match only once it has read the chat again.
+    await rig.press("\r")
     await rig.until("the other match", () => open(rig))
   })
 })

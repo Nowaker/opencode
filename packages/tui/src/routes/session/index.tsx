@@ -208,6 +208,7 @@ import { copyText, isClick, onClick } from "../../ui/click"
 import { DialogModel } from "../../component/dialog-model"
 import { TranscriptFilter } from "./transcript-filter"
 import { toolOutputRowID, TranscriptDisclosure } from "./transcript-disclosure"
+import { createFindFold } from "./find-fold"
 import { COLLAPSE_HINT, markCollapsed, markPart, markTranscript } from "../../ui/collapsed-copy"
 import {
   deliveryBadge,
@@ -3197,8 +3198,9 @@ function TurnError(props: {
     newest: props.newest,
   }))
   const found = () =>
-    ctx.find.revealed() === anchor &&
     ctx.find.find.active()?.id === findBodyKey(messageID, { key: `${anchor}.details` }, "root")
+      ? ctx.find.revealing(anchor)
+      : undefined
   const footer = createMemo(() => [
     ...(ctx.footer("time", "error", messageID)
       ? [{ text: Locale.todayTimeOrDateFirst(props.message.time.completed ?? props.message.time.created, ctx.tui.datetime_format) }]
@@ -3288,21 +3290,21 @@ function ErrorBox(props: {
   detailsRef?: (el: TextRenderable) => void
   /** Copied on a click once the details are open. */
   requestID?: string
-  /** Opens the details from outside, for a find that matched inside them. */
-  reveal?: boolean
+  /** The match find is on while it is inside the details, which opens them. */
+  reveal?: object
 }) {
   const { theme } = useTheme()
   const clipboard = useClipboard()
   const toast = useToast()
-  const [open, setOpen] = createSignal(false)
-  const expanded = () => props.details !== undefined && (open() || props.reveal === true)
+  const fold = createFindFold(() => props.reveal)
+  const expanded = () => props.details !== undefined && fold.open()
   const copy = (text: string, label?: string) => copyText(clipboard, toast.show, text, label)
   const footer = createMemo((): ErrorBoxItem[] => {
     const { details, requestID } = props
     if (!details) return [...props.footer]
     return [
       ...props.footer,
-      { text: expanded() ? "hide details" : "details", run: () => setOpen(!expanded()) },
+      { text: expanded() ? "hide details" : "details", run: fold.toggle },
       ...(expanded() ? [{ text: "copy", run: () => copy(details(), "the error") }] : []),
       ...(expanded() && requestID ? [{ text: requestID, run: () => copy(requestID) }] : []),
     ]
@@ -3404,7 +3406,7 @@ function ReasoningPart(props: { active: boolean; part: ReasoningPart; message: A
   const ctx = use()
   // Collapsed by default in hide mode: a single line throughout, so the
   // layout never shifts. Click to open the full markdown block, click to close.
-  const [expanded, setExpanded] = createSignal(false)
+  const fold = createFindFold(() => ctx.find.revealing(props.part.id))
 
   const written = createMemo(() => props.part.text.replaceAll("[REDACTED]", ""))
   const content = createMemo(() => written().trim())
@@ -3423,18 +3425,17 @@ function ReasoningPart(props: { active: boolean; part: ReasoningPart; message: A
     format: () => ctx.tui.datetime_format,
     written: () => (summary().title === null ? written() : undefined),
   })
-  const findActive = () => ctx.find.revealed() === props.part.id
   const findRef = findRichRef(props.message.id, props.part.id, `${props.part.id}:body`, findBodyOrdinal(props.findOrdinal, 1), times, () => !props.part.text.includes("[REDACTED]"))
   const reasoningTitle = findAffixedRef({
     messageID: props.message.id, anchorID: props.part.id, key: `${props.part.id}:title`, ordinal: findBodyOrdinal(props.findOrdinal),
   }, () => props.part.text.includes("[REDACTED]") ? "" : summary().title ?? "", () =>
-    `${toggleable() ? (expanded() || findActive() ? "- " : "+ ") : ""}Thought: `,
+    `${toggleable() ? (fold.open() ? "- " : "+ ") : ""}Thought: `,
   )
 
   const toggleable = () => inMinimal() && Boolean(summary().body)
   const toggle = () => {
     if (!toggleable()) return
-    setExpanded((prev) => !prev)
+    fold.toggle()
   }
 
   return (
@@ -3458,7 +3459,7 @@ function ReasoningPart(props: { active: boolean; part: ReasoningPart; message: A
           <box onMouseUp={(event) => isClick(event) && !ctx.textClick(event) && toggle()}>
             <ReasoningHeader
               toggleable={toggleable()}
-              open={!inMinimal() || expanded() || findActive()}
+              open={!inMinimal() || fold.open()}
               done={!props.active}
               title={summary().title}
               time={
@@ -3477,7 +3478,7 @@ function ReasoningPart(props: { active: boolean; part: ReasoningPart; message: A
               findRef={reasoningTitle}
             />
           </box>
-          <Show when={!opaque() && (!inMinimal() || expanded() || findActive()) && summary().body}>
+          <Show when={!opaque() && (!inMinimal() || fold.open()) && summary().body}>
             <box paddingLeft={inMinimal() ? 2 : 0} marginTop={1}>
               <code
                 ref={findRef}
@@ -4153,13 +4154,14 @@ function GenericTool(props: ToolProps) {
       !asksPermission(),
   )
   const output = createMemo(() => props.output?.trim() ?? "")
-  const [inputExpanded, setInputExpanded] = createSignal(false)
-  const [outputExpanded, setOutputExpanded] = createSignal(false)
-  const findOutput = () => ctx.find.revealed() === toolOutputRowID(props.part.id) &&
+  const inputFold = createFindFold(() => ctx.find.revealing(props.part.id))
+  const outputFold = createFindFold(() =>
     genericFindReach(props.part, ctx.showGenericToolOutput(props.tool), ctx.tui.syntax?.tool_input === true, ctx.filter().tool_outputs.shown)
-  const findInput = () => ctx.find.revealed() === props.part.id
-  const outputRef = toolFindRef(props.part, true, () => limited() === output() || !!yamlOutput() && (!yamlOutput()?.overflow || outputExpanded() || findOutput()))
-  const inputRef = toolFindRef(props.part, false, () => !inputBlock()?.overflow || inputExpanded() || findInput())
+      ? ctx.find.revealing(toolOutputRowID(props.part.id))
+      : undefined,
+  )
+  const outputRef = toolFindRef(props.part, true, () => limited() === output() || !!yamlOutput() && (!yamlOutput()?.overflow || outputFold.open()))
+  const inputRef = toolFindRef(props.part, false, () => !inputBlock()?.overflow || inputFold.open())
   const inlineInputRef = findAffixedRef({
     messageID: props.part.messageID, anchorID: props.part.id, key: `${props.part.id}:input`,
     ordinal: findBodyOrdinal(call?.findOrdinal() ?? 0),
@@ -4171,7 +4173,6 @@ function GenericTool(props: ToolProps) {
     const nested = nestedToolInput(props.input)
     return nested && formatToolInput(nested).rows
   })
-  const toggleOutput = () => setOutputExpanded((value) => !value)
   const outputCompact = () => !ctx.filter().tool_outputs.shown && Boolean(TranscriptFilter.toolOutput(props.part))
   const limit = createMemo(() => TuiConfig.toolOutputLimit(ctx.tui.tool_output, props.tool, "generic"))
   const collapsed = createMemo(() =>
@@ -4184,7 +4185,7 @@ function GenericTool(props: ToolProps) {
     ),
   )
   const limited = createMemo(() => {
-    if (outputExpanded() || findOutput() || !collapsed().overflow) return output()
+    if (outputFold.open() || !collapsed().overflow) return output()
     return collapsed().output
   })
   const showOutput = createMemo(() => Boolean(props.output && ctx.showGenericToolOutput(props.tool)))
@@ -4193,12 +4194,12 @@ function GenericTool(props: ToolProps) {
       output: Boolean(props.output),
       toggle: ctx.showGenericToolOutput(props.tool),
       toolInput: ctx.tui.syntax?.tool_input === true,
-      expanded: outputExpanded(),
+      expanded: outputFold.open(),
     }),
   )
   const heldOutput = () => !outputCompact() && reach().held
-  const offerOutput = () => heldOutput() && !outputExpanded() && call?.compact() === true
-  const outputShown = () => reach().shown || outputCompact() || offerOutput() || findOutput()
+  const offerOutput = () => heldOutput() && !outputFold.expanded() && call?.compact() === true
+  const outputShown = () => reach().shown || outputCompact() || offerOutput() || outputFold.open()
   // Only output that is shown is sniffed or colored.
   const language = createMemo(() =>
     outputShown() ? outputLanguage(ctx.tui.syntax?.tool_output, props.tool, output()) : undefined,
@@ -4222,7 +4223,7 @@ function GenericTool(props: ToolProps) {
   })
   const inputBlock = createMemo(() => {
     const collapsed = inputCollapsed()
-    if (!collapsed || (!inputExpanded() && !findInput())) return collapsed
+    if (!collapsed || !inputFold.open()) return collapsed
     return { rows: formatToolInput(props.input).rows, overflow: collapsed.overflow }
   })
   // Output recognized as JSON under syntax.tool_output 'json-as-yaml' is drawn as YAML rows.
@@ -4232,15 +4233,15 @@ function GenericTool(props: ToolProps) {
     if (value === undefined) return
     const yamlLimit = TuiConfig.toolOutputYamlLimit(ctx.tui.tool_output, props.tool)
     const collapsed = yamlLimit === undefined ? formatToolInput(value) : formatToolInput(value, rowWidth(), yamlLimit)
-    if (!outputExpanded() && !findOutput()) return collapsed
+    if (!outputFold.open()) return collapsed
     return { rows: formatToolInput(value).rows, overflow: collapsed.overflow }
   })
   const outputCollapsed = () => yamlOutput()?.overflow ?? collapsed().overflow
   const expandableOutput = () => !outputCompact() && (heldOutput() || (showOutput() && outputCollapsed()))
   const toggleCall = () => {
-    const next = inputBlock()?.overflow ? !inputExpanded() : !outputExpanded()
-    if (inputBlock()?.overflow) setInputExpanded(next)
-    if (expandableOutput()) setOutputExpanded(next)
+    const next = inputBlock()?.overflow ? !inputFold.open() : !outputFold.open()
+    if (inputBlock()?.overflow) inputFold.set(next)
+    if (expandableOutput()) outputFold.set(next)
   }
   // Output `syntax.tool_output` leaves plain, unless it is set to 'none' for the tool, may still show
   // files: code search snippets, docs with fenced code, `path:line:` matches.
@@ -4267,12 +4268,12 @@ function GenericTool(props: ToolProps) {
   const outputText = () => (yamlOutput() ? toolInputText(formatToolInput(yamlValue()).rows) : output())
   const collapsedInput = () => {
     const block = inputBlock()
-    if (!block?.overflow || inputExpanded() || findInput()) return
+    if (!block?.overflow || inputFold.open()) return
     return { full: inputText(), hiddenLines: hiddenRows(formatToolInput(props.input).rows, block.rows) }
   }
   const collapsedOutput = () => {
     const yaml = yamlOutput()
-    if (outputExpanded() || findOutput() || !outputCollapsed()) return
+    if (outputFold.open() || !outputCollapsed()) return
     if (yaml) return { full: outputText(), hiddenLines: hiddenRows(formatToolInput(yamlValue()).rows, yaml.rows) }
     return { full: output(), hiddenLines: hiddenLines(output(), collapsed().preview) }
   }
@@ -4280,7 +4281,7 @@ function GenericTool(props: ToolProps) {
   const collapsedCall = () =>
     joinCollapsed([
       inputBlock()?.rows.length ? undefined : collapsedInput(),
-      heldOutput() && !outputExpanded() ? { full: output(), hiddenLines: output().split("\n").length } : undefined,
+      heldOutput() && !outputFold.open() ? { full: output(), hiddenLines: output().split("\n").length } : undefined,
     ])
   const outputView = () => (
     <Show
@@ -4369,7 +4370,7 @@ function GenericTool(props: ToolProps) {
               part={props.part}
               hint={expandHint(
                 block().overflow || heldOutput(),
-                block().overflow ? inputExpanded() : outputExpanded(),
+                block().overflow ? inputFold.open() : outputFold.open(),
               )}
               collapsed={collapsedCall}
               onClick={block().overflow || expandableOutput() ? toggleCall : undefined}
@@ -4387,9 +4388,9 @@ function GenericTool(props: ToolProps) {
       <Show when={outputDrawn()}>
         <ToolOutputDisclosure part={props.part} copyText={outputText}>
           <BlockTool
-            hint={expandHint(outputCollapsed(), outputExpanded())}
+            hint={expandHint(outputCollapsed(), outputFold.open())}
             collapsed={() => (outputVisible() ? undefined : collapsedOutput())}
-            onClick={outputCollapsed() ? toggleOutput : undefined}
+            onClick={outputCollapsed() ? outputFold.toggle : undefined}
           >
             <Show when={outputVisible()}>{outputView()}</Show>
           </BlockTool>
@@ -5112,9 +5113,8 @@ function Shell(props: ToolProps) {
     const state = props.part.state
     return state.status === "running" ? !asksPermission() : state.status === "error" && !refusedCall(state.error)
   })
-  const [commandExpanded, setCommandExpanded] = createSignal(false)
-  const [outputExpanded, setOutputExpanded] = createSignal(false)
-  const searchOutput = () => ctx.find.revealed() === toolOutputRowID(props.part.id)
+  const commandFold = createFindFold(() => ctx.find.revealing(props.part.id))
+  const outputFold = createFindFold(() => ctx.find.revealing(toolOutputRowID(props.part.id)))
   const outputRef = toolFindPreview(props.part, () => {
     if (props.part.state.status === "completed" && props.part.state.time.compacted) return
     return { source: output(), text: limited(), preview: limited() === output() ? { kind: "full" } : collapsed().preview }
@@ -5129,7 +5129,7 @@ function Shell(props: ToolProps) {
     ),
   )
   const limited = createMemo(() => {
-    if (outputExpanded() || searchOutput() || !collapsed().overflow) return output()
+    if (outputFold.open() || !collapsed().overflow) return output()
     return collapsed().output
   })
   // The command is cut after `tool_input.collapse` rendered rows, apart from the output's own limit;
@@ -5141,7 +5141,6 @@ function Shell(props: ToolProps) {
   }
   const shellRef = findAffixedRef(commandLeaf, command, () => "$ ")
   const inlineRef = findAffixedRef(commandLeaf, command, () => "")
-  const searchCommand = () => ctx.find.revealed() === props.part.id
   const commandLimit = createMemo(() => TuiConfig.toolInputLimit(ctx.tui.tool_input, props.tool, "bash"))
   const [commandClipped, setCommandClipped] = createSignal(false)
   const commandOverflow = () => (commandLimit() === 0 ? command().length > 0 : commandClipped())
@@ -5150,9 +5149,9 @@ function Shell(props: ToolProps) {
   const drawnBelow = () => Boolean(output()) && !outputCompact()
   const expandableOutput = () => !outputCompact() && collapsed().overflow
   const toggleCall = () => {
-    const next = commandOverflow() ? !commandExpanded() : !outputExpanded()
-    if (commandOverflow()) setCommandExpanded(next)
-    if (expandableOutput()) setOutputExpanded(next)
+    const next = commandOverflow() ? !commandFold.open() : !outputFold.open()
+    if (commandOverflow()) commandFold.set(next)
+    if (expandableOutput()) outputFold.set(next)
   }
   // Worked out once the call has finished, from the whole output, never per frame or while it streams.
   const fileModel = createMemo(() =>
@@ -5183,11 +5182,11 @@ function Shell(props: ToolProps) {
             titleRef={summary.ref}
             part={props.part}
             action={<Show when={background()}>{(background) => <BashBackgroundAction background={background()} />}</Show>}
-            hint={expandHint(commandOverflow(), commandExpanded())}
-            collapsed={() => hiddenBehindHint(commandLimit(), commandExpanded() || searchCommand(), `$ ${command()}`)}
+            hint={expandHint(commandOverflow(), commandFold.open())}
+            collapsed={() => hiddenBehindHint(commandLimit(), commandFold.open(), `$ ${command()}`)}
             onClick={commandOverflow() || expandableOutput() ? toggleCall : undefined}
           >
-            <ClippedRows limit={commandLimit()} expanded={commandExpanded() || searchCommand()} onClip={setCommandClipped}>
+            <ClippedRows limit={commandLimit()} expanded={commandFold.open()} onClip={setCommandClipped}>
               <box flexShrink={0}>
                 <Show
                   when={ctx.tui.syntax?.bash !== false}
@@ -5211,9 +5210,9 @@ function Shell(props: ToolProps) {
       <Show when={output()}>
         <ToolOutputDisclosure part={props.part} copyText={output}>
           <BlockTool
-            hint={expandHint(collapsed().overflow, outputExpanded())}
+            hint={expandHint(collapsed().overflow, outputFold.open())}
             collapsed={() => (limited() ? undefined : collapsedOutput())}
-            onClick={collapsed().overflow ? () => setOutputExpanded((value) => !value) : undefined}
+            onClick={collapsed().overflow ? outputFold.toggle : undefined}
           >
             <Show when={limited()}>
               <FileOutput model={fileModel()} shown={limited()} findRef={collapsedRef(collapsedOutput, outputRef)} />
@@ -5280,7 +5279,6 @@ function Write(props: ToolProps) {
   const { theme, syntax } = useTheme()
   const ctx = use()
   const scope = useContext(toolCallScope)
-  const findInput = () => ctx.find.revealed() === props.part.id
   const codeRef = findRichRef(props.part.messageID, props.part.id, `${props.part.id}:input`, findBodyOrdinal(scope?.findOrdinal() ?? 0), undefined, () => !(props.part.state.status === "completed" && props.part.state.time.compacted))
   const summary = useToolCallSummary(props.part)
   const code = createMemo(() => {
@@ -5294,6 +5292,7 @@ function Write(props: ToolProps) {
     () => props.tool,
     "write",
     () => code().length > 0,
+    () => ctx.find.revealing(props.part.id),
   )
 
   return (
@@ -5306,10 +5305,10 @@ function Write(props: ToolProps) {
               titleRef={summary.ref}
               part={props.part}
               hint={collapse.hint()}
-              collapsed={() => hiddenBehindHint(collapse.limit(), collapse.expanded() || findInput(), code())}
+              collapsed={() => hiddenBehindHint(collapse.limit(), collapse.expanded(), code())}
               onClick={collapse.onClick()}
             >
-              <ClippedRows limit={collapse.limit()} expanded={collapse.expanded() || findInput()} onClip={collapse.setClipped}>
+              <ClippedRows limit={collapse.limit()} expanded={collapse.expanded()} onClip={collapse.setClipped}>
                 <line_number fg={theme.textMuted} minWidth={3} paddingRight={1}>
                   <code
                     ref={codeRef}
@@ -5511,7 +5510,6 @@ function FoundToolPreview(props: {
 function useFoundOutput(props: ToolProps) {
   const ctx = use()
   const call = useContext(toolCallScope)
-  const [expanded, setExpanded] = createSignal(false)
   const compact = () => !ctx.filter().tool_outputs.shown && Boolean(TranscriptFilter.toolOutput(props.part))
   const reachable = createMemo(() => {
     const state = props.part.state
@@ -5523,20 +5521,21 @@ function useFoundOutput(props: ToolProps) {
       Boolean(props.output?.trim())
     )
   })
+  const revealing = () => ctx.find.revealing(toolOutputRowID(props.part.id))
+  const fold = createFindFold(revealing)
   // Read and grep are on demand even when outputs are shown. Keep their output reachable when
   // the call row (normally the expand target) is itself compact.
-  const held = () => reachable() && !expanded() && call?.compact() === true
-  const revealing = () => ctx.find.revealing(toolOutputRowID(props.part.id))
-  const findReveal = () => revealing() !== undefined
+  const held = () => reachable() && !fold.expanded() && call?.compact() === true
   return {
     available: () => compact() || reachable(),
     held,
-    outputShown: () => compact() || held() || (reachable() && (expanded() || findReveal())),
+    outputShown: () => compact() || held() || (reachable() && fold.open()),
     revealing,
-    expanded: () => reachable() && expanded(),
+    /** Open below its call's row, where a click closes it; held as a label, the label does. */
+    expanded: () => reachable() && !held() && fold.open(),
     /** Whether what the call found shows as a block, rather than as a label or not at all. */
-    previewOpen: () => reachable() && (expanded() || findReveal()),
-    toggle: () => (reachable() ? () => setExpanded((value) => !value) : undefined),
+    previewOpen: () => reachable() && fold.open(),
+    toggle: () => (reachable() ? () => fold.set(held() || !fold.open()) : undefined),
   }
 }
 
@@ -5719,18 +5718,23 @@ function collapseOutputPreview(output: string, limit: number | undefined, width:
 
 // Collapsing for a tool block drawn by a component (code, diff) rather than as text: shows the
 // first `limit` rows of what it renders, and reports whether anything is hidden.
-function useBlockCollapse(tool: () => string, group: TuiConfig.ToolOutputGroup, content: () => boolean) {
+function useBlockCollapse(
+  tool: () => string,
+  group: TuiConfig.ToolOutputGroup,
+  content: () => boolean,
+  reveal?: () => object | undefined,
+) {
   const ctx = use()
   const limit = createMemo(() => TuiConfig.toolOutputLimit(ctx.tui.tool_output, tool(), group))
-  const [expanded, setExpanded] = createSignal(false)
+  const fold = createFindFold(reveal)
   const [clipped, setClipped] = createSignal(false)
   const overflow = () => (limit() === 0 ? content() : clipped())
   return {
     limit,
-    expanded,
+    expanded: fold.open,
     setClipped,
-    hint: () => expandHint(overflow(), expanded()),
-    onClick: () => (overflow() ? () => setExpanded((value) => !value) : undefined),
+    hint: () => expandHint(overflow(), fold.open()),
+    onClick: () => (overflow() ? fold.toggle : undefined),
   }
 }
 
