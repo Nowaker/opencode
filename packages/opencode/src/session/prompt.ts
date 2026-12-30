@@ -1034,6 +1034,7 @@ const layer = Layer.effect(
     // `reached`: who stopped it, a person who ended the work or a program's abort, also once the run has taken `stopped` off.
     // `resumed`: a subagent's turn that an unpause takes up. No job or call of its parent stands for it here, so a Stop of
     // the parent finds only this. `withParent`: it was ended that way, and the parent is told nothing.
+    // `subagentsToo`: a Stop also ends the subagents this start still releases. An exact abort ends its one run alone.
     type Starting = {
       readonly sessionID: SessionID
       readonly shell?: true
@@ -1042,6 +1043,7 @@ const layer = Layer.effect(
       idles: boolean
       resumed?: boolean
       withParent?: true
+      subagentsToo?: true
     }
     const starting = new Set<Starting>()
     const announce = (sessionID: SessionID, kind: Partial<Omit<Starting, "sessionID">> = {}) => {
@@ -1052,6 +1054,10 @@ const layer = Layer.effect(
     // Without options, an abort that ends no turn.
     const reach = (start: Starting, options: SessionAbort.CancelOptions | undefined) => {
       start.reached = options?.endsTurn || start.reached === "end" ? "end" : "abort"
+    }
+    const reachWithSubagents = (start: Starting, options: SessionAbort.CancelOptions | undefined) => {
+      start.subagentsToo = true
+      reach(start, options)
     }
     // Cancels whose marks may still be stored. A run that read the history before them would take the canceled work up.
     // `tried`: marks that cover this cancel's were stored since it came, or at least tried.
@@ -1143,7 +1149,7 @@ const layer = Layer.effect(
       const all = [...starting].filter((start) => start.sessionID === sessionID)
       for (const start of all) {
         start.stopped = true
-        reach(start, options)
+        reachWithSubagents(start, options)
       }
       const starts = all.filter((start) => !start.shell).length
       const begun = beginCancel(sessionID, options?.endsTurn === true, { done, starts, free: idle && starts === all.length, paused })
@@ -1164,7 +1170,7 @@ const layer = Layer.effect(
 
     // A Stop that came while subagents were still being released found only the ones before. Asked before they run.
     const stopReleased = (start: Starting) =>
-      Effect.suspend(() => (start.reached ? stopResumed(start.sessionID, { endsTurn: start.reached === "end" }) : Effect.void))
+      Effect.suspend(() => (start.subagentsToo ? stopResumed(start.sessionID, { endsTurn: start.reached === "end" }) : Effect.void))
 
     // Unlike `cancel` it leaves prompts alone whose run has not begun: that is another run.
     const cancelRun: Interface["cancelRun"] = Effect.fn("SessionPrompt.cancelRun")(function* (sessionID, run, options) {
@@ -1176,7 +1182,7 @@ const layer = Layer.effect(
         ...options,
         taken: (waits) => {
           // The start of the run it ends is still there. One of a run that waits behind it gets an answer of its own.
-          for (const start of starting) if (start.sessionID === sessionID) reach(start, options)
+          for (const start of starting) if (start.sessionID === sessionID) reachWithSubagents(start, options)
           begun = beginCancel(sessionID, options?.endsTurn === true, { done, starts: 0, free: false, paused, waits })
         },
         stopped: Effect.suspend(() => (begun ? markCanceled(sessionID, begun) : Effect.void)),

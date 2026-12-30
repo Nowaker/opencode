@@ -4846,6 +4846,59 @@ for (const when of ["before their runs begin", "while they run", "while the seco
       90_000,
     )
 
+for (const via of ["its unpause", "a prompt that unpauses it", "an unpause without a pause of its own"] as const)
+  it.instance(`an exact abort of the parent's turn while ${via} releases subagents leaves them running, and they report`, () =>
+    Effect.gen(function* () {
+      const machineId = "test-exact-abort-release"
+      const previous = process.env.VIBETERM_MACHINE_ID
+      yield* Effect.addFinalizer(() => Effect.sync(() => {
+        if (previous === undefined) delete process.env.VIBETERM_MACHINE_ID
+        else process.env.VIBETERM_MACHINE_ID = previous
+      }))
+      process.env.VIBETERM_MACHINE_ID = machineId
+      const ctx = yield* setup()
+      const root = ctx.chat.id
+      const state = yield* SessionRunState.Service
+      const baseline = OwnerQuiescence.status().active
+      const children = [yield* launched(ctx), yield* launched(ctx)]
+      for (const child of children) yield* ctx.prompt.prompt(text(child, "the work", { noReply: true }))
+      yield* ctx.prompt.pause({ sessionID: root, source: { kind: "tui" } })
+      for (const child of children)
+        yield* ctx.pauses.write(child, { ...(yield* ctx.pauses.get(child))!, state: "paused", stoppedAt: Date.now() })
+      const second = (yield* ctx.pauses.inherited(root))[1]!
+      if (via === "an unpause without a pause of its own") yield* ctx.pauses.write(root, undefined)
+      const [reached, go] = yield* Effect.all([Deferred.make<void>(), Deferred.make<void>()])
+      const mutate = ctx.pauses.mutate
+      yield* Effect.acquireRelease(
+        Effect.sync(() => spyOn(ctx.pauses, "mutate").mockImplementation((input, change) =>
+          input.sessionID === second
+            ? Deferred.succeed(reached, undefined).pipe(Effect.andThen(Deferred.await(go)), Effect.andThen(mutate(input, change)))
+            : mutate(input, change))),
+        (spy) => Effect.sync(() => spy.mockRestore()),
+      )
+      const unpause: Effect.Effect<unknown, unknown> = via === "a prompt that unpauses it"
+        ? ctx.prompt.prompt(text(root, "go on", { unpause: true })) : ctx.prompt.unpause({ sessionID: root })
+      const unpaused = yield* unpause.pipe(Effect.forkScoped)
+      yield* awaitWithTimeout(Deferred.await(reached), "the release never came that far", "15 seconds")
+      const calls = yield* ctx.llm.calls
+      yield* ctx.llm.hang
+      const turn = yield* ctx.prompt.prompt(text(root, "more work")).pipe(Effect.exit, Effect.forkScoped)
+      yield* awaitWithTimeout(ctx.llm.wait(calls + 1), "the parent never ran", "20 seconds")
+      const target = (yield* state.exactTarget(root))!
+      const fence = { machineId, authority: { kind: "execution", epoch: 0 }, deadlineMs: Number.MAX_SAFE_INTEGER } as const
+      expect(yield* ctx.prompt.exactAbort(root, target, fence)).toEqual({ kind: "accepted" })
+      yield* awaitWithTimeout(Fiber.join(turn), "the aborted turn never ended", "20 seconds")
+      for (const _ of Array.from({ length: 6 })) yield* ctx.llm.text("an answer")
+      yield* Deferred.succeed(go, undefined)
+      yield* awaitWithTimeout(Fiber.join(unpaused), "the release never returned", "20 seconds")
+      yield* ownerSettled(baseline)
+      for (const id of [root, ...children]) yield* idle(id)
+      expect(taskNews(yield* ctx.sessions.messages({ sessionID: root }))).toHaveLength(2)
+    }),
+    { git: true },
+    90_000,
+  )
+
 it.instance("a Stop of the parent after a resumed subagent answered keeps the answer's report from starting it again", () =>
   Effect.gen(function* () {
     const ctx = yield* setup()
