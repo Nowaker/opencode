@@ -394,7 +394,7 @@ Open or close the [delivery provenance](#delivery-provenance) of every prompt in
 Redo a previously undone message. Only available after using `/undo`. It stays available until the next prompt starts a turn. A message that starts none, such as a notice of a background command that ended, changes nothing about it: it is shown below the revert card, and the model reads it with the next prompt. Reverting that message takes only it and what came after it back. A command that runs a tool or shell lines itself ends the undo before it runs, because a redo could overwrite what it changed.
 
 :::tip
-If the undo reverted files, they are restored too, to how they were at the undo, overwriting any change made since. Such changes are saved first, and [`opencode recover`](/docs/cli#recover) brings them back. When a file cannot be brought back, the redo says so and the undo stays open, so you can fix the cause, such as a full disk, and redo again. An undo that kept the files restores only the messages.
+If the undo reverted files, they are restored too, to how they were at the undo, overwriting any change made since. Such changes are saved first, and [`opencode recover`](/docs/cli#recover) brings them back. When a file cannot be brought back, the redo says so and the undo stays open, so you can fix the cause, such as a full disk, and redo again. Do that before you write a new prompt, which deletes the undone messages for good. An undo that kept the files restores only the messages.
 :::
 
 Internally, this uses Git to manage the file changes. So your project **needs to

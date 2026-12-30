@@ -97,7 +97,7 @@ export interface Undone {
   readonly kept: Kept[]
   /** The saved files, by what happened to them. */
   readonly undo?: { readonly id: string; readonly removed: number; readonly changed: number; readonly overwritten: number }
-  /** Set by `restore` when not every file is as in the snapshot now. */
+  /** Set when not every file was put back as in the snapshot: by `restore`, or for `previous` by `revert`. */
   readonly unfinished?: Unfinished
 }
 
@@ -991,17 +991,20 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
           }
           const before = previous
             ? yield* writeLocked(restoreFiles({ ...input, ...previous }))
-            : { kept: [], used: new Set<Item>() }
+            : { kept: [], used: new Set<Item>(), unfinished: undefined }
           const { kept, used } = yield* writeLocked(
             revertFiles({ ...input, earlier, ignored, indexed, oversized, excludesChanged }),
             { unsafeOnInterrupt: true },
           )
           const files = new Set(kept.map((item) => item.file))
-          return yield* undone(
-            copies,
-            [...before.kept.filter((item) => !files.has(item.file)), ...kept],
-            new Set([...before.used, ...used]),
-          )
+          return {
+            ...(yield* undone(
+              copies,
+              [...before.kept.filter((item) => !files.has(item.file)), ...kept],
+              new Set([...before.used, ...used]),
+            )),
+            unfinished: before.unfinished,
+          }
         })
 
         const diff = Effect.fnUntraced(function* (hash: string) {

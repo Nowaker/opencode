@@ -1898,7 +1898,7 @@ describe("revert + compact workflow", () => {
   )
 
   const notFinished =
-    "The redo is not finished, so the undo stays open. Redo again to bring back the rest."
+    "The redo is not finished, so the undo stays open. Redo again to bring back the rest. A new prompt deletes the undone messages for good."
   const undosOf = (sid: SessionID) =>
     Effect.promise(async () => (await listRemoved()).filter((item) => item.session?.id === sid))
   const recoverAll = (undo: Undo) => Effect.promise(() => recoverRemoved(undo, undo.files))
@@ -2284,6 +2284,58 @@ describe("revert + compact workflow", () => {
         { git: true },
       ),
     )
+
+  it.live(
+    "a redo of one of two undone prompts says when git put no file back, and the redo of both brings them back",
+    provideTmpdirInstance(
+      (dir) =>
+        Effect.gen(function* () {
+          const session = yield* Session.Service
+          const revert = yield* SessionRevert.Service
+          const events = yield* EventV2Bridge.Service
+          const errors: string[] = []
+          const off = yield* events.listen((evt) => {
+            if (evt.type === Session.Event.Error.type)
+              errors.push((evt.data as { error: { data: { message: string } } }).error.data.message)
+            return Effect.void
+          })
+          yield* Effect.addFinalizer(() => off)
+          const file = path.join(dir, "main.ts")
+          yield* write(file, "0")
+          const sid = (yield* session.create({})).id
+          const one = yield* prompt(sid, dir)
+          yield* fileStep(one.a, file, { next: "1" })
+          const two = yield* prompt(sid, dir)
+          yield* fileStep(two.a, file, { next: "2" })
+          yield* revert.revert({ sessionID: sid, messageID: one.u.id })
+          expect(yield* read(file)).toBe("0")
+          const index = path.join(yield* storeOf(dir), "index")
+          yield* Effect.promise(async () => {
+            await fs.rename(index, `${index}-aside`)
+            await fs.mkdir(index)
+          })
+
+          yield* revert.revert({ sessionID: sid, messageID: two.u.id }).pipe(
+            Effect.ensuring(
+              Effect.promise(async () => {
+                await fs.rm(index, { recursive: true })
+                await fs.rename(`${index}-aside`, index)
+              }),
+            ),
+          )
+
+          expect(errors).toHaveLength(1)
+          expect(errors[0]).toContain(
+            "The files undone before could not all be put back first. A redo of all undone messages tries again.",
+          )
+
+          expect((yield* revert.unrevert({ sessionID: sid })).revert).toBeUndefined()
+          expect(yield* read(file)).toBe("2")
+          expect(errors).toHaveLength(1)
+        }),
+      { git: true },
+    ),
+  )
 
   it.live(
     "a redo without edits saves nothing and leaves equal files untouched",

@@ -300,7 +300,7 @@ const layer = Layer.effect(
     ) {
       const notice = [
         result.undo && takenAway(action, result.undo),
-        result.unfinished && unfinished[result.unfinished],
+        result.unfinished && unfinished[action][result.unfinished],
         background,
       ]
         .filter(Boolean)
@@ -481,8 +481,16 @@ function backgroundNotice(background: { readonly stopped: readonly Named[]; read
 }
 
 const unfinished = {
-  open: "The redo is not finished, so the undo stays open. Redo again to bring back the rest.",
-  gone: "The files were not brought back, because the snapshot from before the undo is gone. Only the messages came back.",
+  Redo: {
+    open:
+      "The redo is not finished, so the undo stays open. Redo again to bring back the rest. A new prompt deletes the undone messages for good.",
+    gone: "The files were not brought back, because the snapshot from before the undo is gone. Only the messages came back.",
+  },
+  // An undo to another message first puts back what the open one undid. A redo of one of several prompts is one, too.
+  Undo: {
+    open: "The files undone before could not all be put back first. A redo of all undone messages tries again.",
+    gone: "The files undone before were not put back first, because the snapshot from before that undo is gone.",
+  },
 }
 
 const count = (files: number) => (files === 1 ? "1 file" : `${files} files`)
