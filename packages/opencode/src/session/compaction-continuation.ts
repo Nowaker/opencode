@@ -75,6 +75,16 @@ function recoveredBy(msg: SessionV1.WithParts): string[] {
   return Array.isArray(ids) ? ids.filter((id) => typeof id === "string") : typeof ids === "string" ? [ids] : []
 }
 
+/**
+ * Requests to go on with canceled work that no step has read, of a linked turn or of the session's own. One that waits is
+ * still owed. Any other can say more than to go on, such as that a person ended the work.
+ */
+export function unreadContinuations(messages: SessionV1.WithParts[], linked: boolean) {
+  const step = messages.findLast(({ info }) => info.role === "assistant" && !info.summary)
+  return messages.filter((msg) => recoveredBy(msg).length > 0 && !waitsForPrompt(msg) && isLinkedContinuation(msg) === linked &&
+    (!step || MessageV2.isAfter(msg.info, step.info)))
+}
+
 const WAITING = "compaction_wait_for_prompt"
 
 export function waitsForPrompt(msg: SessionV1.WithParts) {
@@ -323,6 +333,8 @@ type Boundary =
       /** The continuation waits for a person's prompt: always after a cancel, for a debt only while none is queued. */
       readonly waits?: "canceled" | "owed"
       readonly replay?: UserMessage
+      /** Requests to go on that no step has read. The one written now takes their place. */
+      readonly replaced: readonly SessionV1.WithParts[]
       /** The provider refused the request it cut into as too large. Media count for that, and are gone afterwards. */
       readonly tooLarge?: false | "media" | "tokens"
       readonly tailStart?: { readonly part: SessionV1.CompactionPart; readonly id: MessageID }
@@ -439,7 +451,9 @@ export const settleContinuation = Effect.fnUntraced(function* (input: Input) {
     }
     // `experimental.compaction.autocontinue` decides what follows a completed summary. Work a person canceled comes back
     // because they asked for more, so the plugin is not asked about it.
-    const carry = boundary.kind === "canceled" || (resumed && waiting) || (continues && enabled !== false)
+    // The same goes for a request to go on that this one replaces.
+    const replaced = boundary.kind === "summarized" ? boundary.replaced : []
+    const carry = boundary.kind === "canceled" || (resumed && waiting) || (continues && (enabled !== false || replaced.length > 0))
     const requeue = boundary.kind === "summarized" && !boundary.resume && boundary.queued.length === 0 ? [] : queue
     const tailStart = boundary.kind === "summarized" ? boundary.tailStart : undefined
     if (carry || replay || requeue.length || tailStart) input.claim?.(queue, true)
@@ -493,6 +507,7 @@ export const settleContinuation = Effect.fnUntraced(function* (input: Input) {
         const notify = input.onContinuation
         if (notify) yield* DatabaseTransaction.afterCommit(Effect.sync(() => notify(part)))
       }
+      for (const msg of replaced) yield* session.removeMessage({ sessionID, messageID: msg.info.id })
       // A continuation that waited is written again next to the prompt it waited for.
       if (boundary.kind === "canceled") for (const debt of boundary.owed.debts)
         if (debt.waits) yield* session.removeMessage({ sessionID, messageID: debt.info.id })
@@ -588,13 +603,14 @@ const writeContinuation = Effect.fnUntraced(function* (input: Input, profile: Pr
   const next = boundary.kind === "summarized" && boundary.answersOnly
     ? "The user ended the work before the summary. Do not take that work up again. Answer what came in after they ended it, and then stop."
     : "Continue if you have next steps, or stop and ask for clarification if you are unsure how to proceed."
+  const recovered = boundary.kind === "canceled"
+    ? boundary.owed.debts.flatMap((debt) => [debt.info.id, ...debt.recovered])
+    : boundary.replaced.flatMap(recoveredBy)
   return yield* session.updatePart({
     id: PartID.ascending(), messageID: message.id, sessionID, type: "text", synthetic: true,
     metadata: {
       compaction_continue: true,
-      ...(boundary.kind === "canceled" && {
-        compaction_recovered: boundary.owed.debts.flatMap((debt) => [debt.info.id, ...debt.recovered]),
-      }),
+      ...(recovered.length && { compaction_recovered: recovered }),
       ...(waits && { [WAITING]: true }),
       ...(input.linked && { [LINKED]: true }),
     },
