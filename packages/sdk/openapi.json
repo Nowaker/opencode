@@ -19164,6 +19164,9 @@
             "$ref": "#/components/schemas/EventShellBackgroundStarted"
           },
           {
+            "$ref": "#/components/schemas/EventShellBackgroundKept"
+          },
+          {
             "$ref": "#/components/schemas/EventShellBackgroundLines"
           },
           {
@@ -24585,6 +24588,10 @@
                       "cancelToolReceipt": {
                         "type": "number",
                         "enum": [1]
+                      },
+                      "wake": {
+                        "type": "string",
+                        "enum": ["turn", "queue"]
                       }
                     },
                     "required": [
@@ -24597,6 +24604,35 @@
                       "reason",
                       "timeoutMs"
                     ],
+                    "additionalProperties": false
+                  }
+                },
+                "required": ["id", "type", "properties"],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "pattern": "^evt_"
+                  },
+                  "type": {
+                    "type": "string",
+                    "enum": ["shell.background.kept"]
+                  },
+                  "properties": {
+                    "type": "object",
+                    "properties": {
+                      "sessionID": {
+                        "type": "string",
+                        "pattern": "^ses"
+                      },
+                      "id": {
+                        "type": "string"
+                      }
+                    },
+                    "required": ["sessionID", "id"],
                     "additionalProperties": false
                   }
                 },
@@ -24681,7 +24717,7 @@
                       },
                       "status": {
                         "type": "string",
-                        "enum": ["completed", "failed", "timeout", "cancelled", "unknown"]
+                        "enum": ["completed", "failed", "timeout", "cancelled", "lost", "unknown"]
                       },
                       "turnStopped": {
                         "type": "boolean"
@@ -24696,6 +24732,14 @@
                       "durationMs": {
                         "type": "integer",
                         "minimum": 0
+                      },
+                      "endedAt": {
+                        "type": "integer",
+                        "minimum": 0
+                      },
+                      "wake": {
+                        "type": "string",
+                        "enum": ["turn", "queue"]
                       },
                       "outputPath": {
                         "type": "string"
@@ -25997,6 +26041,9 @@
               "on_timeout": {
                 "type": "string",
                 "enum": ["background", "kill"]
+              },
+              "keep_on_restart": {
+                "type": "boolean"
               }
             },
             "additionalProperties": false
@@ -30219,6 +30266,9 @@
           },
           {
             "$ref": "#/components/schemas/ShellBackgroundStarted"
+          },
+          {
+            "$ref": "#/components/schemas/ShellBackgroundKept"
           },
           {
             "$ref": "#/components/schemas/ShellBackgroundLines"
@@ -39885,9 +39935,64 @@
               "cancelToolReceipt": {
                 "type": "number",
                 "enum": [1]
+              },
+              "wake": {
+                "type": "string",
+                "enum": ["turn", "queue"]
               }
             },
             "required": ["sessionID", "messageID", "callID", "id", "command", "outputPath", "reason", "timeoutMs"],
+            "additionalProperties": false
+          }
+        },
+        "required": ["id", "type", "data"],
+        "additionalProperties": false
+      },
+      "ShellBackgroundKept": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^evt_"
+          },
+          "metadata": {
+            "type": "object"
+          },
+          "type": {
+            "type": "string",
+            "enum": ["shell.background.kept"]
+          },
+          "durable": {
+            "type": "object",
+            "properties": {
+              "aggregateID": {
+                "type": "string"
+              },
+              "seq": {
+                "type": "integer"
+              },
+              "version": {
+                "type": "integer"
+              }
+            },
+            "required": ["aggregateID", "seq", "version"],
+            "additionalProperties": false
+          },
+          "location": {
+            "$ref": "#/components/schemas/LocationRef"
+          },
+          "data": {
+            "type": "object",
+            "properties": {
+              "sessionID": {
+                "type": "string",
+                "pattern": "^ses"
+              },
+              "id": {
+                "type": "string"
+              }
+            },
+            "required": ["sessionID", "id"],
             "additionalProperties": false
           }
         },
@@ -40016,7 +40121,7 @@
               },
               "status": {
                 "type": "string",
-                "enum": ["completed", "failed", "timeout", "cancelled", "unknown"]
+                "enum": ["completed", "failed", "timeout", "cancelled", "lost", "unknown"]
               },
               "turnStopped": {
                 "type": "boolean"
@@ -40031,6 +40136,14 @@
               "durationMs": {
                 "type": "integer",
                 "minimum": 0
+              },
+              "endedAt": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "wake": {
+                "type": "string",
+                "enum": ["turn", "queue"]
               },
               "outputPath": {
                 "type": "string"
@@ -43162,9 +43275,42 @@
               "cancelToolReceipt": {
                 "type": "number",
                 "enum": [1]
+              },
+              "wake": {
+                "type": "string",
+                "enum": ["turn", "queue"]
               }
             },
             "required": ["sessionID", "messageID", "callID", "id", "command", "outputPath", "reason", "timeoutMs"],
+            "additionalProperties": false
+          }
+        },
+        "required": ["id", "type", "properties"],
+        "additionalProperties": false
+      },
+      "EventShellBackgroundKept": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^evt_"
+          },
+          "type": {
+            "type": "string",
+            "enum": ["shell.background.kept"]
+          },
+          "properties": {
+            "type": "object",
+            "properties": {
+              "sessionID": {
+                "type": "string",
+                "pattern": "^ses"
+              },
+              "id": {
+                "type": "string"
+              }
+            },
+            "required": ["sessionID", "id"],
             "additionalProperties": false
           }
         },
@@ -43249,7 +43395,7 @@
               },
               "status": {
                 "type": "string",
-                "enum": ["completed", "failed", "timeout", "cancelled", "unknown"]
+                "enum": ["completed", "failed", "timeout", "cancelled", "lost", "unknown"]
               },
               "turnStopped": {
                 "type": "boolean"
@@ -43264,6 +43410,14 @@
               "durationMs": {
                 "type": "integer",
                 "minimum": 0
+              },
+              "endedAt": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "wake": {
+                "type": "string",
+                "enum": ["turn", "queue"]
               },
               "outputPath": {
                 "type": "string"
