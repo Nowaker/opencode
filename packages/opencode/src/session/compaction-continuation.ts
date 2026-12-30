@@ -75,10 +75,13 @@ function recoveredBy(msg: SessionV1.WithParts): string[] {
   return Array.isArray(ids) ? ids.filter((id) => typeof id === "string") : typeof ids === "string" ? [ids] : []
 }
 
-/** Requests to go on that no step has read, of a linked turn or of the session's own. One that waits is still owed. */
+/**
+ * Requests to go on with canceled work that no step has read, of a linked turn or of the session's own. One that waits is
+ * still owed. Any other can say more than to go on, such as that a person ended the work.
+ */
 export function unreadContinuations(messages: SessionV1.WithParts[], linked: boolean) {
   const step = messages.findLast(({ info }) => info.role === "assistant" && !info.summary)
-  return messages.filter((msg) => continuationPart(msg) && !waitsForPrompt(msg) && isLinkedContinuation(msg) === linked &&
+  return messages.filter((msg) => recoveredBy(msg).length > 0 && !waitsForPrompt(msg) && isLinkedContinuation(msg) === linked &&
     (!step || MessageV2.isAfter(msg.info, step.info)))
 }
 

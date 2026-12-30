@@ -4145,6 +4145,29 @@ for (const failed of [false, true]) it.instance(`canceled work whose step is too
   30_000,
 )
 
+it.instance("a /compact before any step has read that a person ended the work leaves the model that word", () =>
+  Effect.gen(function* () {
+    const { llm, sessions, prompt, compaction, sessionID, requests } = yield* canceledCompaction({ usage: 95_000, endsTurn: true })
+    // It cannot move behind the summary, so the turn goes on for it, and is told what a person ended.
+    yield* receipt(sessionID)
+    for (const text of ["the summary", "the outcome's answer"]) yield* llm.text(text)
+    yield* prompt.loop({ sessionID })
+    expect((yield* requests).at(-1)).toContain("Do not take that work up again")
+    // As after a restart that came before the first step behind the summary.
+    const steps = (yield* sessions.messages({ sessionID })).filter(({ info }) => info.role === "assistant" && !info.summary)
+    yield* sessions.removeMessage({ sessionID, messageID: steps.at(-1)!.info.id })
+
+    for (const text of ["the second summary", "the answer"]) yield* llm.text(text)
+    yield* compaction.create({ sessionID, agent: "build", model: ref, auto: false })
+    yield* prompt.loop({ sessionID })
+
+    const last = (yield* requests).at(-1)!
+    expect(last).toContain("the second summary")
+    expect(last).toContain("Do not take that work up again")
+  }),
+  30_000,
+)
+
 /*
  * A person's ESC, in contrast to a cancel that only stops the turn, ends the work: their next prompt is answered without
  * a request to go on with it, whether the conversation needs the compaction again or not.
