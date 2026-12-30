@@ -1030,7 +1030,7 @@ export const ShellTool = Tool.define(
         Effect.gen(function* () {
           yield* cancelUnsettledForeground(background, id, releaseJob)
           const all = bufferedOutput()
-          const end = ShellJobEnd.tail(all, limits.maxLines, limits.maxBytes)
+          const end = tail(all, limits.maxLines, limits.maxBytes)
           const path = file || (end.cut ? yield* save(all) : undefined)
           return yield* failForeground(
             new ForegroundShellError({
@@ -1212,7 +1212,7 @@ export const ShellTool = Tool.define(
       const snapshot =
         drainedSnapshot ??
         Option.getOrElse(yield* withinGrace(outputLock.withPermits(1)(Effect.sync(snapshotOutput))), snapshotOutput)
-      const end = ShellJobEnd.tail(snapshot.text, limits.maxLines, limits.maxBytes)
+      const end = tail(snapshot.text, limits.maxLines, limits.maxBytes)
       const truncated = snapshot.trimmed || end.cut || snapshot.partial
       const outputPath = snapshot.path || (end.cut ? yield* save(snapshot.text) : undefined)
 

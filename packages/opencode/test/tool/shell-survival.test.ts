@@ -16,6 +16,7 @@ import { RuntimeFlags } from "@/effect/runtime-flags"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { InstanceStore } from "@/project/instance-store"
 import { Session } from "@/session/session"
+import { ToolBackground } from "@/tool/background"
 import { ShellAdoption } from "@/tool/shell/adoption"
 import { ShellJobRecord } from "@/tool/shell/job-record"
 import { Truncate } from "@/tool/truncate"
@@ -84,7 +85,7 @@ const project = Effect.fnUntraced(function* (keep = true) {
   yield* Effect.addFinalizer(() => off)
   const inside = <A, E, R>(work: Effect.Effect<A, E, R>) => work.pipe(provideInstance(dir))
   const session = yield* inside(Session.Service.use((sessions) => sessions.create({})))
-  const start = Effect.fnUntraced(function* (command: string, args: { notify?: string[] } = {}, sessionID = session.id) {
+  const start = Effect.fnUntraced(function* (command: string, args: { notify?: string[]; run_in_background?: boolean } = {}, sessionID = session.id) {
     const info = yield* ShellTool
     const tool = yield* info.init()
     const result = yield* tool.execute({ command, run_in_background: true, ...args }, {
@@ -276,6 +277,24 @@ describe.skipIf(process.platform === "win32")("a background command and the end 
       yield* p.wait("started", id)
     }), 40_000)
 
+  it.live("has one owner when a message moved it: it survives, and its end is told once, with the stop of its turn", () =>
+    Effect.gen(function* () {
+      const p = yield* project()
+      const { id, record } = yield* p.start(until("go"), { run_in_background: false }).pipe(
+        Effect.provideService(ToolBackground.Due, () => Effect.succeed("prompt" as const)),
+      )
+      yield* p.wait("kept", id)
+      expect(record.read()).toMatchObject({ state: "background", reason: "message" })
+      ToolBackground.stopTurn(p.session.id)
+      yield* p.end
+      p.seen.length = 0
+      yield* p.open()
+      expect(yield* p.wait("started", id)).toMatchObject({ reason: "message" })
+      yield* p.touch("go")
+      expect(yield* p.wait("exited", id)).toMatchObject({ status: "completed", turnStopped: true })
+      expect(p.seen.map((event) => event.type)).toEqual(["started", "kept", "exited"])
+    }), 40_000)
+
   it.live("is announced again by the next opencode when the one that announced its end died right after", () =>
     Effect.gen(function* () {
       const p = yield* project()
@@ -424,6 +443,25 @@ describe.skipIf(process.platform === "win32")("stopping a background command tha
       for (const { record } of [one, two]) yield* gone(pidOf(record))
     }), 40_000)
 
+  it.live("by name says that it has ended once its shell does, also after it was taken over", () =>
+    Effect.gen(function* () {
+      const p = yield* project()
+      const { id, record } = yield* p.start(forever)
+      yield* p.wait("kept", id)
+      yield* p.end
+      p.seen.length = 0
+      yield* p.open()
+      yield* p.wait("started", id)
+      const stopped = yield* p.inside(
+        // Longer than the test: an end nobody tells of fails it.
+        ToolBackground.stopLeft(yield* BackgroundJob.Service, p.session.id, new Set([id])).pipe(
+          Effect.provideService(ToolBackground.StopWait, 120_000),
+        ),
+      )
+      expect(stopped).toMatchObject([{ id, ended: true }])
+      expect(alive(pidOf(record))).toBe(false)
+    }), 40_000)
+
   it.live("ends the command before its end is announced, also when its follower dies without passing the stop on", () =>
     Effect.gen(function* () {
       const p = yield* project()
@@ -446,7 +484,12 @@ describe.skipIf(process.platform === "win32")("stopping a background command tha
       yield* p.wait("kept", id)
       yield* p.open()
       yield* Effect.promise(() => Bun.write(path.join(record.dir, "stubborn"), ""))
-      yield* p.inside(BackgroundJob.Service.use((jobs) => jobs.cancel(id)))
+      const stopped = yield* p.inside(
+        ToolBackground.stopLeft(yield* BackgroundJob.Service, p.session.id, new Set([id])).pipe(
+          Effect.provideService(ToolBackground.StopWait, 3_000),
+        ),
+      )
+      expect(stopped).toMatchObject([{ id, ended: false }])
       expect(record.pendingStop()).toBe(true)
       expect(p.seen.some((event) => event.type === "exited")).toBe(false)
       expect(alive(pidOf(record))).toBe(true)
