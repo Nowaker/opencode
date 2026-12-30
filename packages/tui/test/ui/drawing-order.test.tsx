@@ -75,3 +75,20 @@ test("the logo of the home screen does not cover the / and @ menus", async () =>
     },
   )
 })
+
+test("a message on the home screen is not covered by the prompt and its menu", async () => {
+  await withPrompt(
+    async (rig) => {
+      await rig.press("/")
+      rig.api.ui.toast({ variant: "error", message: "FIRST wordy text that goes on ".repeat(5) + "LAST", duration: 60_000 })
+      const timer = setInterval(() => rig.renderer.requestRender(), 20)
+      await wait(() => rig.frame().includes("FIRST")).finally(() => clearInterval(timer))
+      const frame = await rig.settle()
+      // The menu is open, and the message reaches down over it.
+      expect(frame).toContain("┃ /")
+      expect(frame.split("FIRST").length - 1).toBe(5)
+      expect(frame).toContain("LAST")
+    },
+    { home: true, width: 80, height: 24 },
+  )
+})
