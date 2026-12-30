@@ -50,4 +50,5 @@ The fork coordinator found 79 subagents, paused by a restart a day earlier, that
 ## Current maintenance notes
 
 - Unpausing a session that is not paused once more, as the message about skipped subagents suggests, releases the next older group. Its work can be days old by then.
+- A subagent that a pause passes over, because it is under maintenance or its write gave up waiting for the database lock, keeps working. The pause still reports success, and only the log names the subagent ("subagent not paused").
 - Known gaps: a skipped subagent stays paused until another unpause of the session, and a parent waiting for its result waits with it. A wait for the write lock that is already running is not cut short by the shared limits, so an unpause can take about two minutes on a locked database, and six when some releases succeed. The TUI message for skipped subagents has no test. When OpenCode is killed after a session's pause is lifted and before its subagents are released, the remaining ones stay paused until the session is unpaused once more. Before this change any later unpause of it released them.
