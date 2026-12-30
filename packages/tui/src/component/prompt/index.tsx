@@ -1141,7 +1141,7 @@ export function Prompt(props: PromptProps) {
     const adopted = local.adopted(sessionID)
     const identity = (pick?: SessionPick) =>
       pick && [pick.agent, pick.model?.providerID, pick.model?.modelID, pick.model?.variant].join("\0")
-    const chosen = local.chosen()
+    const byHand = local.byHand(adopted)
     const switched = !adopted.known
     const choice = identity(message)
     const keys = {
@@ -1151,7 +1151,7 @@ export function Prompt(props: PromptProps) {
     }
     const changed = switched || keys.row !== adopted.row || keys.message !== adopted.message
     // Back on the choice from before a pick made by hand, the change that pick kept out is due.
-    const due = !changed && chosen === adopted.pick ? adopted.missed : undefined
+    const due = !changed && !byHand ? adopted.missed : undefined
     const loaded = adopted.loaded || sync.data.hidden[sessionID] !== undefined
     if (!changed && !due) {
       adopted.loaded = loaded
@@ -1185,7 +1185,8 @@ export function Prompt(props: PromptProps) {
     })
     if (!next || (!due && (older || repeats))) return
     untrack(() => {
-      if (!switched && chosen !== adopted.pick && identity(next) !== currentPick()) {
+      // Also in a session that names its first choice only now.
+      if (byHand && identity(next) !== currentPick()) {
         adopted.missed = next
         return
       }
@@ -2760,10 +2761,7 @@ export function Prompt(props: PromptProps) {
     // prompt with an agent, model or variant for its own turn leave the session's choice as it was.
     if (!props.sessionID) local.start(sessionID, pick, typing.draftID)
     else if (currentMode !== "shell" && !hasProfile(startupTurnOptions()) && !hasProfile(nextTurnState()?.pending)) {
-      const adopted = local.adopted(sessionID)
-      adopted.sent = { draftID: typing.draftID, as: pick.chosen, pick: adopted.pick, missed: adopted.missed }
-      adopted.pick = pick.chosen
-      adopted.missed = undefined
+      local.sending(sessionID, pick.chosen, typing.draftID)
     }
     setUnsent(undefined)
     history.append(
