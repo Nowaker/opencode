@@ -233,7 +233,9 @@ or the separately generated SDK v2 for the HTTP surface.
 | Method   | Path                                     | Description                           | Notes                                                                              |
 | -------- | ---------------------------------------- | ------------------------------------- | ---------------------------------------------------------------------------------- |
 | `GET`    | `/session`                               | List all sessions                     | Returns <a href={typesUrl}><code>Session[]</code></a>                              |
-| `POST`   | `/session`                               | Create a new session                  | body: `{ parentID?, title? }`, returns <a href={typesUrl}><code>Session</code></a> |
+| `POST`   | `/session`                               | Create a new session                  | body: `{ parentID?, title?, titleModel? }`, returns <a href={typesUrl}><code>Session</code></a>. Without a `title`, one is generated after the first prompt, by `titleModel` (`{ providerID, modelID }`) if given |
+| `GET`    | `/session-title/model`                   | Get the model that writes titles      | query: `providerID?`, `modelID?` of the prompt, returns `{ model: { providerID, modelID } \| null }`, `null` when the `title` agent is disabled |
+| `POST`   | `/session-title/generate`                | Generate a title without a session    | body: `{ text, model?, titleModel? }`, returns `{ title, model }`. Closing the request cancels it |
 | `GET`    | `/session/status`                        | Get session status for all sessions   | Returns `{ [sessionID: string]: `<a href={typesUrl}>SessionStatus</a>` }`          |
 | `GET`    | `/session/:id`                           | Get session details                   | Returns <a href={typesUrl}><code>Session</code></a>                                |
 | `DELETE` | `/session/:id`                           | Delete a session and all its data     | Returns `boolean`                                                                  |
