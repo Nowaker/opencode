@@ -38,7 +38,6 @@ const setup = (anonymous = false) =>
       ),
     )
     const handler = HttpApiApp.webHandler()
-    yield* Effect.addFinalizer(() => Effect.promise(() => handler.dispose()))
     const server = yield* Effect.acquireRelease(
       Effect.sync(() =>
         Bun.serve({
