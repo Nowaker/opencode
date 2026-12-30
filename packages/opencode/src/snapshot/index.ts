@@ -1297,8 +1297,8 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
                 status.set(entries[i + 1], code === "A" ? "added" : code === "D" ? "deleted" : "modified")
               }
 
-              const typeChanged = entries.some((entry, index) => index % 2 === 0 && entry === "T")
-              const gitlinks = typeChanged ? yield* gitlinkTypeChanges([from, to], opts) : []
+              const typeChanged = new Set(entries.filter((_, index) => index % 2 === 1 && entries[index - 1] === "T"))
+              const gitlinks = typeChanged.size ? yield* gitlinkTypeChanges([from, to], opts) : []
               if (!gitlinks) return []
               const excluded = gitlinks.map((file) => `:(top,exclude,literal)${file}`)
               const numstat = yield* git(
@@ -1364,8 +1364,10 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
               let left = maxPatchBytes
               // A changed line takes at least three stored bytes: its sign and an escaped newline.
               const fits = (row: Row) => 3 * (row.additions + row.deletions) <= left
+              // A file that became a symlink, or the reverse, comes from git as two diffs, which one patch cannot hold. With
+              // one line on one side, jsdiff is fast.
               const diffedByGit = (row: Row) =>
-                row.status === "modified" && row.additions + row.deletions > maxLineDiff
+                row.status === "modified" && !typeChanged.has(row.file) && row.additions + row.deletions > maxLineDiff
               const gitHunks = Effect.fnUntraced(function* (row: Row) {
                 const diffed = yield* git(
                   [
@@ -1378,8 +1380,7 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
                   opts,
                 )
                 const start = diffed.text.indexOf("\n@@ ")
-                // A file that became a symlink, or the reverse, comes as two diffs, which one patch cannot hold.
-                if (diffed.code === 0 && start !== -1 && !diffed.text.includes("\ndiff --git "))
+                if (diffed.code === 0 && start !== -1)
                   return diffed.text.slice(start + 1)
                 yield* Effect.logWarning("failed to diff a snapshot file", {
                   file: row.file,
