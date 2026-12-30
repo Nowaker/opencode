@@ -20,6 +20,8 @@ function unquoteGitPath(input: string) {
   if (!input.startsWith('"')) return input
   if (!input.endsWith('"')) return input
   const body = input.slice(1, -1)
+  // Git quotes a name only when something in it needs a backslash. Without one, the quotes are part of the name.
+  if (!body.includes("\\")) return input
   const bytes: number[] = []
 
   for (let i = 0; i < body.length; i++) {
