@@ -3513,7 +3513,7 @@ const layer = Layer.effect(
       },
     ) {
       const left = !start || (pause.waiter && !ParkedChildRecovery.pauseEngineGone(pause.waiter, true)) ||
-        reopening.has(sessionID) || (yield* awaitsReceipt(sessionID)) || (!runs.has(sessionID) && !over)
+        reopening.has(sessionID) || (!runs.has(sessionID) && (!over || (yield* awaitsReceipt(sessionID))))
       const run = runs.get(sessionID)
       const held = heldPrompts(pause)
       if (left) {

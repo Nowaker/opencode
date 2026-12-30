@@ -1705,6 +1705,38 @@ for (const settled of ["by a second /compact", "by a pause and an unpause"] as c
   )
 }
 
+// The linked run reads what waits behind it only when it ends well.
+it.instance("a prompt held for a child is answered though the linked run it was left to ends with an error", () =>
+  withFixture((fixture) => Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const prompts = yield* SessionPrompt.Service
+    const pauses = yield* SessionPause.Service
+    const parent = yield* sessions.create({ title: "Parent" })
+    const child = yield* sessions.create({ parentID: parent.id, title: "Child" })
+    const originalID = MessageID.ascending()
+    const step = yield* Latch.make()
+    yield* Effect.addFinalizer(() => step.open)
+    fixture.enqueue("openai", { refusal: "quota_exhausted" }, "Answer to the held prompt")
+    fixture.enqueue("anthropic", { claudeFailure: "invalid-request", wait: Effect.runPromise(step.await) })
+    const waiter = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source, variant: source.variant,
+      agent: "general", parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
+    const handoff = yield* request(child.id, originalID, { model: target, operationID: "held-behind-linked-run", waiter })
+    expect(yield* prompts.resubmitParkedChild(handoff)).toMatchObject({ kind: "accepted", messageID: handoff.messageID })
+    const posts = () => fixture.captured.filter(({ method }) => method === "POST")
+    yield* pollWithTimeout(Effect.sync(() => posts().length >= 2 || undefined), "the linked step never started", "10 seconds")
+    yield* prompts.pause({ sessionID: parent.id, source: { kind: "tui" } })
+    const held = yield* prompts.prompt({ sessionID: child.id, model: source, variant: source.variant, agent: "general",
+      parts: [{ type: "text", text: "Held meanwhile" }] })
+    expect((yield* pauses.get(child.id))?.held?.map(({ messageID }) => messageID)).toEqual([held.info.id])
+    yield* prompts.unpause({ sessionID: parent.id, source: { kind: "tui" } })
+    yield* step.open
+    yield* awaitWithTimeout(Fiber.await(waiter), "the linked turn never ended", "10 seconds")
+    yield* pollWithTimeout(repliesTo(child.id, held.info.id).pipe(Effect.map((replies) => replies.length > 0 || undefined)),
+      "the held prompt was never answered", "10 seconds")
+    expect(posts().map(({ wire }) => wire)).toEqual(["openai", "anthropic", "openai"])
+  })),
+)
+
 // The step gets its mark in a later write than the compaction, so a crash in between leaves only the compaction's.
 for (const marked of [true, false]) it.instance(`an unpause after a person ended a linked turn's compaction uses the model it names${marked ? "" : ", though that turn's step does not say it ended"}`, () =>
   withFixture((fixture) => Effect.gen(function* () {
