@@ -354,6 +354,15 @@ diff --git a/chunk-bun-tkm837n2.js b/chunk-bun-tkm837n2.js
 index e5e5874f758a2e8c622ca8e9301f20c60c245546..4a90b6c560517b8cd02a78348fdd7e5704876e11 100644
 --- a/chunk-bun-tkm837n2.js
 +++ b/chunk-bun-tkm837n2.js
+@@ -556,7 +556,7 @@ class Renderable extends BaseRenderable {
+   }
+   ensureZIndexSorted() {
+     if (this.needsZIndexSort) {
+-      this._childrenInZIndexOrder.sort((a, b) => a.zIndex > b.zIndex ? 1 : a.zIndex < b.zIndex ? -1 : 0);
++      this._childrenInZIndexOrder.sort((a, b) => (a.zIndex ?? 0) - (b.zIndex ?? 0));
+       this.needsZIndexSort = false;
+     }
+   }
 @@ -1258,7 +1258,7 @@ class Renderable extends BaseRenderable {
    destroySelf() {}
    processMouseEvent(event) {
@@ -920,6 +929,15 @@ diff --git a/chunk-node-51kpf0mz.js b/chunk-node-51kpf0mz.js
 index 4a2cb78c73179cc55c06dad549345a3145680120..bedcb69c7ea35fad7183ceeb9acf946f25dbaa0c 100644
 --- a/chunk-node-51kpf0mz.js
 +++ b/chunk-node-51kpf0mz.js
+@@ -555,7 +555,7 @@ class Renderable extends BaseRenderable {
+   }
+   ensureZIndexSorted() {
+     if (this.needsZIndexSort) {
+-      this._childrenInZIndexOrder.sort((a, b) => a.zIndex > b.zIndex ? 1 : a.zIndex < b.zIndex ? -1 : 0);
++      this._childrenInZIndexOrder.sort((a, b) => (a.zIndex ?? 0) - (b.zIndex ?? 0));
+       this.needsZIndexSort = false;
+     }
+   }
 @@ -1257,7 +1257,7 @@ class Renderable extends BaseRenderable {
    destroySelf() {}
    processMouseEvent(event) {
