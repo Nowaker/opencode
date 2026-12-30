@@ -697,6 +697,32 @@ describe("background activity", () => {
     ),
   )
 
+  it.instance("an owner that fails as it stops an item keeps the others' answers, and that item counts as still running", () =>
+    withPlugin(
+      `export default { id: "owner", async server() {
+        const item = (id) => ({ id, tool: "monitor", title: "The " + id, startedAt: 5, status: "running", wake: "turn" })
+        let items = [item("mon_fails"), item("mon_1")]
+        return {
+          "background.list": async (_, output) => { output.items.push(...items) },
+          "background.stop": async (input, output) => {
+            if (input.id !== "mon_1") throw new Error("disk full")
+            items = items.filter((item) => item.id !== input.id)
+            output.ended = true
+          },
+        }
+      } }`,
+      Effect.gen(function* () {
+        const activity = yield* BackgroundActivity.Service
+        const stopped = yield* activity.stop(sessionID, named(["mon_fails", "mon_1", "mon_unlisted"]))
+        expect(stopped.map(({ id, ended, unknown }) => ({ id, ended, unknown }))).toEqual([
+          { id: "mon_fails", ended: false, unknown: undefined },
+          { id: "mon_1", ended: true, unknown: undefined },
+          { id: "mon_unlisted", ended: false, unknown: undefined },
+        ])
+      }),
+    ),
+  )
+
   it.instance("a stop that names a run leaves a subagent alone that has been continued since", () =>
     withPlugin(
       `export default { id: "owner", async server() { return {

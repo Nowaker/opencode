@@ -127,6 +127,44 @@ test("message_actions.prompt_button false opens the menu by clicking the prompt,
   })
 })
 
+test("a note stays sendable after a shell command, and not after a step that read it", async () => {
+  const history = (step: boolean) => (_url: URL, messages: readonly { info: object; parts: object[] }[]) => {
+    const at = (id: string) => messages.find((message) => "id" in message.info && message.info.id === id)!
+    const time = { created: 1_700_000_000_010, completed: 1_700_000_000_011 }
+    const part = (messageID: string, id: string) => ({ sessionID: session.id, messageID, id })
+    return json([
+      ...messages,
+      {
+        info: { ...at("msg_0003").info, id: "msg_0005", noReply: true, time },
+        parts: [{ ...part("msg_0005", "prt_0005"), type: "text", text: "the waiting note" }],
+      },
+      {
+        info: { ...at("msg_0003").info, id: "msg_0006", time },
+        parts: [{ ...part("msg_0006", "prt_0006"), type: "text", text: "ran", synthetic: true, metadata: { shell_command: true } }],
+      },
+      {
+        info: { ...at("msg_0004").info, id: "msg_0007", parentID: "msg_0006", time },
+        parts: [
+          ...(step ? [{ ...part("msg_0007", "prt_0007"), type: "step-start" }] : []),
+          {
+            ...part("msg_0007", "prt_0008"),
+            type: "tool",
+            tool: "bash",
+            callID: "call_1",
+            state: { status: "completed", input: { command: "ls" }, output: "files", title: "", metadata: {}, time: { start: 1, end: 2 } },
+          },
+        ],
+      },
+    ])
+  }
+  for (const step of [false, true])
+    await withApp({ width: 100, history: history(step) }, async (rig) => {
+      await rig.ready("the waiting note")
+      await rig.actions("the waiting note")
+      expect(rig.frame().includes("Send now")).toBe(!step)
+    })
+})
+
 test("a compaction summary has no actions of its own", async () => {
   const history = (_url: URL, messages: readonly { info: object; parts: object[] }[]) => {
     const at = (id: string) => messages.find((message) => "id" in message.info && message.info.id === id)!

@@ -345,7 +345,13 @@ const layer = Layer.effect(
           // What stops an item may never return.
           const asked = yield* plugin
             .trigger("background.stop", { sessionID, id }, unanswered)
-            .pipe(Effect.forkIn(scope, { startImmediately: true }))
+            .pipe(
+              // The other items still get their answer, and nothing says that this one ended.
+              Effect.catchCause((cause) =>
+                Effect.logWarning("a background item could not be stopped", { id, cause }).pipe(Effect.as({ ended: false })),
+              ),
+              Effect.forkIn(scope, { startImmediately: true }),
+            )
           const answer = yield* Fiber.join(asked).pipe(Effect.timeoutOption(wait))
           const answered = Option.isSome(answer) ? answer.value.ended : false
           // One that nobody stopped has ended by itself if it is gone.
