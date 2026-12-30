@@ -5351,6 +5351,33 @@ it.instance("a step that did not get the whole history is followed by a compacti
     yield* llm.text("fifth answer", { usage: { input: 5_000, output: 10 } })
     yield* ask("fifth")
     expect(finishedSummaries(yield* messages)).toBe(2)
+
+    // The first summary is kept behind the second one here, and so read after it. The second is still the newest.
+    const sessions = yield* Session.Service
+    const requests = (yield* messages).flatMap((msg) => msg.parts.filter((part) => part.type === "compaction"))
+      .sort((left, right) => (left.id < right.id ? -1 : 1))
+    yield* sessions.updatePart({ ...requests[1]!, tail_start_id: requests[0]!.messageID })
+    yield* markOmitted(chat.id)
+    yield* llm.text("sixth answer", { usage: { input: 5_000, output: 10 } })
+    yield* ask("sixth")
+    expect(finishedSummaries(yield* messages)).toBe(2)
+  }),
+  30_000,
+)
+
+it.instance("history left out for another provider does not compact the session for this one", () =>
+  Effect.gen(function* () {
+    const { llm, chat, ask, messages } = yield* startLargeTurn()
+    const sessions = yield* Session.Service
+    yield* llm.text("first answer", { usage: { input: 5_000, output: 10 } })
+    yield* ask("first")
+    yield* markOmitted(chat.id)
+    const step = (yield* messages).findLast((msg) => msg.info.role === "assistant")!.info
+    if (step.role !== "assistant") throw new Error("expected a step")
+    yield* sessions.updateMessage({ ...step, providerID: ProviderV2.ID.make("another") })
+    yield* llm.text("second answer", { usage: { input: 5_000, output: 10 } })
+    yield* ask("second")
+    expect((yield* messages).filter((msg) => msg.info.role === "assistant" && msg.info.summary)).toEqual([])
   }),
   30_000,
 )

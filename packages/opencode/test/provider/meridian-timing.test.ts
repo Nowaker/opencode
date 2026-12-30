@@ -58,13 +58,16 @@ describe("MeridianTiming.parseOmitted", () => {
     ["messages=2;of=3;tokens=many", { messages: 2, of: 3 }],
     ["messages=0;of=3", undefined],
     ["messages=2", undefined],
+    // More than there were, or all of them: the newest message always goes out.
+    ["messages=9;of=2", undefined],
+    ["messages=9;of=9", undefined],
     ["", undefined],
     [null, undefined],
   ])("reads %p", (value, expected) => {
     expect(MeridianTiming.parseOmitted(value)).toEqual(expected)
   })
 
-  test("a comment before message_start is reported, one after the content is not", async () => {
+  test("a comment before message_start is reported, one after it is not", async () => {
     const seen: unknown[] = []
     const stop = MeridianTiming.watch("omitted-1", {
       sent: () => {}, received: () => {}, comment: () => {}, omitted: (value) => seen.push(value),
@@ -72,13 +75,16 @@ describe("MeridianTiming.parseOmitted", () => {
     const fetch = MeridianTiming.observe(async () => new Response([
       ": meridian-server-timing meridian.queue;dur=2\n\n",
       ": meridian-history-omitted messages=5;of=9;tokens=70\n\n",
-      'data: {"type":"message_start"}\n\n',
-      'data: {"type":"content_block_delta"}\n\n',
+      'data: {"type":"ping"}\n\n',
       ": meridian-history-omitted messages=6;of=9\n\n",
+      'data: {"type":"message_start"}\n\n',
+      ": meridian-history-omitted messages=7;of=9\n\n",
+      'data: {"type":"content_block_delta"}\n\n',
+      ": meridian-history-omitted messages=8;of=9\n\n",
     ].join(""), { headers: { "content-type": "text/event-stream" } }))
     await (await fetch("http://127.0.0.1:1/v1/messages", { method: "POST", headers: { "x-request-id": "omitted-1" } })).text()
     stop()
-    expect(seen).toEqual([{ messages: 5, of: 9, tokens: 70 }])
+    expect(seen).toEqual([{ messages: 5, of: 9, tokens: 70 }, { messages: 6, of: 9 }])
   })
 })
 

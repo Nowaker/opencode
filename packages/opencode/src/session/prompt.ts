@@ -676,14 +676,15 @@ function failedCompaction(stored: SessionV1.WithParts[]) {
 }
 
 /**
- * Whether Meridian left old messages out of this step and a compaction would help. It would not when the first step
- * behind the last summary was cut as well: the conversation did not fit even then.
+ * Whether Meridian left old messages out of this step and a compaction would help the next one on `route`. It would not
+ * when the first step there behind the last summary was cut as well: the conversation did not fit even then. What another
+ * model or provider was sent says nothing about this one.
  */
-function lostHistory(msgs: SessionV1.WithParts[], step: SessionV1.Assistant) {
-  if (!step.historyOmitted) return false
-  const summary = msgs.findLast(({ info }) => info.role === "assistant" && info.summary && info.finish && !info.error)?.info
+function lostHistory(msgs: SessionV1.WithParts[], step: SessionV1.Assistant, route: Route) {
+  if (!step.historyOmitted || !sameRoute(step, route)) return false
+  const summary = MessageV2.newestSummary(msgs)?.info
   return !summary || msgs.some(({ info }) => info.role === "assistant" && !info.summary && !info.historyOmitted &&
-    tokenCount(info.tokens) > 0 && compareMessageTime(info, summary) > 0)
+    sameRoute(info, route) && tokenCount(info.tokens) > 0 && compareMessageTime(info, summary) > 0)
 }
 
 function turnAt(msgs: SessionV1.WithParts[]) {
@@ -5636,7 +5637,7 @@ const layer = Layer.effect(
               (!compactAgain || !sameRoute(compactAgain.model, { providerID: model.providerID, modelID: model.id }) ||
                 summary.bytes >= compactAgain.bytes)
             const summaryDecision = grown && summary.due
-            const omittedDecision = grown && cfg.compaction?.auto !== false && lostHistory(msgs, lastCounted)
+            const omittedDecision = grown && cfg.compaction?.auto !== false && lostHistory(msgs, lastCounted, { providerID: model.providerID, modelID: model.id })
             yield* compactionDebug({
               event: "overflow_check",
               sessionID,

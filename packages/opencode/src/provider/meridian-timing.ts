@@ -47,7 +47,7 @@ export interface Observer {
   readonly received: (response: Response) => void
   /** A `: meridian-server-timing` comment came through the body, ahead of the events after it. */
   readonly comment: (timing: Timing) => void
-  /** A `: meridian-history-omitted` comment came through the body. It replaces what the header said. */
+  /** A `: meridian-history-omitted` comment came through the body before the message started. It replaces what the header said. */
   readonly omitted?: (omitted: Omitted) => void
 }
 
@@ -91,11 +91,13 @@ export const OMITTED_HEADER = "x-meridian-history-omitted"
 // Meridian writes its comments before message_start and, optionally, before the first content delta; the scan ends at
 // the first event past those, so a long stream is not decoded twice.
 const BEFORE_CONTENT = /"type"\s*:\s*"(?:message_start|ping|content_block_start)"/
+const PING = /"type"\s*:\s*"ping"/
 
 function comments(observer: Observer) {
   const decoder = new TextDecoder()
   let pending = ""
   let scanning = true
+  let started = false
   return new TransformStream<Uint8Array, Uint8Array>({
     transform(chunk, controller) {
       controller.enqueue(chunk)
@@ -104,8 +106,9 @@ function comments(observer: Observer) {
       pending = lines.pop() ?? ""
       for (const line of lines) {
         if (line.startsWith(COMMENT)) observer.comment(parse(line.slice(COMMENT.length)))
-        const omitted = line.startsWith(OMITTED_COMMENT) ? parseOmitted(line.slice(OMITTED_COMMENT.length)) : undefined
+        const omitted = !started && line.startsWith(OMITTED_COMMENT) ? parseOmitted(line.slice(OMITTED_COMMENT.length)) : undefined
         if (omitted) observer.omitted?.(omitted)
+        started ||= line.startsWith("data:") && !PING.test(line)
         if (line.startsWith("data:") && !BEFORE_CONTENT.test(line)) {
           scanning = false
           pending = ""
@@ -116,7 +119,7 @@ function comments(observer: Observer) {
   })
 }
 
-/** Reads `messages=2460;of=2770;tokens=1890000`. Keys it does not know are skipped. */
+/** Reads `messages=2460;of=2770;tokens=1890000`. Keys it does not know are skipped. The newest message is never left out. */
 export function parseOmitted(value: string | null): Omitted | undefined {
   const values = new Map((value ?? "").split(";").flatMap((entry) => {
     const [key, count] = entry.split("=").map((piece) => piece.trim())
@@ -125,7 +128,7 @@ export function parseOmitted(value: string | null): Omitted | undefined {
   const messages = values.get("messages")
   const of = values.get("of")
   const tokens = values.get("tokens")
-  if (!messages || !of) return
+  if (!messages || !of || messages >= of) return
   return { messages, of, ...(tokens !== undefined && { tokens }) }
 }
 
