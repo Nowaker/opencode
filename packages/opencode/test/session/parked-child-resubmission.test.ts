@@ -31,6 +31,7 @@ import { ParkedChildResubmission } from "@/session/parked-child-resubmission"
 import { SessionPause } from "@/session/pause"
 import { SessionPrompt, type ParkedChildResubmissionInput } from "@/session/prompt"
 import { SessionRunState } from "@/session/run-state"
+import { ShellAdoption } from "@/tool/shell/adoption"
 import { MessageV2 } from "@/session/message-v2"
 import { MessageID, PartID } from "@/session/schema"
 import { Session } from "@/session/session"
@@ -58,7 +59,7 @@ const heldRun = LayerNode.make({
       })
     }),
   ).pipe(Layer.provide(SessionRunState.node.implementation as Layer.Layer<SessionRunState.Service>)),
-  deps: [BackgroundJob.node, SessionStatus.node, Session.node, Database.node],
+  deps: [BackgroundJob.node, ShellAdoption.node, SessionStatus.node, Session.node, Database.node],
 })
 const it = testEffect(AppNodeBuilder.build(
   LayerNode.group([SessionPrompt.node, SessionPause.node, Permission.node, SessionCompaction.node, Session.node, SessionProjector.node, Ripgrep.node, EventV2Bridge.node, Database.node,
