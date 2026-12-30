@@ -272,6 +272,14 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
         Effect.sync(() => registerOpencodeKeymap(keymap, renderer, input.config)),
         (unregister) => Effect.sync(unregister),
       )
+      const onSighup = () => destroyRenderer(renderer)
+      yield* Effect.acquireRelease(
+        Effect.sync(() => process.on("SIGHUP", onSighup)),
+        () => Effect.sync(() => process.off("SIGHUP", onSighup)),
+      )
+      // Finalizers run last to first. The plugins' starts before the tree is disposed, so that a plugin still finds the
+      // prompt's text; disposing the tree is what sets the promise. A second SIGHUP must not cut this wait short.
+      yield* Effect.addFinalizer(() => Effect.promise(async () => promptsStored))
       yield* Effect.addFinalizer(() =>
         Effect.promise(async () => {
           try {
@@ -283,11 +291,6 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
       )
       yield* Effect.addFinalizer(() => Effect.sync(TuiAudio.dispose))
       const shutdown = yield* Deferred.make<unknown>()
-      const onSighup = () => destroyRenderer(renderer)
-      yield* Effect.acquireRelease(
-        Effect.sync(() => process.on("SIGHUP", onSighup)),
-        () => Effect.sync(() => process.off("SIGHUP", onSighup)),
-      )
       renderer.once("destroy", () => Deferred.doneUnsafe(shutdown, Effect.void))
       const pluginRuntime = createPluginRuntime()
 
@@ -422,8 +425,6 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
         }, renderer)
       })
       yield* Deferred.await(shutdown)
-      // This can resume before the destroyed renderer has disposed the tree, which is what sets the promise.
-      yield* Effect.promise(() => Promise.resolve().then(() => promptsStored))
       return { epilogue: exit.epilogue, reason: exit.reason }
     }),
   )
