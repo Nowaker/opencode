@@ -5,11 +5,13 @@ import { HttpApiEndpoint, HttpApiGroup, OpenApi } from "effect/unstable/httpapi"
 import { ServiceUnavailableError } from "../errors"
 import { LocationQuery, locationQueryOpenApi } from "./location"
 
+export const ModelListResponse = Location.response(Schema.Array(Model.Info))
+
 export const ModelGroup = HttpApiGroup.make("server.model")
   .add(
     HttpApiEndpoint.get("model.list", "/api/model", {
       query: LocationQuery,
-      success: Location.response(Schema.Array(Model.Info)),
+      success: ModelListResponse,
       error: ServiceUnavailableError,
     })
       .annotateMerge(locationQueryOpenApi)

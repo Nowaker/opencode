@@ -54,6 +54,7 @@ const catalog = Layer.succeed(
   Catalog.Service.of({
     transform: () => Effect.die("unused Catalog.transform"),
     reload: () => Effect.void,
+    snapshot: () => Effect.die("unused Catalog.snapshot"),
     provider: {
       get: () => Effect.succeed(undefined),
       all: () => Effect.succeed([]),

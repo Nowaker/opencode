@@ -9,6 +9,7 @@ import { EventV2 } from "./event"
 import { Policy } from "./policy"
 import { State } from "./state"
 import { Integration } from "./integration"
+import { projectModel, projectModels } from "./catalog-projection"
 
 export type ProviderRecord = {
   provider: ProviderV2.MutableInfo
@@ -16,6 +17,11 @@ export type ProviderRecord = {
 }
 
 export type DefaultModel = { providerID: ProviderV2.ID; modelID: ModelV2.ID }
+
+export type Snapshot = {
+  readonly providers: readonly ProviderV2.Info[]
+  readonly models: readonly ModelV2.Info[]
+}
 
 export const PolicyActions = Schema.Literals(["provider.use"])
 
@@ -45,6 +51,7 @@ export type Draft = {
 }
 
 export interface Interface extends State.Transformable<Draft> {
+  readonly snapshot: () => Effect.Effect<Snapshot>
   readonly provider: {
     readonly get: (providerID: ProviderV2.ID) => Effect.Effect<ProviderV2.Info | undefined>
     readonly all: () => Effect.Effect<ProviderV2.Info[]>
@@ -73,27 +80,6 @@ const layer = Layer.effect(
       if (typeof provider.request.body.apiKey === "string") return true
       if (integration?.connections.length) return true
       return provider.integrationID === undefined && !integration
-    }
-
-    const projectModel = (model: ModelV2.Info, provider: ProviderV2.Info) => {
-      const api =
-        model.api.type === "native" && !model.api.url && Object.keys(model.api.settings).length === 0
-          ? { ...provider.api, id: model.api.id }
-          : model.api.type === "aisdk" && provider.api.type === "aisdk" && !model.api.url
-            ? { ...model.api, url: provider.api.url, settings: { ...provider.api.settings, ...model.api.settings } }
-            : model.api.type === "aisdk" && provider.api.type === "aisdk"
-              ? { ...model.api, settings: { ...provider.api.settings, ...model.api.settings } }
-              : model.api
-      const request = {
-        headers: { ...provider.request.headers, ...model.request.headers },
-        body: { ...provider.request.body, ...model.request.body },
-        variant: model.request.variant,
-      }
-      return ModelV2.Info.make({
-        ...model,
-        api,
-        request,
-      })
     }
 
     const normalizeApi = (item: ProviderV2.MutableInfo | ModelV2.MutableInfo) => {
@@ -168,9 +154,40 @@ const layer = Layer.effect(
         yield* events.publish(Event.Updated, {})
       }),
     })
+    let latest: { readonly data: Data; readonly snapshot: Snapshot } | undefined
+    const snapshot = Effect.fn("CatalogV2.snapshot")(function* () {
+      const active = new Map((yield* integrations.list()).map((integration) => [integration.id, integration]))
+      // The update event precedes State's commit; availability can also change without a commit.
+      const data = state.get()
+      const providers = Array.fromIterable(data.providers.values())
+        .map((record) => record.provider)
+        .filter((provider) =>
+          available(provider, active.get(provider.integrationID ?? Integration.ID.make(provider.id))),
+        )
+      if (
+        latest?.data === data &&
+        latest.snapshot.providers.length === providers.length &&
+        latest.snapshot.providers.every((provider, index) => provider.id === providers[index]?.id)
+      ) {
+        return latest.snapshot
+      }
+      let models: readonly ModelV2.Info[] | undefined
+      const current: Snapshot = {
+        providers,
+        get models() {
+          if (models) return models
+          const ids = new Set(providers.map((provider) => provider.id))
+          models = projectModels(data.providers.values()).filter((model) => ids.has(model.providerID) && model.enabled)
+          return models
+        },
+      }
+      latest = { data, snapshot: current }
+      return current
+    })
     const result: Interface = {
       transform: state.transform,
       reload: state.reload,
+      snapshot,
 
       provider: {
         get: Effect.fn("CatalogV2.provider.get")(function* (providerID) {
@@ -182,10 +199,7 @@ const layer = Layer.effect(
         }),
 
         available: Effect.fn("CatalogV2.provider.available")(function* () {
-          const active = new Map((yield* integrations.list()).map((integration) => [integration.id, integration]))
-          return (yield* result.provider.all()).filter((provider) =>
-            available(provider, active.get(provider.integrationID ?? Integration.ID.make(provider.id))),
-          )
+          return [...(yield* snapshot()).providers]
         }),
       },
 
@@ -198,18 +212,11 @@ const layer = Layer.effect(
         }),
 
         all: Effect.fn("CatalogV2.model.all")(function* () {
-          return pipe(
-            Array.fromIterable(state.get().providers.values()),
-            Array.flatMap((record) => {
-              return Array.fromIterable(record.models.values()).map((model) => projectModel(model, record.provider))
-            }),
-            Array.sortWith((item) => item.time.released, Order.flip(Order.Number)),
-          )
+          return projectModels(state.get().providers.values())
         }),
 
         available: Effect.fn("CatalogV2.model.available")(function* () {
-          const providers = new Set((yield* result.provider.available()).map((provider) => provider.id))
-          return (yield* result.model.all()).filter((model) => providers.has(model.providerID) && model.enabled)
+          return [...(yield* snapshot()).models]
         }),
 
         default: Effect.fn("CatalogV2.model.default")(function* () {
