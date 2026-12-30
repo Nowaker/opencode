@@ -40,6 +40,8 @@ const CleanupPlan = Schema.Struct({ failures: Schema.Number, next: Schema.Number
 const decodePlan = Schema.decodeUnknownOption(Schema.fromJsonString(CleanupPlan))
 const oversize = 50 * 1024 * 1024
 const contextLines = 3
+const ignoreFile = ".gitignore"
+const isIgnoreFile = (file: string) => path.posix.basename(file) === ignoreFile
 /** Only the lines of a diff that name the files. In git's output every line of content starts with a sign or a space. */
 function withoutContent(diff: string) {
   let content = false
@@ -220,8 +222,12 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
           }
         })
 
-        // The files git ignores, or undefined when git cannot tell.
-        const ignored = Effect.fnUntraced(function* (files: string[], opts?: Pick<GitOptions, "forceKillAfter">) {
+        // The files git ignores, by the ignore files in `folder`, or undefined when git cannot tell.
+        const ignored = Effect.fnUntraced(function* (
+          files: string[],
+          opts?: Pick<GitOptions, "forceKillAfter">,
+          folder = state.worktree,
+        ) {
           if (!files.length) return new Set<string>()
           // check-ignore treats a leading colon as pathspec magic but accepts and echoes a protective ./ prefix.
           const checkIgnorePaths = files.map((item) => (item.startsWith(":") ? `./${item}` : item))
@@ -231,14 +237,14 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
               "--git-dir",
               path.join(state.worktree, ".git"),
               "--work-tree",
-              state.worktree,
+              folder,
               "check-ignore",
               "--no-index",
               "--stdin",
               "-z",
             ],
             {
-              cwd: state.worktree,
+              cwd: folder,
               stdin: encodeNulTerminatedPaths(checkIgnorePaths),
               ...opts,
             },
@@ -259,6 +265,40 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
           if (all) return all
           const behind = new Set(yield* behindLinks(files))
           return behind.size ? yield* ignored(files.filter((file) => !behind.has(file)), opts) : undefined
+        })
+
+        /**
+         * Those of the files that were ignored when the snapshot was taken, which has none of them. All of them when git
+         * cannot tell. A snapshot has its own ignore files, but not git's `info/exclude`, so that is taken as it is now.
+         */
+        const ignoredThen = Effect.fnUntraced(function* (
+          snapshot: string,
+          files: string[],
+          opts?: Pick<GitOptions, "forceKillAfter">,
+        ) {
+          if (!files.length) return new Set<string>()
+          const root = { cwd: state.worktree, ...opts }
+          const names = [ignoreFile, ...new Set(files.flatMap(parents).map((folder) => `${folder}/${ignoreFile}`))]
+          return yield* Effect.gen(function* () {
+            const folder = yield* fs.makeTempDirectoryScoped({ prefix: "opencode-ignore-" })
+            for (let from = 0; from < names.length; from += 100) {
+              const tree = yield* git(args(["ls-tree", "-z", snapshot, "--", ...names.slice(from, from + 100)]), root)
+              if (tree.code !== 0) return
+              // Git follows no link in place of an ignore file.
+              for (const [, id, name] of tree.text.matchAll(/100\d+ blob ([\da-f]+)\t([^\0]+)/g)) {
+                const rules = yield* git(args(["cat-file", "blob", id]), root)
+                if (rules.code !== 0) return
+                yield* fs.writeWithDirs(path.join(folder, name), rules.stdout)
+              }
+            }
+            return yield* ignored(files, opts, folder)
+          }).pipe(
+            Effect.scoped,
+            Effect.catch((error) =>
+              Effect.logWarning("failed to read the ignore files of a snapshot", { error }).pipe(Effect.as(undefined)),
+            ),
+            Effect.map((found) => found ?? new Set(files)),
+          )
         })
 
         const indexed = () =>
@@ -1048,13 +1088,19 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
                   stderr: result.stderr,
                 })
               })
-              const listed = yield* read(["--name-only", "--no-renames", "-z"], [".", ...excluded])
+              const listed = yield* read(["--name-status", "--no-renames", "-z"], [".", ...excluded])
               if (!listed) return ""
-              const files = listed.split("\0").filter(Boolean)
+              // Each status and each name ends in NUL.
+              const entries = listed.split("\0")
+              const files = entries.filter((_, index) => index % 2 === 1)
               // A file that git ignores by now, such as a kept .env, only looks deleted. Its content must not be shown.
               // Where git cannot tell, it could be such a file.
               const known = yield* ignoredShown(files)
-              const hidden = known ? new Set([...known, ...(yield* behindLinks(files))]) : new Set(files)
+              // One that was ignored in the snapshot only looks new, for example when an undo takes back the rule.
+              const then = files.some(isIgnoreFile)
+                ? yield* ignoredThen(hash, files.filter((_, index) => entries[2 * index] === "A"))
+                : []
+              const hidden = known ? new Set([...known, ...then, ...(yield* behindLinks(files))]) : new Set(files)
               if (!hidden.size) return ((yield* read([], [".", ...excluded])) ?? "").trim()
               const parts: string[] = []
               // The name of a file or link in place of a folder also stands for the files that were below it.
@@ -1300,10 +1346,19 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
                 rows.length = 0
                 rows.push(...filtered)
               }
-              // Git cannot tell whether it ignores a file behind a link, so such a file is only named, like a binary one. With
-              // its counts, the web app would say that its diff is too large.
-              const behind = new Set(yield* behindLinks(rows.map((r) => r.file)))
-              for (const row of rows) if (behind.has(row.file)) Object.assign(row, { binary: true, additions: 0, deletions: 0 })
+              // Only named, like a binary one, is a file that was ignored on the side that lacks it, and one behind a link, as
+              // git cannot tell whether it ignores that. With its counts, the web app would say that its diff is too large.
+              const only = (kind: Row["status"]) => rows.filter((row) => row.status === kind).map((row) => row.file)
+              const named = new Set([
+                ...(yield* behindLinks(rows.map((row) => row.file))),
+                ...([...status.keys()].some(isIgnoreFile)
+                  ? [
+                      ...(yield* ignoredThen(from, only("added"), diffProcessOptions)),
+                      ...(yield* ignoredThen(to, only("deleted"), diffProcessOptions)),
+                    ]
+                  : []),
+              ])
+              for (const row of rows) if (named.has(row.file)) Object.assign(row, { binary: true, additions: 0, deletions: 0 })
 
               const step = 100
               let left = maxPatchBytes
