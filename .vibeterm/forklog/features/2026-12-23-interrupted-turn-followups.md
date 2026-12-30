@@ -62,13 +62,15 @@ Two gaps the reviews of [canceled and held turns](./2026-12-23-canceled-and-held
 ## Timeline
 
 - 2026-12-23 [`ses_d63b75b4fffe55RYk6tGVpL6ds`](https://portal.vibeterm.m4max.ts.nowaker.net/session/ses_d63b75b4fffe55RYk6tGVpL6ds) - written; on 2026-12-26 the old summary is marked instead of deleted; on 2026-12-28 the start on Linux no longer depends on the clock, found by the outside review.
-- 2026-12-29 same session - two engines that compact for the same request; the fault was found by `ses_d695bbd88ffeBBmTT52yFUvglR` while reading.
+- 2026-12-29 same session - two engines that compact for the same request; the fault was found by `ses_d695bbd88ffeBBmTT52yFUvglR` while reading. The outside review by `ses_d3f17933affe6G8dyOmqH8wS3T` found that a shutdown of the first engine counted as its answer, and that the second one could wait without end; both corrected on 2026-12-30.
 
 ## Current maintenance notes
 
 - Since `ee49305228` a summary is finished in the transaction that stores what follows it, and that one also closes the mark. An engine that dies before it leaves an unfinished summary, which the next run makes again.
 - Known limit: an engine dies in the middle of a compaction, one from before `ee49305228` completes that compaction and dies before it stores what follows. The compaction then counts as settled, and the prompts it hid stay unanswered.
 - Known limit: two engines, one of which fails its compaction and goes on without it while the other succeeds. Both go on.
-- Known limit: a Stop in the waiting engine does not reach the other one. One that lives but whose run ended between two steps without a mark, by a Stop before its first step behind the summary or because its project was closed, leaves the waiting one waiting, until a Stop there too.
+- When a run ends, it rewrites the marks of the compactions it finished (`leaveFinished` in `prompt.ts`): `compaction_left` tells a waiting engine to go on with the turn, a mark without a name tells it to end, after a Stop or at a pause. A time limit instead would not do: a project can be closed between two steps, and a step can take an hour.
+- Known limit: a Stop in the waiting engine ends only its wait, not the other one's turn. If the mark cannot be written while the process of the other engine lives on, the waiting one waits until that process ends or a Stop; the log says so.
+- Known limit: three engines on one request. When the first is gone, both others go on.
 - Known limit: a prompt both engines take up is answered twice. That can happen to one stored between the end of the first engine's last step and its next read, and behind a turn that ended because its model is gone, where the first engine goes on by itself. Not telling these apart is on purpose: the other side would be a prompt nobody answers.
 - Known gap: the summary written before the interruption is written a second time, which costs one more model call. An engine whose process lives but whose project was closed between the summary and what follows it leaves the mark: another process then writes its own summary, and the unfinished one is never marked as cut off unless that process ends. A host that changes its name makes its engines look gone. So do engines with one host name in separate process namespaces, such as containers, which cannot see each other's processes.

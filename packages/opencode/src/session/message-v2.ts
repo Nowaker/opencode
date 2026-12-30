@@ -1246,6 +1246,11 @@ export function hasOutstandingTurn(msg: SessionV1.WithParts) {
   )
 }
 
+/** Whether an engine that shut down cut this step off: its turn is not over. */
+export function isShutDown(info: Assistant) {
+  return AbortedError.isInstance(info.error) && info.error.data.cause === "dispose"
+}
+
 /** Whether a person stopped this step, rather than an engine that shut down or a request that broke off. */
 export function isCanceled(info: Assistant) {
   return AbortedError.isInstance(info.error) && info.error.data.cause === "cancel"
@@ -1543,7 +1548,7 @@ export function endedInputs(msgs: readonly WithParts[]) {
     if (reply?.info.role !== "assistant") continue
     const step = reply.info
     if (step.error) {
-      if (!(AbortedError.isInstance(step.error) && step.error.data.cause === "dispose")) ended.add(info.id)
+      if (!isShutDown(step)) ended.add(info.id)
       continue
     }
     if (step.finish && (step.summary || !hasOutstandingTurn(reply) || ranSubtask(reply, msgs, () => msg))) ended.add(info.id)

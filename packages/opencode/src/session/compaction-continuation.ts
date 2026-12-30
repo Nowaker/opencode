@@ -124,11 +124,23 @@ function finishedPart(mark: SessionV1.TextPart): SessionV1.TextPart {
   return { ...mark, metadata: { compaction_closed: true, compaction_finished_by: Engine.self() } }
 }
 
+/** The mark once the run that finished the compaction ended and left its turn to whoever waits for it. */
+export function leftPart(mark: SessionV1.TextPart): SessionV1.TextPart {
+  return { ...mark, metadata: { compaction_closed: true, compaction_left: true } }
+}
+
 const isFinishedMark = Schema.is(Schema.Struct({ compaction_finished_by: Engine.Identity }))
 
-/** The engine that finished a request's compaction, by the parts of that request. One from before the name leaves none. */
-export function finishedBy(parts: readonly SessionV1.Part[]) {
-  return parts.flatMap((part) => part.type === "text" && isFinishedMark(part.metadata) ? [part.metadata.compaction_finished_by] : [])[0]
+/**
+ * The engine that finished a request's compaction and goes on with the turn, by the parts of that request, or `left` once
+ * its run ended. Undefined when nobody is to go on, as after a Stop, and for an engine from before the name.
+ */
+export function finishedBy(parts: readonly SessionV1.Part[]): Engine.Identity | "left" | undefined {
+  for (const part of parts) {
+    if (part.type !== "text") continue
+    if (part.metadata?.compaction_left === true) return "left"
+    if (isFinishedMark(part.metadata)) return part.metadata.compaction_finished_by
+  }
 }
 
 const isOpenMark = Schema.is(Schema.Struct({ compaction_open: Engine.Identity }))
@@ -283,6 +295,8 @@ type Input = {
   /** Told once the boundary is stored: the new ID of the prompt it asks again. */
   readonly onReplayed?: (from: MessageID, to: MessageID) => void
   readonly onCommit?: () => void
+  /** Told once the boundary is stored: the mark that says this engine goes on with the turn. */
+  readonly onFinished?: (mark: SessionV1.TextPart) => void
   /** The continuation of a linked turn: it stays on that turn's route, and no prompt waiting behind it takes it over. */
   readonly linked?: boolean
   /** What keeps the compaction's request open; the commit closes it. */
@@ -394,7 +408,11 @@ export const settleContinuation = Effect.fnUntraced(function* (input: Input) {
         for (const note of boundary.notes) yield* session.updatePart(note)
         yield* session.updateMessage(boundary.summary)
       }
-      if (input.open) yield* session.updatePart(finishedPart(input.open))
+      if (input.open) {
+        const mark = yield* session.updatePart(finishedPart(input.open))
+        const finished = input.onFinished
+        if (finished) yield* DatabaseTransaction.afterCommit(Effect.sync(() => finished(mark)))
+      }
       if (tailStart) yield* session.updatePart({ ...tailStart.part, tail_start_id: tailStart.id })
       const copies = new Map<string, MessageID>()
       const created = yield* MessageV2.nextTime(sessionID)
