@@ -71,7 +71,8 @@ const launch = Effect.fnUntraced(function* (input: {
         if (child.exitCode !== null || child.signalCode !== null) return false
       }),
       `TUI did not render ${pattern}`,
-      "30 seconds",
+      // From the launch on. On a loaded runner the TUI alone took up to 39 seconds to draw its prompt.
+      "120 seconds",
     ).pipe(
       Effect.flatMap((found) => (found ? Effect.void : Effect.fail(new Error(`TUI exited before rendering ${pattern}`)))),
       Effect.mapError((error) => new Error(`${error.message}: ${JSON.stringify(output.slice(-3000))}`)),
@@ -137,6 +138,6 @@ if (process.platform !== "win32") {
         yield* resumed.waitForOutput(/tui-post-resume-reply/)
         expect(created(database).map((session) => session.title)).toEqual([title, defaultTitle, defaultTitle])
       }),
-    90_000,
+    400_000,
   )
 }
