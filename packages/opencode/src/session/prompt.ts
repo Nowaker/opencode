@@ -3652,8 +3652,9 @@ const layer = Layer.effect(
             )
             .pipe(Effect.orDie)
         })
-        // A failed step ends the run before it reads what waits behind it. The next run gets the selection for exactly
-        // those inputs, and for nothing when none is left. While another pause is in force, whoever lifts that one decides.
+        // A step that fails, or ends the turn by itself as after a rejected permission, ends the run before it reads what
+        // waits behind it. The next run gets the selection for exactly those inputs, and for nothing when none is left.
+        // While another pause is in force, whoever lifts that one decides.
         const leaveSelection = Effect.fnUntraced(function* () {
           const { resume } = run
           if (!resume || !(yield* Deferred.await(resume.committed))) return
@@ -3669,7 +3670,6 @@ const layer = Layer.effect(
           run.resume = undefined
           LeftSelection.leave(sessionID, { selection: resume.selection, inputs })
         })
-        let failed = false
 
         turnLoop: while (true) {
           stepSpan = Busy.swap(stepSpan, "session.step", { parent: turnSpan, session: sessionID, detail: `${step + 1}` })
@@ -3789,24 +3789,34 @@ const layer = Layer.effect(
             continue
           }
 
+          // The prompt a selection goes to, of those it was meant for. One sent since on the old model is read together with
+          // them and is the last of the group: then it is the newest before it that nothing has answered.
+          const meantIn = (inputs: ReadonlySet<MessageID>) => {
+            if (inputs.has(lastUser.id)) return lastUser.id
+            const answered = lastAssistant && msgs.find((msg) => msg.info.id === lastAssistant.parentID)?.info
+            return newestUser(msgs, (msg) => inputs.has(msg.info.id) &&
+              (!answered || compareMessageTime(msg.info, answered) > 0))?.id
+          }
           if (resume) {
             const committed = yield* Deferred.await(resume.committed)
             if (run.resume !== resume) continue
             run.resume = undefined
             const eligible = storedNow(stepSession, resume.eligible)
-            if (committed && eligible.has(lastUser.id)) {
-              yield* takeSelection(lastUser.id, resume.selection, eligible)
-              if (!rule.turnEnd) nextInput = lastUser.id
+            const meant = committed ? meantIn(eligible) : undefined
+            if (meant) {
+              yield* takeSelection(meant, resume.selection, eligible)
+              if (!rule.turnEnd) nextInput = meant
             }
             continue
           }
           const left = LeftSelection.get(sessionID)
           const inputs = left && storedNow(stepSession, left.inputs)
-          if (left && inputs?.has(lastUser.id)) {
+          const waiting = inputs && meantIn(inputs)
+          if (left && waiting) {
             // A newer choice can be committed while this waits for the writer.
-            yield* takeSelection(lastUser.id, left.selection, inputs, () => LeftSelection.get(sessionID) === left)
+            yield* takeSelection(waiting, left.selection, inputs, () => LeftSelection.get(sessionID) === left)
             LeftSelection.drop(sessionID)
-            if (!rule.turnEnd) nextInput = lastUser.id
+            if (!rule.turnEnd) nextInput = waiting
             continue
           }
           LeftSelection.drop(sessionID)
@@ -4758,7 +4768,9 @@ const layer = Layer.effect(
               )
                 continue
             }
-            if (!(yield* pauses.get(sessionID)) && !run?.resume) {
+            // An unpause with a selection came in while the request was put together, and the turn goes on as it says.
+            if (run.resume) continue
+            if (!(yield* pauses.get(sessionID))) {
               yield* pause({
                 sessionID,
                 source: { kind: "api", client: "auto-switch" },
@@ -4777,18 +4789,12 @@ const layer = Layer.effect(
             // The history does not fit there, or no longer. A step that ran is kept, and its turn goes on at home, which
             // can compact; one that was refused goes again there, unless it already did something.
             const ran = !!handle.message.finish && !refusedForSize
-            if (!sticky?.early || (!ran && (handle.hasEffects || handle.toolCalled))) {
-              failed = handle.message.error !== undefined
-              break
-            }
+            if (!sticky?.early || (!ran && (handle.hasEffects || handle.toolCalled))) break
             if (!ran) yield* sessions.removeMessage({ sessionID, messageID: handle.message.id })
             goHome(ran)
             continue
           }
-          if (outcome === "break") {
-            failed = handle.message.error !== undefined
-            break
-          }
+          if (outcome === "break") break
           failures = handle.retry?.attempt ?? 0
           if (handle.retry) {
             brokenSteps++
@@ -4999,10 +5005,7 @@ const layer = Layer.effect(
                       })
                       if (session.parentID) nextInput = lastUser.id
                     }
-                    if (attempt.outcome === "break") {
-                      failed = attempt.handle.message.error !== undefined
-                      break turnLoop
-                    }
+                    if (attempt.outcome === "break") break turnLoop
                     continue turnLoop
                   }
                 }
@@ -5048,7 +5051,7 @@ const layer = Layer.effect(
         Busy.exit(stepSpan)
 
         yield* input?.advance() ?? Effect.void
-        if (failed) yield* leaveSelection()
+        yield* leaveSelection()
         run.drained = true
         // A turn that ended on its own while a pause was pending leaves the session paused, with nothing cut. The
         // pause is read after the snapshots settle, so one taken while they ran is marked too.

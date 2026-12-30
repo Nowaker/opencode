@@ -33,6 +33,9 @@ const MatrixConfig = Context.Reference<ConfigV1.Info>("test/AutoSwitchMatrixConf
 /** What a plugin adds to the headers of each request to that provider. */
 const PluginHeaders = Context.Reference<{ readonly providerID?: string; readonly headers?: Record<string, string> }>(
   "test/AutoSwitchMatrixPluginHeaders", { defaultValue: () => ({}) })
+/** Runs while a request to that provider is put together, before it is asked whether it may still go. */
+const BeforeRequest = Context.Reference<(providerID: string) => Effect.Effect<void>>(
+  "test/AutoSwitchMatrixBeforeRequest", { defaultValue: () => () => Effect.void })
 const plugin = Layer.succeed(Plugin.Service, Plugin.Service.of({
   init: () => Effect.void,
   list: () => Effect.succeed([]),
@@ -40,6 +43,7 @@ const plugin = Layer.succeed(Plugin.Service, Plugin.Service.of({
     if (name !== "chat.headers") return output
     const added = yield* PluginHeaders
     const { model } = input as { model: { providerID: string } }
+    yield* (yield* BeforeRequest)(model.providerID)
     return model.providerID === added.providerID ? { ...output, headers: { ...(output as { headers: object }).headers, ...added.headers } } : output
   }),
 } satisfies Plugin.Interface))
@@ -710,6 +714,25 @@ for (const { name, home, away, homeWire, awayWire } of directions) {
     expectAnswer(yield* ctx.submit({ ...next, unpause: true }), away, next.messageID, "Second answered there")
     expectPosts(ctx.fixture, [paths[homeWire], paths[homeWire], paths[awayWire], paths[awayWire]])
     expect(yield* pauses.get(ctx.sessionID)).toBeUndefined()
+  }))
+
+  it.instance(`a ${name} session on the other side goes on as an unpause chose while its next request was put together`, () => Effect.gen(function* () {
+    const ctx = yield* setup({ when: "out" })
+    ctx.fixture.enqueue(homeWire, refusal, "Went on as chosen")
+    ctx.fixture.enqueue(awayWire, { tool: todo }, "Went on there")
+    const prompts = yield* SessionPrompt.Service
+    const chosen = { agent: "plan", model: { providerID: home.providerID, modelID: home.modelID, variant: home.variant } }
+    let chose = false
+    const first = submission(ctx.sessionID, home, "First.")
+    const result = yield* ctx.submit(first).pipe(Effect.provideService(BeforeRequest, (providerID) => Effect.gen(function* () {
+      if (chose || providerID !== away.providerID || !ctx.fixture.captured.some((request) => request.wire === awayWire)) return
+      chose = true
+      yield* ctx.run(prompts.pause({ sessionID: ctx.sessionID }))
+      yield* ctx.run(prompts.unpause({ sessionID: ctx.sessionID, selection: chosen })).pipe(Effect.orDie)
+    })))
+    expect(chose).toBe(true)
+    expect(result.info).toMatchObject({ role: "assistant", parentID: first.messageID, agent: "plan", finish: "stop" })
+    expect(yield* (yield* SessionPause.Service).get(ctx.sessionID)).toBeUndefined()
   }))
 
   for (const queuedPrompts of ["next_step", "turn_end"] as const) {
