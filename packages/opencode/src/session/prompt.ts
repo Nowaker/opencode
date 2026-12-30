@@ -4806,11 +4806,15 @@ const layer = Layer.effect(
     // For a run nobody admitted a prompt for. Until it is registered, which reads the database and the disk first, a Stop
     // finds only this.
     const announced = <A, E, R>(sessionID: SessionID, begin: (start: Starting) => Effect.Effect<A, E, R>) =>
-      Effect.suspend(() => {
-        const start: Starting = { sessionID, stopped: false, idles: false }
-        starting.add(start)
-        return begin(start).pipe(Effect.ensuring(leaveStart(start)))
-      })
+      Effect.acquireUseRelease(
+        Effect.sync((): Starting => {
+          const start = { sessionID, stopped: false, idles: false }
+          starting.add(start)
+          return start
+        }),
+        begin,
+        (start) => leaveStart(start),
+      )
 
     // A pause release showed the session as busy for a run to come. One that never came leaves nobody else to end that.
     const leaveStart = (start: Starting) =>
