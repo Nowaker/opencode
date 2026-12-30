@@ -878,6 +878,9 @@ for (const measurement of ["comes after the turn stopped", "fails"] as const) {
         }
         const ctx = yield* pausedWithThreeCalls(origin.promise)
         const sessionID = ctx.chat.id
+        // The engine adds the machine's name where the host gives it one, as a Vibeterm tab does.
+        const machine = process.env.VIBETERM_MACHINE_NAME
+        const tui = { kind: "tui" as const, ...(machine && { machine }) }
         expect(yield* ctx.llm.calls).toBe(1)
         const notice = ctx.sessions.messages({ sessionID }).pipe(
           Effect.map((messages) =>
@@ -888,7 +891,7 @@ for (const measurement of ["comes after the turn stopped", "fails"] as const) {
         )
         const written = yield* notice
         if (!written) throw new Error("the pause left no notice")
-        expect(written.metadata?.pause.source).toStrictEqual({ kind: "tui", origin: "unknown" })
+        expect(written.metadata?.pause.source).toStrictEqual({ ...tui, origin: "unknown" })
         if (measurement === "fails") return
 
         origin.resolve("human")
@@ -899,8 +902,8 @@ for (const measurement of ["comes after the turn stopped", "fails"] as const) {
         )
         // Nothing but the origin changes: not what the notice says, nor the pause that others match by its source.
         const pause = written.metadata?.pause
-        expect(amended).toEqual({ ...written, metadata: { pause: { ...pause, source: { kind: "tui", origin: "human" } } } })
-        expect((yield* ctx.pauses.get(sessionID))?.source).toStrictEqual({ kind: "tui" })
+        expect(amended).toEqual({ ...written, metadata: { pause: { ...pause, source: { ...tui, origin: "human" } } } })
+        expect((yield* ctx.pauses.get(sessionID))?.source).toStrictEqual(tui)
 
         yield* ctx.llm.text("all three ran")
         yield* ctx.prompt.unpause({ sessionID, source: { kind: "tui" } })
