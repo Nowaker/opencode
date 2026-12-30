@@ -797,17 +797,23 @@ export const ShellTool = Tool.define(
                 Effect.forkScoped,
               )
             }
-            if (record) {
-              yield* Deferred.await(announced).pipe(
+            const over = Deferred.makeUnsafe<void>()
+            const kept = record &&
+              (yield* Deferred.await(announced).pipe(
                 // On a busy machine the shell can take long to open the command's pane. This ends with the command.
                 Effect.andThen(
                   Effect.sync(() => record.survives()).pipe(Effect.repeat({ schedule: Schedule.spaced("500 millis"), until: Boolean })),
                 ),
                 Effect.andThen(events.publish(ShellBackgroundEvent.Kept, { sessionID: ctx.sessionID, id })),
-                Effect.catchCause((cause) => Effect.logError("shell background kept event failed", { id, cause })),
+                Effect.as(true),
+                Effect.catchCause((cause) =>
+                  Effect.logError("shell background kept event failed", { id, cause }).pipe(Effect.as(false)),
+                ),
+                Effect.raceFirst(Deferred.await(over).pipe(Effect.as(false))),
+                // From here on, waiting for it is no work that would be lost with this process, so it can be sealed meanwhile.
+                Effect.andThen((survives) => (survives ? OwnerQuiescence.park(id, Deferred.await(over)) : Effect.void)),
                 Effect.forkScoped,
-              )
-            }
+              ))
             handoff?.open(isProcessRunning)
             if (handoff?.available()) yield* notifyPreview
 
@@ -828,13 +834,17 @@ export const ShellTool = Tool.define(
               ),
               backgroundCap.pipe(Effect.map(() => ({ kind: "capped" as const, code: null }))),
             )
+            const endedAt = Date.now()
+            yield* Deferred.succeed(over, undefined)
+            // Waits for a seal to be lifted. When this process ends instead, the next one tells the end from the record.
+            if (kept) yield* Fiber.join(kept)
             if (ended.kind === "capped") {
               capped = true
               record?.stopping("timeout")
               yield* kill.pipe(Effect.uninterruptible, Effect.orDie)
             }
             exited.code = ended.code
-            exited.at = Date.now()
+            exited.at = ended.kind === "capped" ? Date.now() : endedAt
 
             const join = Fiber.join(reader)
             if (isBackground) {
@@ -954,8 +964,8 @@ export const ShellTool = Tool.define(
         // A foreground command is ended by the shell that runs it, with this process.
         onCancel: Effect.sync(() => (isBackground ? record?.stopping("cancelled") : undefined)),
         run: OwnerQuiescence.shellJob(runProcess),
-        // A running command is real work even while its session waits for an unpause.
-      }).pipe(OwnerQuiescence.subject(undefined))
+        // A running command is real work even while its session waits for an unpause, until it goes on without this process.
+      }).pipe(OwnerQuiescence.subject(id))
 
       const abort = Effect.callback<void>((resume) => {
         if (ctx.abort.aborted) return resume(Effect.void)

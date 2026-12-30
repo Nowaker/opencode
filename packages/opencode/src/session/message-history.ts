@@ -88,7 +88,7 @@ export function make(input: {
       if (retired()) return "owner-unavailable" as const
       const status = OwnerQuiescence.status()
       if (status.sealed) return "owner-unavailable" as const
-      if (status.active || mutationEpoch !== epoch) return "busy" as const
+      if (status.active || OwnerQuiescence.runsCommands() || mutationEpoch !== epoch) return "busy" as const
     }
     const inspect = (blocked?: "busy" | "owner-unavailable") =>
       Effect.gen(function* () {

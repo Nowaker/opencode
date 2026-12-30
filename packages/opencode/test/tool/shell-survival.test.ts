@@ -14,6 +14,7 @@ import { Config } from "@/config/config"
 import { InstanceState } from "@/effect/instance-state"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { EventV2Bridge } from "@/event-v2-bridge"
+import { OwnerQuiescence } from "@/owner/quiescence"
 import { InstanceStore } from "@/project/instance-store"
 import { Session } from "@/session/session"
 import { ToolBackground } from "@/tool/background"
@@ -138,6 +139,61 @@ const gone = (pid: number) =>
 /** This test's opencode ends inside one process. What a real one had only in its memory goes with it. */
 const forget = (id: string) => void ToolBackground.noteEnded(id)
 const DEAD = { pid: 999_999_999, start: "gone" }
+/** As Vibeterm does before it puts an idle tab away: nothing this process works on may be lost. */
+const seal = pollWithTimeout(
+  Effect.sync(() => {
+    const result = OwnerQuiescence.control.acquire()
+    return result.status === "acquired" ? result.lease : undefined
+  }),
+  "this opencode could not be sealed",
+  "15 seconds",
+)
+
+describe.skipIf(process.platform === "win32")("a background command and the seal of its opencode", () => {
+  for (const [name, followed] of [["the opencode that started it", false], ["the one that took it over", true]] as const) {
+    it.live(`does not keep ${name} busy, and its lines and its end wait for the seal to be lifted`, () =>
+      Effect.gen(function* () {
+        const p = yield* project()
+        const { id, record } = yield* p.start(`${until("line")}; echo 3 passed; ${until("go")}; exit 3`, { notify: ["passed"] })
+        yield* p.wait("kept", id)
+        if (followed) {
+          yield* p.end
+          p.seen.length = 0
+          yield* p.open()
+          yield* p.wait("kept", id)
+        }
+        const lease = yield* seal
+        expect(OwnerQuiescence.status()).toMatchObject({ sealed: true, active: 0, parked: 1 })
+        lease[Symbol.dispose]()
+        // Its history is not rewritten under a running command, as ever.
+        expect([OwnerQuiescence.runsCommands(), OwnerQuiescence.tryExclusive().status]).toEqual([true, "busy"])
+        const again = yield* seal
+        p.seen.length = 0
+        yield* p.touch("line")
+        yield* Effect.sleep("1500 millis")
+        yield* p.touch("go")
+        yield* gone(pidOf(record))
+        yield* Effect.sleep("1 second")
+        // Whoever puts the tab away now loses nothing: the next opencode finds both as not told.
+        expect(p.seen).toEqual([])
+        expect(record.read()).toMatchObject({ state: "background", lines: { sequence: 0 } })
+
+        again[Symbol.dispose]()
+        expect(yield* p.wait("exited", id)).toMatchObject({ status: "failed", exitCode: 3 })
+        const lines = p.seen.flatMap(({ type, data }) => type === "lines" ? data.lines : (data.finalLines as { lines: string[] } | undefined)?.lines ?? [])
+        expect(lines).toEqual(["3 passed"])
+      }), 40_000)
+  }
+
+  it.live("keeps it busy when it would end with it", () =>
+    Effect.gen(function* () {
+      const p = yield* project(false)
+      yield* p.start(until("go"))
+      yield* Effect.sleep("1500 millis")
+      expect(OwnerQuiescence.control.acquire().status).toBe("busy")
+      yield* p.touch("go")
+    }), 40_000)
+})
 
 describe.skipIf(process.platform === "win32")("a background command and the end of its opencode", () => {
   it.live("goes on, and the next opencode has its whole output, its exit code and one exit event", () =>

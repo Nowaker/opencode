@@ -160,7 +160,9 @@ const layer = Layer.effect(
               info.timeoutMs === null || info.state === "stopping" || record.result()
                 ? Effect.never
                 : Effect.sleep(Math.max(0, info.startedAt + info.timeoutMs - Date.now())).pipe(Effect.as("limit" as const))
-            const ended = yield* Effect.raceFirst(shell.exitCode.pipe(Effect.as("exit" as const)), limit)
+            // Waiting for it is no work that would be lost with this process, so it can be sealed meanwhile.
+            const over = Effect.raceFirst(shell.exitCode.pipe(Effect.as("exit" as const)), limit)
+            const ended = yield* record.survives() ? OwnerQuiescence.park(info.id, over) : over
             if (ended === "limit") {
               capped = true
               record.stopping("timeout")
@@ -239,7 +241,7 @@ const layer = Layer.effect(
           onCancel: Effect.sync(() => record.stopping("cancelled")),
           run: OwnerQuiescence.shellJob(run.pipe(Effect.onExit(settle), Effect.provideService(InstanceRef, instance))),
         })
-        .pipe(OwnerQuiescence.subject(undefined))
+        .pipe(OwnerQuiescence.subject(info.id))
     })
 
     /** Ends a foreground command whose call ended with its opencode, so nothing waits for it. */

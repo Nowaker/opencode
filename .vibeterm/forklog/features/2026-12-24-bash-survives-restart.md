@@ -66,6 +66,7 @@ One directory per command that may, `<data>/shell-jobs/<id>/` (0700, files 0600)
 | `7c672f0206` | 2026-12-24 | Records that cannot be read fail nothing else | `readable`, `list`, `find` in `tool/shell/job-record.ts` |
 | `64ca59e3c2` | 2026-12-28 | Fork merge with the limit that ends a call (`2026-10-11-tool-call-time-limit.md`). `failUnsettled` and the last snapshot use the tail that moved to `job-end.ts`; a command with a record keeps its longer stop, `STOP_MS` | `failUnsettled`, `withinGrace`, `kill` in `tool/shell.ts` |
 | `3701cea9a7` | 2026-12-28 | Binding a tab to its session loads no project. It uses that of its own folder if it is loaded, and loads another only for a command recorded there; loading holds an owner admission, so a restart or a move was refused meanwhile, also with the setting off | `followCommands` in `cli/tui/worker.ts` |
+| branch `kept-commands-idle` | 2026-12-30 | Waiting for a command that goes on without this process does not count as active work, so an idle tab can be put away or restarted meanwhile. Its matching lines and its end wait for the seal to be lifted, or for the next opencode. The history of a session is still not rewritten while any command runs | `park`, `whenOpen`, `runsCommands` in `packages/opencode/src/owner/quiescence.ts`; `over`, `kept` in `tool/shell.ts`; `follow` in `tool/shell/adoption.ts`; `drain` in `tool/shell/background-output.ts` |
 | branch `moved-commands-survive` | 2026-12-30 | `turn` in the record; undo and stop reach a command an earlier opencode moved | `setTurn`, `running` in `tool/shell/job-record.ts`; `remember`, `noteReleased`, `noteFollowed`, `elsewhere` in `tool/background.ts`; `revert` in `session/revert.ts` |
 
 ## Accepted limits
@@ -87,6 +88,7 @@ See the [session record](../sessions/2026-12-24-bash-survives-restart.md).
 - 2026-12-24 [`ses_d5e1871a6ffeFMW9nm2j0ecrSn`](https://portal.vibeterm.hania-arch.ts.nowaker.net/session/ses_d5e1871a6ffeFMW9nm2j0ecrSn) ([record](../sessions/2026-12-24-bash-survives-restart.md)) - initial build, then the fixes for two reviews and the first part of the third. Evidence: `c5ad5c6c4a`, `5a1ac8780c`, `f576ee0af5`, `46eff90dc0`, `7c672f0206`.
 - 2026-12-28 the same session - merged with `dev-nowaker` `6b432bee62` for the landing, switched off; the whole suite then found that binding a tab loaded a project. Evidence: `64ca59e3c2`, `3701cea9a7`.
 - 2026-12-30 the same session - on top of the merge with the background calls (`f5132283e2`): the turn of a moved command is kept over a restart, and an undo knows commands that another opencode follows. Each new case in `shell-survival.test.ts` fails without its part.
+- 2026-12-30 the same session - a real tab with a running command was never put away: the engine counted the command as active work and refused the seal. The tests of the parking side had a stand-in for opencode that did not. Covered by "a background command and the seal of its opencode" in `test/tool/shell-survival.test.ts`.
 
 ## Current maintenance notes
 

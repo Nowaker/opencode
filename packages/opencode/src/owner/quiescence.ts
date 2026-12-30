@@ -76,6 +76,9 @@ export function status(): typeof Status.Type {
   return { ownerID, generation, sealed: held !== undefined, committed, ...counts() }
 }
 
+/** Whether a shell command runs, also one that goes on without this process and so does not count as active. */
+export const runsCommands = () => shellJobs > 0
+
 function assertNativeIdle() {
   if (held || probingOmoIdle) throw new Sealed({ generation })
   const busy = counts().active
@@ -158,7 +161,7 @@ export function tryExclusive():
   | { readonly status: "acquired"; readonly lease: Disposable }
   | { readonly status: "busy" | "sealed" } {
   if (held || probingOmoIdle) return { status: "sealed" }
-  if (counts().active) return { status: "busy" }
+  if (counts().active || runsCommands()) return { status: "busy" }
   const instance = InstanceActivity.enter()
   const admission = Latch.makeUnsafe()
   const token: Admission = {}
@@ -280,9 +283,10 @@ export const subject =
     Effect.provideService(work, Subject, key)
 
 /*
- * Holds `wait`, which only waits for `key` to be unpaused, as parked work. When it ends during a seal the work stays
- * parked until the seal is released, and after a commit it never resumes: the owner is being retired, and the engine
- * replacing it resumes the session from the database instead.
+ * Holds `wait`, which only waits for `key` to be unpaused, or for a command that goes on without this process, as
+ * parked work. When it ends during a seal the work stays parked until the seal is released, and after a commit it never
+ * resumes: the owner is being retired, and the engine replacing it resumes the session from the database, or the
+ * command from its record, instead.
  */
 export function park<A, E, R>(key: string, wait: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> {
   return Effect.acquireUseRelease(
@@ -311,6 +315,18 @@ export function activity<A, E, R>(work: Effect.Effect<A, E, R>): Effect.Effect<A
   return Effect.acquireUseRelease(
     afterExclusive(() => enterForSubject),
     () => work,
+    (admission) => Effect.sync(() => admission[Symbol.dispose]()),
+  )
+}
+
+/** Runs `work` as active work once no seal is held: for parked work that has something to write. Interruptible until then. */
+export function whenOpen<A, E, R>(work: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> {
+  const open: Effect.Effect<ReturnType<typeof enter>> = Effect.suspend(() =>
+    held ? Effect.andThen(Effect.interruptible(resumable), open) : Effect.succeed(enter()),
+  )
+  return Effect.acquireUseRelease(
+    afterExclusive(() => open),
+    () => subject(undefined)(work),
     (admission) => Effect.sync(() => admission[Symbol.dispose]()),
   )
 }

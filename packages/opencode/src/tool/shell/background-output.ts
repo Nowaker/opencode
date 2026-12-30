@@ -2,6 +2,7 @@ import { createConnection } from "node:net"
 import { Deferred, Effect, Latch, Schedule, Schema } from "effect"
 import stripAnsi from "strip-ansi"
 import type { Parameters } from "./prompt"
+import { OwnerQuiescence } from "@/owner/quiescence"
 
 const MAX_LINE = 8192
 const MAX_NOTICE_BYTES = 16_384
@@ -120,7 +121,8 @@ export function observe(options: NonNullable<Effect.Success<ReturnType<typeof pr
     Effect.forever(
       pending.await.pipe(
         Effect.andThen(Effect.sleep(BATCH_MS)),
-        Effect.andThen(
+        // Not while this process may be about to end: lines taken for a batch count as announced.
+        Effect.andThen(OwnerQuiescence.whenOpen(
           Effect.suspend(() => {
             pending.closeUnsafe()
             const now = performance.now()
@@ -138,7 +140,7 @@ export function observe(options: NonNullable<Effect.Success<ReturnType<typeof pr
             tokens--
             return publish(take())
           }).pipe(Effect.uninterruptible),
-        ),
+        )),
       ),
     )
 
