@@ -239,6 +239,15 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
           )
         })
 
+        // Git refuses all names when one lies behind a link. This one tells about the others then. It is for what is shown,
+        // not for what undo may delete.
+        const ignoredShown = Effect.fnUntraced(function* (files: string[], opts?: Pick<GitOptions, "forceKillAfter">) {
+          const all = yield* ignored(files, opts)
+          if (all) return all
+          const behind = new Set(yield* behindLinks(files))
+          return behind.size ? yield* ignored(files.filter((file) => !behind.has(file)), opts) : undefined
+        })
+
         const indexed = () =>
           git(
             [
@@ -276,7 +285,7 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
         })
 
         const ignore = (files: string[], opts?: Pick<GitOptions, "forceKillAfter">) =>
-          ignored(files, opts).pipe(Effect.map((result) => result ?? new Set<string>()))
+          ignoredShown(files, opts).pipe(Effect.map((result) => result ?? new Set<string>()))
 
         const stage = Effect.fnUntraced(function* (files: string[], excludeConfig: string[]) {
           if (!files.length) return true
@@ -994,7 +1003,7 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
                 const result = yield* git(
                   [
                     ...quote,
-                    ...args(["diff", "--cached", "--no-ext-diff", ignoreSubmodules, ...options, hash, "--", ...files]),
+                    ...args(["diff", "--cached", "--no-color", "--no-ext-diff", ignoreSubmodules, ...options, hash, "--", ...files]),
                   ],
                   opts,
                 )
@@ -1009,17 +1018,26 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
               if (!listed) return ""
               const files = listed.split("\0").filter(Boolean)
               // A file that git ignores by now, such as a kept .env, only looks deleted. Its content must not be shown.
-              const hidden = yield* ignore(files)
+              // Where git cannot tell, it could be such a file.
+              const known = yield* ignoredShown(files)
+              const hidden = known ? new Set([...known, ...(yield* behindLinks(files))]) : new Set(files)
               if (!hidden.size) return ((yield* read([], [".", ...excluded])) ?? "").trim()
               const parts: string[] = []
-              for (const secret of [false, true]) {
-                const names = files.filter((file) => hidden.has(file) === secret).map((file) => `:(top,literal)${file}`)
-                for (let from = 0; from < names.length; from += 100) {
-                  const part = yield* read([], names.slice(from, from + 100))
-                  if (part === undefined) return ""
-                  parts.push(secret ? withoutContent(part) : part)
+              // The name of a file or link in place of a folder also stands for the files that were below it.
+              const folders = new Set(files.flatMap(parents))
+              for (const secret of [false, true])
+                for (const replaced of [false, true]) {
+                  const names = files.filter((file) => hidden.has(file) === secret && folders.has(file) === replaced)
+                  for (let from = 0; from < names.length; from += 100) {
+                    const chunk = names.slice(from, from + 100)
+                    const part = yield* read([], [
+                      ...chunk.map((file) => `:(top,literal)${file}`),
+                      ...(replaced ? chunk.map((file) => `:(top,exclude,literal)${file}/`) : []),
+                    ])
+                    if (part === undefined) return ""
+                    parts.push(secret ? withoutContent(part) : part)
+                  }
                 }
-              }
               return parts.join("").trim()
             }),
           )
