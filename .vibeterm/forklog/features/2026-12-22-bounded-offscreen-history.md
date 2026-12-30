@@ -41,6 +41,7 @@ TBD - no surviving prompt of the user's found. Coordinator `ses_daccd90c8ffezFfu
 | `95dfb127fd`, `4c18c88850` | 2026-12-22 | sessions that ran live are released; one reread per burst of invalidations | `releasable`, `resyncHeld` (`sync.tsx`) |
 | `77ea658fea`, `3f7ebdc866` | 2026-12-22 | live writes survive a reread; finished parts of a hidden message do not keep a session | `touchPart`, `releasable` (`sync.tsx`) |
 | `be7a161c9b` | 2026-12-26 | a text part whose `time` is null no longer makes the check throw, which kept the chat in memory (about 460 times a day on mini and m4max) | `settledPart` (`history-residency.ts`) |
+| `434ecb9d80` | 2026-12-30 | the same null in a thought: `time: null` ended the TUI in "opencode crashed", `end: null` was shown as a date in 1970 | `ReasoningPart` (`routes/session/index.tsx`); `activeReasoning` (`transcript-classifier.ts`) |
 
 ## Verification
 
@@ -52,8 +53,10 @@ TBD - no surviving prompt of the user's found. Coordinator `ses_daccd90c8ffezFfu
 
 - 2026-12-22 [`ses_d97931f9affeId4jplKLWf9f7W`](https://portal.vibeterm.m2pro.ts.nowaker.net/session/ses_d97931f9affeId4jplKLWf9f7W) - build and review rounds.
 - 2026-12-22 [`ses_d63d4bd4cffe1wuhnRs1HsBQAu`](https://portal.vibeterm.mini.ts.nowaker.net/session/ses_d63d4bd4cffe1wuhnRs1HsBQAu) - landed.
+- 2026-12-30 [`ses_d447e4b30ffeFTfT1bGTN6ZwN7`](https://portal.vibeterm.nas.ts.nowaker.net/session/ses_d447e4b30ffeFTfT1bGTN6ZwN7) - [a thought without a time](../sessions/2026-12-30-reasoning-without-time.md).
 
 ## Current maintenance notes
 
 - Code that reads a session's messages or parts across an `await` holds it with `sync.session.hold(id)` and releases it afterwards, or the history can go meanwhile.
 - `sync.data` and a plugin's `api.state` may lack a session that is not on screen. Missing there does not mean deleted.
+- An engine older than the TUI can send an absent field as null. Compare a part's `time` and its `start` and `end` with `== null`, not with `undefined`.
