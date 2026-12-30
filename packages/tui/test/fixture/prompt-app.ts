@@ -74,6 +74,8 @@ export async function withPrompt(
     height: options?.height ?? 24,
     useThread: false,
   })
+  // Answers the colour query as a dark terminal does. Unanswered, every start waits a second for it.
+  setup.renderer.stdin.emit("data", Buffer.from("\x1b]10;#ffffff\x07\x1b]11;#000000\x07"))
   const core = await import("@opentui/core")
   mock.module("@opentui/core", () => ({ ...core, createCliRenderer: async () => setup.renderer }))
   const paths: string[] = []
