@@ -16,6 +16,7 @@ export type KeptReason =
   | "indexed"
   | "older"
   | "folderOlder"
+  | "large"
   | "folder"
   | "file"
   | "unreadable"
@@ -23,9 +24,13 @@ export type KeptReason =
   | "space"
   | "written"
   | "original"
+  | "elsewhere"
   | "failed"
-/** What a failed restore did to a file, which is then not as it was. */
-export type Damage = "lost" | "changed"
+/**
+ * Files that are not as they were, or not there: a failed restore removed or changed it, it was missing already, or a
+ * later step had files in a folder of its name.
+ */
+export type Damage = "lost" | "changed" | "absent" | "replaced"
 export interface Kept {
   readonly file: string
   readonly reason: KeptReason | Damage
@@ -41,13 +46,16 @@ export const keptReasons: Record<KeptReason, string> = {
   indexed: "ignore rules were hidden or changed and git's index lists such files, so they may be older than the undone steps",
   older: "it is older than the undone steps",
   folderOlder: "its folder is older than the undone steps and no snapshot had it, so the file may be older too",
+  large: "it was once too large for a snapshot, so the undone steps might not have created it",
   folder: "a folder with other files is in the way",
   file: "a file is in the place of a folder",
   unreadable: "the current state could not be read",
   unsaved: "a copy to bring it back later could not be made",
-  space: "there is no room for a copy to bring it back later",
+  space: "there is no room for a copy to bring it back later (opencode recover --delete makes room)",
   written: "it was changed during the undo",
   original: "it was moved here, and undo could not bring it back to its old place",
+  elsewhere:
+    "it was changed and lies outside the folder the session is in now (opencode recover has the undone version)",
   failed: "the change failed",
 }
 
@@ -101,6 +109,8 @@ interface Input {
   readonly ignored: (files: string[]) => Effect.Effect<Set<string> | undefined>
   /** All files in the index of the project's own git, or undefined when that cannot be read. */
   readonly indexed: () => Effect.Effect<string[] | undefined>
+  /** The files that were ever too large for a snapshot, or undefined when that cannot be read. */
+  readonly oversized: () => Effect.Effect<string[] | undefined>
   /** Whether git's own ignore files, which no snapshot has, may have changed since then. */
   readonly excludesChanged: (since: number) => Effect.Effect<boolean>
   /** Saves files so that they can be brought back, and returns those it saved. */
@@ -125,8 +135,10 @@ export const revertFiles = Effect.fnUntraced(function* (input: Input) {
   const kept: Kept[] = []
   const at = (rel: string) => path.join(input.worktree, rel)
   const keep = Effect.fnUntraced(function* (file: string, reason: Kept["reason"], detail?: Record<string, unknown>) {
-    yield* Effect.logWarning("revert did not undo a file", { file, reason, ...detail })
-    kept.push({ file, reason })
+    const wanted = reason === "missing" || reason === "hidden" || reason === "failed"
+    const actual = wanted && (yield* kind(file)) === "missing" ? "absent" : reason
+    yield* Effect.logWarning("revert did not undo a file", { file, reason: actual, ...detail })
+    kept.push({ file, reason: actual })
   })
 
   const fold = yield* folding(input.worktree)
@@ -368,17 +380,19 @@ export const revertFiles = Effect.fnUntraced(function* (input: Input) {
         const copy = saved.get(op.rel)
         if (copy && after !== before.get(op)) used.add(copy.item)
         if (result.code === 0) {
+          for (const folder of parents(op.rel))
+            if (restored.delete(folder)) yield* keep(at(folder), "replaced", { by: op.rel })
           restored.add(op.rel)
           continue
         }
         // git removes the current file before it writes the earlier one, so a failure can leave neither.
-        const reason = after === "missing" ? "lost" : after === before.get(op) ? "failed" : "changed"
+        const reason = after === before.get(op) ? "failed" : after === "missing" ? "lost" : "changed"
         yield* keep(at(op.rel), reason, { hash: op.hash, stderr: result.stderr })
       }
     }
   })
 
-  const createdPaths = new Set(created.map((op) => op.rel))
+  const createdPaths = new Set(created.map((op) => fold(op.rel)))
   // Folders whose earlier ignore rules are unknown.
   const unruled: string[] = []
   const remove = Effect.fnUntraced(function* (list: Op[]) {
@@ -397,16 +411,26 @@ export const revertFiles = Effect.fnUntraced(function* (input: Input) {
       }
       const blocked = yield* removeBlocked(input.worktree, op.rel)
       // Removing the link takes this path away with it.
-      if (blocked?.reason === "symlink" && createdPaths.has(blocked.folder)) continue
+      if (blocked?.reason === "symlink" && createdPaths.has(fold(blocked.folder))) continue
       if (blocked) yield* keep(at(op.rel), blocked.reason, { hash: op.hash })
       if (!blocked) removable.push(op)
     }
     if (!removable.length) return
     const ignored = yield* input.ignored(removable.map((op) => op.rel))
+    const oversized = yield* input.oversized()
+    const large = new Set(oversized?.map(fold))
     const unwanted: Op[] = []
     for (const op of removable) {
-      if (ignored && !ignored.has(op.rel)) unwanted.push(op)
-      else yield* keep(at(op.rel), ignored ? "ignored" : "unreadable", { hash: op.hash })
+      const reason =
+        !ignored || !oversized
+          ? "unreadable"
+          : ignored.has(op.rel)
+            ? "ignored"
+            : large.has(fold(op.rel))
+              ? "large"
+              : undefined
+      if (reason) yield* keep(at(op.rel), reason, { hash: op.hash })
+      if (!reason) unwanted.push(op)
     }
     if (!unwanted.length) return
     const saved = yield* input.save(unwanted.map((op) => op.rel))
@@ -472,12 +496,17 @@ const snapshotGone = Effect.fnUntraced(function* (input: Pick<Input, "git">, sna
 /**
  * Writes a whole snapshot back, as redo does. Files that already are as in the snapshot are not touched. What `patches`,
  * the undone ones, say undo wrote itself is simply overwritten. Anything else was edited since and is saved before.
+ *
+ * The snapshots of a session cover only its folder. When that has changed since the undo, the undone files outside it are
+ * put back too. But there the snapshot can be older than the undo, so edits are not overwritten.
  */
 export const restoreFiles = Effect.fnUntraced(function* (
   input: Pick<Input, "worktree" | "patches" | "git" | "save" | "refused"> & {
     readonly snapshot: string
-    /** The files below the session's folder that differ from the store's index. Its snapshots cover only that folder. */
-    readonly different: () => Effect.Effect<Result>
+    /** The session's folder. */
+    readonly directory: string
+    /** The files below the session's folder, or in the whole worktree, that differ from the store's index. */
+    readonly different: (scope: "folder" | "worktree") => Effect.Effect<Result>
   },
 ) {
   const kept: Kept[] = []
@@ -495,23 +524,31 @@ export const restoreFiles = Effect.fnUntraced(function* (
     const unfinished: Unfinished = (yield* snapshotGone(input, input.snapshot)) ? "gone" : "open"
     return { kept, used, unfinished }
   })
-  // What only the store lacks, no other try brings back either.
-  const done = () => ({ kept, used, unfinished: kept.some((item) => item.reason !== "missing") ? ("open" as const) : undefined })
+  // What the store lacks, no other try brings back either, and an edit elsewhere is not to be overwritten.
+  const final = (reason: Kept["reason"]) => reason === "missing" || reason === "elsewhere"
+  const done = () => ({ kept, used, unfinished: kept.some((item) => !final(item.reason)) ? ("open" as const) : undefined })
   // This keeps what the index knows of files that are the same in the snapshot, so they need not be read or written.
   const read = yield* input.git([], ["read-tree", "--reset", input.snapshot])
   if (read.code !== 0) return yield* failed("read-tree", read)
+  const fold = yield* folding(input.worktree)
+  const elsewhere = yield* undoneElsewhere(input, fold)
   const different = Effect.fnUntraced(function* () {
     yield* input.git([], ["update-index", "-q", "--refresh"])
-    return yield* input.different()
+    const folder = yield* input.different("folder")
+    if (folder.code !== 0) return { files: [], failure: folder }
+    const files = folder.text.split("\0").filter(Boolean)
+    if (!elsewhere.size) return { files }
+    const all = yield* input.different("worktree")
+    if (all.code !== 0) return { files, failure: all }
+    return { files: [...files, ...all.text.split("\0").filter((rel) => elsewhere.has(fold(rel)))] }
   })
   const listed = yield* different()
-  if (listed.code !== 0) return yield* failed("diff-files", listed)
+  if (listed.failure) return yield* failed("diff-files", listed.failure)
 
   // What has to go for each file: its present version, a file in place of one of its folders, or a folder in its own.
   const targets = new Map<string, string[]>()
-  const changed = listed.text.split("\0").filter(Boolean)
-  const missing = yield* missingContent(input, input.snapshot, changed)
-  for (const rel of changed) {
+  const missing = yield* missingContent(input, input.snapshot, listed.files)
+  for (const rel of listed.files) {
     // git removes the current file before it finds that the earlier content is gone.
     if (missing.has(rel)) {
       yield* Effect.logWarning("restore did not find the earlier version of a file", { file: at(rel) })
@@ -530,10 +567,12 @@ export const restoreFiles = Effect.fnUntraced(function* (
   }
   const present = new Set([...targets.values()].flat())
   const own = yield* undoneVersions(input, present)
-  const edited = [...present].filter((rel) => !own.has(rel))
+  const theirs = new Set([...targets].flatMap(([rel, list]) => (elsewhere.has(fold(rel)) ? list : [])))
+  const others = [...present].filter((rel) => !own.has(rel))
+  const edited = others.filter((rel) => !theirs.has(rel))
   const saved = edited.length ? yield* input.save(edited, "overwritten") : new Map<string, Saved>()
 
-  const reasons = new Map<string, KeptReason>()
+  const reasons = new Map<string, KeptReason>(others.filter((rel) => theirs.has(rel)).map((rel) => [rel, "elsewhere"]))
   for (const rel of edited) {
     const copy = saved.get(rel)
     if (!copy) reasons.set(rel, unsaved(input, rel))
@@ -558,8 +597,8 @@ export const restoreFiles = Effect.fnUntraced(function* (
   }
   if (checkout.code !== 0) {
     yield* report("checkout-index", checkout)
-    const left = yield* different()
-    const open = left.code === 0 ? new Set(left.text.split("\0")) : undefined
+    const now = yield* different()
+    const open = now.failure ? undefined : new Set(now.files)
     for (const [rel] of files) {
       if (open && !open.has(rel)) continue
       const after = yield* Effect.promise(() => fingerprint(at(rel)))
@@ -572,12 +611,43 @@ export const restoreFiles = Effect.fnUntraced(function* (
 
 /** Those of the files whose content in the snapshot is gone from the store. */
 const missingContent = Effect.fnUntraced(function* (input: Pick<Input, "git">, snapshot: string, files: readonly string[]) {
-  // The answers come one a line, in the order asked for.
-  if (!files.length || files.some((rel) => rel.includes("\n"))) return new Set<string>()
-  const names = files.map((rel) => `${snapshot}:${rel}\n`).join("")
-  const result = yield* input.git([], ["cat-file", "--batch-check"], names)
-  const lines = result.code === 0 ? result.text.split("\n") : []
-  return new Set(files.filter((_, index) => lines[index]?.endsWith(" missing")))
+  // Asked for by id, because a name can have a line break in it.
+  const ids = new Map<string, string>()
+  for (const chunk of chunks([...files]))
+    for (const { rel, id } of yield* blobs(input, snapshot, chunk)) ids.set(rel, id)
+  if (!ids.size) return new Set<string>()
+  const result = yield* input.git([], ["cat-file", "--batch-check"], [...new Set(ids.values())].join("\n") + "\n")
+  const gone = new Set(
+    result.code === 0
+      ? result.text.split("\n").flatMap((line) => (line.endsWith(" missing") ? [line.slice(0, -" missing".length)] : []))
+      : [],
+  )
+  return new Set(files.filter((rel) => gone.has(ids.get(rel) ?? "")))
+})
+
+/** The files and links among the names in a snapshot. */
+const blobs = Effect.fnUntraced(function* (input: Pick<Input, "git">, snapshot: string, names: string[]) {
+  const tree = yield* input.git(literal, ["ls-tree", "-z", snapshot, "--", ...names])
+  return tree.text.split("\0").flatMap((line) => {
+    const match = /^(\d+) blob ([0-9a-f]+)\t([^]+)$/.exec(line)
+    return match ? [{ rel: match[3]!, id: match[2]!, link: match[1] === "120000" }] : []
+  })
+})
+
+/** The undone files outside the session's folder, which has changed since then. */
+const undoneElsewhere = Effect.fnUntraced(function* (
+  input: Pick<Input, "worktree" | "patches"> & { readonly directory: string },
+  fold: Fold,
+) {
+  const result = new Set<string>()
+  const locate = yield* locator(input.worktree)
+  const folder = yield* locate(input.directory)
+  if (folder === undefined) return result
+  for (const file of new Set(input.patches.flatMap((patch) => patch.files))) {
+    const rel = yield* locate(file)
+    if (rel !== undefined && !fold(rel).startsWith(`${fold(folder)}/`)) result.add(fold(rel))
+  }
+  return result
 })
 
 const unsaved = (input: Pick<Input, "refused">, rel: string) => (input.refused.has(rel) ? "space" : "unsaved")
@@ -601,13 +671,8 @@ const undoneVersions = Effect.fnUntraced(function* (
     }
   for (const [hash, list] of Map.groupBy([...first.keys()], (rel) => first.get(rel)!))
     for (const chunk of chunks(list)) {
-      const tree = yield* input.git(literal, ["ls-tree", "-z", hash, "--", ...chunk])
-      const ids = new Map(
-        tree.text.split("\0").flatMap((line) => {
-          const match = /^100\d+ blob ([0-9a-f]+)\t([^]+)$/.exec(line)
-          return match ? [[match[2]!, match[1]!] as const] : []
-        }),
-      )
+      const files = (yield* blobs(input, hash, chunk)).filter((item) => !item.link)
+      const ids = new Map(files.map((item) => [item.rel, item.id]))
       const known = chunk.filter((rel) => ids.has(rel))
       if (!known.length) continue
       // If one cannot be read, all of the chunk count as edited.
@@ -946,7 +1011,7 @@ const attempt = <A>(run: () => Promise<A>) =>
 
 const gone = (error: Error) => "code" in error && (error.code === "ENOENT" || error.code === "ENOTDIR")
 
-const kind = Effect.fnUntraced(function* (file: string) {
+export const kind = Effect.fnUntraced(function* (file: string) {
   const stat = yield* attempt(() => fs.lstat(file))
   if (stat instanceof Error) return gone(stat) ? "missing" : "unreadable"
   if (stat.isSymbolicLink()) return "symlink"
@@ -963,13 +1028,13 @@ const removeBlocked = Effect.fnUntraced(function* (worktree: string, rel: string
   }
 })
 
-/** git replaces whatever is in the way of a checkout, a folder with everything in it. */
+/** git replaces whatever is in the way of a checkout: a link, a file, or a folder with everything in it. */
 const restoreBlocked = Effect.fnUntraced(function* (worktree: string, rel: string, restored: Set<string>) {
   for (const folder of parents(rel)) {
     const state = yield* kind(path.join(worktree, folder))
     if (state === "missing") break
     if (state === "unreadable") return state
-    if (state === "file" && !restored.has(folder)) return state
+    if ((state === "file" || state === "symlink") && !restored.has(folder)) return state
   }
   const state = yield* kind(path.join(worktree, rel))
   if (state === "unreadable") return state

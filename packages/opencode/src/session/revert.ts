@@ -273,7 +273,7 @@ const layer = Layer.effect(
           "No file was changed, because the session went on while a background command was stopping. Undo again once the turn has ended, or use Revert messages to keep file changes.",
           backgroundNotice(background),
         )
-      rev.snapshot = session.revert?.snapshot ?? (yield* snap.track(input.sessionID))
+      rev.snapshot = session.revert?.snapshot || (yield* snap.track(input.sessionID))
       // Empty means it failed, undefined that snapshots are off. Without it nothing could bring the current files back.
       if (rev.snapshot === "" && patches.length)
         return yield* refuse(
@@ -290,7 +290,10 @@ const layer = Layer.effect(
         session.revert?.snapshot
           ? {
               snapshot: session.revert.snapshot,
-              patches: patchesIn(all.slice(all.findIndex((msg) => msg.info.id === session.revert?.messageID))),
+              patches: undonePatches(
+                all.slice(all.findIndex((msg) => msg.info.id === session.revert?.messageID)),
+                session.revert,
+              ),
             }
           : undefined,
       )
@@ -332,7 +335,7 @@ const layer = Layer.effect(
     ) {
       const notice = [
         result.undo && takenAway(action, result.undo),
-        result.unfinished && unfinished[result.unfinished],
+        result.unfinished && unfinished[action][result.unfinished],
         background,
       ]
         .filter(Boolean)
@@ -350,6 +353,9 @@ const layer = Layer.effect(
         const name = action === "Undo" ? "Revert" : action
         if (reason === "lost") return `${name} failed on ${count(names.length)}, now missing: ${listed}`
         if (reason === "changed") return `${name} failed on ${count(names.length)} and changed the content: ${listed}`
+        if (reason === "absent") return `${name} could not restore ${count(names.length)}, still missing: ${listed}`
+        if (reason === "replaced")
+          return `${name} replaced ${count(names.length)} by a folder, because a later step had files in it: ${listed}`
         return `${name} kept ${count(names.length)} as is because ${keptReasons[reason]}: ${listed}`
       })
       // One message, because the TUI shows only the last.
@@ -378,7 +384,7 @@ const layer = Layer.effect(
           Effect.option,
         )
         const undone = [...Option.toArray(target), ...(yield* newerThan(input.sessionID, session.revert.messageID))]
-        const result = yield* snap.restore(session.revert.snapshot, patchesIn(undone), {
+        const result = yield* snap.restore(session.revert.snapshot, undonePatches(undone, session.revert), {
           id: input.sessionID,
           title: session.title,
         })
@@ -478,8 +484,12 @@ const layer = Layer.effect(
   }),
 )
 
-const patchesIn = (messages: SessionV1.WithParts[]): Snapshot.Patch[] =>
-  messages.flatMap((msg) => msg.parts.filter((part) => part.type === "patch"))
+/** The patches that `rev` undid, of its message and the later ones. In the message itself, an undo can begin at a part. */
+const undonePatches = (messages: SessionV1.WithParts[], rev: NonNullable<Session.Info["revert"]>): Snapshot.Patch[] =>
+  messages.flatMap(({ info, parts }) => {
+    const from = info.id === rev.messageID ? parts.findIndex((part) => part.id === rev.partID) : 0
+    return parts.slice(Math.max(from, 0)).filter((part) => part.type === "patch")
+  })
 
 /** The jobs of the calls a revert to `rev` takes back. */
 function jobsIn(messages: SessionV1.WithParts[], rev: NonNullable<Session.Info["revert"]>): Set<string> {
@@ -512,8 +522,16 @@ function backgroundNotice(background: { readonly stopped: readonly Named[]; read
 }
 
 const unfinished = {
-  open: "The redo is not finished, so the undo stays open. Redo again to bring back the rest.",
-  gone: "The files were not brought back, because the snapshot from before the undo is gone. Only the messages came back.",
+  Redo: {
+    open:
+      "The redo is not finished, so the undo stays open. Redo again to bring back the rest. A new prompt deletes the undone messages for good.",
+    gone: "The files were not brought back, because the snapshot from before the undo is gone. Only the messages came back.",
+  },
+  // An undo to another message first puts back what the open one undid. A redo of one of several prompts is one, too.
+  Undo: {
+    open: "The files undone before could not all be put back first. A redo of all undone messages tries again.",
+    gone: "The files undone before were not put back first, because the snapshot from before that undo is gone.",
+  },
 }
 
 const count = (files: number) => (files === 1 ? "1 file" : `${files} files`)

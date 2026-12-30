@@ -5,7 +5,7 @@ import fs from "fs/promises"
 import path from "path"
 import { Global } from "@opencode-ai/core/global"
 import { Effect } from "effect"
-import { keepRemoved } from "../../src/snapshot/removed"
+import { keepRemoved, type Undo } from "../../src/snapshot/removed"
 import { cliIt } from "../lib/cli-process"
 
 cliIt.live(
@@ -85,6 +85,60 @@ cliIt.live(
       const elsewhere = yield* run(undo, "docs/b c.txt", "--to", "other")
       opencode.expectExit(elsewhere, 0, "recover --to")
       expect(yield* Effect.promise(() => fs.readFile(at("other/docs/b c.txt"), "utf8"))).toBe("B")
+    }),
+  120_000,
+)
+
+cliIt.live(
+  "recover deletes saved undos only by id, or all of this project, and says what that frees",
+  ({ opencode, home }) =>
+    Effect.gen(function* () {
+      const real = yield* Effect.promise(() => fs.realpath(home))
+      const store = path.join(home, ".local/share/opencode/undo")
+      const make = (worktree: string, title: string, age: number, finished = true) =>
+        Effect.promise(async () => {
+          await fs.mkdir(worktree, { recursive: true })
+          await fs.writeFile(path.join(worktree, "a.txt"), "12345")
+          const copies = keepRemoved({ worktree, session: { id: "ses_1", title } })
+          const saved = await copies.save(["a.txt"])
+          if (finished) await copies.finish(new Set([...saved.values()].map((copy) => copy.item)))
+          const from = path.join(Global.Path.data, "undo", copies.id)
+          const record = path.join(from, "undo.json")
+          const undo: Undo = JSON.parse(await fs.readFile(record, "utf8"))
+          await fs.writeFile(record, JSON.stringify({ ...undo, time: undo.time - age }))
+          await fs.cp(from, path.join(store, copies.id), { recursive: true })
+          await fs.rm(from, { recursive: true })
+          return copies.id
+        })
+      const hour = 60 * 60 * 1000
+      const one = yield* make(real, "One", 3 * hour)
+      const two = yield* make(real, "Two", 0)
+      const broken = yield* make(real, "Broken off", 25 * hour, false)
+      const open = yield* make(real, "Still going on", 2 * hour, false)
+      const other = yield* make(path.join(real, "elsewhere"), "Another project", hour)
+      const run = (...args: string[]) => opencode.spawn(["recover", ...args])
+      const left = () => fs.readdir(store).then((names) => names.toSorted())
+
+      for (const args of [["--delete"], [one, "--delete", "--project"], [one, "a.txt", "--delete"], [one, "--project"], ["u-0", "--delete"]]) {
+        const refused = yield* run(...args)
+        expect(refused.exitCode).toBe(1)
+        expect(refused.stderr).toContain(args[0] === "u-0" ? "no undo u-0" : args.includes("--delete") ? "--delete takes" : "--project")
+      }
+      expect(yield* Effect.promise(left)).toEqual([one, two, broken, open, other].toSorted())
+
+      const single = yield* run(one, "--delete")
+      opencode.expectExit(single, 0, "recover --delete")
+      expect(single.stdout).toContain(one)
+      expect(single.stdout).toContain("Deleted 1 undo, which frees 5 B. Its files can no longer be brought back.")
+      expect(yield* Effect.promise(left)).toEqual([two, broken, open, other].toSorted())
+
+      const project = yield* run("--delete", "--project")
+      opencode.expectExit(project, 0, "recover --delete --project")
+      expect(project.stdout).toContain(two)
+      expect(project.stdout).toContain(broken)
+      expect(project.stdout).toContain("Deleted 2 undos, which frees 10 B.")
+      expect(project.stdout).toContain(`Left ${open}, which has not finished and may still be going on.`)
+      expect(yield* Effect.promise(left)).toEqual([open, other].toSorted())
     }),
   120_000,
 )

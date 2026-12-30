@@ -33,6 +33,8 @@ const Undo = Schema.Struct({
   worktree: Schema.String,
   session: Schema.optional(Schema.Struct({ id: Schema.String, title: Schema.String })),
   files: Schema.Array(Item),
+  /** Missing while the undo goes on, when it was broken off, and in records of older versions. */
+  finished: Schema.optional(Schema.Boolean),
 })
 export type Undo = typeof Undo.Type
 const decode = Schema.decodeUnknownOption(Schema.fromJsonString(Undo))
@@ -56,10 +58,10 @@ export function keepRemoved(input: Pick<Undo, "worktree" | "session">) {
   let next = 0
   let room = 0
   // The record appears whole or not at all, and only after the copies it names.
-  const write = async (files: Item[]) => {
+  const write = async (files: Item[], finished?: true) => {
     const file = path.join(folder, record)
     const sorted = files.toSorted((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
-    await writeSynced(`${file}.new`, JSON.stringify({ ...undo, files: sorted }))
+    await writeSynced(`${file}.new`, JSON.stringify({ ...undo, files: sorted, finished }))
     await fs.rename(`${file}.new`, file)
     await syncFolder(folder)
   }
@@ -121,15 +123,18 @@ export function keepRemoved(input: Pick<Undo, "worktree" | "session">) {
     finish: async (used: ReadonlySet<Item>) => {
       const files = [...items].filter((item) => used.has(item))
       if (!files.length) return remove(folder)
-      if (files.length < items.size) await write(files)
+      await write(files, true)
       const names = new Set<string>([record, ...files.flatMap((item) => item.copy ?? [])])
       for (const name of await fs.readdir(folder)) if (!names.has(name)) await fs.rm(path.join(folder, name))
     },
   }
 }
 
+// The folder's name counts, not the id in the record: somebody may have copied the folder.
 const read = async (id: string) =>
-  Option.getOrUndefined(decode(await fs.readFile(path.join(base(), id, record), "utf8").catch(() => "")))
+  Option.getOrUndefined(
+    Option.map(decode(await fs.readFile(path.join(base(), id, record), "utf8").catch(() => "")), (undo) => ({ ...undo, id })),
+  )
 
 const folders = async () => (await fs.readdir(base()).catch(() => [])).filter((name) => /^u-[0-9a-f]+$/.test(name))
 
@@ -188,6 +193,11 @@ export async function expireRemoved(now = Date.now()) {
     else if (marked <= now - day) await remove(folder)
   }
 }
+
+/** Whether it may still be taking files away. One that was broken off never says that it finished. */
+export const mayGoOn = (undo: Undo) => !undo.finished && undo.time > Date.now() - day
+
+export const deleteUndo = (undo: Undo) => remove(path.join(base(), undo.id))
 
 // Without the record first, an interrupted removal cannot leave an undo that names missing copies.
 async function remove(folder: string) {
