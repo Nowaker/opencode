@@ -4673,13 +4673,13 @@ it.instance("an approved action's outcome that arrives when the conversation is 
   30_000,
 )
 
-it.instance("an approved action's outcome brings canceled work that is still owed back, also when a later turn was ended", () =>
+for (const ended of [false, true]) it.instance(`an approved action's outcome ${ended ? "does not bring canceled work back once a person ended the turn" : "brings canceled work that is still owed back"}`, () =>
   Effect.gen(function* () {
     const { llm, prompt, sessionID, requests } = yield* canceledCompaction({ usage: 95_000 })
     const sessions = yield* Session.Service
     const step = (yield* sessions.messages({ sessionID })).findLast(({ info }) => info.role === "assistant" && !info.summary)?.info
     if (step?.role !== "assistant") return yield* Effect.die(new Error("no step was stored"))
-    yield* sessions.updateMessage({ ...step, ended: "cancel" })
+    if (ended) yield* sessions.updateMessage({ ...step, ended: "cancel" })
     yield* receipt(sessionID)
     yield* llm.text("summary of everything")
     yield* llm.text("the answer")
@@ -4688,8 +4688,8 @@ it.instance("an approved action's outcome brings canceled work that is still owe
 
     const last = (yield* requests).at(-1)!
     expect(last).toContain("summary of everything")
-    expect(occurrences(last, goOn)).toBe(1)
-    expect(last).not.toContain("Do not take that work up again")
+    expect(occurrences(last, goOn)).toBe(ended ? 0 : 1)
+    expect(occurrences(last, "Do not take that work up again")).toBe(ended ? 1 : 0)
   }),
   30_000,
 )
