@@ -4566,9 +4566,9 @@ it.instance(
 )
 
 // Nobody but the engine that was replaced knew the turn, so the unpause starts a run for it.
-for (const when of ["its run begins", "another subagent is still released"] as const)
+for (const when of ["before its run begins", "while another subagent is still released"] as const)
   for (const endsTurn of [true, false])
-    it.instance(`${endsTurn ? "a person's Stop" : "an abort"} of a subagent an unpause takes up, before ${when}, keeps it from running and tells the parent nothing`, () =>
+    it.instance(`${endsTurn ? "a person's Stop" : "an abort"} of a subagent an unpause takes up, ${when}, keeps it from running and tells the parent nothing`, () =>
       Effect.gen(function* () {
         const ctx = yield* setup()
         const root = ctx.chat.id
@@ -4591,14 +4591,14 @@ for (const when of ["its run begins", "another subagent is still released"] as c
         const [reached, go] = yield* Effect.all([Deferred.make<void>(), Deferred.make<void>()])
         const hold = Deferred.succeed(reached, undefined).pipe(Effect.andThen(Deferred.await(go)))
         const mutate = ctx.pauses.mutate
-        if (when === "another subagent is still released")
+        if (when === "while another subagent is still released")
           yield* Effect.acquireRelease(
             Effect.sync(() => spyOn(ctx.pauses, "mutate").mockImplementation((input, change) =>
               input.sessionID === other ? hold.pipe(Effect.andThen(mutate(input, change))) : mutate(input, change))),
             (spy) => Effect.sync(() => spy.mockRestore()),
           )
         const unpaused = yield* ctx.prompt.unpause({ sessionID: root }).pipe(
-          Effect.provideService(BeforeRun, when === "its run begins" ? hold : Effect.void),
+          Effect.provideService(BeforeRun, when === "before its run begins" ? hold : Effect.void),
           Effect.forkScoped,
         )
         yield* awaitWithTimeout(Deferred.await(reached), "the unpause never came that far", "15 seconds")
