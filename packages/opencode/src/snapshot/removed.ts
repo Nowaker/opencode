@@ -130,8 +130,11 @@ export function keepRemoved(input: Pick<Undo, "worktree" | "session">) {
   }
 }
 
+// The folder's name counts, not the id in the record: somebody may have copied the folder.
 const read = async (id: string) =>
-  Option.getOrUndefined(decode(await fs.readFile(path.join(base(), id, record), "utf8").catch(() => "")))
+  Option.getOrUndefined(
+    Option.map(decode(await fs.readFile(path.join(base(), id, record), "utf8").catch(() => "")), (undo) => ({ ...undo, id })),
+  )
 
 const folders = async () => (await fs.readdir(base()).catch(() => [])).filter((name) => /^u-[0-9a-f]+$/.test(name))
 
