@@ -1,5 +1,5 @@
 import { describe, expect } from "bun:test"
-import { Effect, Fiber, Layer, Stream } from "effect"
+import { Effect, Layer } from "effect"
 import { Catalog } from "@opencode-ai/core/catalog"
 import { Integration } from "@opencode-ai/core/integration"
 import { Credential } from "@opencode-ai/core/credential"
@@ -30,18 +30,24 @@ const catalogLayer = AppNodeBuilder.build(
 const it = testEffect(catalogLayer)
 
 describe("CatalogV2", () => {
-  it.effect("publishes an updated event after catalog changes", () =>
+  it.effect("exposes the updated snapshot to catalog.updated listeners", () =>
     Effect.gen(function* () {
       const catalog = yield* Catalog.Service
       const events = yield* EventV2.Service
-      const updated = yield* events
-        .subscribe(Catalog.Event.Updated)
-        .pipe(Stream.take(1), Stream.runCollect, Effect.forkScoped)
-      yield* Effect.yieldNow
+      const providerID = ProviderV2.ID.make("event-order-test")
+      const observed: boolean[] = []
+      const unsubscribe = yield* events.listen((event) =>
+        Effect.gen(function* () {
+          if (event.type !== Catalog.Event.Updated.type) return
+          const snapshot = yield* catalog.snapshot()
+          observed.push(snapshot.providers.some((provider) => provider.id === providerID))
+        }),
+      )
+      yield* Effect.addFinalizer(() => unsubscribe)
 
-      yield* catalog.transform((editor) => editor.provider.update(ProviderV2.ID.make("test"), () => {}))
+      yield* catalog.transform((editor) => editor.provider.update(providerID, () => {}))
 
-      expect((yield* Fiber.join(updated)).length).toBe(1)
+      expect(observed).toEqual([true])
     }),
   )
 

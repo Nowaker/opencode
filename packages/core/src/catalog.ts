@@ -151,13 +151,13 @@ const layer = Layer.effect(
             }
           }
         }
-        yield* events.publish(Event.Updated, {})
       }),
+      afterCommit: () => events.publish(Event.Updated, {}).pipe(Effect.asVoid),
     })
     let latest: { readonly data: Data; readonly snapshot: Snapshot } | undefined
     const snapshot = Effect.fn("CatalogV2.snapshot")(function* () {
       const active = new Map((yield* integrations.list()).map((integration) => [integration.id, integration]))
-      // The update event precedes State's commit; availability can also change without a commit.
+      // Integration availability can change without a catalog commit.
       const data = state.get()
       const providers = Array.fromIterable(data.providers.values())
         .map((record) => record.provider)
