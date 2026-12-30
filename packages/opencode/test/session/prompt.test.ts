@@ -5316,6 +5316,63 @@ it.instance("a conversation is compacted once its summary would need too large a
   30_000,
 )
 
+const omitted = { messages: 2_460, of: 2_770, tokens: 1_890_000 }
+const markOmitted = Effect.fn("test.markOmitted")(function* (sessionID: SessionID) {
+  const sessions = yield* Session.Service
+  const step = (yield* sessions.messages({ sessionID })).findLast((msg) => msg.info.role === "assistant" && !msg.info.summary)!
+  if (step.info.role !== "assistant") throw new Error("expected a step")
+  yield* sessions.updateMessage({ ...step.info, historyOmitted: omitted })
+})
+const finishedSummaries = (messages: SessionV1.WithParts[]) =>
+  messages.filter((msg) => msg.info.role === "assistant" && msg.info.summary && !msg.info.error).length
+
+it.instance("a step that did not get the whole history is followed by a compaction, once", () =>
+  Effect.gen(function* () {
+    const { llm, chat, ask, messages } = yield* startLargeTurn()
+    yield* llm.text("first answer", { usage: { input: 5_000, output: 10 } })
+    yield* ask("first")
+    yield* markOmitted(chat.id)
+    yield* llm.text("summary of the work", { usage: { input: 5_000, output: 10 } })
+    yield* llm.text("the answer", { usage: { input: 5_000, output: 10 } })
+    yield* ask("second")
+    expect(finishedSummaries(yield* messages)).toBe(1)
+
+    // The first step behind the summary lost history again: compacting does not help, so it is not repeated.
+    yield* markOmitted(chat.id)
+    yield* llm.text("third answer", { usage: { input: 5_000, output: 10 } })
+    yield* ask("third")
+    expect(finishedSummaries(yield* messages)).toBe(1)
+
+    // That one was sent whole. What a later step loses is new.
+    yield* llm.text("fourth answer", { usage: { input: 5_000, output: 10 } })
+    yield* ask("fourth")
+    yield* markOmitted(chat.id)
+    yield* llm.text("second summary", { usage: { input: 5_000, output: 10 } })
+    yield* llm.text("fifth answer", { usage: { input: 5_000, output: 10 } })
+    yield* ask("fifth")
+    expect(finishedSummaries(yield* messages)).toBe(2)
+  }),
+  30_000,
+)
+
+it.instance("a failed compaction is not tried again for the same step that did not get the whole history", () =>
+  Effect.gen(function* () {
+    const { llm, chat, ask, messages } = yield* startLargeTurn()
+    yield* llm.text("first answer", { usage: { input: 5_000, output: 10 } })
+    yield* ask("first")
+    yield* markOmitted(chat.id)
+    yield* llm.error(400, { error: { message: "invalid request" } })
+    yield* llm.push(reply().tool("first", { value: "first" }).usage({ input: 5_000, output: 10 }))
+    yield* llm.text("the answer", { usage: { input: 5_000, output: 10 } })
+
+    const result = yield* ask("second")
+
+    expect(result.parts.some((part) => part.type === "text" && part.text === "the answer")).toBe(true)
+    expect((yield* messages).filter((msg) => msg.info.role === "assistant" && msg.info.summary)).toHaveLength(1)
+  }),
+  30_000,
+)
+
 it.instance("a summary that is itself large does not start the next compaction", () =>
   Effect.gen(function* () {
     const { llm, ask, messages } = yield* startLargeTurn()

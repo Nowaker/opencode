@@ -5,6 +5,10 @@
  * A Claude stream flushes its headers before Meridian starts the model, so the stages after the flush follow in the
  * body as an SSE comment line, `: meridian-server-timing <entries>`, which every SSE parser skips.
  *
+ * It says the same way when it left old messages out of a conversation to make it fit the model: in the header
+ * `x-meridian-history-omitted`, and for a Claude stream, where a later try may leave out more, in a comment before
+ * `message_start`, which is final.
+ *
  * A model request's attempt watches its own `x-request-id` here; the fetch the provider sends through tells it when
  * the request left and when its response headers arrived.
  */
@@ -29,6 +33,13 @@ export type Timing = {
   readonly ignored: readonly string[]
 }
 
+/** `messages` of the `of` messages that were sent did not reach the model, about `tokens` tokens by Meridian's estimate. */
+export type Omitted = {
+  readonly messages: number
+  readonly of: number
+  readonly tokens?: number
+}
+
 export interface Observer {
   /** The request carrying the watched id is going out. */
   readonly sent: () => void
@@ -36,6 +47,8 @@ export interface Observer {
   readonly received: (response: Response) => void
   /** A `: meridian-server-timing` comment came through the body, ahead of the events after it. */
   readonly comment: (timing: Timing) => void
+  /** A `: meridian-history-omitted` comment came through the body. It replaces what the header said. */
+  readonly omitted?: (omitted: Omitted) => void
 }
 
 /** The ids Meridian accepts from a caller and echoes back; anything else it replaces with its own. */
@@ -73,6 +86,8 @@ export function observe(fetch: Fetch): Fetch {
 }
 
 const COMMENT = ": meridian-server-timing "
+const OMITTED_COMMENT = ": meridian-history-omitted "
+export const OMITTED_HEADER = "x-meridian-history-omitted"
 // Meridian writes its comments before message_start and, optionally, before the first content delta; the scan ends at
 // the first event past those, so a long stream is not decoded twice.
 const BEFORE_CONTENT = /"type"\s*:\s*"(?:message_start|ping|content_block_start)"/
@@ -89,6 +104,8 @@ function comments(observer: Observer) {
       pending = lines.pop() ?? ""
       for (const line of lines) {
         if (line.startsWith(COMMENT)) observer.comment(parse(line.slice(COMMENT.length)))
+        const omitted = line.startsWith(OMITTED_COMMENT) ? parseOmitted(line.slice(OMITTED_COMMENT.length)) : undefined
+        if (omitted) observer.omitted?.(omitted)
         if (line.startsWith("data:") && !BEFORE_CONTENT.test(line)) {
           scanning = false
           pending = ""
@@ -97,6 +114,19 @@ function comments(observer: Observer) {
       }
     },
   })
+}
+
+/** Reads `messages=2460;of=2770;tokens=1890000`. Keys it does not know are skipped. */
+export function parseOmitted(value: string | null): Omitted | undefined {
+  const values = new Map((value ?? "").split(";").flatMap((entry) => {
+    const [key, count] = entry.split("=").map((piece) => piece.trim())
+    return count && /^\d{1,15}$/.test(count) ? [[key, Number(count)] as const] : []
+  }))
+  const messages = values.get("messages")
+  const of = values.get("of")
+  const tokens = values.get("tokens")
+  if (!messages || !of) return
+  return { messages, of, ...(tokens !== undefined && { tokens }) }
 }
 
 export function parse(header: string | null): Timing {

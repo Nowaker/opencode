@@ -176,6 +176,7 @@ function buildAssistantInfo(row: typeof MessageTable.$inferSelect): Info {
     finish: d.finish,
     ...(d.ended !== undefined && { ended: d.ended }),
     ...(d.effectiveModelID !== undefined && { effectiveModelID: d.effectiveModelID }),
+    ...(d.historyOmitted !== undefined && { historyOmitted: d.historyOmitted }),
     ...(d.meridianRequestIDs !== undefined && { meridianRequestIDs: d.meridianRequestIDs }),
     id: row.id,
     sessionID: row.session_id,

@@ -551,6 +551,16 @@ export const Assistant = Schema.Struct({
         "On a Claude fast mode model: the model the latest step ran as, which is not `modelID`, the one asked for, when the provider answered at regular speed. Absent when that answer did not say. `cost` sums the steps, each at its own price.",
     }),
   ),
+  historyOmitted: optional(
+    Schema.Struct({
+      messages: NonNegativeInt,
+      of: NonNegativeInt,
+      tokens: Schema.optional(NonNegativeInt),
+    }).annotate({
+      description:
+        "What Meridian left out of the history of this step's request to make it fit: `messages` of the `of` messages it was sent, about `tokens` tokens by its own estimate. Absent when nothing is known to be left out. Never sent to the model.",
+    }),
+  ),
   meridianRequestIDs: optional(
     Schema.Array(Schema.String).annotate({
       description:

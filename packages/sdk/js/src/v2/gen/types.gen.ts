@@ -443,6 +443,14 @@ export type AssistantMessage = {
    */
   effectiveModelID?: string
   /**
+   * What Meridian left out of the history of this step's request to make it fit: `messages` of the `of` messages it was sent, about `tokens` tokens by its own estimate. Absent when nothing is known to be left out. Never sent to the model.
+   */
+  historyOmitted?: {
+    messages: number
+    of: number
+    tokens?: number
+  }
+  /**
    * The x-request-id of each Meridian request behind this message, keying Meridian's telemetry. Display only; never sent to the model.
    */
   meridianRequestIDs?: Array<string>

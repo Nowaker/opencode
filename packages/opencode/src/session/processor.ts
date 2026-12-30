@@ -433,6 +433,8 @@ const layer = Layer.effect(
         return {
           sent: () => {
             meridian = { sent: Date.now(), batches: [] }
+            // Said of each request anew: a second attempt may have reached the model whole.
+            delete ctx.assistantMessage.historyOmitted
             if (span) span.requestID = requestID
             Busy.describe(wait, "meridian")
           },
@@ -443,6 +445,8 @@ const layer = Layer.effect(
             if (!ctx.assistantMessage.meridianRequestIDs?.includes(id))
               ctx.assistantMessage.meridianRequestIDs = [...(ctx.assistantMessage.meridianRequestIDs ?? []), id]
             ok = response.ok
+            const omitted = ok ? MeridianTiming.parseOmitted(response.headers.get(MeridianTiming.OMITTED_HEADER)) : undefined
+            if (omitted) ctx.assistantMessage.historyOmitted = omitted
             const timing = MeridianTiming.parse(response.headers.get("server-timing"))
             if (!take(timing)) return
             // Flushed before the model was started: Meridian's own stages go on until its comment arrives.
@@ -454,6 +458,9 @@ const layer = Layer.effect(
           },
           comment: (timing) => {
             if (take(timing)) answered()
+          },
+          omitted: (omitted) => {
+            ctx.assistantMessage.historyOmitted = omitted
           },
         }
       }

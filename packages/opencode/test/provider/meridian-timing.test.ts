@@ -51,6 +51,37 @@ describe("x-request-id on the Meridian transport", () => {
   })
 })
 
+describe("MeridianTiming.parseOmitted", () => {
+  test.each([
+    ["messages=2460;of=2770;tokens=1890000", { messages: 2460, of: 2770, tokens: 1890000 }],
+    [" of=3 ; messages=2;later=x", { messages: 2, of: 3 }],
+    ["messages=2;of=3;tokens=many", { messages: 2, of: 3 }],
+    ["messages=0;of=3", undefined],
+    ["messages=2", undefined],
+    ["", undefined],
+    [null, undefined],
+  ])("reads %p", (value, expected) => {
+    expect(MeridianTiming.parseOmitted(value)).toEqual(expected)
+  })
+
+  test("a comment before message_start is reported, one after the content is not", async () => {
+    const seen: unknown[] = []
+    const stop = MeridianTiming.watch("omitted-1", {
+      sent: () => {}, received: () => {}, comment: () => {}, omitted: (value) => seen.push(value),
+    })
+    const fetch = MeridianTiming.observe(async () => new Response([
+      ": meridian-server-timing meridian.queue;dur=2\n\n",
+      ": meridian-history-omitted messages=5;of=9;tokens=70\n\n",
+      'data: {"type":"message_start"}\n\n',
+      'data: {"type":"content_block_delta"}\n\n',
+      ": meridian-history-omitted messages=6;of=9\n\n",
+    ].join(""), { headers: { "content-type": "text/event-stream" } }))
+    await (await fetch("http://127.0.0.1:1/v1/messages", { method: "POST", headers: { "x-request-id": "omitted-1" } })).text()
+    stop()
+    expect(seen).toEqual([{ messages: 5, of: 9, tokens: 70 }])
+  })
+})
+
 describe("MeridianTiming.observe", () => {
   test("tells only the watching attempt when its request leaves and its headers arrive", async () => {
     const seen: string[] = []

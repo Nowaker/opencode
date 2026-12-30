@@ -642,6 +642,29 @@ const projected = testEffect(LayerNode.compile(LayerNode.group([routes, SessionP
   [RuntimeFlags.node, RuntimeFlags.layer({ experimentalEventSystem: true })],
 ]))
 
+for (const [name, header, comment, expected] of [
+  ["the header", "messages=2;of=9;tokens=70", undefined, { messages: 2, of: 9, tokens: 70 }],
+  ["the comment, which is final, over the header", "messages=2;of=9;tokens=70", "messages=5;of=9;tokens=90", { messages: 5, of: 9, tokens: 90 }],
+  ["the comment alone", undefined, "messages=5;of=9", { messages: 5, of: 9 }],
+  ["nothing when nothing was left out", undefined, undefined, undefined],
+] as const) projected.live(`a step keeps what Meridian left out of its history: ${name}`, () =>
+  Effect.gen(function* () {
+    const server = yield* serve((request) => new Response(
+      (comment ? `: meridian-history-omitted ${comment}\n\n` : "") + reply("answer"),
+      { headers: { ...sse(request.headers.get("x-request-id") ?? ""), ...(header && { "x-meridian-history-omitted": header }) } },
+    ))
+    yield* provideTmpdirInstance((dir) => Effect.gen(function* () {
+      const { handle, result } = yield* attempt(dir, claude)
+      expect(result).toBe("continue")
+      const stored = yield* Session.Service.use((sessions) => sessions.messages({ sessionID: handle.message.sessionID }))
+      const step = stored.find((message) => message.info.role === "assistant")?.info
+      expect(step?.role === "assistant" && step.historyOmitted).toEqual(expected)
+    }), fixture(server.url, claude)).pipe(
+      Effect.provideService(MeridianRouting.Trust, { claudeInferenceURL: new URL("/v1/messages", server.url).href }),
+    )
+  }),
+)
+
 projected.live("records Meridian's Server-Timing stages under the wait, and the request id never reaches model input", () =>
   Effect.gen(function* () {
     const ids: string[] = []

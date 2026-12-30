@@ -675,6 +675,17 @@ function failedCompaction(stored: SessionV1.WithParts[]) {
   return counted && !counted.summary ? { messages, counted, model: request.model } : undefined
 }
 
+/**
+ * Whether Meridian left old messages out of this step and a compaction would help. It would not when the first step
+ * behind the last summary was cut as well: the conversation did not fit even then.
+ */
+function lostHistory(msgs: SessionV1.WithParts[], step: SessionV1.Assistant) {
+  if (!step.historyOmitted) return false
+  const summary = msgs.findLast(({ info }) => info.role === "assistant" && info.summary && info.finish && !info.error)?.info
+  return !summary || msgs.some(({ info }) => info.role === "assistant" && !info.summary && !info.historyOmitted &&
+    tokenCount(info.tokens) > 0 && compareMessageTime(info, summary) > 0)
+}
+
 function turnAt(msgs: SessionV1.WithParts[]) {
   const latest = MessageV2.latest(msgs)
   const assistantMessage = msgs.findLast((msg) => msg.info.id === latest.assistant?.id)
@@ -5621,9 +5632,11 @@ const layer = Layer.effect(
               mayCompact(lastCounted.tokens, { providerID: model.providerID, modelID: model.id })
             // A switched session would be paused for it, though its steps still fit.
             const summary = sticky ? undefined : yield* compaction.outgrown({ messages: msgs, model, sizes })
-            const summaryDecision = summary?.due === true &&
+            const grown = !!summary &&
               (!compactAgain || !sameRoute(compactAgain.model, { providerID: model.providerID, modelID: model.id }) ||
                 summary.bytes >= compactAgain.bytes)
+            const summaryDecision = grown && summary.due
+            const omittedDecision = grown && cfg.compaction?.auto !== false && lostHistory(msgs, lastCounted)
             yield* compactionDebug({
               event: "overflow_check",
               sessionID,
@@ -5650,6 +5663,8 @@ const layer = Layer.effect(
                 summaryBytes: summary?.bytes ?? null,
                 summaryLimit: summary && Number.isFinite(summary.limit) ? summary.limit : null,
                 summaryDecision,
+                historyOmitted: lastCounted.historyOmitted ?? null,
+                omittedDecision,
                 overflowDecision,
               },
             })
@@ -5662,7 +5677,7 @@ const layer = Layer.effect(
                 tokens: tokenCount(lastCounted.tokens),
                 usable: usableBudget,
               })
-            overflowDecision ||= summaryDecision
+            overflowDecision ||= summaryDecision || omittedDecision
           }
 
           if (!handoff && lastCounted && lastCounted.summary !== true && overflowDecision) {
