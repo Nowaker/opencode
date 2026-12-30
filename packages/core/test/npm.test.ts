@@ -151,4 +151,70 @@ describe("Npm.install", () => {
     await expect(fs.stat(path.join(tmp.path, "node_modules", "prod-pkg"))).resolves.toBeDefined()
     await expect(fs.stat(path.join(tmp.path, "node_modules", "dev-pkg"))).rejects.toThrow()
   })
+
+  for (const [signal, during] of [
+    ["SIGTERM", "the download of a package"],
+    ["SIGTERM", "the read of the package list"],
+    ["SIGHUP", "the download of a package"],
+    ["SIGINT", "the download of a package"],
+  ] as const)
+    test.skipIf(win)(
+      `a process told to stop with ${signal} during ${during} stops, although it has other work`,
+      async () => {
+        await using tmp = await tmpdir()
+        const requested = Promise.withResolvers<void>()
+        const stopped = Promise.withResolvers<void>()
+        using registry = Bun.serve({
+          hostname: "127.0.0.1",
+          port: 0,
+          idleTimeout: 0,
+          async fetch(request, server) {
+            const held = request.url.endsWith(".tgz") === (during === "the download of a package")
+            if (!held)
+              return Response.json({
+                name: "held-pkg",
+                "dist-tags": { latest: "1.0.0" },
+                versions: {
+                  "1.0.0": { name: "held-pkg", version: "1.0.0", dist: { tarball: `${server.url}held-pkg-1.0.0.tgz` } },
+                },
+              })
+            requested.resolve()
+            await stopped.promise
+            return new Response("gone", { status: 404 })
+          },
+        })
+        const dir = path.join(tmp.path, "project")
+        await fs.mkdir(dir)
+        await writePackage(dir, { name: "fixture", dependencies: { "held-pkg": "1.0.0" } })
+        await Bun.write(
+          path.join(dir, ".npmrc"),
+          `registry=${registry.url}\nfetch-retries=0\ncache=${tmp.path}/npm-cache\n`,
+        )
+        const proc = Bun.spawn(
+          [
+            process.execPath,
+            "-e",
+            `
+        import { Npm } from ${JSON.stringify(path.join(import.meta.dir, "../src/npm.ts"))}
+        setInterval(() => {}, 1_000)
+        await Npm.install(${JSON.stringify(dir)}).catch(() => {})
+        console.log("the install ended")
+      `,
+          ],
+          {
+            cwd: path.join(import.meta.dir, ".."),
+            env: { ...process.env, XDG_CACHE_HOME: path.join(tmp.path, "cache") },
+            stdout: "pipe",
+            stderr: "pipe",
+          },
+        )
+        await requested.promise
+        proc.kill(signal)
+        stopped.resolve()
+        const ended = await Promise.race([proc.exited.then(() => true), Bun.sleep(10_000).then(() => false)])
+        if (!ended) proc.kill("SIGKILL")
+        expect({ ended, signal: proc.signalCode }).toEqual({ ended: true, signal })
+      },
+      30_000,
+    )
 })
