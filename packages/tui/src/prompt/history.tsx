@@ -99,7 +99,10 @@ export const { use: usePromptHistory, provider: PromptHistoryProvider } = create
     const scope = () => tuiConfig.prompt?.history_scope ?? PromptHistoryScopeDefault
     const historyPath = path.join(paths.state, "prompt-history.jsonl")
     onMount(async () => {
-      const lines = parsePromptHistory(await readText(historyPath).catch(() => ""), scope())
+      const saved = parsePromptHistory(await readText(historyPath).catch(() => ""), scope())
+      // A prompt sent before this was read stays, whether or not the file has it already.
+      const known = new Set(saved.map((entry) => JSON.stringify(entry)))
+      const lines = retainPromptHistory([...saved, ...unwrap(store.history).filter((entry) => !known.has(JSON.stringify(entry)))], scope())
       setStore("history", lines)
 
       // Rewrite valid retained entries to self-heal corruption and enforce the limit.
