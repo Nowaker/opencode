@@ -20,6 +20,7 @@ function arrive(
   variant?: string,
   withPart = true,
   promptOptions?: Record<string, unknown>,
+  sessionID: string = session.id,
 ) {
   rig.emit({
     id: `evt_${id}_${agent}_${modelID}`,
@@ -37,10 +38,10 @@ function arrive(
       },
     },
   })
-  if (withPart) arrivePart(rig, id)
+  if (withPart) arrivePart(rig, id, false, undefined, undefined, sessionID)
 }
 
-function arrivePart(rig: Rig, messageID: string, ignored = false, text = "Incoming text", more: Record<string, unknown> = {}) {
+function arrivePart(rig: Rig, messageID: string, ignored = false, text = "Incoming text", more: Record<string, unknown> = {}, sessionID: string = session.id) {
   rig.emit({
     id: `evt_part_${messageID}`,
     type: "message.part.updated",
@@ -570,6 +571,24 @@ test("a pick made in a fork without messages stays there", async () => {
   })
 })
 
+test("the first prompt of a session, from another client, leaves a pick made by hand alone until the person goes back", async () => {
+  await withApp({ width: 100, turns: true, choices: true }, async (rig) => {
+    await rig.ready("second answer")
+    const forked = rig.gate(forkPath)
+    await rig.actions("first question")
+    await rig.click("Fork")
+    forked.resolve(json({ ...session, id: forkID }))
+    await shows(rig, forkID)
+    await byHand.agent(rig)
+    arrive(rig, "msg_0010", 10, "build", "other", "high", true, undefined, forkID)
+    await rig.until("the prompt to show", () => rig.frame().includes("Incoming text"))
+    expect(await picked(rig, 1, forkID)).toEqual({ ...initial, agent: "plan" })
+    await rig.press("\t")
+    await rig.until("the footer to show what the session runs on", () => rig.frame().includes("Build · Other"))
+    expect(await picked(rig, 2, forkID)).toEqual(bumped("high"))
+  })
+})
+
 const cycling: Record<string, (rig: Rig) => void | Promise<void>> = {
   "Tab, the agent": (rig) => rig.press("\t"),
   "Ctrl+T, the variant": (rig) => rig.press("\x14"),
@@ -822,6 +841,28 @@ test("a send the server refuses leaves the pick made by hand in force", async ()
     await rig.until("the prompt to reach the server again", () => rig.posts(promptPath) === 2)
     again.resolve(json({ info: { id: "msg_0099" }, parts: [] }))
     expect(rig.bodies(promptPath).at(-1)).toMatchObject({ agent: "plan", model: { modelID: "model" } })
+  })
+})
+
+test.each([[["first", "second"]], [["second", "first"]]])("two sends in a row the server refuses, %p, leave the pick made by hand in force", async (order) => {
+  await withApp({ width: 100, turns: true, choices: true }, async (rig) => {
+    await rig.ready("second answer")
+    await byHand.agent(rig)
+    const answers: Record<string, ReturnType<Rig["gate"]>> = {}
+    for (const [index, text] of ["first", "second"].entries()) {
+      answers[text] = rig.gate(promptPath)
+      // Typed: a plugin may not replace the draft while the first one is on its way.
+      for (const char of text) await rig.press(char)
+      await rig.press(ENTER)
+      await rig.until("the prompt to leave for the server", () => rig.posts(promptPath) === index + 1 && rig.api.prompt.read().input === "")
+    }
+    for (const text of order) {
+      answers[text]!.resolve(json({ name: "PromptAdmissionError", data: { message: "no", possiblyAccepted: false } }, { status: 400 }))
+      await rig.until("the draft to come back", () => rig.api.prompt.read().input.includes(text))
+    }
+    bump(rig, "other", "max")
+    await synced(rig, "other")
+    expect(await picked(rig, 1)).toEqual({ ...initial, agent: "plan" })
   })
 })
 
