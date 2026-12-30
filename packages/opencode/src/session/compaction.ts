@@ -304,7 +304,7 @@ export interface Interface {
     continuationMessageID?: MessageID
     /** The request's time, from a run that knows its history. */
     created?: number
-  }) => Effect.Effect<void, MachineProvenance.ExecutionError>
+  }) => Effect.Effect<MessageID, MachineProvenance.ExecutionError>
   /**
    * Requests a compaction cut at a chosen message: everything older is summarized, everything from the cut on stays
    * as it is. `after` cuts right behind the message; behind the newest one nothing is left to hold back, which is an
@@ -312,7 +312,7 @@ export interface Interface {
    */
   readonly cut: (
     input: CutInput & { agent: string; model: { providerID: ProviderV2.ID; modelID: ModelV2.ID } },
-  ) => Effect.Effect<void, Session.BusyError | CutUnavailable | MachineProvenance.ExecutionError>
+  ) => Effect.Effect<MessageID, Session.BusyError | CutUnavailable | MachineProvenance.ExecutionError>
   /**
    * Fails exactly when `cut` would, storing nothing. A pending revert counts as applied, so a caller checks before it
    * applies one: a refused cut then leaves the reverted messages restorable.
@@ -982,6 +982,7 @@ const layer = Layer.effect(
         ...(input.cut && { cut: input.cut }),
         ...(input.continuationMessageID && { continuation_message_id: input.continuationMessageID }),
       })
+      return msg.id
     })
 
     /** The first message a cut holds back, or nothing for a cut behind the newest one. */
@@ -1026,7 +1027,7 @@ const layer = Layer.effect(
     })
 
     const cut = Effect.fn("SessionCompaction.cut")(function* (input: Parameters<Interface["cut"]>[0]) {
-      yield* create({
+      return yield* create({
         sessionID: input.sessionID,
         agent: input.agent,
         model: input.model,
