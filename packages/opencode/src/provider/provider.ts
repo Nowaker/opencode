@@ -1588,7 +1588,7 @@ export function fromModelsDevProvider(provider: ModelsDev.Provider): Info {
         ...base,
         id: ModelV2.ID.make(id),
         name: `${model.name} ${mode[0].toUpperCase()}${mode.slice(1)}`,
-        cost: opts.cost ? cost(ModelsDev.modeCost(model.cost, opts.cost)) : base.cost,
+        cost: cost(ModelsDev.modeCost(provider.id, model, mode)),
         options: modeOptions(base, opts.provider?.body),
         headers: opts.provider?.headers ?? base.headers,
         ...(opts.provider?.body?.speed === "fast" && { standard: { id: base.id, cost: base.cost } }),

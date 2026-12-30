@@ -123,11 +123,34 @@ export type Model = Schema.Schema.Type<typeof Model>
 type Rates = Omit<typeof Cost.Type, "tiers" | "context_over_200k">
 
 /**
- * The price of a mode (fast, flex, ultrafast). The catalog lists only a mode's rates for short prompts, so its rates
- * for long ones are the model's own, raised or lowered as much as the short ones are.
+ * OpenAI's price for ultrafast on the models the catalog lists it for without one, as a multiple of the model's:
+ * 3 through February 28, 2027, 6 from March 1 (Pacific time).
+ * https://developers.openai.com/api/docs/models/gpt-6.2-sol and gpt-6.2-astra, read on 2026-12-30.
  */
-export function modeCost(base: Model["cost"], mode: typeof Cost.Type): typeof Cost.Type {
-  if (!base) return mode
+const ULTRAFAST_MODELS = ["gpt-6.2-sol", "gpt-6.2-astra"]
+const ULTRAFAST_RISES_AT = Date.parse("2027-03-01T00:00:00-08:00")
+
+function unlistedModeCost(provider: string, model: Model, mode: string, now: number): Rates | undefined {
+  if (provider !== "openai" || mode !== "ultrafast" || !model.cost || !ULTRAFAST_MODELS.includes(model.id)) return
+  const { input, output, cache_read, cache_write } = model.cost
+  const times = now < ULTRAFAST_RISES_AT ? 3 : 6
+  return {
+    input: input * times,
+    output: output * times,
+    ...(cache_read !== undefined && { cache_read: cache_read * times }),
+    ...(cache_write !== undefined && { cache_write: cache_write * times }),
+  }
+}
+
+/**
+ * The price of a model's mode (fast, flex, ultrafast), or the model's own when none is known. The catalog lists only a
+ * mode's rates for short prompts, so its rates for long ones are the model's, raised or lowered as much as the short
+ * ones are.
+ */
+export function modeCost(provider: string, model: Model, name: string, now = Date.now()): Model["cost"] {
+  const base = model.cost
+  const mode = model.experimental?.modes?.[name]?.cost ?? unlistedModeCost(provider, model, name, now)
+  if (!base || !mode) return mode ?? base
   // A rate only one of the two lists rises as the input rate does.
   const scale = (key: keyof Rates, rate: number) => {
     const [from, to] = base[key] && mode[key] !== undefined ? [base[key], mode[key]] : [base.input, mode.input]

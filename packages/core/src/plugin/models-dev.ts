@@ -147,7 +147,7 @@ export const ModelsDevPlugin = define({
               catalog.model.update(providerID, `${model.id}-${mode}`, (draft) =>
                 applyModel(draft, model, {
                   name: modeName(model, mode),
-                  cost: options.cost ? cost(ModelsDev.modeCost(model.cost, options.cost)) : baseCost,
+                  cost: cost(ModelsDev.modeCost(item.id, model, mode)),
                   request: options.provider,
                 }),
               )
