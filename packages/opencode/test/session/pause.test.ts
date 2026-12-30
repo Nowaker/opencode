@@ -301,6 +301,9 @@ const flakyPlugin = LayerNode.make({
 const BeforeRun = Context.Reference("test/BeforeRun", {
   defaultValue: () => Effect.void,
 })
+const AfterRun = Context.Reference("test/AfterRun", {
+  defaultValue: () => Effect.void,
+})
 const BeforeChildren = Context.Reference<(sessionID: SessionID) => Effect.Effect<void>>("test/BeforeChildren", {
   defaultValue: () => () => Effect.void,
 })
@@ -344,7 +347,10 @@ const heldRun = LayerNode.make({
       return SessionRunState.Service.of({
         ...real,
         ensureRunning: (...args) =>
-          Effect.flatMap(BeforeRun, (beforeRun) => beforeRun).pipe(Effect.andThen(real.ensureRunning(...args))),
+          Effect.flatMap(BeforeRun, (beforeRun) => beforeRun).pipe(
+            Effect.andThen(real.ensureRunning(...args)),
+            Effect.ensuring(Effect.flatMap(AfterRun, (afterRun) => afterRun)),
+          ),
       })
     }),
   ).pipe(Layer.provide(SessionRunState.node.implementation as Layer.Layer<SessionRunState.Service>)),
@@ -5353,6 +5359,12 @@ for (const [name, begin] of [
     yield* ctx.prompt.prompt(note)
     return ctx.prompt.sendNow(ctx.chat.id, note.messageID).pipe(Effect.asVoid, Effect.orDie)
   })],
+  ["an approved action's outcome", (ctx: Effect.Success<ReturnType<typeof setup>>) => Effect.succeed(
+    ctx.prompt.settleApprovedAction({
+      sessionID: ctx.chat.id, actionID: "qac_FixtureRun01", messageID: MessageID.ascending(),
+      outcome: { kind: "exited", exitCode: 0, output: "done" },
+    }).pipe(Effect.tap((result) => Effect.sync(() => expect(result.kind).toBe("stored"))), Effect.asVoid),
+  )],
 ] as const)
   it.instance(`Stop just before the run of ${name} begins ends it without a model call`, () =>
     Effect.gen(function* () {
@@ -5360,9 +5372,10 @@ for (const [name, begin] of [
       const sessionID = ctx.chat.id
       yield* ctx.llm.text("the first answer")
       yield* ctx.prompt.prompt(text(sessionID, "the work"))
-      const [reached, go] = yield* Effect.all([Deferred.make<void>(), Deferred.make<void>()])
+      const [reached, go, over] = yield* Effect.all([Deferred.make<void>(), Deferred.make<void>(), Deferred.make<void>()])
       const run = yield* (yield* begin(ctx)).pipe(
         Effect.provideService(BeforeRun, Deferred.succeed(reached, undefined).pipe(Effect.andThen(Deferred.await(go)))),
+        Effect.provideService(AfterRun, Deferred.succeed(over, undefined).pipe(Effect.asVoid)),
         Effect.forkScoped,
       )
       yield* awaitWithTimeout(Deferred.await(reached), "the run was never about to begin", "15 seconds")
@@ -5370,6 +5383,9 @@ for (const [name, begin] of [
       yield* awaitWithTimeout(ctx.prompt.cancel(sessionID, { requester: "tui", endsTurn: true }), "Stop never returned", "15 seconds")
       yield* Deferred.succeed(go, undefined)
       yield* awaitWithTimeout(Fiber.join(run), "the stopped run never returned", "15 seconds")
+      // A send-now and an outcome return before their run is over. The next prompt would join one that still goes.
+      yield* awaitWithTimeout(Deferred.await(over), "the stopped run was never over", "15 seconds")
+      expect(yield* ctx.llm.calls).toBe(1)
 
       const next = text(sessionID, "do this instead")
       const answer = yield* awaitWithTimeout(ctx.prompt.prompt(next), "the next prompt never returned", "15 seconds")
