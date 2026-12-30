@@ -39,7 +39,7 @@ const failed = {
 async function errorOf(provider: keyof typeof models, events: readonly { type: string }[]) {
   try {
     const { stream } = await models[provider](events).doStream({ prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }] })
-    const parts: LanguageModelV3StreamPart[] = await Array.fromAsync(stream)
+    const parts = await Bun.readableStreamToArray<LanguageModelV3StreamPart>(stream)
     return parts.flatMap((part) => (part.type === "error" ? [part.error] : []))[0]
   } catch (error) {
     return error
