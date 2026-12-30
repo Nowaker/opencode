@@ -1883,8 +1883,12 @@ for (const origin of ["human", "machine", undefined] as const) {
   )
 }
 
-for (const what of ["an unpause", "a prompt", "a ! command"] as const)
-  it.instance(`${what} during an undo begins once the undo is over, and without the undone turn`, () =>
+for (const [what, stopped] of (["an unpause", "a prompt", "a ! command"] as const).flatMap(
+  (what) => [[what, false], [what, true]] as const,
+))
+  it.instance(stopped
+    ? `${what} that is stopped while it waits for an undo leaves the undo open`
+    : `${what} during an undo begins once the undo is over, and without the undone turn`, () =>
     Effect.gen(function* () {
       const ctx = what === "an unpause" ? yield* pausedWithThreeCalls() : yield* setup()
       const sessionID = ctx.chat.id
@@ -1912,11 +1916,27 @@ for (const what of ["an unpause", "a prompt", "a ! command"] as const)
       const status = yield* SessionStatus.Service
       yield* pollWithTimeout(
         status.get(sessionID).pipe(Effect.map(({ type }) => type === "busy" || undefined)), "nothing began", "15 seconds")
+      const marked = yield* Effect.acquireRelease(
+        Effect.sync(() => spyOn(SessionAbort, "markCanceled")), (spy) => Effect.sync(() => spy.mockRestore()))
+      // The Stop of a command returns only once the undo is over.
+      const stop = stopped
+        ? yield* ctx.prompt.cancel(sessionID, { requester: "tui", endsTurn: true }).pipe(Effect.forkScoped) : undefined
+      if (stop) yield* pollWithTimeout(
+        Effect.sync(() => marked.mock.calls.length > 0 || undefined), "the Stop never reached it", "15 seconds")
       yield* Deferred.succeed(go, undefined)
       yield* awaitWithTimeout(Fiber.join(undone), "the undo never returned", "15 seconds")
-      yield* awaitWithTimeout(Fiber.join(begun), "what began during the undo never returned", "15 seconds")
+      const ended = yield* awaitWithTimeout(Fiber.await(begun), "what began during the undo never returned", "15 seconds")
+      if (!stopped) expect(Exit.isSuccess(ended)).toBe(true)
+      if (stop) yield* awaitWithTimeout(Fiber.join(stop), "the Stop never returned", "15 seconds")
       yield* idle(sessionID)
 
+      if (stopped) {
+        expect((yield* ctx.sessions.get(sessionID)).revert?.messageID).toBe(turn)
+        expect((yield* ctx.sessions.messages({ sessionID })).some(({ info }) => info.id === turn)).toBe(true)
+        expect(yield* ctx.llm.calls).toBe(1)
+        expect(yield* Effect.promise(() => Bun.file(marker).exists())).toBe(false)
+        return
+      }
       expect((yield* ctx.sessions.get(sessionID)).revert).toBeUndefined()
       expect((yield* ctx.sessions.messages({ sessionID })).some(({ info }) => info.id === turn)).toBe(false)
       expect(yield* ctx.llm.calls).toBe(what === "a prompt" ? 2 : 1)
