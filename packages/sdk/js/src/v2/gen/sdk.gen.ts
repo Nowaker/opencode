@@ -949,7 +949,7 @@ export class Session extends HeyApiClient {
   /**
    * List background work
    *
-   * The bash commands and other tool calls a session runs in the background, oldest first, then the subagents that work for it in the background. Ask after an abort what still runs.
+   * The bash commands and other tool calls a session runs in the background, oldest first, then the subagents that work for it in the background. Of several subagents a plugin started with one call it finds only the one that call names, and none that went on in a new session after a failed model. Ask after an abort what still runs.
    */
   public running<ThrowOnError extends boolean = false>(
     parameters: {
