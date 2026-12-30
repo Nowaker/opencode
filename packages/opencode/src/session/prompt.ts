@@ -1045,6 +1045,7 @@ const layer = Layer.effect(
       starting.add(start)
       return start
     }
+    // Without options, an abort that ends no turn.
     const reach = (start: Starting, options: SessionAbort.CancelOptions | undefined) => {
       start.reached = options?.endsTurn || start.reached === "end" ? "end" : "abort"
     }
@@ -1164,7 +1165,10 @@ const layer = Layer.effect(
 
     // As for `cancel`: a run ended before its first model call has not used up the input a lifted pause left for it.
     const exactAbort: Interface["exactAbort"] = (sessionID, target, fence) =>
-      state.exactAbort(sessionID, target, fence, () => releasedInput.delete(sessionID))
+      state.exactAbort(sessionID, target, fence, () => {
+        releasedInput.delete(sessionID)
+        for (const start of starting) if (start.sessionID === sessionID) reach(start, undefined)
+      })
 
     // As soon as the session's own run has stopped: neither the marks nor the next prompt wait for its subagents to end.
     const markCanceled = (sessionID: SessionID, { entry, pause, starts }: Canceling) =>
@@ -1550,6 +1554,7 @@ const layer = Layer.effect(
         Effect.gen(function* () {
           const markReady = ready.open.pipe(Effect.asVoid)
           const prepare = Effect.gen(function* () {
+            yield* FileWork.over(input.sessionID)
             const ctx = yield* InstanceState.context
             const agent = yield* agents.get(input.agent)
             if (!agent) {
@@ -5179,6 +5184,7 @@ const layer = Layer.effect(
           return copy ? wasRead(copy)
             : run.withdrawn.has(id) || ((run.seen.has(id) || run.summarizing.has(id)) && !behind.has(id))
         }
+        yield* FileWork.over(sessionID)
         const session = yield* sessions.requireExecutionHome(sessionID)
         // A turn can begin without a prompt of its own, such as one that only reads stored notes.
         if (session.revert)

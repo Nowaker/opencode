@@ -104,6 +104,7 @@ From the cluster coordinator `ses_db3847fb5ffejnoEK26vSvBe4c`: undo has to work 
 | `a96227fc0d` | 2026-12-29 | The session diff shows no content of files behind a link | `behind` in `diffFull` in `packages/opencode/src/snapshot/index.ts` |
 | `a63e7a5a7e` | 2026-12-30 | A file behind a link has no line counts in the session diff, or the web app would call its diff too large | `behind` in `diffFull` in `packages/opencode/src/snapshot/index.ts` |
 | `289641f32f` | 2026-12-30 | A diff shows no content of a file that was ignored on either side, also when the undo takes back the rule | `ignoredThen` in `diff` and `diffFull` in `packages/opencode/src/snapshot/index.ts`; "... ignored on only one side" in `snapshot.test.ts`, "the undo of a turn that made git ignore a file ..." in `revert-compact.test.ts` |
+| the commits that add this row | 2026-12-30 | The ignore file of a folder whose name begins with a colon is found | `ignoredThen` in `packages/opencode/src/snapshot/index.ts` |
 
 ## Verification
 

@@ -2435,13 +2435,16 @@ it.instance(
     const tmp = yield* bootstrap()
     yield* write(`${tmp.path}/.env`, "SECRET\n")
     yield* write(`${tmp.path}/.gitignore`, ".env\n")
-    yield* write(`${tmp.path}/sub/key.pem`, "SECRET\n")
-    yield* write(`${tmp.path}/sub/.gitignore`, "*.pem\n")
+    const folders = process.platform === "win32" ? ["sub"] : ["sub", ":odd", "[a] ż"]
+    for (const folder of folders) {
+      yield* write(`${tmp.path}/${folder}/key.pem`, "SECRET\n")
+      yield* write(`${tmp.path}/${folder}/.gitignore`, "*.pem\n")
+    }
     const snapshot = yield* Snapshot.Service
     const hides = yield* snapshot.track()
     // As the undo of a turn that had added the rules.
     yield* rm(`${tmp.path}/.gitignore`)
-    yield* rm(`${tmp.path}/sub/.gitignore`)
+    for (const folder of folders) yield* rm(`${tmp.path}/${folder}/.gitignore`)
     yield* write(`${tmp.path}/sub/new.txt`, "ORDINARY\n")
 
     const diff = yield* snapshot.diff(hides!)
@@ -2453,7 +2456,7 @@ it.instance(
     const shows = yield* snapshot.track()
     for (const [from, to, status] of [[hides, shows, "added"], [shows, hides, "deleted"]] as const) {
       const files = new Map((yield* snapshot.diffFull(from!, to!)).map((item) => [item.file, item]))
-      for (const file of [".env", "sub/key.pem"])
+      for (const file of [".env", ...folders.map((folder) => `${folder}/key.pem`)])
         expect(files.get(file)).toMatchObject({ status, patch: "", additions: 0, deletions: 0 })
       expect(files.get("sub/new.txt")?.patch).toContain("ORDINARY")
     }

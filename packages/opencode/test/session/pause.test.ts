@@ -1883,6 +1883,50 @@ for (const origin of ["human", "machine", undefined] as const) {
   )
 }
 
+for (const what of ["an unpause", "a prompt", "a ! command"] as const)
+  it.instance(`${what} during an undo begins once the undo is over, and without the undone turn`, () =>
+    Effect.gen(function* () {
+      const ctx = what === "an unpause" ? yield* pausedWithThreeCalls() : yield* setup()
+      const sessionID = ctx.chat.id
+      const undo = yield* SessionRevert.Service
+      const events = yield* EventV2Bridge.Service
+      if (what !== "an unpause") {
+        yield* ctx.llm.text("the first answer")
+        yield* ctx.prompt.prompt(text(sessionID, "do the work"))
+      }
+      const turn = (yield* ctx.sessions.messages({ sessionID }))[0]!.info.id
+      const [reached, go] = yield* Effect.all([Deferred.make<void>(), Deferred.make<void>()])
+      // Sent when the files are back and before the undo is stored.
+      const off = yield* events.listen((event) => event.type === Session.Event.Diff.type
+        ? Deferred.succeed(reached, undefined).pipe(Effect.andThen(Deferred.await(go))) : Effect.void)
+      yield* Effect.addFinalizer(() => off)
+      const undone = yield* undo.revert({ sessionID, messageID: turn }).pipe(Effect.forkScoped)
+      yield* awaitWithTimeout(Deferred.await(reached), "the undo never came that far", "15 seconds")
+
+      const marker = path.join(ctx.directory, "marker")
+      if (what === "a prompt") yield* ctx.llm.text("the next answer")
+      const begun = yield* (what === "an unpause" ? ctx.prompt.unpause({ sessionID }).pipe(Effect.asVoid)
+        : what === "a prompt" ? ctx.prompt.prompt(text(sessionID, "do this instead")).pipe(Effect.asVoid)
+        : ctx.prompt.shell({ sessionID, agent: "build", model: ref, command: `echo ran > '${marker}'` }).pipe(Effect.asVoid)
+      ).pipe(Effect.forkScoped)
+      const status = yield* SessionStatus.Service
+      yield* pollWithTimeout(
+        status.get(sessionID).pipe(Effect.map(({ type }) => type === "busy" || undefined)), "nothing began", "15 seconds")
+      yield* Deferred.succeed(go, undefined)
+      yield* awaitWithTimeout(Fiber.join(undone), "the undo never returned", "15 seconds")
+      yield* awaitWithTimeout(Fiber.join(begun), "what began during the undo never returned", "15 seconds")
+      yield* idle(sessionID)
+
+      expect((yield* ctx.sessions.get(sessionID)).revert).toBeUndefined()
+      expect((yield* ctx.sessions.messages({ sessionID })).some(({ info }) => info.id === turn)).toBe(false)
+      expect(yield* ctx.llm.calls).toBe(what === "a prompt" ? 2 : 1)
+      if (what === "a prompt") expect(JSON.stringify((yield* ctx.llm.inputs).at(-1))).not.toContain("do the work")
+      if (what === "a ! command") expect(yield* Effect.promise(() => Bun.file(marker).exists())).toBe(true)
+    }),
+    { git: true },
+    60_000,
+  )
+
 it.instance("a transfer during prompt preparation leaves the pause and armed revert unchanged", () =>
   Effect.gen(function* () {
     const ctx = yield* setup()
@@ -4711,6 +4755,68 @@ for (const [endsTurn, by] of [[true, "a person's Stop"], [false, "an abort"]] as
     { git: true },
     90_000,
   )
+
+it.instance("an exact abort before a resumed subagent has written anything tells the parent that it was stopped", () =>
+  Effect.gen(function* () {
+    const machineId = "exact-abort-machine"
+    yield* machineIs(machineId)
+    const ctx = yield* setup()
+    const root = ctx.chat.id
+    const state = yield* SessionRunState.Service
+    const child = yield* launched(ctx)
+    yield* cutOff(ctx, child)
+    const baseline = OwnerQuiescence.status().active
+    const [chosen, go] = yield* Effect.all([Deferred.make<Runner.ExactTarget>(), Deferred.make<void>()])
+    const unpaused = yield* ctx.prompt.unpause({ sessionID: root }).pipe(
+      Effect.provideService(BeforeGet, Effect.gen(function* () {
+        const target = yield* state.exactTarget(child).pipe(Effect.orDie)
+        if (!target || (yield* Deferred.isDone(chosen))) return
+        yield* Deferred.succeed(chosen, target)
+        yield* Deferred.await(go)
+      }) as Effect.Effect<void>),
+      Effect.forkScoped,
+    )
+    const target = yield* awaitWithTimeout(Deferred.await(chosen), "the run never chose its input", "20 seconds")
+    for (const words of ["parent ack", "unexpected"]) yield* ctx.llm.text(words)
+    const fence = { machineId, authority: { kind: "execution", epoch: 0 }, deadlineMs: Number.MAX_SAFE_INTEGER } as const
+    expect(yield* ctx.prompt.exactAbort(child, target, fence)).toEqual({ kind: "accepted" })
+    yield* Deferred.succeed(go, undefined)
+    yield* Fiber.join(unpaused)
+    yield* ownerSettled(baseline)
+    yield* idle(root)
+    expect(taskNews(yield* ctx.sessions.messages({ sessionID: root }))).toEqual([STOPPED])
+    expect(yield* ctx.llm.calls).toBe(2)
+  }),
+  { git: true },
+  60_000,
+)
+
+fileBacked.instance("a Stop while a /compact waits for another process's write leaves the undo open", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const sessionID = ctx.chat.id
+    const undo = yield* SessionRevert.Service
+    const { info } = yield* ctx.prompt.prompt(text(sessionID, "undone", { noReply: true }))
+    yield* undo.revert({ sessionID, messageID: info.id, files: false })
+    const writer = yield* newSqlite(yield* databaseFile)
+    let stopped = false
+    const waiting = yield* Deferred.make<void>()
+    const off = DatabaseTransaction.observeWait(() => {
+      Effect.runSync(Deferred.succeed(waiting, undefined))
+      return () => {}
+    })
+    yield* Effect.addFinalizer(() => Effect.sync(off))
+    writer.run("BEGIN IMMEDIATE")
+    const settled = yield* undo.settle(sessionID, () => stopped).pipe(Effect.forkScoped)
+    yield* awaitWithTimeout(Deferred.await(waiting), "it never waited for the writer", "15 seconds")
+    stopped = true
+    writer.run("ROLLBACK")
+    yield* awaitWithTimeout(Fiber.join(settled), "it never came to an end", "15 seconds")
+    expect((yield* ctx.sessions.get(sessionID)).revert?.messageID).toBe(info.id)
+  }),
+  { git: true },
+  60_000,
+)
 
 it.instance("a person's Stop by run name, before a resumed subagent has read anything, gives the parent no old answer", () =>
   Effect.gen(function* () {

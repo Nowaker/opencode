@@ -60,7 +60,7 @@ export interface Interface {
   /** `cleanup` of the session as it is stored, in a transaction of its own, so that no message stored meanwhile is lost. */
   readonly settle: (
     sessionID: SessionID,
-    /** Asked once an undo or a redo that is still at work is over. When it holds, the revert stays open. */
+    /** Asked once an undo or a redo that is still at work is over and nobody else writes. When it holds, the revert stays open. */
     unless?: () => boolean,
   ) => Effect.Effect<void, MessageHistoryState.Error>
   /** Lets a pending revert stand beside a message about to be stored that starts no turn. The revert does not take it. */
@@ -468,8 +468,13 @@ const layer = Layer.effect(
     // It deletes messages, so it waits for an undo or a redo that still reads them.
     const settle = Effect.fnUntraced(function* (sessionID: SessionID, unless?: () => boolean) {
       yield* FileWork.hold(sessionID)
-      if (unless?.()) return
-      yield* inTransaction(sessionID, sessions.get(sessionID).pipe(Effect.orDie, Effect.flatMap(cleanup)))
+      yield* inTransaction(
+        sessionID,
+        sessions.get(sessionID).pipe(
+          Effect.orDie,
+          Effect.flatMap((session) => (unless?.() ? Effect.void : cleanup(session))),
+        ),
+      )
     }, Effect.scoped)
 
     const apply = Effect.fn("SessionRevert.apply")(function* (input: { sessionID: SessionID }) {
