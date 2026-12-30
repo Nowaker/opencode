@@ -2424,7 +2424,7 @@ it.instance(
     const files = new Map((yield* snapshot.diffFull(before!, after!)).map((item) => [item.file, item]))
     expect(files.get("a.txt")?.patch).toContain("+CHANGED")
     expect(files.has(".env")).toBe(false)
-    expect(files.get("config/keys.txt")).toMatchObject({ status: "deleted", patch: "" })
+    expect(files.get("config/keys.txt")).toMatchObject({ status: "deleted", patch: "", additions: 0, deletions: 0 })
   }),
   { git: true },
 )

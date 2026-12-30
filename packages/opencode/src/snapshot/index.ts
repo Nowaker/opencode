@@ -1300,9 +1300,10 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
                 rows.length = 0
                 rows.push(...filtered)
               }
-              // Git cannot tell whether it ignores a file behind a link, so such a file is only named, like a binary one.
+              // Git cannot tell whether it ignores a file behind a link, so such a file is only named, like a binary one. With
+              // its counts, the web app would say that its diff is too large.
               const behind = new Set(yield* behindLinks(rows.map((r) => r.file)))
-              for (const row of rows) if (behind.has(row.file)) row.binary = true
+              for (const row of rows) if (behind.has(row.file)) Object.assign(row, { binary: true, additions: 0, deletions: 0 })
 
               const step = 100
               let left = maxPatchBytes
