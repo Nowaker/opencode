@@ -776,7 +776,7 @@ describe("background activity", () => {
     ),
   )
 
-  it.instance("an owner that fails as it is told of a stop keeps nobody from being told, nor the stop from going on", () =>
+  it.instance("an owner that fails as it is told of a stop keeps nobody from being told, viewers included, nor the stop from going on", () =>
     withPlugin(
       `export default { id: "owner", async server() {
         const told = []
@@ -793,7 +793,9 @@ describe("background activity", () => {
       } }`,
       Effect.gen(function* () {
         const activity = yield* BackgroundActivity.Service
+        const viewers = yield* toldViewers
         yield* activity.quiet(sessionID, new Map([["bg_1", "first"], ["bg_2", undefined]]))
+        yield* viewers.count(1)
         expect(yield* activity.list(sessionID)).toMatchObject([{ title: "bg_1,bg_2" }])
       }),
     ),
