@@ -90,7 +90,9 @@ Vibeterm marks the Meridian providers it generates with `settings.meridian: true
 - Scratch build `opencode v2.6.5-vt-69-748a86ceb7`: `vibeterm-v2-probe` 13/13. Tools' `native-meridian-providers.runtime.test.ts` (`7e95522cf3`) 2/0, all 13 provider cases included. OMO `4ca95dd80a`: six foreground probes pass, parity 35 covered, 0 failed, 9 skipped.
 - Request bodies of the 13 cases, pre-merge build against this one: the Claude requests have the same fields. No new top-level field on the ChatGPT requests either. There `instructions` is gone, because upstream sends the system prompt as a developer message in `input` (`7ca7b3feba`, `de291ab7b1`), and tools gain the Responses API's `format` (freeform tools with a grammar). These requests went to a fake Meridian.
 - Real turns on the same build through the NAS's Meridian (`hrd_myadlrtie16e3ebda5`), five requests, all HTTP 200: `openai-meridian` with `gpt-6-luna` called `patch` as a grammar tool, got its result back and answered a follow-up turn; `anthropic` with `claude-haiku-5-5` ran one `write` call and answered. Other models and a generated Claude provider were not tried on the real service.
-- Outside review: pending when this was written.
+- Outside review by [`ses_d3a0adb81ffeHTKcNzq6lvIRc6`](https://portal.vibeterm.nas.ts.nowaker.net/session/ses_d3a0adb81ffeHTKcNzq6lvIRc6), 2026-12-30, of `2c6a77b797..5ff17d2139`: clear, no blockers, by reading only. Two points to know:
+  - A package that OpenCode still loads through the AI SDK gets every setting, the marker included, because `aisdk.ts` passes them all on. The generated providers can't get there, since `@ai-sdk/anthropic` and `@ai-sdk/openai` map to native packages; only a pinned provider given another package by hand would.
+  - Since `d5df487f20`, any new setting that Vibeterm adds to a generated provider is sent until it is listed in `OPTIONS` too. A comment that says so is committed in Tools' `_lib/meridian-profile-models/native.ts` (`3053b0b86c`), not landed when this was written.
 
 ## Features touched
 
