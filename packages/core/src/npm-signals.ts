@@ -16,6 +16,8 @@ const exitHooks = () => {
 const end = (signal: Signal) => {
   for (const item of listeners) process.removeListener(item.signal, item.listener)
   listeners = []
+  // Whoever began to listen during the install has had the signal already.
+  if (process.listenerCount(signal) > exitHooks()) return
   process.kill(process.pid, signal)
 }
 
