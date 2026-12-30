@@ -35,6 +35,7 @@ import type { SQL } from "drizzle-orm"
 import { MessageTable, PartTable, SessionTable } from "@opencode-ai/core/session/sql"
 import { ProjectTable } from "@opencode-ai/core/project/sql"
 import { MessageV2 } from "./message-v2"
+import { SessionAbort } from "./abort"
 import { MachineProvenance } from "./machine-provenance"
 import { hasApprovedCallbackClaim, mergeMetadata } from "@opencode-ai/schema/machine-provenance"
 import { MovedPromptAliases } from "./moved-prompt-aliases"
@@ -59,6 +60,7 @@ import { RuntimeFlags } from "@/effect/runtime-flags"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
 import { SessionMessage } from "@opencode-ai/schema/session-message"
+import type { SessionPauseEvent } from "@opencode-ai/schema/session-pause-event"
 
 const parentTitlePrefix = "New session - "
 const childTitlePrefix = "Child session - "
@@ -89,6 +91,7 @@ export function fromRow(row: SessionRow): Info {
         partID: row.revert.partID ? PartID.make(row.revert.partID) : undefined,
         snapshot: row.revert.snapshot,
         diff: row.revert.diff,
+        kept: row.revert.kept?.map((id) => MessageID.make(id)),
       }
     : undefined
   return {
@@ -164,6 +167,7 @@ export function toRow(info: Info) {
           partID: info.revert.partID,
           snapshot: info.revert.snapshot,
           diff: info.revert.diff,
+          kept: info.revert.kept?.map((id) => SessionMessage.ID.make(id)),
         }
       : null,
     permission: info.permission,
@@ -226,7 +230,9 @@ export function withoutRoutingJournals(metadata: Info["metadata"]) {
   return { ...rest, vibeterm }
 }
 
-function forkMetadata(metadata: Info["metadata"], sessionId: SessionID, forkedFrom: SessionID) {
+type ForkAsked = { readonly route: string; readonly messageId?: MessageID }
+
+function forkMetadata(metadata: Info["metadata"], sessionId: SessionID, forkedFrom: SessionID, asked?: ForkAsked) {
   const result = structuredClone(metadata) ?? {}
   const lineage: unknown = result.vibeterm?.lineage
   result.vibeterm = {
@@ -240,12 +246,16 @@ function forkMetadata(metadata: Info["metadata"], sessionId: SessionID, forkedFr
         : {}),
     },
   }
+  // Only the caller knows what made this copy; the source's own record says how the source was made.
+  delete result.vibeterm.copyRequest
+  if (asked) result.vibeterm.copyRequest = { sessionId, ...asked }
   delete result.vibeterm.lastExecution
   delete result.vibeterm.transferHome
   delete result.vibeterm.transferPending
   delete result.vibeterm.transferReplica
   // A pause belongs to the session that was paused, never to its copy.
   delete result.pause
+  delete result.parkedChildResubmissions
   return result
 }
 
@@ -292,6 +302,9 @@ const Revert = Schema.Struct({
   partID: optional(PartID),
   snapshot: optional(Schema.String),
   diff: optional(Schema.String),
+  kept: optional(Schema.Array(MessageID)).annotate({
+    description: "Messages stored since the revert that start no turn, such as notices. They are not part of it and stay",
+  }),
 })
 
 export const Model = Schema.Struct({
@@ -391,6 +404,11 @@ export const ForkInput = Schema.Struct({
   ),
   permission: Schema.optional(
     PermissionV1.Ruleset.annotate({ description: "Permission rules of the copy, as session.create takes them. None when omitted." }),
+  ),
+  route: Schema.optional(
+    Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(128)).annotate({
+      description: "What asks for the copy, such as tui:fork-dialog, kept in the copy's metadata. Defaults to http.",
+    }),
   ),
 })
 export type ForkInput = Schema.Schema.Type<typeof ForkInput>
@@ -496,14 +514,20 @@ export const getUsage = (input: { model: Provider.Model; usage: Usage; metadata?
     },
   }
 
+  // Only the answer's own `usage.speed` proves that Claude fast mode ran, so an answer without it is priced as
+  // regular. It names no model either: what ran is recorded only when the answer said it.
+  const standard = input.model.standard
+  const answered = input.metadata?.["anthropic"]?.["usage"]
+  const speed = isRecord(answered) ? answered.speed : undefined
+  const cost = standard && speed !== "fast" ? standard.cost : input.model.cost
+  const effectiveModelID =
+    standard && (speed === "fast" ? input.model.id : speed === "standard" ? ModelV2.ID.make(standard.id) : undefined)
   const contextTokens = inputTokens
   const costInfo =
-    input.model.cost?.tiers
+    cost?.tiers
       ?.filter((item) => item.tier.type === "context" && contextTokens > item.tier.size)
       .sort((a, b) => b.tier.size - a.tier.size)[0] ??
-    (input.model.cost?.experimentalOver200K && contextTokens > 200_000
-      ? input.model.cost.experimentalOver200K
-      : input.model.cost)
+    (cost?.experimentalOver200K && contextTokens > 200_000 ? cost.experimentalOver200K : cost)
   const totalNanoAiu = input.metadata?.["copilot"]?.["totalNanoAiu"]
   return {
     cost:
@@ -521,6 +545,7 @@ export const getUsage = (input: { model: Provider.Model; usage: Usage; metadata?
               .toNumber(),
           ),
     tokens,
+    ...(effectiveModelID && { effectiveModelID }),
   }
 }
 
@@ -561,6 +586,7 @@ export interface Interface {
   readonly setMetadata: (input: typeof SetMetadataInput.Type) => Effect.Effect<void>
   readonly recordPromptMoves: (sessionID: SessionID, moves: ReadonlyMap<string, MessageID>) => Effect.Effect<void>
   readonly finishPromptMoves: (sessionID: SessionID, targets: ReadonlySet<MessageID>) => Effect.Effect<void>
+  readonly setPauseMetadata: (sessionID: SessionID, pause: SessionPauseEvent.Info | null, options?: { readonly touch?: false }) => Effect.Effect<void>
   readonly setCybersecPreservation: (input: {
     readonly sessionID: SessionID
     readonly preference: CybersecPreservation.Preference
@@ -699,6 +725,7 @@ const layer: Layer.Layer<
       path?: string
       metadata?: typeof Metadata.Type
       forkedFrom?: SessionID
+      forkAsked?: ForkAsked
       permission?: PermissionV1.Ruleset
     }) {
       const ctx = yield* InstanceState.context
@@ -717,7 +744,7 @@ const layer: Layer.Layer<
         title: input.title ?? (input.parentID ? childTitlePrefix : parentTitlePrefix) + new Date().toISOString(),
         agent: input.agent,
         model: input.model,
-        metadata: input.forkedFrom ? forkMetadata(metadata, id, input.forkedFrom) : metadata,
+        metadata: input.forkedFrom ? forkMetadata(metadata, id, input.forkedFrom, input.forkAsked) : metadata,
         permission: input.permission ? [...input.permission] : undefined,
         cost: 0,
         tokens: EmptyTokens,
@@ -928,7 +955,10 @@ const layer: Layer.Layer<
         // The event takes a format only as an instance of its class, and one read back from the database is plain.
         const info = msg.role === "user" && msg.format ? { ...msg, format: decodeFormat(msg.format) } : msg
         yield* events.publish(SessionV1.Event.MessageUpdated, { sessionID: msg.sessionID, info }, {
-          commit: () => DatabaseTransaction.afterCommit(Effect.sync(() => MessageV2.forgetInfo(msg.id))),
+          commit: () => DatabaseTransaction.afterCommit(Effect.sync(() => {
+            MessageV2.forgetInfo(msg.id)
+            SessionAbort.noteStored(msg.sessionID, msg.time.created)
+          })),
         })
         return msg
       }).pipe(Effect.withSpan("Session.updateMessage"))
@@ -1014,6 +1044,32 @@ const layer: Layer.Layer<
       yield* MessageHistoryState.assertWritable(original)
       if (input.id && Option.isSome(yield* get(input.id).pipe(Effect.option)))
         return yield* Effect.die(new Error(`Session already exists: ${input.id}`))
+      const msgs = yield* messages({ sessionID: input.sessionID, includeDiffBodies: true })
+      // A message that is gone cuts nothing: everything is copied, and the record names no cut.
+      const target = input.messageID ? msgs.findIndex((msg) => msg.info.id === input.messageID) : msgs.length
+      const copied = msgs.slice(0, target < 0 ? msgs.length : target)
+      const context =
+        input.history === "context" ? new Set(MessageV2.filterCompacted([...copied].reverse()).map((msg) => msg.info.id)) : undefined
+      const eligible = copied.filter((msg) =>
+        input.unsettled !== "exclude" || msg.info.role !== "assistant" || msg.info.time.completed,
+      )
+      const originals = new Set<MessageID>()
+      const dependencies = new Set<MessageID>()
+      for (const { info } of eligible) {
+        if (info.role !== "user") continue
+        if (!info.resubmittedFrom) {
+          originals.add(info.id)
+          continue
+        }
+        if (context && !context.has(info.id)) continue
+        if (!originals.has(info.resubmittedFrom))
+          return yield* Effect.die(new Error(`Cannot fork message ${info.id}: original prompt ${info.resubmittedFrom} is not available before it`))
+        if (context && !context.has(info.resubmittedFrom)) dependencies.add(info.resubmittedFrom)
+      }
+      // Keep an omitted original available by ID, but not as a separate turn in the model context.
+      const selected = eligible.filter(({ info }) => !context || context.has(info.id) || dependencies.has(info.id))
+      if (dependencies.size && MessageV2.filterCompacted([...selected].reverse()).some(({ info }) => dependencies.has(info.id)))
+        return yield* Effect.die(new Error("Cannot fork context: an original prompt needed by a resubmission would become visible"))
       const title = input.title ?? getForkedTitle(original.title)
       const session = yield* createNext({
         id: input.id,
@@ -1025,19 +1081,13 @@ const layer: Layer.Layer<
         title,
         metadata: original.metadata,
         forkedFrom: input.sessionID,
+        forkAsked: input.route ? { route: input.route, ...(input.messageID && target >= 0 && { messageId: input.messageID }) } : undefined,
       })
-      const msgs = yield* messages({ sessionID: input.sessionID, includeDiffBodies: true })
       const idMap = new Map<string, MessageID>()
-      const target = input.messageID ? msgs.findIndex((msg) => msg.info.id === input.messageID) : msgs.length
       const settledAt = Date.now()
-      const copied = msgs.slice(0, target < 0 ? msgs.length : target)
-      const context =
-        input.history === "context" ? new Set(MessageV2.filterCompacted([...copied].reverse()).map((msg) => msg.info.id)) : undefined
 
-      for (const msg of copied) {
-        if (context && !context.has(msg.info.id)) continue
+      for (const msg of selected) {
         const streaming = msg.info.role === "assistant" && !msg.info.time.completed
-        if (streaming && input.unsettled === "exclude") continue
         const settle = streaming && input.unsettled === "settle"
         const newID = MessageID.ascending()
         idMap.set(msg.info.id, newID)
@@ -1047,6 +1097,9 @@ const layer: Layer.Layer<
         const cloned = yield* updateMessage({
           ...msg.info,
           ...(msg.info.role === "user" && { promptOrigin: MessageV2.storedPromptOrigin(msg.info) }),
+          ...(msg.info.role === "user" && msg.info.resubmittedFrom && {
+            resubmittedFrom: idMap.get(msg.info.resubmittedFrom),
+          }),
           ...(msg.info.role === "assistant" && { cost: 0, tokens: zeroTokens(msg.info.tokens) }),
           ...(settle && { time: { ...msg.info.time, completed: settledAt } }),
           sessionID: session.id,
@@ -1083,11 +1136,12 @@ const layer: Layer.Layer<
       batch = DatabaseTransaction.batch,
     ) => live.guard(sessionID, batch(db, work)).pipe(Effect.orDie)
 
-    const publishPatch = (sessionID: SessionID, info: Patch, when?: (current: Info) => boolean) =>
+    const publishPatch = (sessionID: SessionID, update: Patch | ((current: Info) => Patch), when?: (current: Info) => boolean) =>
       Effect.gen(function* () {
         // The full-row projector must use a snapshot read under the same write lock.
         const current = yield* get(sessionID)
         if (when && !when(current)) return false
+        const info = typeof update === "function" ? update(current) : update
         const next: Info = {
           ...current,
           ...info,
@@ -1259,6 +1313,12 @@ const layer: Layer.Layer<
         const metadata = MovedPromptAliases.finish(current.metadata, targets)
         if (metadata) yield* publishPromptMoves(current, metadata)
       }))
+
+    const setPauseMetadata: Interface["setPauseMetadata"] = (sessionID, pause, options) =>
+      writeSession(sessionID, publishPatch(sessionID, (current) => ({
+        metadata: { ...current.metadata, pause },
+        ...(options?.touch !== false && { time: { updated: Date.now() } }),
+      }))).pipe(Effect.asVoid)
 
     const setCybersecPreservation: Interface["setCybersecPreservation"] = (input) =>
       live.guard(
@@ -1514,6 +1574,7 @@ const layer: Layer.Layer<
       setMetadata,
       recordPromptMoves,
       finishPromptMoves,
+      setPauseMetadata,
       setCybersecPreservation,
       updateAutoSwitch,
       updateNextTurn,

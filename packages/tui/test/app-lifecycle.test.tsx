@@ -7,6 +7,7 @@ import { Global } from "@opencode-ai/core/global"
 import { createTuiResolvedConfig } from "./fixture/tui-runtime"
 import { createEventSource, createFetch, directory, json } from "./fixture/tui-sdk"
 import { wait } from "./fixture/prompt-app"
+import { whileRunning } from "./fixture/prompt-submission"
 
 test("SIGHUP clears title and disposes scoped resources once", async () => {
   const setup = await createTestRenderer({ width: 80, height: 24, useThread: false })
@@ -129,6 +130,26 @@ for (const terminal of ["open", "closed"]) test(`app.exit prints the session epi
     if (!setup.renderer.isDestroyed) setup.renderer.destroy()
     mock.restore()
   }
+})
+
+test("an exit waits for a prompt being stored, and a plugin shutting down still finds the unsent text", async () => {
+  const texts: string[] = []
+  const waited: boolean[] = []
+  await whileRunning({
+    onDispose: (api) => texts.push(api.prompt.read().input),
+    onExit: (waits) => waited.push(waits),
+  }, async (rig) => {
+    rig.submit("sent")
+    await rig.post()
+    rig.input.pressKey("h")
+    rig.input.pressKey("i")
+    await rig.advance(0)
+  })
+  expect(texts).toEqual(["hi"])
+  expect(waited).toEqual([true])
+
+  await whileRunning({ onExit: (waits) => waited.push(waits) }, async () => {})
+  expect(waited).toEqual([true, false])
 })
 
 test("retire seals the mounted home composer permanently before renderer exit and plugin disposal", async () => {

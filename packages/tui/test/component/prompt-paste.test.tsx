@@ -281,3 +281,12 @@ test.each([16, 24, 60])("a 50-line paste keeps the buttons on screen at %i rows"
     { height },
   )
 })
+
+test("a tmux fence written between two pieces of a paste is not pasted", async () => {
+  await withPrompt(async (rig) => {
+    const fence = `\x1b]9997;fence;${"0123456789abcdef".repeat(2)}\x1b\\`
+    await rig.press(`\x1b[200~first ${fence}second\x1b[201~`)
+    await wait(() => rig.text() !== "")
+    expect(rig.text().trim()).toBe("first second")
+  })
+})

@@ -248,6 +248,7 @@ export type Session = {
     partID?: string
     snapshot?: string
     diff?: string
+    kept?: Array<string>
   }
 }
 
@@ -294,7 +295,9 @@ export type UserMessage = {
   role: "user"
   promptOrigin?: PromptOrigin
   promptOptions?: PromptOptions
+  resubmittedFrom?: string
   noReply?: boolean
+  profileChosen?: true
   time: {
     created: number
   }
@@ -346,6 +349,7 @@ export type MessageAbortedError = {
     cause?: "cancel" | "dispose" | "killed"
     dispose?: "exit" | "reload" | "config" | "api"
     requester?: "tui" | "tui-revert" | "api"
+    endsTurn?: boolean
   }
 }
 
@@ -436,6 +440,10 @@ export type AssistantMessage = {
    * A person ended the turn at this step, which has no error to say so: 'reject' by rejecting a permission or dismissing a question, 'cancel' by interrupting it before the next step. Absent when that is not known. Never sent to the model.
    */
   ended?: "cancel" | "reject"
+  /**
+   * On a Claude fast mode model: the model the latest step ran as, which is not `modelID`, the one asked for, when the provider answered at regular speed. Absent when that answer did not say. `cost` sums the steps, each at its own price.
+   */
+  effectiveModelID?: string
   /**
    * The x-request-id of each Meridian request behind this message, keying Meridian's telemetry. Display only; never sent to the model.
    */
@@ -642,6 +650,10 @@ export type StepFinishPart = {
       write: number
     }
   }
+  /**
+   * On a Claude fast mode model: the model the answer says this step ran as, fast or regular. Absent when the answer did not say; such a step is priced as regular.
+   */
+  effectiveModelID?: string
 }
 
 export type SnapshotPart = {
@@ -780,6 +792,7 @@ export type SessionPause = {
   state: "pending" | "paused"
   source: SessionPauseSource
   reason?: string
+  until?: number
   stoppedAt?: number
   cutTurn?: boolean
   root?: string
@@ -789,10 +802,28 @@ export type SessionPause = {
   }
   held?: Array<SessionPauseHeld>
   error?: SessionPauseRefusal
+  recovery?: "never-dispatched" | "outcome-unknown" | "source-changed"
   waiter?: {
     owner: string
     pid: number
     host: string
+    machineId?: string
+    startedAt?: number
+    boot?: {
+      id: string
+      startTicks: number
+    }
+  }
+  runner?: {
+    owner: string
+    pid: number
+    host: string
+    machineId?: string
+    startedAt?: number
+    boot?: {
+      id: string
+      startTicks: number
+    }
   }
 }
 
@@ -2461,6 +2492,40 @@ export type Model = {
       [key: string]: unknown
     }
   }
+  /**
+   * On a Claude fast mode model: the regular model, whose price a step pays unless its answer says it ran fast.
+   */
+  standard?: {
+    id: string
+    cost: {
+      input: number
+      output: number
+      cache: {
+        read: number
+        write: number
+      }
+      tiers?: Array<{
+        input: number
+        output: number
+        cache: {
+          read: number
+          write: number
+        }
+        tier: {
+          type: "context"
+          size: number
+        }
+      }>
+      experimentalOver200K?: {
+        input: number
+        output: number
+        cache: {
+          read: number
+          write: number
+        }
+      }
+    }
+  }
 }
 
 export type Provider = {
@@ -2596,6 +2661,7 @@ export type GlobalSession = {
     partID?: string
     snapshot?: string
     diff?: string
+    kept?: Array<string>
   }
   project: ProjectSummary | null
 }
@@ -2615,6 +2681,7 @@ export type BackgroundCall = {
    */
   leftByStop: boolean
   childSessionID?: string
+  run?: string
 }
 
 export type BackgroundCallStopped = {
@@ -2632,10 +2699,12 @@ export type BackgroundCallStopped = {
    */
   leftByStop: boolean
   childSessionID?: string
+  run?: string
   /**
    * True for a command whose process is gone, for a call that had ended by itself and for a subagent whose turn is over. Otherwise it was only told to stop: a command or a subagent had not ended after 10 seconds, and another tool can ignore it
    */
   ended: boolean
+  continued?: boolean
 }
 
 export type McpResource = {
@@ -3877,6 +3946,7 @@ export type RevertState = {
   snapshot?: string
   diff?: string
   files?: Array<FileDiff>
+  kept?: Array<string>
 }
 
 export type PermissionV2Source = {
@@ -8352,6 +8422,7 @@ export type GlobalHealthResponses = {
     "inbox.admission.unpaused-guard.v1"?: true
     "session.unpause.archived-guard.v2"?: true
     "session.auto-switch.continues-after-tool-call.v1"?: true
+    "session.pause.until.v1"?: true
   }
 }
 
@@ -9074,7 +9145,13 @@ export type ExperimentalSessionRunningResponse =
 
 export type ExperimentalSessionStopLeftData = {
   body?: {
-    calls?: Array<string>
+    calls?: Array<
+      | string
+      | {
+          id: string
+          run?: string
+        }
+    >
   }
   path: {
     sessionID: string
@@ -11731,6 +11808,10 @@ export type SessionForkData = {
      */
     title?: string
     permission?: PermissionRuleset
+    /**
+     * What asks for the copy, such as tui:fork-dialog, kept in the copy's metadata. Defaults to http.
+     */
+    route?: string
   }
   path: {
     sessionID: string
@@ -12510,6 +12591,7 @@ export type SessionPauseData = {
   body?: {
     source?: SessionPauseSource
     reason?: string
+    until?: number
     /**
      * Text of the user-only notice, used as given. opencode writes one when omitted.
      */

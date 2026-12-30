@@ -33,6 +33,9 @@ const MatrixConfig = Context.Reference<ConfigV1.Info>("test/AutoSwitchMatrixConf
 /** What a plugin adds to the headers of each request to that provider. */
 const PluginHeaders = Context.Reference<{ readonly providerID?: string; readonly headers?: Record<string, string> }>(
   "test/AutoSwitchMatrixPluginHeaders", { defaultValue: () => ({}) })
+/** Runs while a request to that provider is put together, before it is asked whether it may still go. */
+const BeforeRequest = Context.Reference<(providerID: string) => Effect.Effect<void>>(
+  "test/AutoSwitchMatrixBeforeRequest", { defaultValue: () => () => Effect.void })
 const plugin = Layer.succeed(Plugin.Service, Plugin.Service.of({
   init: () => Effect.void,
   list: () => Effect.succeed([]),
@@ -40,6 +43,7 @@ const plugin = Layer.succeed(Plugin.Service, Plugin.Service.of({
     if (name !== "chat.headers") return output
     const added = yield* PluginHeaders
     const { model } = input as { model: { providerID: string } }
+    yield* (yield* BeforeRequest)(model.providerID)
     return model.providerID === added.providerID ? { ...output, headers: { ...(output as { headers: object }).headers, ...added.headers } } : output
   }),
 } satisfies Plugin.Interface))
@@ -97,6 +101,8 @@ const setup = Effect.fnUntraced(function* (fixtureOptions: {
   readonly manualThinking?: boolean
   /** The switch is turned off once this provider got its first request. */
   readonly oneStepAway?: "openai" | "anthropic"
+  /** The session is a subagent's. Its run waits while it is parked, so fork the prompt. */
+  readonly child?: boolean
   readonly port?: number
   readonly compaction?: ConfigV1.Info["compaction"]
   readonly queuedPrompts?: ConfigV1.Info["queued_prompts"]
@@ -168,7 +174,8 @@ const setup = Effect.fnUntraced(function* (fixtureOptions: {
   } satisfies Partial<ConfigV1.Info>
   const sessions = yield* Session.Service
   const prompts = yield* SessionPrompt.Service
-  const session = yield* sessions.create({ title: "Meridian routing matrix", permission: [{ permission: "*", pattern: "*", action: "allow" }] })
+  const parent = fixtureOptions.child ? yield* sessions.create({ title: "Parent" }) : undefined
+  const session = yield* sessions.create({ parentID: parent?.id, title: "Meridian routing matrix", permission: [{ permission: "*", pattern: "*", action: "allow" }] })
     .pipe(Effect.provideService(MatrixConfig, config))
   const run = <A, E, R>(work: Effect.Effect<A, E, R>, owner: SessionID | undefined = session.id) => work.pipe(
     Effect.provideService(MatrixConfig, config),
@@ -710,6 +717,25 @@ for (const { name, home, away, homeWire, awayWire } of directions) {
     expectAnswer(yield* ctx.submit({ ...next, unpause: true }), away, next.messageID, "Second answered there")
     expectPosts(ctx.fixture, [paths[homeWire], paths[homeWire], paths[awayWire], paths[awayWire]])
     expect(yield* pauses.get(ctx.sessionID)).toBeUndefined()
+  }))
+
+  it.instance(`a ${name} session on the other side goes on as an unpause chose while its next request was put together`, () => Effect.gen(function* () {
+    const ctx = yield* setup({ when: "out" })
+    ctx.fixture.enqueue(homeWire, refusal, "Went on as chosen")
+    ctx.fixture.enqueue(awayWire, { tool: todo }, "Went on there")
+    const prompts = yield* SessionPrompt.Service
+    const chosen = { agent: "plan", model: { providerID: home.providerID, modelID: home.modelID, variant: home.variant } }
+    let chose = false
+    const first = submission(ctx.sessionID, home, "First.")
+    const result = yield* ctx.submit(first).pipe(Effect.provideService(BeforeRequest, (providerID) => Effect.gen(function* () {
+      if (chose || providerID !== away.providerID || !ctx.fixture.captured.some((request) => request.wire === awayWire)) return
+      chose = true
+      yield* ctx.run(prompts.pause({ sessionID: ctx.sessionID }))
+      yield* ctx.run(prompts.unpause({ sessionID: ctx.sessionID, selection: chosen })).pipe(Effect.orDie)
+    })))
+    expect(chose).toBe(true)
+    expect(result.info).toMatchObject({ role: "assistant", parentID: first.messageID, agent: "plan", finish: "stop" })
+    expect(yield* (yield* SessionPause.Service).get(ctx.sessionID)).toBeUndefined()
   }))
 
   for (const queuedPrompts of ["next_step", "turn_end"] as const) {
@@ -1416,7 +1442,8 @@ it.instance("parks a Luna refusal when Haiku lacks the approved explicit effort"
     const ctx = yield* setup({ routes: { source, target }, disableClaudeEffort: true })
     ctx.fixture.enqueue("openai", refusal)
 
-    yield* ctx.submit(submission(ctx.sessionID, source, "Use only approved effort."))
+    const input = submission(ctx.sessionID, source, "Use only approved effort.")
+    yield* ctx.submit(input)
 
     expectPosts(ctx.fixture, ["/v1/responses"])
     expect(ctx.fixture.captured.filter((request) => request.wire === "availability")).toEqual([])
@@ -1424,9 +1451,42 @@ it.instance("parks a Luna refusal when Haiku lacks the approved explicit effort"
     const pause = yield* pauses.get(ctx.sessionID)
     expect(pause?.error).toMatchObject({ code: "no_routable_account", model: {
       providerID: source.providerID, modelID: source.modelID,
-    } })
+    }, retryMessageID: input.messageID })
+    // Only a parked child can be resubmitted, so a root session keeps no proof for it.
+    expect(pause?.error?.resubmissionEvidence).toBeUndefined()
+    const evidence = { kind: "first-step-no-effects", refusedAssistantID: MessageID.ascending(), retryUserID: input.messageID }
+    const reads = (retryUserID: string) =>
+      SessionPause.read({ pause: { ...pause, error: { ...pause?.error, resubmissionEvidence: { ...evidence, retryUserID } } } })?.error
+    expect(reads(input.messageID)?.resubmissionEvidence).toMatchObject(evidence)
+    const mismatched = reads(MessageID.ascending())
+    expect(mismatched?.retryMessageID).toBe(input.messageID)
+    expect(mismatched?.resubmissionEvidence).toBeUndefined()
   }),
 )
+
+// The proof lets a parked child's step be sent again, so a child whose tool already ran must have none.
+for (const afterTool of [false, true]) {
+  it.instance(`a parked child ${afterTool ? "has no resubmission proof after a tool step" : "that did nothing yet has resubmission proof"}`, () =>
+    Effect.gen(function* () {
+      const source = { ...gpt, modelID: ModelV2.ID.make("gpt-6-luna"), variant: "low" }
+      const target = { ...claude, modelID: ModelV2.ID.make("claude-haiku-5-5"), variant: "low" }
+      const ctx = yield* setup({ routes: { source, target }, disableClaudeEffort: true, child: true })
+      ctx.fixture.enqueue("openai", ...(afterTool ? [{ tool: gptTool }] : []), refusal)
+
+      const input = submission(ctx.sessionID, source, "Write the fixture todo and report its result.")
+      yield* ctx.submit(input).pipe(Effect.forkChild)
+
+      const pauses = yield* SessionPause.Service
+      const pause = yield* pollWithTimeout(
+        pauses.get(ctx.sessionID).pipe(Effect.map((pause) => (pause?.state === "paused" ? pause : undefined))),
+        "the child did not park at its refused step", "10 seconds")
+      expectPosts(ctx.fixture, afterTool ? ["/v1/responses", "/v1/responses"] : ["/v1/responses"])
+      expect(pause.error).toMatchObject({ code: "no_routable_account", retryMessageID: input.messageID })
+      if (afterTool) expect(pause.error?.resubmissionEvidence).toBeUndefined()
+      else expect(pause.error?.resubmissionEvidence).toMatchObject({ kind: "first-step-no-effects", retryUserID: input.messageID })
+    }),
+  )
+}
 
 for (const [source, target] of [[gpt, claude], [claude, gpt]] as const) {
   it.instance(`takes a long history along to ${target.providerID}`, () => Effect.gen(function* () {
@@ -1474,6 +1534,7 @@ for (const cause of ["unsupported-output", "context-budget", "missing response m
         expect(source?.headers["x-request-id"]).toBe(pause?.error?.request_id)
       }
       if (cause === "missing response marker" || pinnedProfile) {
+        expect(pause?.error?.resubmissionEvidence).toBeUndefined()
         expect(ctx.fixture.captured.filter((request) => request.wire === "availability")).toEqual([])
         expect(pause?.reason).not.toContain("Claude")
         return

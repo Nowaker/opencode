@@ -1,5 +1,6 @@
 export * as SessionProjector from "./projector"
 
+import { isDeepStrictEqual } from "node:util"
 import { and, desc, eq, gt, or, sql } from "drizzle-orm"
 import { DateTime, Effect, Layer, Schema } from "effect"
 import { Database } from "../database/database"
@@ -72,7 +73,13 @@ function sessionRow(info: SessionV1.SessionInfo): typeof SessionTable.$inferInse
     tokens_reasoning: (info.tokens ?? { reasoning: 0 }).reasoning,
     tokens_cache_read: (info.tokens ?? { cache: { read: 0 } }).cache.read,
     tokens_cache_write: (info.tokens ?? { cache: { write: 0 } }).cache.write,
-    revert: info.revert ? { ...info.revert, messageID: SessionMessage.ID.make(info.revert.messageID) } : null,
+    revert: info.revert
+      ? {
+          ...info.revert,
+          messageID: SessionMessage.ID.make(info.revert.messageID),
+          kept: info.revert.kept?.map((id) => SessionMessage.ID.make(id)),
+        }
+      : null,
     permission: info.permission ? [...info.permission] : undefined,
     time_created: info.time.created,
     time_updated: info.time.updated,
@@ -249,16 +256,17 @@ const layer = Layer.effectDiscard(
           .where(eq(SessionTable.id, event.data.sessionID))
           .get()
           .pipe(Effect.orDie)
+        const metadata = MachineProvenance.mergeMetadata(
+          event.data.sessionID,
+          event.data.info.metadata,
+          current?.metadata ?? undefined,
+        )
+        // Metadata that stays as it is isn't written. Most updates change something else and keep the time, and
+        // Vibeterm's continuation journal takes a metadata write under an unchanged time for one by a stranger.
+        const same = metadata !== undefined && isDeepStrictEqual(current?.metadata, JSON.parse(JSON.stringify(metadata)))
         yield* db
           .update(SessionTable)
-          .set(sessionRow({
-            ...event.data.info,
-            metadata: MachineProvenance.mergeMetadata(
-              event.data.sessionID,
-              event.data.info.metadata,
-              current?.metadata ?? undefined,
-            ),
-          }))
+          .set(sessionRow({ ...event.data.info, metadata: same ? undefined : metadata }))
           .where(eq(SessionTable.id, event.data.sessionID))
           .run()
           .pipe(Effect.orDie)

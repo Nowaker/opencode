@@ -11,6 +11,8 @@ const RULES: Array<Rule> = [
 export function isExactLocalWorkspaceRoute(method: string, path: string) {
   return (
     ((method === "GET" || method === "POST") && /^\/session\/[^/\r\n]+\/exact-abort(?![\s\S])/.test(path)) ||
+    ((method === "GET" || method === "POST") && /^\/session\/[^/\r\n]+\/exact-resubmit(?![\s\S])/.test(path)) ||
+    (method === "POST" && /^\/session\/[^/\r\n]+\/exact-recover(?![\s\S])/.test(path)) ||
     (method === "POST" && /^\/question\/[^/\r\n]+\/settle-exact(?![\s\S])/.test(path))
   )
 }

@@ -518,6 +518,7 @@ export const ShellTool = Tool.define(
       let outputIncomplete = false
       let readerFinished = false
       let outputWasCut = () => false
+      let exitSignal = (): NodeJS.Signals | null => null
       const incompleteOutput = () => outputIncomplete || outputWasCut()
       let expired = false
       // The command had ended, but the rest of its output did not come within the call's limit.
@@ -701,7 +702,7 @@ export const ShellTool = Tool.define(
                 ? "cancelled"
                 : "failed"
           const finalLines = observed?.finish()
-          // A notice of a command that was taken back would end the undo: every stored message makes it permanent.
+          // The message with a command that was taken back is gone, so a notice of its end would speak of nothing.
           const told = status === "cancelled" && ((yield* takenBack) || job.cancelReportedBy === "background_cancel")
           yield* events.publish(ShellBackgroundEvent.Exited, {
             sessionID: ctx.sessionID,
@@ -754,6 +755,7 @@ export const ShellTool = Tool.define(
             ),
           )
           outputWasCut = () => CrossSpawnSpawner.wasOutputCut(handle)
+          exitSignal = () => CrossSpawnSpawner.exitSignal(handle)
           const kill = Effect.suspend(() =>
             // A shell that ends a command past its limit needs longer than one that only passes a signal on.
             handle.kill({ forceKillAfter: capped && record?.pendingStop() ? ShellJobRecord.STOP_MS : FOREGROUND_TERM_GRACE_MS }),
@@ -817,6 +819,8 @@ export const ShellTool = Tool.define(
                     else if (Cause.hasFails(exit.cause)) exitReceipt = null
                   }),
                 ),
+                // It fails when a signal ended the command. That is an end like any other: its last output is still to be read.
+                Effect.catch(() => Effect.succeed(null)),
                 Effect.map((exitCode) => {
                   handoff?.close()
                   return { kind: "exit" as const, code: exitCode }
@@ -1224,9 +1228,19 @@ export const ShellTool = Tool.define(
         output = `...output truncated...\n\n${snapshot.partial ? "Captured" : "Full"} output saved to: ${outputPath}\n\n` + output
       } else if (end.cut && !movedTo) output = `...output truncated, and there was no time to save all of it...\n\n` + output
 
-      if (meta.length > 0) {
-        output += "\n\n<shell_metadata>\n" + meta.join("\n") + "\n</shell_metadata>"
-      }
+      const metaBlock = (lines: string[]) =>
+        lines.length > 0 ? "\n\n<shell_metadata>\n" + lines.join("\n") + "\n</shell_metadata>" : ""
+      output += metaBlock(meta)
+      // Only the model gets this line; `exit` has the code for everyone else. Any text above already says how it ended.
+      const signal = exitSignal()
+      const failure =
+        meta.length > 0
+          ? []
+          : exited.code
+            ? [`Exit code: ${exited.code}`]
+            : exited.code === null && signal
+              ? [`Ended by signal ${signal}`]
+              : []
       return {
         title: input.command,
         metadata: {
@@ -1237,7 +1251,7 @@ export const ShellTool = Tool.define(
           ...((expired || outputLost) && { timedOut: true }),
           ...(movedTo ? { background: true, jobId: id, outputPath: movedTo, ...(movedBy && { movedBy }) } : truncated && outputPath ? { outputPath } : {}),
         },
-        output,
+        output: output + metaBlock(failure),
       }
     })
 

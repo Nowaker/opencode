@@ -7,6 +7,7 @@ import { SessionProjector } from "@opencode-ai/core/session/projector"
 import { Context, Deferred, Effect, Fiber, Layer } from "effect"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { SessionPrompt } from "@/session/prompt"
+import { SessionRevert } from "@/session/revert"
 import { Session } from "@/session/session"
 import { skippedSnapshot } from "@/session/snapshot-gap"
 import { Snapshot } from "@/snapshot"
@@ -34,6 +35,18 @@ const snapshot = Layer.effect(
           const capture = real.track(sessionID)
           return yield* (override ? override(capture) : capture)
         }),
+      stepEnd: (from, sessionID) =>
+        Effect.gen(function* () {
+          const override = yield* TrackOverride
+          const capture = real.stepEnd(from, sessionID)
+          if (!override) return yield* capture
+          let end: Snapshot.StepEnd | "" | undefined
+          const hash = yield* override(capture.pipe(Effect.map((result) => {
+            end = result
+            return result ? result.hash : result
+          })))
+          return hash === "" || hash === undefined ? hash : end
+        }),
     })
   }),
 ).pipe(Layer.provide(AppNodeBuilder.build(Snapshot.node, [[RuntimeFlags.node, flags]])))
@@ -42,6 +55,8 @@ const it = testEffect(
   AppNodeBuilder.build(
     LayerNode.group([
       SessionPrompt.node,
+      SessionRevert.node,
+      Snapshot.node,
       Session.node,
       SessionProjector.node,
       CrossSpawnSpawner.node,
@@ -102,8 +117,90 @@ const setup = Effect.fnUntraced(function* (input: {
       error: expect.stringMatching(/snapshot/i),
     })
   })
-  return { run, blocked, marks, messages, toolPart, toolParts, waiting, cancel: prompt.cancel(session.id) }
+  return { sessionID: session.id, run, blocked, marks, messages, toolPart, toolParts, waiting, cancel: prompt.cancel(session.id) }
 })
+
+it.live("undo and redo use the processor's end capture without claiming a delayed writer's file", () =>
+  provideTmpdirServer(
+    Effect.fnUntraced(function* (input) {
+      const fixture = yield* setup(input)
+      const revert = yield* SessionRevert.Service
+      const late = join(input.dir, "late.txt")
+
+      yield* fixture.run("step", (capture) =>
+        Effect.gen(function* () {
+          const hash = yield* capture
+          if ((yield* fixture.marks) !== "step\n") return hash
+          yield* Effect.promise(async () => {
+            const writer = Bun.spawn(["bash", "-c", "printf 'external write\\n' > \"$1\"", "bash", late])
+            expect(await writer.exited).toBe(0)
+          })
+          return hash
+        }),
+      )
+
+      const messages = yield* fixture.messages
+      const assistant = messages.find((message) => message.parts.some((part) => part.type === "patch"))
+      if (!assistant) throw new Error("processor did not record a patch")
+      expect(assistant.parts.flatMap((part) => part.type === "patch" ? part.files : [])).toEqual([join(input.dir, "marks.txt")])
+      yield* revert.revert({ sessionID: fixture.sessionID, messageID: assistant.info.id, exact: true })
+      expect(yield* fixture.marks).toBe("")
+      expect(yield* Effect.promise(() => Bun.file(late).text())).toBe("external write\n")
+
+      yield* revert.unrevert({ sessionID: fixture.sessionID })
+      expect(yield* fixture.marks).toBe("step\n")
+      expect(yield* Effect.promise(() => Bun.file(late).text())).toBe("external write\n")
+    }),
+    { git: true, config },
+  ),
+  15_000,
+)
+
+it.live("records a fresh undo patch when the end capture fails", () =>
+  provideTmpdirServer(
+    Effect.fnUntraced(function* (input) {
+      const fixture = yield* setup(input)
+      yield* fixture.run("step", (capture) => Effect.gen(function* () {
+        if ((yield* fixture.marks) === "step\n") return ""
+        return yield* capture
+      }))
+      expect((yield* fixture.messages).flatMap((message) => message.parts.flatMap(
+        (part) => part.type === "patch" ? part.files : [],
+      ))).toEqual([join(input.dir, "marks.txt")])
+    }),
+    { git: true, config },
+  ),
+  15_000,
+)
+
+for (const earlierCapture of [false, true])
+it.live(`excludes a tracked file ignored at end capture even if it is unignored before patch recording${earlierCapture ? " after another capture dropped it" : ""}`, () =>
+  provideTmpdirServer(
+    Effect.fnUntraced(function* (input) {
+      const fixture = yield* setup(input)
+      const snapshots = yield* Snapshot.Service
+      const hidden = join(input.dir, "hidden.txt")
+      const exclude = join(input.dir, ".git", "info", "exclude")
+      yield* Effect.promise(() => Bun.write(hidden, "keep me\n"))
+      let raced = false
+      yield* fixture.run("step", (capture) => Effect.gen(function* () {
+        if ((yield* fixture.marks) !== "step\n" || raced) return yield* capture
+        raced = true
+        yield* Effect.promise(() => Bun.write(exclude, "hidden.txt\n"))
+        if (earlierCapture) yield* snapshots.track().pipe(Effect.provideService(TrackOverride, undefined))
+        const end = yield* capture
+        yield* Effect.promise(() => Bun.write(exclude, ""))
+        return end
+      }))
+      const patches = (yield* fixture.messages).flatMap((message) => message.parts.filter((part) => part.type === "patch"))
+      expect(patches.find((part) => part.files.includes(join(input.dir, "marks.txt")))?.files).toEqual([
+        join(input.dir, "marks.txt"),
+      ])
+    }),
+    { git: true, config },
+  ),
+  15_000,
+)
 
 for (const failure of [
   { label: "empty capture", capture: emptyCapture },

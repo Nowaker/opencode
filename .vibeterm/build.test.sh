@@ -841,6 +841,36 @@ printf 'PASS: explicit ref, offline supplied version, and fetched exact tag stil
 printf 'PASS: origin-only staging uses origin/v1 without changing the source checkout\n'
 printf 'PASS: origin fallback preserves an explicit upstream ref\n'
 
+(
+  origin="$SOURCE"
+  SOURCE="$ROOT/moved-tag"
+  mirror="$ROOT/moved-tag-mirror"
+  git init -q --bare "$mirror"
+  git -C "$mirror" fetch -q --no-tags -- "$origin" refs/heads/fork:refs/heads/fork \
+    refs/heads/v1:refs/heads/v1 refs/heads/v1:refs/tags/v2.6.7 refs/tags/v2.2.7:refs/tags/v1.98.1
+  git init -q "$SOURCE"
+  git -C "$SOURCE" remote add -t fork origin "$mirror"
+  git -C "$SOURCE" fetch -q --no-tags origin
+  git -C "$SOURCE" checkout -q --detach "$HEAD"
+  git -C "$SOURCE" update-ref refs/tags/v2.6.7 "$FIRST"
+  before_refs="$(git -C "$SOURCE" show-ref)"
+
+  run --build-only --target darwin-arm64 --output-dir "$ROOT/moved-tag-stamp"
+  status 0
+  equal "$(<"$ROOT/moved-tag-stamp/opencode")" "darwin-arm64 1.98.1-vt-2-${UPSTREAM:0:10}"$'\n# OPENCODE_RETRY_MAX_HEADER_DELAY_MS'
+
+  # A tag whose history the remote cannot send makes the tag fetch die after v1 arrived.
+  broken="$(printf 'tree %s\nparent %040d\nauthor a <a@b> 0 +0000\ncommitter a <a@b> 0 +0000\n\nbroken\n' "$TREE" 1 \
+    | git -C "$mirror" hash-object -t commit -w --stdin)"
+  git -C "$mirror" update-ref refs/tags/v1.98.2 "$broken"
+  run --build-only --target darwin-arm64 --output-dir "$ROOT/broken-tag-stamp"
+  status 1
+  [[ "$(<"$ERROR_FILE")" == *'could not fetch version tags'* ]]
+  [ ! -e "$ROOT/broken-tag-stamp" ]
+  equal "$(git -C "$SOURCE" show-ref)" "$before_refs"
+)
+printf 'PASS: a tag moved upstream keeps its local commit and does not block the fork stamp; a failed tag fetch does\n'
+
 for args in '--build-only' '--target darwin-arm64' '--output-dir nowhere' \
   '--build-only --output-dir nowhere' '--build-only --target darwin-arm64' \
   '--build-only --target nope --output-dir nowhere' \

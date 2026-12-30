@@ -3,6 +3,7 @@ import { effectCmd } from "../effect-cmd"
 import { Session } from "@/session/session"
 import { NotFoundError } from "@/storage/storage"
 import { Database } from "@opencode-ai/core/database/database"
+import { messageAsItRan } from "@opencode-ai/core/session/past-fast"
 import { SessionTable } from "@opencode-ai/core/session/sql"
 import { Project } from "@/project/project"
 import { InstanceRef } from "@/effect/instance-ref"
@@ -36,6 +37,8 @@ interface SessionStats {
       cost: number
     }
   >
+  /** What past Claude fast messages cost too much; taken off in modelUsage, not in totalCost. */
+  modelCorrection: number
   dateRange: {
     earliest: number
     latest: number
@@ -136,6 +139,7 @@ const aggregateSessionStats = Effect.fn("Cli.stats.aggregate")(function* (
     },
     toolUsage: {},
     modelUsage: {},
+    modelCorrection: 0,
     dateRange: {
       earliest: Date.now(),
       latest: Date.now(),
@@ -169,6 +173,7 @@ const aggregateSessionStats = Effect.fn("Cli.stats.aggregate")(function* (
           .pipe(Effect.catchIf(NotFoundError.isInstance, () => Effect.succeed([])))
 
         const sessionCost = session.cost ?? 0
+        let sessionModelCorrection = 0
         const sessionTokens = session.tokens ?? { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }
         let sessionToolUsage: Record<string, number> = {}
         let sessionModelUsage: Record<
@@ -182,7 +187,8 @@ const aggregateSessionStats = Effect.fn("Cli.stats.aggregate")(function* (
 
         for (const message of messages) {
           if (message.info.role === "assistant") {
-            const modelKey = `${message.info.providerID}/${message.info.modelID}`
+            const info = messageAsItRan(message.info)
+            const modelKey = `${info.providerID}/${info.effectiveModelID || info.modelID}`
             if (!sessionModelUsage[modelKey]) {
               sessionModelUsage[modelKey] = {
                 messages: 0,
@@ -191,7 +197,8 @@ const aggregateSessionStats = Effect.fn("Cli.stats.aggregate")(function* (
               }
             }
             sessionModelUsage[modelKey].messages++
-            sessionModelUsage[modelKey].cost += message.info.cost || 0
+            sessionModelUsage[modelKey].cost += info.cost || 0
+            if (info !== message.info) sessionModelCorrection += message.info.cost - info.cost
 
             if (message.info.tokens) {
               sessionModelUsage[modelKey].tokens.input += message.info.tokens.input || 0
@@ -221,6 +228,7 @@ const aggregateSessionStats = Effect.fn("Cli.stats.aggregate")(function* (
             sessionTokens.cache.write,
           sessionToolUsage,
           sessionModelUsage,
+          sessionModelCorrection,
           earliestTime: cutoffTime > 0 ? session.time.updated : session.time.created,
           latestTime: session.time.updated,
         }
@@ -235,6 +243,7 @@ const aggregateSessionStats = Effect.fn("Cli.stats.aggregate")(function* (
 
     stats.totalMessages += result.messageCount
     stats.totalCost += result.sessionCost
+    stats.modelCorrection += result.sessionModelCorrection
     stats.totalTokens.input += result.sessionTokens.input
     stats.totalTokens.output += result.sessionTokens.output
     stats.totalTokens.reasoning += result.sessionTokens.reasoning
@@ -350,6 +359,10 @@ export function displayStats(stats: SessionStats, toolLimit?: number, modelLimit
     // Remove last separator and add bottom border
     process.stdout.write("\x1B[1A") // Move up one line
     console.log("└────────────────────────────────────────────────────────┘")
+    if (stats.modelCorrection > 0)
+      console.log(
+        `Model costs above are corrected by $${stats.modelCorrection.toFixed(2)} for past -fast messages; the total is the stored one.`,
+      )
   }
   console.log()
 

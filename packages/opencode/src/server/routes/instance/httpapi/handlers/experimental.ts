@@ -10,6 +10,7 @@ import { Project } from "@/project/project"
 import { BackgroundTask } from "@/session/background-task"
 import { SessionPrompt } from "@/session/prompt"
 import { Session } from "@/session/session"
+import { SessionRunState } from "@/session/run-state"
 import { SessionStatus } from "@/session/status"
 import type { SessionID } from "@/session/schema"
 import { ToolJsonSchema } from "@/tool/json-schema"
@@ -50,8 +51,13 @@ export const experimentalHandlers = HttpApiBuilder.group(InstanceHttpApi, "exper
     const sessions = yield* Session.Service
     const background = yield* BackgroundJob.Service
     const flags = yield* RuntimeFlags.Service
-    const subagents = { sessions, status: yield* SessionStatus.Service, db: (yield* Database.Service).db }
-    const { cancel } = yield* SessionPrompt.Service
+    const subagents = {
+      sessions,
+      status: yield* SessionStatus.Service,
+      runs: yield* SessionRunState.Service,
+      db: (yield* Database.Service).db,
+    }
+    const { cancel, cancelRun } = yield* SessionPrompt.Service
 
     const capabilities = Effect.fn("ExperimentalHttpApi.capabilities")(function* () {
       return { backgroundSubagents: flags.experimentalBackgroundSubagents }
@@ -230,11 +236,13 @@ export const experimentalHandlers = HttpApiBuilder.group(InstanceHttpApi, "exper
       params: { sessionID: SessionID }
       payload: typeof StopLeftPayload.Type | void
     }) {
-      const calls = ctx.payload?.calls && new Set(ctx.payload.calls)
+      const calls =
+        ctx.payload?.calls &&
+        new Map(ctx.payload.calls.map((call) => (typeof call === "string" ? [call, undefined] : [call.id, call.run])))
       const stopped = yield* Effect.all(
         [
           ToolBackground.stopLeft(background, ctx.params.sessionID, calls),
-          calls ? BackgroundTask.stop({ ...subagents, cancel }, ctx.params.sessionID, calls) : Effect.succeed([]),
+          calls ? BackgroundTask.stop({ ...subagents, cancel, cancelRun }, ctx.params.sessionID, calls) : Effect.succeed([]),
         ],
         { concurrency: "unbounded" },
       )

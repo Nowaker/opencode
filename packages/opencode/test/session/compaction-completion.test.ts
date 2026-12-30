@@ -88,7 +88,8 @@ for (const policy of [sequences, []]) {
         expect(out.filtered.some((message) => message.info.id === out.original.id)).toBe(true)
         expect(out.seen).not.toContain(SessionCompaction.Event.Compacted.type)
         expect(out.seen).not.toContain("retry")
-        expect(out.messages.flatMap((message) => message.parts).some((part) => part.type === "text" && part.synthetic)).toBe(false)
+        expect(out.synthetic).toEqual([])
+        expect(out.marks).toEqual([{ compaction_closed: true }])
       }),
     )
   }

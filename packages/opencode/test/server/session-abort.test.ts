@@ -95,9 +95,9 @@ test("isolated HTTP abort records its requester and disposal persists per-run pr
     const created = await client.session.create({ title: "Abort provenance" }, { throwOnError: true })
     const sessionID = created.data.id
     const seen = new Set<string>()
-    // "abort" is a bare HTTP abort; "tui" and "tui-revert" pass their requester. Each disposal follows a
+    // "abort" is a bare HTTP abort; "stop" is one a person asked for through an API client; "tui" and "tui-revert" pass their requester. Each disposal follows a
     // requester-carrying cancel, so a requester leaking into the next run would show up on its row.
-    for (const action of ["abort", "tui", "instance", "tui-revert", "global", "config", "abort"] as const) {
+    for (const action of ["abort", "stop", "instance", "tui", "instance", "tui-revert", "global", "config", "abort"] as const) {
       await client.session.promptAsync({ sessionID, parts: [{ type: "text", text: action }] }, { throwOnError: true })
       const assistant = await poll(async () => {
         const result = await client.session.messages({ sessionID }, { throwOnError: true })
@@ -108,6 +108,9 @@ test("isolated HTTP abort records its requester and disposal persists per-run pr
       seen.add(assistant.id)
       if (action === "abort") {
         expect((await client.session.abort({ sessionID }, { throwOnError: true })).data).toBe(true)
+      }
+      if (action === "stop") {
+        expect((await client.session.abort({ sessionID, endsTurn: "true" }, { throwOnError: true })).data).toBe(true)
       }
       if (action === "tui" || action === "tui-revert") {
         for (const invalid of ["killed", "bogus"]) {
@@ -131,14 +134,14 @@ test("isolated HTTP abort records its requester and disposal persists per-run pr
         const result = await client.session.message({ sessionID, messageID: assistant.id }, { throwOnError: true })
         return result.data.info.role === "assistant" && result.data.info.time.completed ? result.data.info : undefined
       }, `${action} did not finalize its assistant`)
-      const cancelled = action === "abort" || action === "tui" || action === "tui-revert"
+      const cancelled = action === "abort" || action === "stop" || action === "tui" || action === "tui-revert"
       expect(completed.error).toEqual({
         name: "MessageAbortedError",
         data: {
           message: "Aborted",
           cause: cancelled ? "cancel" : "dispose",
           ...(cancelled
-            ? { requester: action === "abort" ? "api" : action }
+            ? { requester: action === "abort" || action === "stop" ? "api" : action, ...(action !== "abort" && { endsTurn: true }) }
             : { dispose: action === "config" ? "config" : "api" }),
         },
       })

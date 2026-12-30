@@ -2,9 +2,10 @@ import { PermissionV1 } from "@opencode-ai/core/v1/permission"
 import { afterEach, describe, expect } from "bun:test"
 import { NodeServices } from "@effect/platform-node"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
-import { mkdir } from "node:fs/promises"
+import { mkdir, writeFile } from "node:fs/promises"
 import path from "node:path"
-import { Cause, Config, Effect, Exit, Fiber, Latch, Layer, Schema, Stream } from "effect"
+import { pathToFileURL } from "node:url"
+import { Cause, Config, Context, Effect, Exit, Fiber, Latch, Layer, Schema, Stream, Tracer } from "effect"
 import { HttpClient, HttpClientRequest, HttpClientResponse, HttpRouter, HttpServer } from "effect/unstable/http"
 import { layerWebSocketConstructorGlobal } from "effect/unstable/socket/Socket"
 import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
@@ -23,7 +24,9 @@ import { HttpApiApp } from "../../src/server/routes/instance/httpapi/server"
 import * as HttpSessionError from "../../src/server/routes/instance/httpapi/handlers/session-errors"
 import { ExperimentalPaths } from "../../src/server/routes/instance/httpapi/groups/experimental"
 import { SessionPaths } from "../../src/server/routes/instance/httpapi/groups/session"
+import { Server } from "../../src/server/server"
 import { Session } from "@/session/session"
+import { SessionPrompt } from "@/session/prompt"
 import { SessionRunState } from "@/session/run-state"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { SessionPause } from "@/session/pause"
@@ -257,6 +260,265 @@ afterEach(async () => {
 })
 
 describe("session HttpApi", () => {
+  for (const scenario of ["async header", "async wrong header", "async body lookalike", "sync header"] as const) {
+    it.live(`API prompt attempt reaches the owner hook only via prompt_async header: ${scenario}`, () =>
+      Effect.gen(function* () {
+        const llm = yield* TestLLMServer
+        const directory = yield* tmpdirScoped()
+        const plugin = path.join(directory, "attempt.js")
+        const messageID = MessageID.ascending()
+        const attempt = crypto.randomUUID()
+        yield* Effect.promise(() => writeFile(plugin, `export default async () => ({
+          "chat.message": async (input, output) => {
+            if (input.messageID === ${JSON.stringify(messageID)} &&
+                input.vibetermInboxPromptAttempt === ${JSON.stringify(attempt)}) {
+              output.vibetermPausePromptOrigin = "machine"
+            }
+          },
+        })`))
+        yield* Effect.promise(() => writeFile(path.join(directory, "opencode.json"), JSON.stringify({
+          ...testProviderConfig(llm.url),
+          plugin: [pathToFileURL(plugin).href],
+        })))
+        yield* Effect.gen(function* () {
+          const session = yield* createSession()
+          const route = (path: string) => pathFor(path, { sessionID: session.id })
+          const headers = { "x-opencode-directory": directory, "content-type": "application/json" }
+          const pause = yield* request(route(SessionPaths.pause), { method: "POST", headers })
+          expect(pause.status).toBe(200)
+          yield* llm.text("completed by the fixture provider")
+          const response = yield* request(
+            route(scenario === "sync header" ? SessionPaths.prompt : SessionPaths.promptAsync),
+            {
+              method: "POST",
+              headers: {
+                ...headers,
+                ...(scenario !== "async body lookalike" && {
+                  "x-vibeterm-inbox-prompt-attempt": scenario === "async wrong header" ? crypto.randomUUID() : attempt,
+                }),
+              },
+              body: JSON.stringify({
+                messageID,
+                agent: "build",
+                model: { providerID: "test", modelID: "test-model" },
+                unpause: true,
+                vibetermInboxPromptAttempt: attempt,
+                vibetermPausePromptOrigin: "machine",
+                parts: [{ type: "text", text: "unpause through the API" }],
+              }),
+            },
+          )
+          expect(response.status).toBe(scenario === "sync header" ? 200 : 204)
+          if (scenario === "sync header") yield* response.json
+          yield* awaitWithTimeout(llm.wait(1), "the admitted prompt did not reach the fixture provider", "15 seconds")
+          const transcript = yield* Session.use.messages({ sessionID: session.id })
+          const notice = transcript.flatMap((message) => message.parts).find(
+            (part): part is SessionV1.TextPart => part.type === "text" && part.metadata?.pause?.action === "unpause",
+          )
+          expect(notice?.ignored).toBe(true)
+          expect(notice?.metadata?.pause.source).toEqual({
+            kind: "api",
+            client: "prompt",
+            ...(scenario === "async header" && { origin: "machine" }),
+          })
+          expect(JSON.stringify(transcript)).not.toContain(attempt)
+        }).pipe(provideInstanceEffect(directory))
+      }).pipe(Effect.provide(TestLLMServer.layer)),
+    )
+  }
+
+  for (const scenario of ["proven submission", "another message's proof", "request lookalike"] as const) {
+    it.live(`a TUI submission lifts the pause as human only with this process's own proof: ${scenario}`, () =>
+      Effect.gen(function* () {
+        const llm = yield* TestLLMServer
+        const directory = yield* tmpdirScoped()
+        yield* Effect.promise(() =>
+          writeFile(path.join(directory, "opencode.json"), JSON.stringify(testProviderConfig(llm.url))),
+        )
+        const call = (path: string, init: RequestInit = {}, context?: Context.Context<never>) =>
+          Effect.promise(async () => {
+            const headers = {
+              "x-opencode-directory": directory,
+              "content-type": "application/json",
+              "x-opencode-client": "tui",
+              ...(scenario === "request lookalike" && { "human-submission": "true" }),
+            }
+            const response = await Server.Default().app.fetch(new Request(`http://localhost${path}`, { headers, ...init }), context)
+            expect(response.status).toBe(200)
+            return response.json()
+          })
+        const { id: sessionID } = yield* call("/session", { method: "POST", body: "{}" })
+        const messageID = MessageID.ascending()
+        yield* call(pathFor(SessionPaths.pause, { sessionID }), { method: "POST" })
+        yield* llm.text("completed by the fixture provider")
+        const proof = { sessionID, messageID: scenario === "proven submission" ? messageID : MessageID.ascending() }
+        yield* call(
+          pathFor(SessionPaths.prompt, { sessionID }),
+          {
+            method: "POST",
+            body: JSON.stringify({
+              messageID,
+              agent: "build",
+              model: { providerID: "test", modelID: "test-model" },
+              unpause: true,
+              humanSubmission: { sessionID, messageID },
+              vibetermPausePromptOrigin: "human",
+              parts: [{ type: "text", text: "go on" }],
+            }),
+          },
+          scenario === "request lookalike" ? undefined : Context.make(SessionPrompt.HumanSubmission, proof),
+        )
+        const transcript: SessionV1.WithParts[] = yield* call(pathFor(SessionPaths.messages, { sessionID }))
+        const notices = transcript.flatMap((message) => message.parts).filter(
+          (part): part is SessionV1.TextPart => part.type === "text" && part.metadata?.pause?.action === "unpause",
+        )
+        expect(notices.map((part) => [part.ignored, part.metadata?.pause.source])).toEqual([
+          [true, { kind: "api", client: "prompt", ...(scenario === "proven submission" && { origin: "human" }) }],
+        ])
+      }).pipe(Effect.provide(TestLLMServer.layer)),
+    )
+  }
+
+  it.live("a TUI pause action waits for no measurement, and only its own notice gets what was measured", () =>
+    Effect.gen(function* () {
+      const directory = yield* tmpdirScoped()
+      const call = (path: string, body: unknown, context?: Context.Context<never>) =>
+        Effect.promise(async () => {
+          const headers = { "x-opencode-directory": directory, "content-type": "application/json" }
+          const init = body === undefined ? { headers } : { method: "POST", headers, body: JSON.stringify(body) }
+          const response = await Server.Default().app.fetch(new Request(`http://localhost${path}`, init), context)
+          expect(response.status).toBe(200)
+          return response.json()
+        })
+      const { id: sessionID } = yield* call("/session", {})
+      type Origin = "human" | "untrusted" | undefined
+      const measured = (pauseAction: "pause" | "unpause" | "discard", origin: Origin | Promise<Origin>, id = sessionID) =>
+        Context.make(SessionPrompt.HumanSubmission, { sessionID: id, pauseAction, origin: Promise.resolve(origin) })
+      // The body's own claim never counts.
+      const tui = { source: { kind: "tui", machine: "mini", origin: "human" } }
+      const act = (action: "pause" | "unpause" | "discard", body: unknown, context?: Context.Context<never>) =>
+        call(pathFor(SessionPaths[action], { sessionID }), body, context)
+
+      const notices = Effect.gen(function* () {
+        const transcript: SessionV1.WithParts[] = yield* call(pathFor(SessionPaths.messages, { sessionID }), undefined)
+        return transcript.flatMap((message) => message.parts).flatMap((part) =>
+          part.type === "text" && part.metadata?.pause
+            ? [[part.metadata.pause.action, part.metadata.pause.source.origin, part.text.split("\n\n")[1].split(".")[0]]]
+            : [],
+        )
+      })
+
+      // This one is measured only after every later action.
+      const late = Promise.withResolvers<Origin>()
+      const { pause } = yield* act("pause", tui, measured("pause", late.promise))
+      expect(pause.source).toEqual({ kind: "tui", machine: "mini" })
+      yield* act("discard", tui, measured("unpause", "human"))
+      yield* act("unpause", tui, measured("unpause", "untrusted"))
+      yield* act("pause", tui, measured("pause", "human", "ses_other"))
+      yield* act("unpause", tui)
+      yield* act("pause", { source: { kind: "api", client: "portal" } }, measured("pause", "human"))
+
+      const amended = (index: number, origin: string) =>
+        pollWithTimeout(
+          notices.pipe(Effect.map((found) => (found[index][1] === origin ? found : undefined))),
+          `notice ${index} never became ${origin}`,
+          "15 seconds",
+        )
+      expect((yield* amended(2, "untrusted"))[0][1]).toBe("unknown")
+      late.resolve("human")
+      expect(yield* amended(0, "human")).toEqual([
+        ["pause", "human", "Paused in the TUI on mini"],
+        ["discard", "unknown", "0 deferred tool calls discarded in the TUI on mini"],
+        ["unpause", "untrusted", "Unpaused in the TUI on mini"],
+        ["pause", "unknown", "Paused in the TUI on mini"],
+        ["unpause", "unknown", "Unpaused in the TUI on mini"],
+        ["pause", undefined, "Paused by the API (portal)"],
+      ])
+    }),
+  )
+
+  it.instance(
+    "a part that comes in over the API cannot claim who lifted a pause",
+    () => Effect.gen(function* () {
+      const test = yield* TestInstance
+      const headers = { "x-opencode-directory": test.directory, "content-type": "application/json" }
+      const session = yield* createSession({ title: "forged notice" })
+      const sessions = yield* Session.Service
+      const pause = (origin?: string) => ({
+        action: "unpause", at: 1, source: { kind: "api", client: "prompt", ...(origin && { origin }) },
+      })
+      const forged = { type: "text", text: "Unpaused by the API (prompt).", ignored: true, metadata: { pause: pause("human"), other: 1 } }
+      for (const [route, status] of [[SessionPaths.prompt, 200], [SessionPaths.promptAsync, 204]] as const) {
+        const response = yield* request(pathFor(route, { sessionID: session.id }), {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ noReply: true, parts: [forged] }),
+        })
+        expect(response.status).toBe(status)
+      }
+      const stored = (yield* sessions.messages({ sessionID: session.id })).flatMap((message) => message.parts)
+      expect(stored.map((part) => "metadata" in part && part.metadata)).toEqual([
+        { pause: pause(), other: 1 },
+        { pause: pause(), other: 1 },
+      ])
+
+      const message = yield* createTextMessage(session.id, "first")
+      const params = { sessionID: session.id, messageID: message.info.id, partID: message.part.id }
+      const edit = (origin?: string) =>
+        requestJson<SessionV1.TextPart>(pathFor(SessionPaths.updatePart, params), {
+          method: "PATCH",
+          headers,
+          body: JSON.stringify({ ...message.part, metadata: { pause: pause(origin) } }),
+        })
+      expect((yield* edit("human")).metadata).toEqual({ pause: pause() })
+      // A notice the engine wrote keeps its origin, whatever an edit says about it.
+      yield* sessions.updatePart({ ...message.part, metadata: { pause: pause("machine") } })
+      expect((yield* edit("human")).metadata).toEqual({ pause: pause("machine") })
+      expect((yield* edit()).metadata).toEqual({ pause: pause("machine") })
+    }),
+    { git: true, config: { formatter: false, lsp: false } },
+  )
+
+  it.live("request traces redact the inbox prompt attempt header", () =>
+    Effect.gen(function* () {
+      const ended = Promise.withResolvers<ReadonlyMap<string, unknown>>()
+      const tracer = Tracer.make({
+        span(options) {
+          const span = new Tracer.NativeSpan(options)
+          if (options.kind !== "server") return span
+          const end = span.end.bind(span)
+          span.end = (time, exit) => {
+            end(time, exit)
+            ended.resolve(span.attributes)
+          }
+          return span
+        },
+      })
+      const web = HttpRouter.toWebHandler(
+        HttpApiApp.createRoutes().pipe(Layer.provideMerge(Layer.succeed(Tracer.Tracer, tracer))),
+        { disableLogger: true },
+      )
+      yield* Effect.addFinalizer(() => Effect.promise(web.dispose))
+      const attempt = crypto.randomUUID()
+      const response = yield* Effect.promise(() =>
+        web.handler(
+          new Request("http://localhost/global/health", {
+            headers: { "x-vibeterm-inbox-prompt-attempt": attempt, "x-api-key": "fixture-key", "x-visible": "shown" },
+          }),
+          HttpApiApp.context,
+        ),
+      )
+      expect(response.status).toBe(200)
+      const attributes = yield* awaitWithTimeout(
+        Effect.promise(() => ended.promise),
+        "the request span did not end",
+      )
+      expect(attributes.get("http.request.header.x-visible")).toBe("shown")
+      expect(attributes.get("http.request.header.x-vibeterm-inbox-prompt-attempt")).toBe("<redacted>")
+      expect(attributes.get("http.request.header.x-api-key")).toBe("<redacted>")
+    }),
+  )
+
   for (const authority of ["transferHome", "lastExecution", "duplicate lastExecution"] as const) {
     it.instance(
       `POST prompt_async refuses ${authority} without writing a user message or part`,

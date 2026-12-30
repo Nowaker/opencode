@@ -470,6 +470,7 @@ export const RunCommand = effectCmd({
           if (args.fork) {
             const forked = await sdk.session.fork({
               sessionID: args.session,
+              route: "cli:run-fork",
             })
             const id = forked.data?.id
             if (!id) {
@@ -495,6 +496,7 @@ export const RunCommand = effectCmd({
         if (base && args.fork) {
           const forked = await sdk.session.fork({
             sessionID: base.id,
+            route: "cli:run-fork",
           })
           const id = forked.data?.id
           if (!id) {

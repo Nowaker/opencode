@@ -2,6 +2,8 @@ import { createStore, produce, unwrap } from "solid-js/store"
 import { createComputed, createSignal, onCleanup, untrack } from "solid-js"
 import { createSimpleContext } from "../context/helper"
 import { useSDK } from "../context/sdk"
+import { useRenderer } from "@opentui/solid"
+import { createHumanSubmission, paneCoverage, type SubmitKey } from "./human-submission"
 import { useEvent } from "../context/event"
 import { isPromptText, useSync } from "../context/sync"
 import { errorMessage } from "../util/error"
@@ -184,7 +186,8 @@ export type AdmissionLookup =
 
 export type AdmissionIO<Body> = {
   hold?(sessionID: string): () => void
-  send(body: Body): Promise<AdmissionSend>
+  /** `key` comes with a submission's first send only; a later send of the same prompt was not that key. */
+  send(body: Body, key?: SubmitKey): Promise<AdmissionSend>
   lookup(sessionID: string, messageID: string, entry: Admission<Body>): Promise<AdmissionLookup>
   pollMs?: number
   pollLimit?: number
@@ -199,6 +202,7 @@ export function createPromptAdmission<Body>(io: AdmissionIO<Body>) {
   const chains = new Map<string, number>()
   const reads = new Map<Admission<Body>, Promise<AdmissionLookup>>()
   const holds = new Map<string, () => void>()
+  const sends = new Map<string, Promise<AdmissionSend>>()
   let generation = 0
   let disposed = false
 
@@ -236,7 +240,7 @@ export function createPromptAdmission<Body>(io: AdmissionIO<Body>) {
     return pending
   }
 
-  async function attempt(messageID: string) {
+  async function attempt(messageID: string, key?: SubmitKey) {
     const entry = find(messageID)
     if (!entry) return
     update(messageID, { state: "sending", slow: false, error: undefined })
@@ -244,7 +248,9 @@ export function createPromptAdmission<Body>(io: AdmissionIO<Body>) {
       if (find(messageID)?.state === "sending") update(messageID, { slow: true })
     })
     watch(messageID, 0)
-    const result = await io.send(entry.body)
+    const sent = io.send(entry.body, key)
+    sends.set(messageID, sent)
+    const result = await sent.finally(() => sends.delete(messageID))
     // A readback while the request was open may already have proven it stored; its late answer then changes nothing.
     if (find(messageID) !== entry || entry.state !== "sending") return
     if (result.type === "ok") {
@@ -329,7 +335,10 @@ export function createPromptAdmission<Body>(io: AdmissionIO<Body>) {
       if (!sessionID) return store.entries
       return store.entries.filter((entry) => entry.sessionID === sessionID)
     },
-    submit(entry: Pick<Admission<Body>, "messageID" | "sessionID" | "textPartID" | "prompt" | "body" | "delivery" | "claim" | "typed">) {
+    submit(
+      entry: Pick<Admission<Body>, "messageID" | "sessionID" | "textPartID" | "prompt" | "body" | "delivery" | "claim" | "typed">,
+      key?: SubmitKey,
+    ) {
       if (disposed || find(entry.messageID)) return
       const release = io.hold?.(entry.sessionID)
       if (release) holds.set(entry.messageID, release)
@@ -338,7 +347,7 @@ export function createPromptAdmission<Body>(io: AdmissionIO<Body>) {
           draft.entries.push({ ...entry, time: { created: Date.now() }, state: "sending", slow: false })
         }),
       )
-      void attempt(entry.messageID)
+      void attempt(entry.messageID, key)
     },
     /** The server published the message's text part: it is stored. */
     acknowledge(messageID: string, partID: string) {
@@ -382,6 +391,26 @@ export function createPromptAdmission<Body>(io: AdmissionIO<Body>) {
       if (found.type === "found") return update(messageID, { state: "unknown", stored: true })
       await attempt(messageID)
     },
+    /**
+     * For a TUI that is exiting: settles once every prompt still being sent is stored or answered, and after `ms` at the
+     * latest. Events and readbacks have stopped by then, so each prompt is looked up through `find` until it is there.
+     */
+    async stored(find: (entry: Admission<Body>) => Promise<AdmissionLookup>, ms: number) {
+      const late = Promise.withResolvers<void>()
+      const timer = setTimeout(late.resolve, ms)
+      let waiting = true
+      const poll = async (entry: Admission<Body>) => {
+        while (waiting && !settled(entry, await find(entry))) await new Promise((resolve) => setTimeout(resolve, 25))
+      }
+      const pending = store.entries.flatMap((entry) => {
+        const sent = sends.get(entry.messageID)
+        return sent ? [Promise.race([sent, poll(entry)])] : []
+      })
+      await Promise.race([Promise.all(pending), late.promise]).finally(() => {
+        waiting = false
+        clearTimeout(timer)
+      })
+    },
     /** Stop tracking a submission and hand its draft back. */
     release(messageID: string) {
       const entry = find(messageID)
@@ -393,13 +422,24 @@ export function createPromptAdmission<Body>(io: AdmissionIO<Body>) {
   }
 }
 
+const exitWaitMs = 2_000
+
 export const { use: usePromptAdmission, provider: PromptAdmissionProvider } = createSimpleContext({
   name: "PromptAdmission",
-  init: () => {
+  /** `onLeave` gets what an exiting TUI waits for before it shuts the engine down. */
+  init: (props: { onLeave?: (stored: Promise<void>) => void }) => {
     const sdk = useSDK()
     const event = useEvent()
     const sync = useSync()
     type Body = Parameters<typeof sdk.client.session.prompt>[0]
+    const renderer = useRenderer()
+    const humanSubmission = createHumanSubmission(
+      renderer,
+      sdk.humanSubmissionFetch && paneCoverage(renderer.stdin),
+    )
+    onCleanup(humanSubmission.dispose)
+    // The client's own signal aborts as soon as the TUI exits, which would cancel a prompt before it is stored.
+    const sending = new AbortController()
     let mounted = true
     onCleanup(() => {
       mounted = false
@@ -407,8 +447,18 @@ export const { use: usePromptAdmission, provider: PromptAdmissionProvider } = cr
 
     const admission = createPromptAdmission<Body>({
       hold: (sessionID) => sync.session.hold(sessionID),
-      async send(body) {
-        const result = await sdk.client.session.prompt(body).catch((error: unknown) => ({ thrown: error }))
+      async send(body, key) {
+        // Only an unpause records who made it, so any other prompt goes out without asking tmux.
+        const human =
+          !!key && !!sync.session.reported(body.sessionID)?.paused && (await humanSubmission.origin(key)) === "human"
+        const options = {
+          signal: sending.signal,
+          fetch:
+            human && body.messageID
+              ? sdk.humanSubmissionFetch?.({ sessionID: body.sessionID, messageID: body.messageID })
+              : undefined,
+        }
+        const result = await sdk.client.session.prompt(body, options).catch((error: unknown) => ({ thrown: error }))
         if ("thrown" in result) return { type: "ambiguous", message: errorMessage(result.thrown) }
         if (!result.error) return { type: "ok" }
         const message = errorMessage(result.error)
@@ -423,14 +473,23 @@ export const { use: usePromptAdmission, provider: PromptAdmissionProvider } = cr
       },
       async lookup(sessionID, messageID, entry): Promise<AdmissionLookup> {
         if (!entry.delivery) return sync.session.readPrompt(entry, () => mounted && admission.entries().includes(entry))
-        const result = await sdk.client.session
-          .message({ sessionID, messageID })
-          .catch((error: unknown) => ({ thrown: error }))
-        if ("thrown" in result) return { type: "error", message: errorMessage(result.thrown) }
-        if (result.data) return { type: "found", partIDs: result.data.parts.map((part) => part.id) }
-        if (result.response?.status === 404) return { type: "missing" }
-        return { type: "error", message: errorMessage(result.error) }
+        return byID(sessionID, messageID)
       },
+    })
+    async function byID(sessionID: string, messageID: string, signal?: AbortSignal): Promise<AdmissionLookup> {
+      const result = await sdk.client.session
+        .message({ sessionID, messageID }, signal && { signal })
+        .catch((error: unknown) => ({ thrown: error }))
+      if ("thrown" in result) return { type: "error", message: errorMessage(result.thrown) }
+      if (result.data) return { type: "found", partIDs: result.data.parts.map((part) => part.id) }
+      if (result.response?.status === 404) return { type: "missing" }
+      return { type: "error", message: errorMessage(result.error) }
+    }
+    onCleanup(() => {
+      const stored = admission
+        .stored((entry) => byID(entry.sessionID, entry.messageID, sending.signal), exitWaitMs)
+        .finally(() => sending.abort())
+      props.onLeave?.(stored)
     })
     createComputed(() => {
       const stored = admission.entries().filter((entry) =>
@@ -456,6 +515,16 @@ export const { use: usePromptAdmission, provider: PromptAdmissionProvider } = cr
       if (entry) admission.acknowledge(entry.messageID, properties.partID)
     }))
     onCleanup(event.on("session.deleted", ({ properties }) => admission.retireSession(properties.info.id)))
-    return admission
+    return {
+      ...admission,
+      submitKey: humanSubmission.key,
+      submitClick: humanSubmission.click,
+      watchSubmitKeys: humanSubmission.watch,
+      /** Options for the request of a pause action. It goes out at once; where the key or click `by` came from follows. */
+      pauseOptions(sessionID: string, pauseAction: "pause" | "unpause" | "discard", by: SubmitKey | undefined) {
+        const fetch = by && sdk.humanSubmissionFetch?.({ sessionID, pauseAction, origin: humanSubmission.origin(by) })
+        return { throwOnError: true as const, ...(fetch && { fetch }) }
+      },
+    }
   },
 })

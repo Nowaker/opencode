@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite"
 import { NodeFileSystem } from "@effect/platform-node"
 import { Effect, Layer, Logger } from "effect"
 import * as Client from "effect/unstable/sql/SqlClient"
@@ -6,6 +7,13 @@ import { fileLogger } from "../../src/observability/logging"
 
 const [filename, log, mode, milliseconds] = process.argv.slice(2)
 
+// On a connection of its own: on a slow disk this takes longer than the threshold and would be logged as a hold.
+if (mode !== "blocked") {
+  using db = new Database(filename)
+  db.run("PRAGMA journal_mode = WAL")
+  db.run("CREATE TABLE IF NOT EXISTS item(value INTEGER)")
+}
+
 const program = Effect.gen(function* () {
   const sql = yield* Client.SqlClient
   if (mode === "blocked") {
@@ -13,7 +21,6 @@ const program = Effect.gen(function* () {
     yield* sql.unsafe("BEGIN IMMEDIATE").pipe(Effect.ignore)
     return
   }
-  yield* sql.unsafe("CREATE TABLE IF NOT EXISTS item(value INTEGER)")
   const ready = Effect.sync(() => process.stdout.write("locked\n"))
   if (mode === "immediate" || mode === "deferred" || mode === "short") {
     yield* sql.unsafe(mode === "deferred" ? "BEGIN" : "BEGIN IMMEDIATE")

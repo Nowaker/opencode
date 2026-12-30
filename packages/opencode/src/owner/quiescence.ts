@@ -4,7 +4,7 @@ import { DatabaseTransaction } from "@opencode-ai/core/database/transaction"
 import type { OmoIdleProof, PluginInput } from "@opencode-ai/plugin"
 import { InstanceActivity } from "@/project/instance-activity"
 import { makeOmoIdleRegistry } from "./omo-idle"
-import { SessionTransferFenceVersion } from "./transfer-fence-version"
+import { LinkedResubmissionRecovery, SessionTransferFenceVersion } from "./transfer-fence-version"
 
 export const Token = Schema.String.pipe(Schema.brand("QuiescenceToken"))
 export type Token = typeof Token.Type
@@ -196,6 +196,7 @@ function pluginStatus(): ReturnType<typeof status> & { readonly omoIdle?: OmoIdl
 
 export const control = {
   sessionTransferFence: SessionTransferFenceVersion,
+  linkedResubmissionRecovery: LinkedResubmissionRecovery,
   status: pluginStatus,
   acquireOmoIdle,
   commit(capability) {

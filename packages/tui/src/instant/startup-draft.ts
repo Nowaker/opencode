@@ -27,6 +27,8 @@ type Receipt = Pick<StartupDraft, "version" | "handoffID" | "phase" | "revision"
 export type Transfer = {
   readonly directory: string
   readonly sessionID: string | null
+  /** When the loading screen first looked for a draft. */
+  since?: number
   deadline?: number
   offer?: { readonly receipt: Receipt; readonly fingerprint: string }
   offerAcknowledged?: boolean
@@ -37,6 +39,11 @@ const REQUEST = "startup-draft.request.json"
 const RECEIPT = "startup-draft.receipt.json"
 const MAX_BYTES = 1024 * 1024
 const RECHECK_MS = 200
+// Before a first offer nobody can tell a person still typing in Vibeterm from a Vibeterm that is gone, so the wait for
+// it is long, but not without end.
+const SLOW_AFTER_MS = 60_000
+const SLOW_RECHECK_MS = 2_000
+const RECHECK_END_MS = 30 * 60_000
 
 export function transfer(directory: string | undefined, sessionID: string | null): Transfer | undefined {
   if (!directory || !path.isAbsolute(directory)) return
@@ -45,36 +52,66 @@ export function transfer(directory: string | undefined, sessionID: string | null
 
 // Only the current editor runs a watcher. Transferring it installs the new watcher before
 // rereading the request, covering renames while there was no editor or watcher. macOS leaves some
-// renames unreported, so the request file is also looked at until the handover ends or Vibeterm removes the directory.
+// renames unreported, so the request file is also looked at until the handover ends, Vibeterm removes the directory, or
+// half an hour has passed without an offer. A watcher that works goes on after that, since it costs nothing.
 export function watchStartupDraft(
   state: Transfer | undefined,
   adopt: (draft: StartupDraft) => Receipt["status"],
   acknowledged: (draft: StartupDraft) => void,
+  // An accepted offer ended without its commit, so the last text and Enter from Vibeterm never came, or a commit with an
+  // Enter was refused or could not be acknowledged. Only the mounted prompt passes this: the loading screen leaves the
+  // handover to it.
+  abandoned?: () => void,
 ) {
-  if (!state || state.finished || (state.deadline !== undefined && state.deadline <= Date.now())) return
+  if (!state || state.finished) return
+  if (state.deadline !== undefined && state.deadline <= Date.now()) {
+    abandon()
+    return
+  }
   const directory = state.directory
   const uid = process.getuid?.()
+  const since = (state.since ??= Date.now())
+  let open = true
   let watcher: fs.FSWatcher | undefined
   let timer: ReturnType<typeof setTimeout> | undefined
   let recheck: ReturnType<typeof setInterval> | undefined
+  let pace: number | undefined
   let seen: string | undefined
 
   function close() {
-    watcher?.close()
-    watcher = undefined
+    open = false
+    unwatch()
     clearTimeout(timer)
     clearInterval(recheck)
   }
 
+  function end() {
+    close()
+    abandon()
+  }
+
+  function abandon() {
+    if (!abandoned || !state?.offerAcknowledged || state.finished) return
+    state.finished = true
+    abandoned()
+  }
+
+  function unwatch() {
+    watcher?.close()
+    watcher = undefined
+  }
+
   function receive() {
-    if (!watcher || !state || state.finished) return
-    if (!validDirectory(directory, uid)) return close()
+    if (!open || !state || state.finished) return
+    if (!validDirectory(directory, uid)) return end()
     // Taken before reading: a request that lands in between is read now and again, as a repeat, on the next recheck.
     seen = requestVersion(directory)
     let value: unknown
     try {
       value = readRequest(directory, uid)
     } catch (error) {
+      // Read again on the next recheck: the failure can be a passing one.
+      seen = undefined
       if (error instanceof Error) return
       throw error
     }
@@ -96,6 +133,7 @@ export function watchStartupDraft(
     if (request.phase === "offer" && !earlier) {
       state.offer = { receipt, fingerprint }
       state.deadline = Date.now() + 120_000
+      armRecheck()
       armDeadline(state.deadline)
     }
     if (request.phase === "commit") {
@@ -106,39 +144,59 @@ export function watchStartupDraft(
       writeReceipt(directory, receipt)
     } catch (error) {
       // A lost acknowledgement must never authorize an inherited Enter.
+      if (request.phase === "commit" && request.submit) abandoned?.()
       if (error instanceof Error) return
       throw error
     }
     if (request.phase === "offer" && status === "accepted") state.offerAcknowledged = true
     if (!repeat && status === "accepted") acknowledged(request)
+    if (request.phase === "commit" && request.submit && status !== "accepted") abandoned?.()
+  }
+
+  function armRecheck() {
+    const waited = Date.now() - since
+    const next = state?.deadline !== undefined || waited < SLOW_AFTER_MS ? RECHECK_MS
+      : waited < RECHECK_END_MS ? SLOW_RECHECK_MS : undefined
+    if (next === undefined && !watcher) return close()
+    if (next === pace) return
+    pace = next
+    clearInterval(recheck)
+    if (next === undefined) return
+    recheck = setInterval(look, next)
+    recheck.unref()
+  }
+
+  function look() {
+    const version = requestVersion(directory)
+    if (version === undefined && !validDirectory(directory, uid)) return end()
+    if (version !== undefined && version !== seen) receive()
+    if (open) armRecheck()
   }
 
   function armDeadline(deadline: number) {
-    timer = setTimeout(close, Math.max(0, deadline - Date.now()))
+    timer = setTimeout(end, Math.max(0, deadline - Date.now()))
     timer.unref()
   }
 
+  if (!validDirectory(directory, uid)) {
+    abandon()
+    return
+  }
   try {
-    if (!validDirectory(directory, uid)) return
     watcher = fs.watch(directory, { persistent: false }, (event, name) => {
       if (event !== "rename") return
       if (name === REQUEST || name === null) receive()
-      else if (!validDirectory(directory, uid)) close()
+      else if (!validDirectory(directory, uid)) end()
     })
-    watcher.on("error", close)
+    watcher.on("error", unwatch)
   } catch (error) {
-    close()
-    if (error instanceof Error) return
-    throw error
+    // Without a watcher the recheck below still finds every request.
+    unwatch()
+    if (!(error instanceof Error)) throw error
   }
   if (state.deadline !== undefined) armDeadline(state.deadline)
-  recheck = setInterval(() => {
-    const version = requestVersion(directory)
-    if (version === undefined && !validDirectory(directory, uid)) return close()
-    if (version !== undefined && version !== seen) receive()
-  }, RECHECK_MS)
-  recheck.unref()
   receive()
+  if (open) armRecheck()
   return close
 }
 

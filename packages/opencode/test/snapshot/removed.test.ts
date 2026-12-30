@@ -5,6 +5,7 @@ import path from "path"
 import { Global } from "@opencode-ai/core/global"
 import {
   copyLimit,
+  deleteUndo,
   expireRemoved,
   keepRemoved,
   listRemoved,
@@ -126,7 +127,7 @@ test("a record cannot name files outside its folder or the project", async () =>
   expect(result.map((item) => [item.result, item.error])).toEqual(
     result.map(() => ["failed", "the record names a file outside the project"]),
   )
-  expect(await fs.readdir(tmp.path)).toEqual(["project", "secret"])
+  expect((await fs.readdir(tmp.path)).toSorted()).toEqual(["project", "secret"])
   expect(await fs.readdir(dir)).toEqual([])
 })
 
@@ -242,11 +243,22 @@ test("an undo that removed nothing leaves no copies, and one that removed a part
   await part.save(["x.txt"])
   const saved = await part.save(["y.txt"])
   // Before it is finished, a crash still leaves everything named.
-  expect((await listRemoved())[0]!.files.map((file) => file.path)).toEqual(["x.txt", "y.txt"])
+  const [open] = await listRemoved()
+  expect(open!.files.map((file) => file.path)).toEqual(["x.txt", "y.txt"])
+  expect(open!.finished).toBeUndefined()
   await part.finish(new Set([saved.get("y.txt")!.item]))
   const [undo] = await listRemoved()
+  expect(undo!.finished).toBe(true)
   expect(undo!.files.map((file) => file.path)).toEqual(["y.txt"])
   expect((await fs.readdir(path.join(store, part.id))).toSorted()).toEqual([undo!.files[0]!.copy!, "undo.json"])
+})
+
+test("deleting a copied undo folder leaves the original alone", async () => {
+  await using tmp = await tmpdir()
+  const undo = await removeFiles(tmp.path, { "x.txt": "X" })
+  await fs.cp(path.join(store, undo.id), path.join(store, "u-c0b1ed"), { recursive: true })
+  await deleteUndo((await listRemoved()).find((item) => item.id !== undo.id)!)
+  expect(await fs.readdir(store)).toEqual([undo.id])
 })
 
 posix("nobody else can read the copies", async () => {

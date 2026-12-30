@@ -180,6 +180,7 @@ const DOWN = "\x0e"
 const spawnRow: TuiSessionOptions["rows"][number] = {
   key: "session.spawnModel", scope: "session", label: "Spawn model", value: null, resolved: "inherit", summary: "inherit",
   source: { kind: "caller", label: "" }, changed: false, editable: false,
+  details: [{ label: "[coordinator] sessions", value: "Sisyphus - ultraworker · anthropic/claude-opus-5-6 high · rule ml-coordinator-coordinators" }],
 }
 
 // A host row that is read-only, as Vibeterm's subtask model is: Enter shows what it is made of.
@@ -303,6 +304,9 @@ test("a model default opened before the owner answered says Loading, then become
       agents: [], models: [{ id: "test/model", label: "Model", variants: [] }],
     }] }))
     await rig.until("the editor", () => rig.frame().includes("Choose a model") && !rig.frame().includes("Loading…"))
+    // A saved choice does not reach coordinators where the host has a rule for them.
+    expect(rig.frame()).toContain("[coordinator] sessions: ")
+    expect(rig.frame()).toContain("rule ml-coordinator-coordinators")
     await rig.press(ESC)
     await rig.until("the advanced options", () => rig.frame().includes("Advanced options"))
     await rig.press(ESC)
@@ -313,6 +317,12 @@ test("a model default opened before the owner answered says Loading, then become
     owner.resolve(answer({ kind: "unsupported", reason: "owner-unavailable" }))
     await rig.until("the read-only view", () => rig.frame().includes("Spawn model (read-only)"))
     expect(rig.frame()).not.toContain("Restart this tab")
+    expect(rig.frame()).toContain("This session's tab isn't answering, so nothing can be changed now")
+    // A long detail is wrapped under its label, which stays whole.
+    const lines = rig.frame().split("\n")
+    const label = lines.findIndex((line) => line.trimEnd().endsWith("[coordinator] sessions"))
+    expect(lines[label + 1]).toContain("  Sisyphus - ultraworker · anthropic/claude-opus-5-6 high · rule")
+    expect(lines[label + 2]).toContain("  ml-coordinator-coordinators")
 
     // An owner's answer this tab is too old to read safely: the view says what makes the row editable.
     await rig.press(ESC)

@@ -424,11 +424,13 @@ opencode recover u-1a2b3c4d                   # bring back removed files and ove
 opencode recover u-1a2b3c4d --changed         # also the newer versions of files it changed back
 opencode recover u-1a2b3c4d docs report.csv   # only a folder and a file
 opencode recover u-1a2b3c4d --to ~/recovered  # into another folder
+opencode recover u-1a2b3c4d --delete          # delete its saved files for good
+opencode recover --delete --project           # the same for all undos of this project
 ```
 
 Files come back byte for byte, with their permissions and modification time. An existing file is never overwritten: the recovered one goes beside it, such as `report.recovered.csv`, and the output says so. The command exits with an error when a file could not be brought back. It needs no running session, and the copies stay until they expire.
 
-The copies are in the `undo` folder of OpenCode's data directory, `~/.local/share/opencode/undo`, readable only by you. They can contain secrets if a saved file did. All copies together take at most 2 GiB, or a tenth of the free disk space when that is less. At the limit an undo leaves files as they are and says so; it never drops older copies early. The list shows how much space they take.
+The copies are in the `undo` folder of OpenCode's data directory, `~/.local/share/opencode/undo`, readable only by you. They can contain secrets if a saved file did. All copies together take at most 2 GiB, or a tenth of the free disk space when that is less. At the limit an undo leaves files as they are and says so; it never drops older copies early. The list shows how much space they take, and `--delete` makes room. It tells what it deleted and how much space that freed.
 
 #### Flags
 
@@ -438,6 +440,8 @@ The copies are in the `undo` folder of OpenCode's data directory, `~/.local/shar
 | <nobr><code>{"--list"}</code></nobr>    | Only list the files of the undo                                |
 | <nobr><code>{"--changed"}</code></nobr> | Also the newer versions of files that the undo changed back    |
 | <nobr><code>{"--to"}</code></nobr>      | Restore below this folder instead of the project               |
+| <nobr><code>{"--delete"}</code></nobr>  | Delete the saved files of the undo for good                    |
+| <nobr><code>{"--project"}</code></nobr> | With `--delete`, of all undos of this project, except one that may still be going on |
 
 ---
 
