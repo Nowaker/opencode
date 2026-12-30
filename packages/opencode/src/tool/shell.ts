@@ -642,7 +642,8 @@ export const ShellTool = Tool.define(
       /** The end of a command that may outlive this process, or only the end of this process. */
       const releaseKept = Effect.fnUntraced(function* (kept: ShellJobRecord.Record, interrupted: boolean) {
         // Asked before the registry, which is already gone when this process ends.
-        if (kept.survives() && kept.result() === undefined && !capped) {
+        // One that ended while this process was sealed to end too: the next one has the result, and tells it with its lines.
+        if (kept.survives() && !capped && (interrupted || kept.result() === undefined)) {
           stillRuns = true
           ToolBackground.noteReleased(id)
           // The command runs on, and the next process to open its session follows it.

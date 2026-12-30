@@ -190,11 +190,13 @@ const layer = Layer.effect(
           const current = record.read()
           const result = record.result()
           if (!current) return void ToolBackground.noteEnded(info.id)
-          if (!result) {
-            // It runs on without this process, which ends or lost sight of it. Only its shell can say that it is gone.
+          const interrupted = Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)
+          if (!result || (interrupted && record.survives())) {
+            // It runs on without this process, which ends or lost sight of it. Only its shell can say that it is gone. Or it
+            // ended while this process was sealed to end too: the next one has the result, and tells it with its lines.
             ToolBackground.noteReleased(info.id)
             record.update({ owner: null })
-            if (Exit.isSuccess(exit) || !Cause.hasInterruptsOnly(exit.cause)) {
+            if (!interrupted) {
               const tries = (follows.get(info.id) ?? 0) + 1
               follows.set(info.id, tries)
               ShellJobRecord.released(info.id, tries < MAX_FOLLOWS ? 0 : FOLLOW_AGAIN_MS)

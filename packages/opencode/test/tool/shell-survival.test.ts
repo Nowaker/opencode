@@ -139,6 +139,8 @@ const gone = (pid: number) =>
 /** This test's opencode ends inside one process. What a real one had only in its memory goes with it. */
 const forget = (id: string) => void ToolBackground.noteEnded(id)
 const DEAD = { pid: 999_999_999, start: "gone" }
+/** Names the one test that may retire its opencode, in the process started for it. */
+const RETIRES = "SHELL_SURVIVAL_TEST_RETIRES"
 /** As Vibeterm does before it puts an idle tab away: nothing this process works on may be lost. */
 const seal = pollWithTimeout(
   Effect.sync(() => {
@@ -182,6 +184,44 @@ describe.skipIf(process.platform === "win32")("a background command and the seal
         expect(yield* p.wait("exited", id)).toMatchObject({ status: "failed", exitCode: 3 })
         const lines = p.seen.flatMap(({ type, data }) => type === "lines" ? data.lines : (data.finalLines as { lines: string[] } | undefined)?.lines ?? [])
         expect(lines).toEqual(["3 passed"])
+      }), 40_000)
+  }
+
+  // A committed seal stays for good, so each of these runs in a process of its own.
+  for (const [name, followed] of [["the opencode that started it", false], ["the one that took it over", true]] as const) {
+    const title = `leaves its lines and its end to the next opencode when both come while ${name} is sealed to end`
+    if (process.env[RETIRES] !== title) {
+      it.live(title, () =>
+        Effect.gen(function* () {
+          const child = Bun.spawn([process.execPath, "test", "--timeout", "60000", import.meta.path, "-t", title], {
+            cwd: path.join(import.meta.dir, "../.."), env: { ...process.env, [RETIRES]: title }, stdout: "pipe", stderr: "pipe",
+          })
+          const said = yield* Effect.promise(async () => `${await new Response(child.stdout).text()}${await new Response(child.stderr).text()}`)
+          expect({ code: yield* Effect.promise(() => child.exited), ran: said.includes(" 1 pass"), said }).toMatchObject({ code: 0, ran: true })
+        }), 70_000)
+      continue
+    }
+    it.live(title, () =>
+      Effect.gen(function* () {
+        const p = yield* project()
+        const { id, record } = yield* p.start(`${until("go")}; echo 3 passed; exit 3`, { notify: ["passed"] })
+        yield* p.wait("kept", id)
+        if (followed) {
+          yield* p.end
+          p.seen.length = 0
+          yield* p.open()
+          yield* p.wait("kept", id)
+        }
+        const lease = yield* seal
+        yield* p.touch("go")
+        yield* gone(pidOf(record))
+        yield* Effect.sleep("1 second")
+        p.seen.length = 0
+        expect(OwnerQuiescence.control.commit(lease)).toBe(true)
+        yield* p.end
+        expect(p.seen).toEqual([])
+        expect(record.read()).toMatchObject({ state: "background", owner: null, lines: { sequence: 0 } })
+        expect(record.result()).toMatchObject({ kind: "exit", exitCode: 3 })
       }), 40_000)
   }
 
