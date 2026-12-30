@@ -34,6 +34,7 @@ import { useKV } from "./kv"
 import { usePermission } from "./permission"
 import { TuiConfig, useTuiConfig } from "../config"
 import { errorMessage } from "../util/error"
+import { createOnDemand } from "../util/on-demand"
 import { storedPause } from "../prompt/stored-pause"
 import { createHistoryResidency, settledHistory, settledPart } from "./history-residency"
 
@@ -704,6 +705,19 @@ export const {
       })
     }
 
+    // Every known provider and model (megabytes) and how to sign in to each; only the connect dialog reads them.
+    const providers = createOnDemand(async () => {
+      const workspace = project.workspace.current()
+      const [list, auth] = await Promise.all([
+        sdk.client.provider.list({ workspace }, { throwOnError: true }),
+        sdk.client.provider.auth({ workspace }, { throwOnError: true }),
+      ])
+      batch(() => {
+        setStore("provider_next", reconcile(list.data))
+        setStore("provider_auth", reconcile(auth.data))
+      })
+    })
+
     async function bootstrap(input: { fatal?: boolean; initial?: boolean } = {}) {
       const finish = input.initial ? startup.progress?.start("Load terminal data") : undefined
       const fatal = input.fatal ?? true
@@ -769,14 +783,11 @@ export const {
         .then(() => {
           if (store.status !== "complete") setStore("status", "partial")
           finish?.()
+          void providers.changed().catch(() => {})
           const revision = statusRevision
           const epoch = residency?.epoch
           // non-blocking
           void Promise.all([
-            // Every known provider and model (megabytes); only the connect dialog reads it.
-            sdk.client.provider
-              .list({ workspace }, { throwOnError: true })
-              .then((x) => setStore("provider_next", reconcile(x.data!))),
             ...(args.continue ? [] : [sessionListPromise.then((sessions) => setStore("session", reconcile(sessions)))]),
             consoleStatePromise.then((consoleState) => setStore("console_state", reconcile(consoleState))),
             loadCommands(workspace),
@@ -793,7 +804,6 @@ export const {
               )) return
               setStore("session_status", reconcile(x.data ?? {}))
             }),
-            sdk.client.provider.auth({ workspace }).then((x) => setStore("provider_auth", reconcile(x.data ?? {}))),
             sdk.client.vcs.get({ workspace }).then((x) => setStore("vcs", reconcile(x.data))),
             project.workspace.sync(),
           ]).then(() => {
@@ -833,6 +843,8 @@ export const {
       get path() {
         return project.instance.path()
       },
+      /** Fills `provider_next` and `provider_auth`. */
+      providers: { load: providers.load, status: providers.status },
       session: {
         hydrated(sessionID: string) {
           hydrationRevision?.[0]()

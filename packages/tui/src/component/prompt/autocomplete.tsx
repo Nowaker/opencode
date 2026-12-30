@@ -3,7 +3,7 @@ import { pathToFileURL } from "bun"
 import fuzzysort from "fuzzysort"
 import path from "path"
 import { firstBy } from "remeda"
-import { createMemo, createResource, createEffect, onMount, onCleanup, Index, Show, createSignal } from "solid-js"
+import { createMemo, createResource, createEffect, onMount, onCleanup, Index, Show, createSignal, on } from "solid-js"
 import { createStore } from "solid-js/store"
 import { useEditorContext } from "../../context/editor"
 import { useProject } from "../../context/project"
@@ -291,6 +291,14 @@ export function Autocomplete(props: {
   }
 
   const references = createMemo(() => data.location.reference.list() ?? [])
+  createEffect(() => {
+    if (store.visible === "@") void data.location.reference.load().catch(() => {})
+  })
+  const referenceNote = createMemo(() => {
+    if (store.visible !== "@") return
+    if (data.location.reference.status() === "loading") return "Loading references…"
+    if (data.location.reference.status() === "failed") return "Could not load references"
+  })
 
   const referenceMatch = createMemo(() => {
     if (!store.visible || store.visible === "/") return
@@ -544,6 +552,16 @@ export function Autocomplete(props: {
     setStore({ selected: 0, moved: false })
   })
 
+  // References that arrive while the menu is open are listed first; the cursor stays on the item it was moved to.
+  createEffect(
+    on(options, (next, prev) => {
+      const item = prev?.[store.selected]?.display
+      if (!store.moved || !item || next[store.selected]?.display === item) return
+      const index = next.findIndex((option) => option.display === item)
+      if (index !== -1) moveTo(index)
+    }),
+  )
+
   function move(direction: -1 | 1) {
     if (!store.visible) return
     if (!options().length) return
@@ -753,11 +771,13 @@ export function Autocomplete(props: {
     })
   })
 
+  // Above the list, so that the list stays where it is when the line goes. An empty list says it itself.
+  const noteHeight = () => (referenceNote() && options().length ? 1 : 0)
   const height = createMemo(() => {
     const count = options().length || 1
     if (!store.visible) return Math.min(10, count)
     positionTick()
-    return Math.min(10, count, Math.max(1, props.anchor().y))
+    return Math.min(10, count, Math.max(1, props.anchor().y - noteHeight()))
   })
 
   let scroll: ScrollBoxRenderable
@@ -767,13 +787,18 @@ export function Autocomplete(props: {
     <box
       visible={store.visible !== false}
       position="absolute"
-      top={position().y - height()}
+      top={position().y - height() - noteHeight()}
       left={position().x}
       width={position().width}
       zIndex={100}
       {...SplitBorder}
       borderColor={theme.border}
     >
+      <Show when={noteHeight()}>
+        <box paddingLeft={1} paddingRight={1} height={1} flexShrink={0} backgroundColor={theme.backgroundMenu}>
+          <text fg={theme.textMuted}>{referenceNote()}</text>
+        </box>
+      </Show>
       <scrollbox
         ref={(r: ScrollBoxRenderable) => (scroll = r)}
         backgroundColor={theme.backgroundMenu}
@@ -785,7 +810,7 @@ export function Autocomplete(props: {
           each={options()}
           fallback={
             <box paddingLeft={1} paddingRight={1}>
-              <text fg={theme.textMuted}>No matching items</text>
+              <text fg={theme.textMuted}>{referenceNote() ?? "No matching items"}</text>
             </box>
           }
         >

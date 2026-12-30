@@ -115,6 +115,7 @@ export function createDialogProviderOptions() {
   }
 
   const options = createMemo(() => {
+    if (loadingProviders(sync)) return []
     return pipe(
       providerOptions(sync.data.provider_next.all),
       map((provider) => {
@@ -227,8 +228,32 @@ export function createDialogProviderOptions() {
 }
 
 export function DialogProvider() {
+  const sync = useSync()
+  const { theme } = useTheme()
   const options = createDialogProviderOptions()
-  return <DialogSelect title="Connect a provider" options={options()} />
+  onMount(() => void sync.providers.load().catch(() => {}))
+  return (
+    <DialogSelect
+      title="Connect a provider"
+      options={options()}
+      emptyView={
+        loadingProviders(sync) ? (
+          <box paddingLeft={4} paddingRight={4} paddingTop={1}>
+            <text fg={theme.textMuted}>Loading providers…</text>
+          </box>
+        ) : undefined
+      }
+      footer={
+        sync.providers.status() === "failed" ? (
+          <text fg={theme.error}>Could not load the providers. Open this dialog again to retry.</text>
+        ) : undefined
+      }
+    />
+  )
+}
+
+function loadingProviders(sync: ReturnType<typeof useSync>) {
+  return sync.providers.status() === "idle" || sync.providers.status() === "loading"
 }
 
 interface AutoMethodProps {
@@ -405,6 +430,7 @@ function ApiMethod(props: ApiMethodProps) {
         })
         await sdk.client.instance.dispose()
         await sync.bootstrap()
+        if (props.custom) await sync.providers.load().catch(() => {})
         if (props.custom && !sync.data.provider_next.all.some((provider) => provider.id === props.providerID)) {
           toast.show({
             variant: "info",

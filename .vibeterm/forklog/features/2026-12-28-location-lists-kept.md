@@ -30,6 +30,7 @@ The forks coordinator [`ses_d63d4bd4cffe1wuhnRs1HsBQAu`](https://portal.vibeterm
 | Workday | Change | Stable seam |
 |---|---|---|
 | 2026-12-28 | All seven lists are stored as an object | `result.location.*.refresh` in `packages/tui/src/context/data.tsx` |
+| 2026-12-30 | One function stores all lists. They no longer load at the start ([lists on demand](./2026-12-30-lists-on-demand.md)) | `storeLists` in `packages/tui/src/context/data.tsx` |
 
 ## Verification
 
@@ -39,3 +40,4 @@ The forks coordinator [`ses_d63d4bd4cffe1wuhnRs1HsBQAu`](https://portal.vibeterm
 ## Timeline
 
 - 2026-12-28 `ses_d63b75b4fffe55RYk6tGVpL6ds` - initial build.
+- 2026-12-30 [`ses_d44198eccffeHD7UZV7P2p4dkU`](https://portal.vibeterm.mini.ts.nowaker.net/session/ses_d44198eccffeHD7UZV7P2p4dkU) - one function for all lists.
