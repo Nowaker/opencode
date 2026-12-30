@@ -6,7 +6,7 @@
 - Session: [`ses_d6f311996fferXJQdQtb7X6i9I`](https://portal.vibeterm.hania-arch.ts.nowaker.net/session/ses_d6f311996fferXJQdQtb7X6i9I) on hania-arch, from 2026-12-28 12:42Z on the NAS, for the fork coordinator [`ses_d63d4bd4cffe1wuhnRs1HsBQAu`](https://portal.vibeterm.mini.ts.nowaker.net/session/ses_d63d4bd4cffe1wuhnRs1HsBQAu)
 - Agent/platform: Sisyphus (OMO) on `anthropic/claude-opus-5-6` / linux
 - Repository: `forks/oh-my-openagent` (GitHub `Nowaker/oh-my-openagent`); no OpenCode source changed
-- Integration branch: `feat/v2-phase8-omo`, after the outside review; unchanged so far
+- Integration branch: `feat/v2-phase8-omo`, fast-forwarded to `4ca95dd80a` on 2026-12-30 after the outside review
 - Development branch: `feat/v2-foreground-wait` (local), pushed as `review/v2-foreground-wait`
 - Upstream base: unchanged since the [v2.6.4 merge](./2026-12-19-v2-merge-upstream-264.md)
 - Source result commits: `a7f64352e2` (round 1), `324c718337` (round 2), `c946f5f874` (round 3), `bd195c5342` and `4ca95dd80a` (follow-ups)
@@ -49,7 +49,7 @@ The fork coordinator's decisions on the outside review of round 2, which did not
 | `forks/oh-my-openagent` | `review/v2-foreground-wait` | `a7f64352e2` | `324c718337` | commit, fast-forward push |
 | `forks/oh-my-openagent` | `review/v2-foreground-wait` | `324c718337` | `c946f5f874` | commit, fast-forward push |
 | `forks/oh-my-openagent` | `review/v2-foreground-wait` | `c946f5f874` | `4ca95dd80a` | two commits, fast-forward pushes |
-| `forks/oh-my-openagent` | `feat/v2-phase8-omo` | `bdc5fde013` | `bdc5fde013` | unchanged |
+| `forks/oh-my-openagent` | `feat/v2-phase8-omo` | `bdc5fde013` | `4ca95dd80a` | fast-forward push |
 
 ## What changed
 
@@ -85,7 +85,7 @@ Round 3, on the NAS:
 
 - `c946f5f874`: plugin-v2 unit tests 278/0; both typechecks clean.
 - `c946f5f874` on real engines (`hrd_my8oz3vjd0520dd4da`): the whole parity suite on the merge build 35 covered, 0 failed, 9 skipped; 61 probes pass and one is skipped (`baseline-native-glob-rejection`, no baseline bundle given). The six foreground probes pass on the merge build; on the pre-merge build five pass and `foreground-restart` is skipped, because that engine doesn't continue foreground children after a restart.
-- `4ca95dd80a`: typechecks, unit tests, real engines and the whole parity suite: TBD (`hrd_my9gn77p17d44cbca2`).
+- `4ca95dd80a` (`hrd_my9gn77p17d44cbca2`): both typechecks clean, unit tests 281/0. The six foreground probes pass on the merge build; on the pre-merge build five pass and `foreground-restart` is skipped. Whole parity suite on the merge build 35 covered, 0 failed, 9 skipped.
 - `bd195c5342` (`hrd_my9fjx1y44da06e5ff`): both typechecks clean, unit tests 286/0, six foreground probes pass on the merge build, parity 35 covered, 0 failed, 9 skipped. None of these tests caught the fault the review found by reading.
 - An earlier run (`hrd_my8ifobbd663c2eb9f`) is void: the copied bundle folder lacked `node_modules`, so OMO never loaded.
 
@@ -112,11 +112,11 @@ Round 2, on hania-arch:
 
 ## Historical evidence carried forward
 
-- This replaces the [v2.6.4 merge record](./2026-12-19-v2-merge-upstream-264.md)'s statement that a machine needs `a7f64352e2` before it runs the merge: it needs `4ca95dd80a`, or the commit the review settles on.
+- This replaces the [v2.6.4 merge record](./2026-12-19-v2-merge-upstream-264.md)'s statement that a machine needs `a7f64352e2` before it runs the merge: it needs `4ca95dd80a`.
 
 ## Unknowns and blocked verification
 
-- Outside review: round 2 not cleared, five points, all addressed in round 3. Round 3 (`c946f5f874`) is clear, by reading only. `bd195c5342` was not cleared, for the clean-up above only. Review of `4ca95dd80a`: TBD.
+- Outside review: round 2 not cleared, five points, all addressed in round 3. Round 3 (`c946f5f874`) is clear, by reading only. `bd195c5342` was not cleared, for the clean-up above only. `4ca95dd80a` is clear, by reading only.
 - The review of round 3 left three follow-ups. A debt that never ends is accepted, see above. Both engines give plugins `storage` whenever they announce `subagentOptions` (checked in the source of `168e030634` and `2c6a77b797`). Debts that a build at `324c718337` left in a child's metadata are not read; that build was never installed.
 - The review's claim that the `within-handoff` probe set no limit was wrong: it ran with 600 s. The case where the limit runs out was missing; `foreground-past-handoff` and `foreground-stop-past-handoff` cover it.
 - The engine has no cancel for a single tool call, only a stop of the whole session.
