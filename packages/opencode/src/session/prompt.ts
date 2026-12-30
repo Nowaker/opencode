@@ -3337,7 +3337,9 @@ const layer = Layer.effect(
         user.model.variant !== selection.model.variant
       )
         yield* sessions.updateMessage({ ...user, ...selection, promptOrigin: MessageV2.storedPromptOrigin(user) })
-      if (!updateSession || MessageV2.isOneTurn(user)) return
+      // Admitting a one-turn prompt chooses nothing for the session. Moving work OMO gave a child does: OMO continues the
+      // child where the session's stored choice says, so without it the next continuation would move the child back.
+      if (!updateSession || (MessageV2.isOneTurn(user) && !MessageV2.storedPromptOrigin(user))) return
       const session = yield* sessions.get(user.sessionID).pipe(Effect.orDie)
       const model = {
         id: selection.model.modelID,
