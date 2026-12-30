@@ -4024,7 +4024,6 @@ const layer = Layer.effect(
       yield* input?.advance(true) ?? Effect.void
       // Another engine that lifts the pause must find this one named in it, or it resumes the same turn.
       const localOwner = ParkedChildRecovery.localOwner()
-      if (!(yield* stopForPause(sessionID, pause, cutTurn, localOwner))) return
       const signal = yield* Deferred.make<void>()
       const run = runs.get(sessionID)
       const registered = {
@@ -4040,6 +4039,7 @@ const layer = Layer.effect(
           current.waiter?.owner === localOwner.owner && current.waiter.pid === localOwner.pid && current.waiter.host === localOwner.host &&
           !OwnerQuiescence.status().sealed,
       }
+      // Before the pause is stored: whoever reads this engine's name in it may resubmit at once.
       waiting.set(sessionID, registered)
       // A different process cannot signal this waiter. A guarded release publishes the clear only with this child's
       // execution claim, including when the child inherits the pause from its parent.
@@ -4050,14 +4050,18 @@ const layer = Layer.effect(
           yield* Effect.sleep("2 seconds")
         }
       })
-      // Only waiting, so the owner may be sealed and replaced meanwhile: the replacement resumes the turn.
-      return yield* OwnerQuiescence.park(sessionID, Effect.raceFirst(Deferred.await(signal), cleared)).pipe(
-        Effect.andThen(Effect.gen(function* () {
-          const session = yield* sessions.requireExecutionHome(sessionID)
-          return ParkedChildResubmission.receipts(session)?.find((receipt) =>
-            (receipt.waiterID === registered.id && receipt.state === "pending") || ParkedChildRecovery.reopenedHere(receipt))
-        })),
-        Busy.track("pause.wait", { session: sessionID }),
+      return yield* Effect.gen(function* () {
+        if (!(yield* stopForPause(sessionID, pause, cutTurn, localOwner))) return
+        // Only waiting, so the owner may be sealed and replaced meanwhile: the replacement resumes the turn.
+        return yield* OwnerQuiescence.park(sessionID, Effect.raceFirst(Deferred.await(signal), cleared)).pipe(
+          Effect.andThen(Effect.gen(function* () {
+            const session = yield* sessions.requireExecutionHome(sessionID)
+            return ParkedChildResubmission.receipts(session)?.find((receipt) =>
+              (receipt.waiterID === registered.id && receipt.state === "pending") || ParkedChildRecovery.reopenedHere(receipt))
+          })),
+          Busy.track("pause.wait", { session: sessionID }),
+        )
+      }).pipe(
         Effect.ensuring(
           Effect.sync(() => {
             if (waiting.get(sessionID) === registered) waiting.delete(sessionID)
