@@ -157,6 +157,8 @@ import parsers from "../../parsers-config"
 import { errorMessage } from "../../util/error"
 import { createTurnErrorCard, createTurnErrorTexts } from "../../plugin/turn-errors"
 import { Toast, useToast } from "../../ui/toast"
+import { useStartupPrompt } from "../../context/startup-prompt"
+import { useArgs } from "../../context/args"
 import { useKV } from "../../context/kv.tsx"
 import stripAnsi from "strip-ansi"
 import { usePromptRef } from "../../context/prompt"
@@ -419,6 +421,7 @@ export function Session(props: {
   const kv = useKV()
   const { theme, syntax } = useTheme()
   const promptRef = usePromptRef()
+  const args = useArgs()
   const activity = promptRef.activity
   const session = createMemo(() => sync.session.get(route.sessionID))
   const location = createMemo(() => {
@@ -835,6 +838,7 @@ export function Session(props: {
   let seeded = false
   let scroll: ScrollBoxRenderable
   let prompt: PromptRef | undefined
+  const [composer, setComposer] = createSignal<PromptRef>()
 
   // Applying a pending revert per session: while it runs, undo, redo and a second apply wait. A failure
   // is kept for the revert it was about, so the card offers a retry until the revert changes.
@@ -885,6 +889,7 @@ export function Session(props: {
   onCleanup(promptRef.hold(() => (disabled() ? { disabled: applyingRevert() } : undefined)))
   const bind = (r: PromptRef | undefined) => {
     prompt = r
+    setComposer(r)
     promptRef.set(r)
     if (seeded || !r) return
     seeded = true
@@ -1073,11 +1078,56 @@ export function Session(props: {
   }
 
   function onPromptSubmit() {
+    keepStartupPrompt()
     if (keepScrollOnSubmit()) return
     toBottom()
   }
 
   const local = useLocal()
+
+  // `--prompt` of a TUI started on this session goes out once, when the session has loaded and its prompt takes it. It
+  // never replaces what is in the box, and is not sent any more after another prompt or once the session was left. Then
+  // it is put into a prompt for the person to send: this one, or the home screen's once this one is gone.
+  const startup = useStartupPrompt()
+  // Kept: when this screen is taken down, the route already names the next one.
+  const shown = route.sessionID
+  const waitsForSession = () => !!args.prompt && !startup.done && startup.sessionID === shown
+  function keepStartupPrompt() {
+    if (!args.prompt || !waitsForSession()) return
+    const text = args.prompt
+    startup.done = true
+    // The prompt that has just sent something else empties itself after it has said so.
+    queueMicrotask(() => {
+      if (!composer()) return startup.giveBack()
+      toast.show({ message: "The text given with --prompt was not sent. It is in the prompt.", variant: "warning" })
+      restorePrompt({ input: text, parts: [] })
+    })
+  }
+  function leaveStartupPrompt() {
+    if (!waitsForSession()) return
+    startup.giveBack()
+    toast.show({ message: "The text given with --prompt was not sent. It is on the home screen.", variant: "warning" })
+  }
+  onCleanup(leaveStartupPrompt)
+  // A subagent's screen has no prompt that could send it.
+  createEffect(() => {
+    if (session()?.parentID && !subagentPrompt()) leaveStartupPrompt()
+  })
+  createEffect(() => {
+    const target = composer()
+    if (!target || !args.prompt || !waitsForSession()) return
+    if (!sync.ready || !local.model.ready || !local.agent.current()) return
+    if (sync.data.message[shown] === undefined && sync.data.history_error[shown] === undefined) return
+    const handoff = target.handoff
+    if (handoff && (handoff.disabled || !(handoff.ready || handoff.popup))) return
+    const text = args.prompt
+    untrack(() => {
+      if (target.current.input || target.current.parts.length > 0) return keepStartupPrompt()
+      startup.done = true
+      target.set({ input: text, parts: [], mode: "normal" })
+      target.submit({ input: text })
+    })
+  })
 
   function enterChild(sessionID: string) {
     navigate({

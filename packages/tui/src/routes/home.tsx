@@ -1,5 +1,5 @@
 import { Prompt, PromptSpace, type PromptRef } from "../component/prompt"
-import { createEffect, createMemo, createSignal, onMount, Show } from "solid-js"
+import { createEffect, createMemo, createSignal, onMount, Show, onCleanup } from "solid-js"
 import { Logo } from "../component/logo"
 import { logo } from "../logo"
 import { useSync } from "../context/sync"
@@ -18,8 +18,7 @@ import { useTheme } from "../context/theme"
 import { useExit } from "../context/exit"
 import { TuiLayout } from "../layout"
 import { isClick } from "../ui/click"
-
-let once = false
+import { useStartupPrompt } from "../context/startup-prompt"
 
 export function Home() {
   const pluginRuntime = usePluginRuntime()
@@ -93,8 +92,8 @@ export function Home() {
       </box>
     </box>
   )
-  let sent = false
-  let startupPrompt: PromptRef | undefined
+  const startup = useStartupPrompt()
+  let offeredIn: PromptRef | undefined
 
   onMount(() => {
     editor.clearSelection()
@@ -103,29 +102,58 @@ export function Home() {
   const bind = (r: PromptRef | undefined) => {
     setRef(r)
     promptRef.set(r)
-    if (once || !r) return
+    if (startup.offered || !r) return
     if (route.prompt) {
       r.set(route.prompt)
-      once = true
+      startup.offered = true
+      startup.done = true
       return
     }
     if (!args.prompt) return
+    // It was meant for the session this TUI opens. Offered here it would go into a new one, now or whenever somebody
+    // opens the home screen. `--continue` with no session to continue ends here, and starts a new one.
+    if (args.sessionID || (args.continue && (sync.status === "loading" || sync.data.session.some((session) => !session.parentID)))) return
     r.set({ input: args.prompt, parts: [] })
-    startupPrompt = r
-    once = true
+    offeredIn = r
+    startup.offered = true
   }
 
-  // Wait for sync and model store to be ready before auto-submitting --prompt
+  // Left before it went out, its text goes along into the next prompt, for the person to send.
+  onCleanup(() => {
+    if (startup.offered) startup.done = true
+  })
+
+  // One that could not go out where it was meant to is shown here, unless something else is in the box.
   createEffect(() => {
     const r = ref()
-    if (sent) return
-    if (!r) return
-    if (!sync.ready || !local.model.ready) return
-    if (!args.prompt) return
-    if (r.current.input !== args.prompt) return
-    sent = true
-    const title = router.initial && r === startupPrompt ? args.initialSessionTitle : undefined
-    r.submit(title === undefined ? undefined : { input: args.prompt, title })
+    if (!r || !args.prompt || !startup.returned()) return
+    // Once the prompt has put back the text it kept from the screen before.
+    const text = args.prompt
+    queueMicrotask(() => {
+      if (ref() !== r || r.current.input || r.current.parts.length > 0) return
+      startup.takeBack()
+      r.set({ input: text, parts: [] })
+    })
+  })
+
+  // Sends --prompt once. The prompt turns a submit down without a word while it is locked, has no agent yet or is about
+  // to move, so it is asked only when none of these holds, and each of them runs this again when it ends.
+  createEffect(() => {
+    const r = ref()
+    if (startup.done || !startup.offered || !r || !args.prompt) return
+    if (r.current.input !== args.prompt) {
+      // Edited, or gone with something else that was sent: what is there now is the person's.
+      if (r === offeredIn) startup.done = true
+      return
+    }
+    if (!sync.ready || !local.model.ready || !local.agent.current()) return
+    const handoff = r.handoff
+    if (handoff && (handoff.disabled || !(handoff.ready || handoff.popup))) return
+    startup.done = true
+    r.submit({
+      input: args.prompt,
+      title: router.initial && r === offeredIn ? args.initialSessionTitle : undefined,
+    })
   })
 
   return (

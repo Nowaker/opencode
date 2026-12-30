@@ -57,6 +57,14 @@ export async function withPrompt(
     height?: number
     config?: Parameters<typeof createTuiResolvedConfig>[0]
     home?: boolean
+    // `--prompt`, on the home screen unless `args` opens a session.
+    prompt?: string
+    args?: { sessionID?: string; continue?: boolean; fork?: boolean }
+    // Runs as soon as plugins could, with the home screen shown before the server's data is there (OPENCODE_FAST_BOOT).
+    // `press` types without waiting for a frame.
+    starting?: (rig: { api: TuiPluginApi; press(bytes: string): void; render(): Promise<void> }) => Promise<void>
+    // The screen it starts on has no prompt to wait for.
+    noPrompt?: boolean
     plugins?: BuiltinTuiPlugin[]
     // The TUI plugins the host says it loaded.
     status?: TuiPluginStatus[]
@@ -110,6 +118,8 @@ export async function withPrompt(
       })
   })
   const started = Promise.withResolvers<TuiPluginApi>()
+  const fastBoot = process.env.OPENCODE_FAST_BOOT
+  if (options?.starting) process.env.OPENCODE_FAST_BOOT = "1"
   const { run } = await import("../../src/app")
   const render = async () => {
     await setup.renderOnce()
@@ -125,7 +135,7 @@ export async function withPrompt(
         fetch: calls.fetch,
         events: events.source,
         clipboard: options?.clipboard,
-        args: options?.home ? {} : { continue: true },
+        args: options?.prompt ? { prompt: options.prompt, ...options.args } : options?.home ? {} : { continue: true },
         pluginHost: {
           async start(input) {
             const host = input.runtime.setupSlots(input.api)
@@ -154,9 +164,10 @@ export async function withPrompt(
     )
 
     const api = await started.promise
+    await options?.starting?.({ api, render, press: (bytes) => void setup.renderer.stdin.emit("data", Buffer.from(bytes)) })
     await wait(() => {
       void render()
-      return api.prompt.snapshot().ready
+      return options?.noPrompt || api.prompt.snapshot().ready
     })
     const press = async (bytes: string) => {
       setup.renderer.stdin.emit("data", Buffer.from(bytes))
@@ -212,5 +223,7 @@ export async function withPrompt(
   } finally {
     if (!setup.renderer.isDestroyed) setup.renderer.destroy()
     mock.restore()
+    if (fastBoot === undefined) delete process.env.OPENCODE_FAST_BOOT
+    if (fastBoot !== undefined) process.env.OPENCODE_FAST_BOOT = fastBoot
   }
 }
