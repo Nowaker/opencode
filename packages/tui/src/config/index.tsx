@@ -884,6 +884,10 @@ export const Home = Schema.Struct({
     description:
       "Rows the home screen prompt grows to before it scrolls, or a percentage of the rows it can have (default: prompt.max_height)",
   }),
+  session_title: Schema.optional(Schema.Boolean).annotate({
+    description:
+      "Show an optional title field for the new session above the home screen prompt (default: false). A session with a title there keeps it; left empty, the title is generated after the first prompt. The field also names the model that writes the title and can have it written before you send",
+  }),
 }).annotate({ description: "Home screen settings" })
 export type Home = Schema.Schema.Type<typeof Home>
 

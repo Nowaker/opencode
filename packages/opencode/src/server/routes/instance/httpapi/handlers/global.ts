@@ -82,6 +82,7 @@ export const globalHandlers = HttpApiBuilder.group(RootHttpApi, "global", (handl
         // Vibeterm also looks for this name in the compiled binary, so it must not appear in a build that can't do it.
         "session.auto-switch.continues-after-tool-call.v1": true,
         "session.pause.until.v1": true,
+        "session.title.generate.v1": true,
       } as const
     })
 

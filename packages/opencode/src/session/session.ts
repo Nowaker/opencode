@@ -51,6 +51,7 @@ import { Snapshot } from "@/snapshot"
 import { ProjectV2 } from "@opencode-ai/core/project"
 import { WorkspaceV2 } from "@opencode-ai/core/workspace"
 import { SessionID, MessageID, PartID } from "./schema"
+import { SessionTitle } from "./title"
 
 import type { Provider } from "@/provider/provider"
 import { Global } from "@opencode-ai/core/global"
@@ -362,6 +363,9 @@ export const CreateInput = Schema.optional(
     metadata: Schema.optional(Metadata),
     permission: Schema.optional(PermissionV1.Ruleset),
     workspaceID: Schema.optional(WorkspaceV2.ID),
+    titleModel: Schema.optional(SessionTitle.ModelChoice).annotate({
+      description: "The model that writes this session's generated title instead of the configured one. Unused with a title",
+    }),
   }),
 )
 export type CreateInput = Types.DeepMutable<Schema.Schema.Type<typeof CreateInput>>
@@ -572,6 +576,7 @@ export interface Interface {
     metadata?: typeof Metadata.Type
     permission?: PermissionV1.Ruleset
     workspaceID?: WorkspaceV2.ID
+    titleModel?: SessionTitle.ModelChoice
   }) => Effect.Effect<Info, MachineProvenance.ExecutionError>
   readonly fork: (input: ForkInput) => Effect.Effect<Info, NotFound | MessageHistoryState.Error | MachineProvenance.ExecutionError>
   readonly touch: (sessionID: SessionID) => Effect.Effect<void, MachineProvenance.ExecutionError>
@@ -1021,6 +1026,7 @@ const layer: Layer.Layer<
       metadata?: typeof Metadata.Type
       permission?: PermissionV1.Ruleset
       workspaceID?: WorkspaceV2.ID
+      titleModel?: SessionTitle.ModelChoice
     }) {
       const ctx = yield* InstanceState.context
       const workspace = yield* InstanceState.workspaceID
@@ -1031,7 +1037,8 @@ const layer: Layer.Layer<
         title: input?.title,
         agent: input?.agent,
         model: input?.model,
-        metadata: input?.metadata,
+        metadata:
+          input?.titleModel && !input.title ? SessionTitle.withChosenModel(input.metadata, input.titleModel) : input?.metadata,
         permission: input?.permission,
         workspaceID: input?.workspaceID ?? workspace,
       })

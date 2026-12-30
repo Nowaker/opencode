@@ -277,6 +277,10 @@ import type {
   SessionStatusResponses,
   SessionSummarizeErrors,
   SessionSummarizeResponses,
+  SessionTitleGenerateErrors,
+  SessionTitleGenerateResponses,
+  SessionTitleModelErrors,
+  SessionTitleModelResponses,
   SessionTodoErrors,
   SessionTodoResponses,
   SessionUnpauseErrors,
@@ -4248,6 +4252,10 @@ export class Session2 extends HeyApiClient {
       }
       permission?: PermissionRuleset
       workspaceID?: string
+      titleModel?: {
+        providerID: string
+        modelID: string
+      }
     },
     options?: Options<never, ThrowOnError>,
   ) {
@@ -4265,6 +4273,7 @@ export class Session2 extends HeyApiClient {
             { in: "body", key: "metadata" },
             { in: "body", key: "permission" },
             { in: "body", key: "workspaceID" },
+            { in: "body", key: "titleModel" },
           ],
         },
       ],
@@ -5651,6 +5660,93 @@ export class Part extends HeyApiClient {
     )
     return (options?.client ?? this.client).patch<PartUpdateResponses, PartUpdateErrors, ThrowOnError>({
       url: "/session/{sessionID}/message/{messageID}/part/{partID}",
+      ...options,
+      ...params,
+      headers: {
+        "Content-Type": "application/json",
+        ...options?.headers,
+        ...params.headers,
+      },
+    })
+  }
+}
+
+export class SessionTitle extends HeyApiClient {
+  /**
+   * Get the model that writes session titles
+   *
+   * The model that names a session whose first prompt goes to providerID/modelID (the default model when omitted). Null when titles are not generated because the title agent is disabled.
+   */
+  public model<ThrowOnError extends boolean = false>(
+    parameters?: {
+      directory?: string
+      workspace?: string
+      providerID?: string
+      modelID?: string
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+            { in: "query", key: "providerID" },
+            { in: "query", key: "modelID" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).get<SessionTitleModelResponses, SessionTitleModelErrors, ThrowOnError>({
+      url: "/session-title/model",
+      ...options,
+      ...params,
+    })
+  }
+
+  /**
+   * Generate a session title
+   *
+   * Generate a title from a prompt that has not been sent, without creating a session. Closing the request cancels it.
+   */
+  public generate<ThrowOnError extends boolean = false>(
+    parameters?: {
+      directory?: string
+      workspace?: string
+      text?: string
+      model?: {
+        providerID: string
+        modelID: string
+      }
+      titleModel?: {
+        providerID: string
+        modelID: string
+      }
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+            { in: "body", key: "text" },
+            { in: "body", key: "model" },
+            { in: "body", key: "titleModel" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).post<
+      SessionTitleGenerateResponses,
+      SessionTitleGenerateErrors,
+      ThrowOnError
+    >({
+      url: "/session-title/generate",
       ...options,
       ...params,
       headers: {
@@ -8458,6 +8554,11 @@ export class OpencodeClient extends HeyApiClient {
   private _part?: Part
   get part(): Part {
     return (this._part ??= new Part({ client: this.client }))
+  }
+
+  private _sessionTitle?: SessionTitle
+  get sessionTitle(): SessionTitle {
+    return (this._sessionTitle ??= new SessionTitle({ client: this.client }))
   }
 
   private _sync?: Sync

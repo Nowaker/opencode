@@ -8,7 +8,7 @@ import type { Info } from "../../src/config"
 import { TuiLayout } from "../../src/layout"
 import { withPrompt } from "../fixture/prompt-app"
 import type { BuiltinTuiPlugin } from "../../src/feature-plugins/builtins"
-import { directory } from "../fixture/tui-sdk"
+import { directory, json, type FetchHandler } from "../fixture/tui-sdk"
 
 type Options = {
   width: number
@@ -17,6 +17,7 @@ type Options = {
   lines?: number
   kv?: Record<string, unknown>
   plugins?: BuiltinTuiPlugin[]
+  fetch?: FetchHandler
 }
 
 // As Oh My OpenAgent does for a session: the screen's own prompt gives way to one the plugin draws.
@@ -50,6 +51,8 @@ function measure(frame: string) {
     prompt: bars[0],
     // The bar runs down the padding, the text, the padding and the agent/model row.
     textRows: bars.length - 3,
+    // The session title's row above the prompt.
+    title: rows.flatMap((row, index) => (row.trimStart().startsWith("│") ? [{ y: index, line: row.trimEnd() }] : []))[0],
     // The agent/model row inside the prompt's frame, up to its right padding.
     line: rows[bars.at(-1) ?? 0]?.trimStart().slice(1).trim(),
     // The frame's bottom edge spans the prompt's width.
@@ -77,6 +80,7 @@ async function home(options: Options, screen: "home" | "session" = "home") {
       config: options.config,
       kv: options.kv,
       plugins: [HomeTips, HomeFooter, ...(options.plugins ?? [])],
+      fetch: options.fetch,
     },
   )
   if (!result) throw new Error("the TUI did not render")
@@ -99,6 +103,7 @@ function instantInput(options: Options): InstantFrame.Input {
     homeLogo: config.home?.logo,
     homeTips: config.home?.tips,
     homePromptPosition: config.home?.prompt_position,
+    homeSessionTitle: config.home?.session_title,
     optionsSummary: config.prompt?.options_summary,
   }
   return {
@@ -331,6 +336,86 @@ describe("home screen layout", () => {
         textRows: frame.prompt.textRows,
       })
     }, 30_000)
+
+  const titleModel: FetchHandler = (url) =>
+    url.pathname === "/session-title/model" ? json({ model: { providerID: "test", modelID: "model" } }) : undefined
+  const titled = (options: Options): Options => ({
+    ...options,
+    fetch: titleModel,
+    config: { ...options.config, home: { ...options.config?.home, tips: false, session_title: true } },
+  })
+  // The last is the setup it was asked for on: at the bottom, no logo, heights as percentages.
+  for (const options of [
+    ...cases,
+    { width: 34, height: 24, lines: 1 },
+    { width: 44, height: 24, lines: 1 },
+    { width: 80, height: 24 },
+    { width: 80, height: 24, lines: 7 },
+    { width: 80, height: 14 },
+    { width: 80, height: 13, lines: 3 },
+    {
+      width: 160,
+      height: 45,
+      lines: 30,
+      config: {
+        home: { prompt_position: "bottom", logo: false, prompt_min_height: "35%" },
+        prompt: { max_height: "50%", max_width: 999 },
+      },
+    },
+  ] satisfies Options[])
+    test(`with the session title field, too: ${JSON.stringify(options)}`, async () => {
+      const wanted = titled(options)
+      const screen = await home(wanted)
+      const input = instantInput(wanted)
+      const frame = InstantFrame.render({ ...input, entry: { ...input.entry!, titleModel: "Model" } })
+      const painted = measure(frame.grid.map((row) => row.map((cell) => cell.ch).join("")).join("\n"))
+      expect({ logo: screen.logo, prompt: screen.prompt, textRows: screen.textRows, title: screen.title }).toEqual({
+        logo: painted.logo,
+        prompt: painted.prompt,
+        textRows: painted.textRows,
+        title: painted.title,
+      })
+      // The prompt has the rows it has without the field, and stays above the footer.
+      expect(screen.textRows).toBeGreaterThanOrEqual((await home({ ...options, config: { ...options.config, home: { ...options.config?.home, tips: false } } })).textRows)
+      if (screen.title) expect(screen.prompt - screen.title.y).toBe(2)
+    }, 30_000)
+
+  test("on a small terminal the logo gives way first, then the field, and never a row of the prompt", async () => {
+    const seen = await Promise.resolve([24, 16, 14, 12, 11]).then(async (heights) => {
+      const rows = []
+      for (const height of heights) {
+        const screen = await home(titled({ width: 80, height }))
+        rows.push({ height, logo: screen.logo !== undefined, title: screen.title !== undefined, textRows: screen.textRows })
+      }
+      return rows
+    })
+    expect(seen).toEqual([
+      { height: 24, logo: true, title: true, textRows: 1 },
+      { height: 16, logo: false, title: true, textRows: 1 },
+      { height: 14, logo: false, title: true, textRows: 1 },
+      { height: 12, logo: false, title: true, textRows: 1 },
+      { height: 11, logo: false, title: false, textRows: 1 },
+    ])
+  }, 60_000)
+
+  test("a title typed before the field had to hide is still there when it fits again", async () => {
+    await withPrompt(
+      async (rig) => {
+        await rig.press("\x12")
+        await rig.press("My title")
+        await rig.press("\r")
+        await rig.press("x\n".repeat(20))
+        expect(measure(await rig.settle()).title).toBeUndefined()
+        expect(rig.api.prompt.read().title).toBe("My title")
+        await rig.press("\x03")
+        expect(measure(await rig.settle()).title?.line).toContain("My title")
+        // A prompt closed with a title hands it to the next one mounted, which is the next test's.
+        await rig.press("\x12")
+        await rig.press("\x03")
+      },
+      { home: true, width: 80, height: 16, config: { home: { session_title: true, tips: false, logo: false }, prompt: { max_height: 999 } }, fetch: titleModel },
+    )
+  }, 30_000)
 })
 
 describe("session prompt layout", () => {

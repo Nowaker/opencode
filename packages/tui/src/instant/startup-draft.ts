@@ -18,6 +18,9 @@ export type StartupDraft = {
   readonly submit: boolean
   readonly profile?: Profile
   readonly promptOptions?: PromptOptions
+  /** The new session's title, and the model picked to write it; for the home screen only. */
+  readonly title?: string
+  readonly titleModel?: NonNullable<Profile["model"]>
 }
 
 type Receipt = Pick<StartupDraft, "version" | "handoffID" | "phase" | "revision"> & {
@@ -253,16 +256,17 @@ const field = (value: unknown, limit = 256): value is string =>
   typeof value === "string" && value.length > 0 && value.length <= limit && value.trim() === value && !/[\x00-\x1f\x7f]/.test(value)
 
 function selection(value: Record<string, unknown>) {
-  const { agent, model, variant } = value
+  const { agent, variant } = value
   if (agent !== undefined && !field(agent)) return
   if (variant !== undefined && variant !== null && !field(variant, 64)) return
-  if (model === undefined) return { agent, variant }
-  if (!record(model) || Object.keys(model).length !== 2 || !field(model.providerID) || model.providerID.includes("/") || !field(model.modelID)) return
-  return {
-    agent,
-    model: { providerID: model.providerID, modelID: model.modelID },
-    variant,
-  }
+  if (value.model === undefined) return { agent, variant }
+  const chosen = model(value.model)
+  return chosen && { agent, model: chosen, variant }
+}
+
+function model(value: unknown) {
+  if (!record(value) || Object.keys(value).length !== 2 || !field(value.providerID) || value.providerID.includes("/") || !field(value.modelID)) return
+  return { providerID: value.providerID, modelID: value.modelID }
 }
 
 function options(value: unknown): PromptOptions | undefined {
@@ -287,10 +291,14 @@ function parse(value: unknown): StartupDraft | undefined {
   if (value.profile !== undefined && !profile) return
   const promptOptions = options(value.promptOptions)
   if (value.promptOptions !== undefined && !promptOptions) return
-  return { version, handoffID, phase, revision, sessionID, text, caret, draftID, submit, profile, promptOptions }
+  const { title } = value
+  const titleModel = model(value.titleModel)
+  if ((title !== undefined && typeof title !== "string") || (value.titleModel !== undefined && !titleModel)) return
+  return { version, handoffID, phase, revision, sessionID, text, caret, draftID, submit, profile, promptOptions, title, titleModel }
 }
 
 export function sameDraft(a: StartupDraft, b: StartupDraft) {
   return a.text === b.text && a.draftID === b.draftID && JSON.stringify(a.profile) === JSON.stringify(b.profile)
     && JSON.stringify(a.promptOptions) === JSON.stringify(b.promptOptions)
+    && a.title === b.title && JSON.stringify(a.titleModel) === JSON.stringify(b.titleModel)
 }

@@ -1,4 +1,22 @@
+import { ModelV2 } from "@opencode-ai/core/model"
+import { ProviderV2 } from "@opencode-ai/core/provider"
 import { splitVibetermHead } from "@opencode-ai/core/util/vibeterm-head"
+import { Option, Schema } from "effect"
+
+export const ModelChoice = Schema.Struct({ providerID: ProviderV2.ID, modelID: ModelV2.ID })
+export type ModelChoice = Schema.Schema.Type<typeof ModelChoice>
+
+const decodeChoice = Schema.decodeUnknownOption(ModelChoice)
+
+// The model picked for the one title a session without a name gets after its first prompt. It is kept with the
+// session because another process may run that prompt.
+export function withChosenModel(metadata: Record<string, any> | undefined, titleModel: ModelChoice) {
+  return { ...metadata, titleModel }
+}
+
+export function chosenModel(metadata: Record<string, any> | undefined) {
+  return Option.getOrUndefined(decodeChoice(metadata?.titleModel))
+}
 
 // Title models sometimes answer with a label or wrapper around the real title:
 // "Title: X", "**Title:** X", "**Title: X**", "Conversation title: **X**",

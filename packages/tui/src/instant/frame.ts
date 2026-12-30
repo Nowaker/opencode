@@ -45,6 +45,8 @@ export type Input = {
   version: string
   editor: InstantEditor.Editor
   placeholder: string
+  // The new session's title as Vibeterm handed it over, and whether its model is one picked there.
+  title?: string
   scroll: number
   queued: boolean
   // The command a click queued, shown pressed until the TUI runs it.
@@ -150,14 +152,20 @@ export function layout(input: Input) {
   const promptX = Math.round(H.paddingX + (inner - promptWidth) / 2)
   const logoShown =
     input.config.homeLogo !== false &&
-    TuiLayout.homeLogoFits({ height: homeHeight, logo: logo.left.length, notice: 0 })
+    TuiLayout.homeLogoFits({
+      height: homeHeight,
+      logo: logo.left.length,
+      notice: 0,
+      sessionTitle: input.config.homeSessionTitle,
+    })
   const logoHeight = logoShown ? logo.left.length : 0
-  const geometry = promptGeometry(
-    input,
-    promptWidth,
-    TuiLayout.homePromptSpace({ height: homeHeight, logo: logoHeight, notice: 0 }),
-  )
-  const promptHeight = H.promptPaddingTop + geometry.height
+  const space = TuiLayout.homePromptSpace({ height: homeHeight, logo: logoHeight, notice: 0 })
+  const geometry = promptGeometry(input, promptWidth, space)
+  const titleRows =
+    input.config.homeSessionTitle && TuiLayout.sessionTitleFits({ space, prompt: geometry.height })
+      ? TuiLayout.sessionTitleRows
+      : 0
+  const promptHeight = H.promptPaddingTop + titleRows + geometry.height
   const logoWidth = logo.left[0].length + 1 + logo.right[0].length
   // A recorded 0 is the tips hidden on an earlier run; shown now, they take their default rows.
   const bottomRows = input.tips === false ? 0 : input.entry?.homeBottomRows || TuiLayout.defaultHomeBottomRows
@@ -175,9 +183,10 @@ export function layout(input: Input) {
     logo: logoHeight
       ? { x: Math.round(H.paddingX + (inner - logoWidth) / 2), y: Math.round(stack.logoTop) }
       : undefined,
+    title: titleRows ? { x: promptX, y: Math.round(stack.promptTop + H.promptPaddingTop), width: promptWidth } : undefined,
     prompt: {
       x: promptX,
-      y: Math.round(stack.promptTop + H.promptPaddingTop),
+      y: Math.round(stack.promptTop + H.promptPaddingTop + titleRows),
       width: promptWidth,
       textX: promptX + P.borderWidth + P.paddingX,
       ...geometry,
@@ -378,6 +387,35 @@ function paintPrompt(c: Canvas, input: Input, prompt: PromptBox, selected: Insta
   }
 }
 
+// The title field above the home prompt, as component/prompt/session-title.tsx draws it. A click on it, its model or
+// its button is carried out once the TUI has loaded.
+function paintSessionTitle(c: Canvas, input: Input, at: { x: number; y: number; width: number }) {
+  const P = TuiLayout.Prompt
+  const T = TuiLayout.SessionTitle
+  const { element, text, muted } = c.colors
+  const label = input.entry?.titleModel ?? ""
+  // Without a model known from an earlier start nothing says that this engine generates titles at all.
+  const end = TuiLayout.sessionTitleEnd({ width: at.width, model: width(label) })
+  const right = at.x + at.width - P.paddingX
+  c.put(at.x, at.y, "│", { fg: rgb(input.theme?.border) })
+  c.fill(at.x + P.borderWidth, at.y, at.width - P.borderWidth, element)
+  const button = label && end.button ? right - T.generate.length : right
+  if (button < right) {
+    const active = !!input.editor.text.trim()
+    c.put(button, at.y, T.generate, { fg: active ? text : muted, bg: element })
+    c.target(button, at.y, right, "session.title.generate")
+  }
+  const model = end.model ? button - T.gap - end.model : button
+  if (end.model) {
+    c.put(model, at.y, TuiLayout.sessionTitleModel(label, end.model), { fg: muted, bg: element })
+    c.target(model, at.y, button - T.gap, "session.title.model")
+  }
+  const start = at.x + P.borderWidth + P.paddingX
+  const stop = model < right ? model - T.gap : right
+  c.put(start, at.y, input.title || T.placeholder, { fg: input.title ? text : muted, bg: element }, stop)
+  c.target(start, at.y, stop, "session.rename")
+}
+
 function paintHome(c: Canvas, input: Input) {
   const { background, text, muted, panel } = c.colors
   const box = layout(input)
@@ -401,6 +439,7 @@ function paintHome(c: Canvas, input: Input) {
       paintLogo(logo.right[index], at.x + line.length + 1, at.y + index, logoText, true)
     })
 
+  if (box.title) paintSessionTitle(c, input, box.title)
   const result = paintPrompt(c, input, box.prompt, input.entry)
 
   const H = TuiLayout.Home

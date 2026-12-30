@@ -24,6 +24,7 @@ export type Settings = {
   homeLogo?: boolean
   homeTips?: boolean
   homePromptPosition?: TuiLayout.PromptPosition
+  homeSessionTitle?: boolean
   sidebarSessionId?: boolean
   // path_display.roots: directories shown by their path below one of these.
   pathRoots?: string[]
@@ -104,6 +105,7 @@ export function read(env: NodeJS.ProcessEnv = process.env): Settings {
     homeTips: typeof home.tips === "boolean" ? home.tips : undefined,
     homePromptPosition:
       home.prompt_position === "top" || home.prompt_position === "bottom" ? home.prompt_position : "middle",
+    homeSessionTitle: home.session_title === true,
     sidebarSessionId:
       isRecord(raw.sidebar) && typeof raw.sidebar.session_id === "boolean" ? raw.sidebar.session_id : undefined,
     pathRoots:

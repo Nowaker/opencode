@@ -68,6 +68,8 @@ export function createPromptControl(
       mode: current?.mode ?? "normal", input: current?.input ?? "", parts: current?.parts ?? [],
       ...(current?.draftID === undefined ? {} : { draftID: current.draftID }),
       ...(current?.promptOptions === undefined ? {} : { promptOptions: structuredClone(current.promptOptions) }),
+      ...(current?.title === undefined ? {} : { title: current.title }),
+      ...(current?.titleModel === undefined ? {} : { titleModel: { ...current.titleModel } }),
       caret: handoff?.caret?.() ?? null,
     }
   }
@@ -84,6 +86,7 @@ export function createPromptControl(
       inputBytes: Buffer.byteLength(current?.input ?? ""), parts: current?.parts.length ?? 0,
       mode: current?.mode ?? "normal",
       ...(handoff?.presetPromptOptions ? { acceptsPromptOptions: true } : {}),
+      ...(handoff?.acceptsTitle ? { acceptsTitle: true } : {}),
       ...(composerSeal && typeof busy === "boolean" ? { busy: busy || composerSeal.busy() } : {}),
     }
   }
@@ -171,6 +174,8 @@ export function createPromptControl(
         request.draftID ?? null,
         request.mode ?? "normal",
         request.promptOptions === undefined ? null : canonicalJson(request.promptOptions),
+        request.title ?? null,
+        request.titleModel ? canonicalJson(request.titleModel) : null,
       ])
       const replacement = replacements.get(request.correlationId)
       if (replacement) {
@@ -186,6 +191,8 @@ export function createPromptControl(
         // A guard spread from a snapshot carries its `mode`; only a change of mode is written.
         ...(request.mode === undefined || request.mode === current.mode ? {} : { mode: request.mode }),
         ...(request.draftID === undefined ? {} : { draftID: request.draftID }),
+        ...(current.acceptsTitle && request.title !== undefined ? { title: request.title } : {}),
+        ...(current.acceptsTitle && request.titleModel ? { titleModel: { ...request.titleModel } } : {}),
       })
       if (request.caret) active.handoff?.place?.(request.caret)
       const accepted = snapshot()
