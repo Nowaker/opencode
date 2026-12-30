@@ -1263,6 +1263,9 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
                 rows.length = 0
                 rows.push(...filtered)
               }
+              // Git cannot tell whether it ignores a file behind a link, so such a file is only named, like a binary one.
+              const behind = new Set(yield* behindLinks(rows.map((r) => r.file)))
+              for (const row of rows) if (behind.has(row.file)) row.binary = true
 
               const step = 100
               let left = maxPatchBytes
