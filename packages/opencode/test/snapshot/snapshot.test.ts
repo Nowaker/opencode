@@ -1792,6 +1792,31 @@ it.live(
   }),
 )
 
+it.live(
+  "restore in a subfolder leaves the rest of the project alone",
+  Effect.gen(function* () {
+    const tmp = yield* bootstrapScoped()
+    yield* write(`${tmp.path}/app/mine.txt`, "0")
+    yield* write(`${tmp.path}/other/theirs.txt`, "0")
+    // A session of the whole project puts both into the store's index, which one of the subfolder writes back.
+    yield* Snapshot.Service.use((snapshot) => snapshot.track()).pipe(provideInstance(tmp.path))
+    yield* Effect.gen(function* () {
+      const snapshot = yield* Snapshot.Service
+      yield* write(`${tmp.path}/app/mine.txt`, "1")
+      const before = (yield* snapshot.track())!
+      yield* write(`${tmp.path}/app/mine.txt`, "2")
+      yield* write(`${tmp.path}/other/theirs.txt`, "SOMEBODY ELSE'S")
+
+      const { kept, undo } = yield* snapshot.restore(before)
+
+      expect(yield* readText(`${tmp.path}/app/mine.txt`)).toBe("1")
+      expect(yield* readText(`${tmp.path}/other/theirs.txt`)).toBe("SOMEBODY ELSE'S")
+      expect(kept).toEqual([])
+      expect(undo).toMatchObject({ overwritten: 1 })
+    }).pipe(provideInstance(`${tmp.path}/app`))
+  }),
+)
+
 for (const [name, inTheWay] of [
   ["a file", (dir: string) => fs.writeFile(`${dir}/src`, "THE USER'S")],
   ["a link", (dir: string) => fs.symlink("elsewhere", `${dir}/src`)],
@@ -1843,11 +1868,10 @@ for (const action of ["revert", "restore"] as const)
               ? `100644 blob ${id}\ta.txt\0`
               : command[0] === "cat-file"
                 ? `${id} blob 9\n`
-                : command[0] === "diff-files"
-                  ? "a.txt\0"
-                  : ""
+                : ""
           return Effect.succeed({ code: 0, text, stdout: Buffer.from(text), stderr: "" })
         },
+        different: () => Effect.succeed({ code: 0, text: "a.txt\0", stdout: Buffer.from("a.txt\0"), stderr: "" }),
         refused: copies.refused,
         save: (files: string[], kind?: "changed" | "overwritten") =>
           Effect.promise(async () => {

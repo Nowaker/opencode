@@ -394,7 +394,7 @@ Open or close the [delivery provenance](#delivery-provenance) of every prompt in
 Redo a previously undone message. Only available after using `/undo`.
 
 :::tip
-If the undo reverted files, they are restored too, to how they were at the undo, overwriting any change made since. Such changes are saved first, and [`opencode recover`](/docs/cli#recover) brings them back. An undo that kept the files restores only the messages.
+If the undo reverted files, they are restored too, to how they were at the undo, overwriting any change made since. Such changes are saved first, and [`opencode recover`](/docs/cli#recover) brings them back. When a file cannot be brought back, the redo says so and the undo stays open, so you can fix the cause, such as a full disk, and redo again. An undo that kept the files restores only the messages.
 :::
 
 Internally, this uses Git to manage the file changes. So your project **needs to
