@@ -1,4 +1,5 @@
 import { expect, setDefaultTimeout, test } from "bun:test"
+import type { TuiComposerTypingDispatch } from "@opencode-ai/plugin/tui"
 import { withPrompt, wait } from "../fixture/prompt-app"
 import { json } from "../fixture/tui-sdk"
 
@@ -91,6 +92,99 @@ test("a stale store archive conflict restores the original draft and confirms wi
         const body: Record<string, unknown> = await request.json()
         sends.push(body)
         return body.unarchive ? json({}) : json({ name: "SessionArchivedError", data: details }, { status: 409 })
+      },
+    },
+  )
+})
+
+for (const mode of ["prompt", "command", "shell"] as const) {
+  test(`a ${mode} that a stale store sent to an archived session is announced again before it goes out, or stays`, async () => {
+    const typed = mode === "shell" ? "!printf saved" : mode === "command" ? "/work saved" : "saved prompt"
+    const steps: string[] = []
+    const announced: TuiComposerTypingDispatch[] = []
+    const ids: unknown[] = []
+    let refuse = false
+    await withPrompt(
+      async (rig) => {
+        rig.api.prompt.observeTyping!({
+          event() {},
+          async beforeSubmit() {},
+          async beforeDispatch(event) {
+            steps.push("announced")
+            announced.push(event)
+            if (refuse) throw new Error("disk full")
+          },
+        })
+        for (const char of typed) await rig.press(char)
+        const draft = rig.text()
+        await rig.press("\r")
+        await wait(() => rig.frame().includes("Session archived"))
+        steps.length = 0
+        announced.length = 0
+
+        refuse = true
+        await rig.press("u")
+        await wait(() => rig.frame().includes("Could not record draft submission"))
+        expect(steps).toEqual(["announced"])
+        expect(rig.text()).toBe(draft)
+
+        refuse = false
+        steps.length = 0
+        await rig.press("\r")
+        await wait(() => rig.frame().includes("Session archived"))
+        steps.length = 0
+        announced.length = 0
+        await rig.press("u")
+        await wait(() => steps.includes("sent"))
+        expect(steps).toEqual(["announced", "sent"])
+        expect(announced).toMatchObject([{ kind: mode, sessionID, messageID: ids.at(-1), draft: { input: draft } }])
+        expect(rig.text()).toBe("")
+      },
+      {
+        fetch: async (url, request) => {
+          if (url.pathname === "/command") return json([{ name: "work", description: "Work", template: "saved" }])
+          if (request.method !== "POST" || !/\/(message|command|shell)$/.test(url.pathname)) return
+          const body: Record<string, unknown> = await request.json()
+          steps.push("sent")
+          ids.push(body.messageID)
+          return body.unarchive ? json({}) : json({ name: "SessionArchivedError", data: details }, { status: 409 })
+        },
+      },
+    )
+  })
+}
+
+test("a shell command is announced before it runs, and does not run when that fails", async () => {
+  const steps: unknown[] = []
+  let refuse = true
+  await withPrompt(
+    async (rig) => {
+      rig.api.prompt.observeTyping!({
+        event() {},
+        async beforeSubmit() { steps.push("submit") },
+        async beforeDispatch({ kind, draft, messageID }) {
+          steps.push([kind, draft.mode, draft.input, messageID])
+          if (refuse) throw new Error("disk full")
+        },
+      })
+      for (const char of "!printf saved") await rig.press(char)
+      await rig.press("\r")
+      await wait(() => rig.frame().includes("Could not record draft submission"))
+      expect(rig.text()).toBe("printf saved")
+      expect(steps).toEqual([["shell", "shell", "printf saved", expect.any(String)]])
+      refuse = false
+      steps.length = 0
+      await rig.press("\r")
+      await wait(() => steps.length === 2)
+      expect(steps).toEqual([["shell", "shell", "printf saved", steps[1]], steps[1]])
+      expect(rig.text()).toBe("")
+    },
+    {
+      fetch: async (url, request) => {
+        if (request.method !== "POST" || !url.pathname.endsWith("/shell")) return
+        const body: Record<string, unknown> = await request.json()
+        steps.push(body.messageID)
+        return json({})
       },
     },
   )

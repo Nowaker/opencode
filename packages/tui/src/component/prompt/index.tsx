@@ -1952,11 +1952,37 @@ export function Prompt(props: PromptProps) {
     }} />)
   }
 
-  function recoverArchived(details: SessionArchive.Details, draft: PromptInfo, send: () => void, place: FailedPromptPlace) {
+  /** False, with the reason said, when an observer could not make it durable; the composer takes no keys meanwhile. */
+  async function recordDispatch(sent: Pick<SentKind, "messageID" | "sessionID" | "kind">, draft: PromptInfo) {
+    if (!typingObservers.gatesDispatch) return true
+    const { messageID, sessionID, kind } = sent
+    setRecordingSubmit(true)
+    try {
+      await typingObservers.beforeDispatch({
+        draftID: draft.draftID ?? typing.draftID, sessionID, messageID, kind, timeMs: Date.now(), draft: Object.freeze(structuredClone(draft)),
+      })
+      return true
+    } catch {
+      toast.show({ message: "Could not record draft submission. It was not sent; your draft is unchanged.", variant: "error" })
+      return false
+    } finally {
+      setRecordingSubmit(false)
+    }
+  }
+
+  function recoverArchived(
+    details: SessionArchive.Details,
+    draft: PromptInfo,
+    sent: Pick<SentKind, "messageID" | "sessionID" | "kind">,
+    send: () => void,
+    place: FailedPromptPlace,
+  ) {
     const newer = structuredClone(unwrap({ ...store.prompt, input: input.plainText, mode: store.mode, draftID: typing.draftID }))
     giveBack(draft, place)
     const restored = JSON.stringify({ input: input.plainText, parts: unwrap(store.prompt.parts) })
-    showArchived(details, () => {
+    showArchived(details, async () => {
+      if (!(await recordDispatch(sent, draft))) return
+      if (input.isDestroyed) return send()
       if (JSON.stringify({ input: input.plainText, parts: unwrap(store.prompt.parts) }) === restored) {
         typing.replace(newer.draftID)
         input.setText(newer.input)
@@ -1981,7 +2007,7 @@ export function Prompt(props: PromptProps) {
   function runFailed(run: FailedRun, place: FailedPromptPlace) {
     const answer = serverAnswer(run.error, run.status)
     const archive = answer && archiveError(run.error)
-    if (archive) return recoverArchived(archive, run.draft, run.unarchive, place)
+    if (archive) return recoverArchived(archive, run.draft, run, run.unarchive, place)
     const divergence = answer && executionHomeDivergence(run.error)
     if (divergence) return refuseDivergence(divergence, run.draft, run, answer, place)
     // The answer comes when the run is over, and no lookup follows it. So unless the server refused it beforehand it may
@@ -2547,6 +2573,19 @@ export function Prompt(props: PromptProps) {
       }
       if (input.isDestroyed || untrack(handoffRevision) !== revision || (startupGuard && !startupGuard())) {
         toast.show({ message: "Draft changed while recording submission. Prompt was not sent.", variant: "error" })
+        if (finishMoveProgress) move.finishSubmit()
+        return false
+      }
+    }
+
+    if (currentMode === "shell" && typingObservers.gatesDispatch) {
+      const revision = untrack(handoffRevision)
+      if (!(await recordDispatch({ messageID, sessionID, kind: "shell" }, draft))) {
+        if (finishMoveProgress) move.finishSubmit()
+        return false
+      }
+      if (input.isDestroyed || untrack(handoffRevision) !== revision || (startupGuard && !startupGuard())) {
+        toast.show({ message: "Draft changed while recording submission. Command was not run.", variant: "error" })
         if (finishMoveProgress) move.finishSubmit()
         return false
       }
@@ -3164,7 +3203,7 @@ export function Prompt(props: PromptProps) {
     const draft = admission.release(entry.messageID)
     if (!draft) return
     if (claim) releaseAdmission({ sessionID: claim.sessionID, messageID: claim.messageID, reason: "rejected" })
-    if (archive) return recoverArchived(archive, draft, () => {
+    if (archive) return recoverArchived(archive, draft, { messageID, sessionID, kind: "prompt" }, () => {
       const verdict = claim ? askAdmissionGuard("claim", claim) : { status: "allow" as const }
       if (claim && verdict.status !== "allow") {
         if ("threw" in verdict) releaseAdmission({ sessionID: claim.sessionID, messageID: claim.messageID, reason: "not_dispatched" })
