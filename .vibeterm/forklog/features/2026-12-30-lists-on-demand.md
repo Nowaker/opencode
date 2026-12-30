@@ -4,9 +4,9 @@
 
 - Status: active
 - Integration branch: `dev-nowaker`
-- Development branch(es): `lists-on-demand` (on `9d54ab71f0`)
+- Development branch(es): `lists-on-demand` (on `9d54ab71f0`), `menu-keeps-item` (on `fc47228218`)
 - First local commit: `92148e05a8`
-- Current local commit(s): `92148e05a8`
+- Current local commit(s): `92148e05a8`, `c2bcbf9118`
 - Upstream base when introduced: `f5019b302d` (upstream `v1`)
 - Last checked against upstream: not checked
 - Upstream: none, needs the user's word
@@ -14,6 +14,7 @@
 ## Release note
 
 - A new tab needs about a quarter less CPU to start, and a prompt sent right away is answered sooner. The references in the `@` menu and the list of providers to connect now load the first time you open them.
+- When commands arrive while the `/` menu is open, the cursor stays on the command it was moved to. Before, Enter could run another one.
 
 ## Original request
 
@@ -42,8 +43,9 @@ Ordered by [`ses_da82d52cfffeNfgRENYutNhXxD`](https://portal.vibeterm.m1pro.ts.n
 - The server builds the v2 lists from every known provider and model, and answering the model and provider lists made it report "integration updated", so each start asked for both four times. `GET /provider` is several megabytes, and the comment beside it said that only the connect dialog reads it.
 - Readers checked: `useData` is used by `prompt/autocomplete.tsx` alone, `provider_next` and `provider_auth` by `dialog-provider.tsx` alone, which the model picker shares while no provider is connected. Plugins get `sync.data.provider`, another list. OMO and Vibeterm's plugins ask the server themselves.
 - The default folder used to come from `GET /api/location`. It now comes with the first answer to a request that names no folder.
-- Providers and sign-in methods are stored together. With the providers alone, a quick Enter would offer an API key to a provider that has other ways to sign in.
-- References that arrive while the menu is open are listed first. The cursor stays on the item it was moved to.
+- Providers and sign-in methods are both awaited before either is shown. With the providers alone, a quick Enter would offer an API key to a provider that has other ways to sign in. If only the methods fail, the providers are listed and the dialog says that something is missing.
+- References and the server's commands can arrive while the menu is open. The cursor stays on the item it was moved to. Commands are padded to the longest name, so they are compared without the padding: a longer name that arrived late had left the cursor on `/abort` instead of `/agents`.
+- A read that fails after a change came in is made again at once, so an open dialog recovers by itself.
 - `ses_d3f533dc5ffeJXfMq5aVbOdK3I` had removed the v2 model and provider lists on its own branch (`bc3fdc2f1b`). This change replaces that commit.
 
 ## Changes
@@ -51,6 +53,7 @@ Ordered by [`ses_da82d52cfffeNfgRENYutNhXxD`](https://portal.vibeterm.m1pro.ts.n
 | Commit | Workday | Change | Stable seam |
 |---|---|---|---|
 | `92148e05a8` | 2026-12-30 | lists load on demand | `createOnDemand` in `packages/tui/src/util/on-demand.ts`; `defaultReferences`, `refreshLoaded` and `storeLists` in `context/data.tsx`; `providers` in `context/sync.tsx`; `DialogProvider`; `referenceNote` in `prompt/autocomplete.tsx` |
+| `c2bcbf9118` | 2026-12-30 | the cursor of both menus keeps its item; what is missing is named; a failed read after a change is made again | the effect on `options` in `prompt/autocomplete.tsx`; `popularProviders` in `dialog-model.tsx` |
 
 ## Verification
 
@@ -66,10 +69,16 @@ Ordered by [`ses_da82d52cfffeNfgRENYutNhXxD`](https://portal.vibeterm.m1pro.ts.n
 
   The highest figure of both idle rows is from the same round. The prompt was answered by a fake model on the same machine.
 - Manual surface: a real tab with this build on z97, without network, with Vibeterm's and OMO's plugins and one configured reference. No list request 3 s after the prompt was ready. `@` said "Loading references…" and listed the reference 0.07 s later; the second `@` asked nothing. `/connect` said "Loading providers…" and showed Groq after 1 s, with the filter typed meanwhile kept. After a made-up API key, Groq's models were in the picker 1.3 s later.
+- `c2bcbf9118`: the four new cases fail without it. All of `packages/tui`: 2,422 pass, 0 fail.
+- Manual surface for `c2bcbf9118`: `opencode attach` on the desktop, through a proxy that cut the connection for one list. `@`, the providers and the sign-in methods each said what was missing, and the next opening filled the list. With `/command` held back, the cursor stayed on `/debug` when a longer command arrived.
+
+## Known gap
+
+- On the home screen the logo is drawn over the menus, so it can cover part of a line, also of these messages. That is older than this change.
 
 ## Timeline
 
-- 2026-12-30 [`ses_d44198eccffeHD7UZV7P2p4dkU`](https://portal.vibeterm.mini.ts.nowaker.net/session/ses_d44198eccffeHD7UZV7P2p4dkU) - introduced.
+- 2026-12-30 [`ses_d44198eccffeHD7UZV7P2p4dkU`](https://portal.vibeterm.mini.ts.nowaker.net/session/ses_d44198eccffeHD7UZV7P2p4dkU) - introduced. The same day, after the review by `ses_d3a0adb81ffeHTKcNzq6lvIRc6`: `c2bcbf9118`.
 
 ## Current maintenance notes
 
