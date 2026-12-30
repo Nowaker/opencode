@@ -99,6 +99,32 @@ test("references that arrive late leave the cursor on the item it was moved to",
   )
 })
 
+test("commands that arrive late leave the cursor of the / menu on its item", async () => {
+  const command = (name: string) => ({ name, template: "", hints: [] })
+  // Listed between the other two, and longer than every name the terminal has itself.
+  const long = "zz-three-with-a-name-that-widens-the-whole-list"
+  let commands = [command("zz-one"), command("zz-two")]
+  await withPrompt(
+    async (rig) => {
+      await rig.press("/")
+      await drawn(rig, "/")
+      // Up from the first item goes to the last one.
+      await rig.press("\x1b[A")
+      await drawn(rig, "/zz-two")
+      commands = [...commands, command(long)]
+      rig.emit({
+        directory,
+        project: "proj_test",
+        payload: { id: "evt_disposed", type: "server.instance.disposed", properties: { directory } },
+      })
+      await drawn(rig, long)
+      await rig.press("\r")
+      expect(rig.text()).toBe("/zz-two ")
+    },
+    { fetch: (url) => (url.pathname === "/command" ? json(commands) : undefined) },
+  )
+})
+
 test("references that failed to load are asked for again by the next @", async () => {
   const references = held("/api/reference", down, () => json({ location, data: [docs] }))
   references.release(0)
@@ -157,6 +183,57 @@ test("providers that failed to load are asked for again when the connect dialog 
       expect(asked(rig, "/provider")).toBe(2)
     },
     { fetch: providers.fetch },
+  )
+})
+
+test("providers are listed when only their sign-in methods failed to load", async () => {
+  const methods = held("/provider/auth", down, () => json({}))
+  methods.release(0)
+  methods.release(1)
+  await withPrompt(
+    async (rig) => {
+      rig.api.keymap.dispatchCommand("provider.connect")
+      await drawn(rig, "ways to sign in are missing")
+      expect(rig.frame()).toContain("Acme")
+      await rig.press("\x1b")
+      await wait(() => !rig.api.ui.dialog.open)
+      rig.api.keymap.dispatchCommand("provider.connect")
+      await wait(() => asked(rig, "/provider/auth") === 2)
+      await drawn(rig, "Acme")
+      expect(rig.frame()).not.toContain("are missing")
+    },
+    {
+      fetch: (url, request) =>
+        url.pathname === "/provider"
+          ? json({ all: [provider("acme", "Acme")], default: {}, connected: [] })
+          : methods.fetch(url, request),
+    },
+  )
+})
+
+test("the model picker says when the providers to connect did not load", async () => {
+  const providers = held("/provider", down, () => json({ all: [provider("acme", "Acme")], default: {}, connected: [] }))
+  providers.release(0)
+  providers.release(1)
+  // Only the free models of OpenCode's own provider, so nothing is connected.
+  const free = provider("opencode", "OpenCode")
+  free.models = { free: { ...free.models["opencode-1"], id: "free", name: "Free", cost: { input: 0, output: 0, cache: { read: 0, write: 0 } } } }
+  await withPrompt(
+    async (rig) => {
+      rig.api.keymap.dispatchCommand("model.list")
+      await drawn(rig, "not loaded, reopen to retry")
+      await rig.press("\x1b")
+      await wait(() => !rig.api.ui.dialog.open)
+      rig.api.keymap.dispatchCommand("model.list")
+      await drawn(rig, "Acme")
+      expect(rig.frame()).not.toContain("not loaded")
+    },
+    {
+      fetch: (url, request) =>
+        url.pathname === "/config/providers"
+          ? json({ providers: [free], default: { opencode: "free" } })
+          : providers.fetch(url, request),
+    },
   )
 })
 

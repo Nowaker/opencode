@@ -245,7 +245,11 @@ export function DialogProvider() {
       }
       footer={
         sync.providers.status() === "failed" ? (
-          <text fg={theme.error}>Could not load the providers. Open this dialog again to retry.</text>
+          <text fg={theme.error}>
+            {sync.data.provider_next.all.length
+              ? "Some providers or ways to sign in are missing. Open this dialog again to retry."
+              : "Could not load the providers. Open this dialog again to retry."}
+          </text>
         ) : undefined
       }
     />

@@ -552,12 +552,13 @@ export function Autocomplete(props: {
     setStore({ selected: 0, moved: false })
   })
 
-  // References that arrive while the menu is open are listed first; the cursor stays on the item it was moved to.
+  // References and the server's commands can arrive while the menu is open, above the item the cursor was moved to. It
+  // stays on that item. Commands are padded to the longest one, which can be among the new ones.
   createEffect(
     on(options, (next, prev) => {
-      const item = prev?.[store.selected]?.display
-      if (!store.moved || !item || next[store.selected]?.display === item) return
-      const index = next.findIndex((option) => option.display === item)
+      const item = prev?.[store.selected]?.display.trimEnd()
+      if (!store.moved || !item || next[store.selected]?.display.trimEnd() === item) return
+      const index = next.findIndex((option) => option.display.trimEnd() === item)
       if (index !== -1) moveTo(index)
     }),
   )

@@ -2,8 +2,8 @@ import { createSignal, untrack } from "solid-js"
 
 /**
  * A list that is read when something first needs it. Everybody who asks during a read shares it, `changed` reads the
- * list again only if it was read before, and a failed read is tried again by the next `load`. While a list that is
- * "ready" is read again, it stays "ready".
+ * list again only if it was read before, and a failed read is tried again by the next `load`, or at once if a change
+ * came in meanwhile. While a list that is "ready" is read again, it stays "ready".
  */
 export function createOnDemand(read: () => Promise<void>) {
   const [status, setStatus] = createSignal<"idle" | "loading" | "ready" | "failed">("idle")
@@ -15,7 +15,9 @@ export function createOnDemand(read: () => Promise<void>) {
     try {
       do {
         outdated = false
-        await untrack(read)
+        await untrack(read).catch((error) => {
+          if (!outdated) throw error
+        })
       } while (outdated)
       setStatus("ready")
     } catch (error) {
