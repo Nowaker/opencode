@@ -2567,17 +2567,22 @@ const layer = Layer.effect(
           Effect.provideService(Database.Service, database),
           Effect.orDie,
         )
+        const { metadata } = yield* sessions.get(input.sessionID).pipe(Effect.orDie)
         if (runs.get(input.sessionID) !== run) continue
         if (run.seen.has(input.messageID)) return yield* new NotQueuedError({ ...input, reason: "started" })
         if (MessageV2.answered(history, input.messageID)) return yield* new NotQueuedError({ ...input, reason: "idle" })
         // Another call is deleting it. A second deletion could commit after the first one failed and took the mark off again.
         if (run.withdrawn.has(input.messageID)) return yield* new NotQueuedError({ ...input, reason: "unqueued" })
-        run.withdrawn.add(input.messageID)
+        // Also the IDs it had before a compaction stored it again: its deletion forgets them, and a send repeated under one of
+        // them would then run it.
+        const ids = [input.messageID, ...MovedPromptAliases.sources(metadata).filter((id) =>
+          MovedPromptAliases.resolve(metadata, id) === input.messageID)]
+        for (const id of ids) run.withdrawn.add(id)
         // One that is still stored was not taken back: left in the set, it would look queued and never be read.
         yield* sessions.removeMessage(input).pipe(
           Effect.onError(() => MessageV2.get(input).pipe(
             Effect.provideService(Database.Service, database),
-            Effect.tap(() => Effect.sync(() => run.withdrawn.delete(input.messageID))),
+            Effect.tap(() => Effect.sync(() => { for (const id of ids) run.withdrawn.delete(id) })),
             Effect.exit,
           )),
         )
@@ -3496,7 +3501,7 @@ const layer = Layer.effect(
     /*
      * A subagent whose turn the pause had not stopped has only the prompts held since to answer. The parent did not ask for
      * those, so it is told nothing. Its turn may be in another engine, which then reads them itself: one that waits there for
-     * this unpause, or, with no run here, one whose step is not `over`. With a resubmitted input still open, its run reads them.
+     * this unpause, or, with no run here, one whose step is not `over` or that has a resubmitted input still open.
      */
     const answerHeld = Effect.fnUntraced(function* (
       sessionID: SessionID,
@@ -3507,11 +3512,11 @@ const layer = Layer.effect(
         readonly executionRecorded: boolean
       },
     ) {
-      const waits = !start || (pause.waiter && !ParkedChildRecovery.pauseEngineGone(pause.waiter, true)) ||
-        reopening.has(sessionID) || (yield* awaitsReceipt(sessionID))
+      const left = !start || (pause.waiter && !ParkedChildRecovery.pauseEngineGone(pause.waiter, true)) ||
+        reopening.has(sessionID) || (yield* awaitsReceipt(sessionID)) || (!runs.has(sessionID) && !over)
       const run = runs.get(sessionID)
       const held = heldPrompts(pause)
-      if (waits || (!run && !over)) {
+      if (left) {
         if (start) yield* leaveStart(start)
         return yield* dropTakingUp(sessionID, pause)
       }
@@ -4306,7 +4311,6 @@ const layer = Layer.effect(
         if (input.messageID) {
           const moved = MovedPromptAliases.find(session.metadata, messageID)
           if (moved && !session.revert) {
-            yield* rejectWithdrawn(input.sessionID, moved)
             const retried = yield* retryMoved(input, moved, accepted)
             if (retried) return retried
           }

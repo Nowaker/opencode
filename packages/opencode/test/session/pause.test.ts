@@ -6326,6 +6326,34 @@ for (const meanwhile of [false, true]) {
   )
 }
 
+// A compaction stores a waiting prompt again under a new ID. Its deletion also deletes the note of which ID it had before.
+it.instance("a prompt sent again under the ID it had before a compaction is refused once it was unqueued", () =>
+  whileAbortedSaves(Effect.fnUntraced(function* (ctx) {
+    const { sessionID } = ctx
+    const taken = yield* ctx.send("never mind")
+    const { info, parts } = yield* MessageV2.get({ sessionID, messageID: taken.messageID })
+    const moved = MessageID.ascending()
+    yield* ctx.sessions.updateMessage({ ...info, id: moved })
+    for (const part of parts) yield* ctx.sessions.updatePart({ ...part, id: PartID.ascending(), messageID: moved })
+    yield* ctx.sessions.recordPromptMoves(sessionID, new Map([[taken.messageID, moved]]))
+    yield* ctx.sessions.removeMessage({ sessionID, messageID: taken.messageID })
+
+    yield* ctx.prompt.unqueue({ sessionID, messageID: moved })
+    yield* ctx.llm.text("unexpected")
+    yield* ctx.release
+    yield* taken.returned
+    yield* ctx.settled
+    const refused = yield* awaitWithTimeout(
+      ctx.prompt.prompt(text(sessionID, "never mind", { messageID: taken.messageID })).pipe(Effect.flip),
+      "the second send never returned", "15 seconds")
+    expect(refused).toBeInstanceOf(SessionPrompt.AdmissionRejected)
+    expect(JSON.stringify(yield* ctx.sessions.messages({ sessionID }))).not.toContain("never mind")
+    expect(yield* ctx.llm.calls).toBe(1)
+  })),
+  { git: true },
+  60_000,
+)
+
 it.instance("a prompt is refused a second unqueue while the first one still deletes it, also when that one then fails", () =>
   whileAbortedSaves(Effect.fnUntraced(function* (ctx) {
     for (const words of ["the next answer", "unexpected"]) yield* ctx.llm.text(words)
