@@ -529,11 +529,13 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
     }) {
       yield* requireSession(ctx.params.sessionID)
       const cut = ctx.payload.cut && { sessionID: ctx.params.sessionID, ...ctx.payload.cut }
-      // Stored by the run that answers it, so that a Stop reaches both.
-      const request = Effect.gen(function* () {
-        // Cleanup deletes a pending revert's messages for good, so a cut that will be refused is refused before it.
-        if (cut) yield* SessionError.mapCompactionCut(cut.sessionID, compactSvc.checkCut(cut))
-        yield* session.requireExecutionHome(ctx.params.sessionID).pipe(Effect.mapError(SessionError.executionConflict))
+      // Refused before the session shows as busy: plugins take the idle status behind it for the end of a turn.
+      // Cleanup deletes a pending revert's messages for good, so a cut that will be refused is refused before it.
+      if (cut) yield* SessionError.mapCompactionCut(cut.sessionID, compactSvc.checkCut(cut))
+      yield* session.requireExecutionHome(ctx.params.sessionID).pipe(Effect.mapError(SessionError.executionConflict))
+      const request = Effect.fnUntraced(function* (stopped: () => boolean) {
+        // For a compaction that will not run, neither: the revert stays open.
+        if (stopped()) return
         yield* revertSvc.settle(ctx.params.sessionID)
         const messages = yield* SessionError.mapStorageNotFound(session.messages({ sessionID: ctx.params.sessionID }))
         const defaultAgent = yield* agentSvc.defaultAgent()
@@ -549,13 +551,14 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
             modelID: ctx.payload.modelID,
           },
         }
-        yield* cut
+        if (stopped()) return
+        return yield* cut
           ? SessionError.mapCompactionCut(cut.sessionID, compactSvc.cut({ ...target, ...cut }))
           : compactSvc
               .create({ ...target, auto: ctx.payload.auto ?? false })
               .pipe(Effect.mapError(SessionError.executionConflict))
       })
-      yield* promptSvc.loop({ sessionID: ctx.params.sessionID }, request).pipe(
+      yield* promptSvc.compact(ctx.params.sessionID, request).pipe(
         Effect.mapError((error) => MachineProvenance.isExecutionError(error) ? new HttpApiError.InternalServerError({}) : error),
         SessionError.mapProtectedHistory,
       )

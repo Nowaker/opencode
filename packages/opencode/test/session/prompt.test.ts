@@ -11663,15 +11663,9 @@ it.instance("a /compact canceled before it starts does not bring rejected work b
     yield* compaction.create({ sessionID, agent: "build", model: ref, auto: false })
     const starting = yield* Deferred.make<void>()
     const release = yield* Deferred.make<void>()
-    // The session shows as busy once when the /compact is asked for, and again as its run begins. That run is the one held.
-    let asked = false
     const off = yield* events.listen((event) => {
       if (event.type !== SessionStatus.Event.Status.type) return Effect.void
       if ((event.data as { status: SessionStatus.Info }).status.type !== "busy") return Effect.void
-      if (!asked) {
-        asked = true
-        return Effect.void
-      }
       return Deferred.succeed(starting, undefined).pipe(Effect.andThen(Deferred.await(release)))
     })
     yield* Effect.addFinalizer(() => off)

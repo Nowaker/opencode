@@ -30,6 +30,7 @@ import { SessionPrompt } from "@/session/prompt"
 import { SessionRunState } from "@/session/run-state"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { SessionPause } from "@/session/pause"
+import { SessionStatus } from "@/session/status"
 import { MessageID, PartID, SessionID, type SessionID as SessionIDType } from "../../src/session/schema"
 import { Database } from "@opencode-ai/core/database/database"
 import { MessageTable, PartTable, SessionInputTable, SessionMessageTable, SessionTable } from "@opencode-ai/core/session/sql"
@@ -1618,6 +1619,49 @@ describe("session HttpApi", () => {
             third.info.id,
           ])
         }
+      }),
+    { git: true, config: { formatter: false, lsp: false } },
+  )
+
+  it.instance(
+    "a /compact that is stopped as it is asked for stores nothing and leaves a pending revert restorable",
+    () =>
+      Effect.gen(function* () {
+        const test = yield* TestInstance
+        const svc = yield* Session.Service
+        const events = yield* EventV2Bridge.Service
+        const session = yield* createSession({ title: "stopped compact" })
+        const first = yield* createTextMessage(session.id, "first")
+        const second = yield* createTextMessage(session.id, "second")
+        yield* svc.setRevert({ sessionID: session.id, revert: { messageID: second.info.id }, summary: session.summary })
+        const headers = { "x-opencode-directory": test.directory, "content-type": "application/json" }
+        const client = yield* HttpClient.HttpClient
+        const shown: string[] = []
+        const off = yield* events.listen((event) => {
+          if (event.type !== SessionStatus.Event.Status.type) return Effect.void
+          const type = (event.data as { status: SessionStatus.Info }).status.type
+          shown.push(type)
+          if (type !== "busy") return Effect.void
+          // As a person's ESC in the moment the session shows as busy.
+          return request(`${pathFor(SessionPaths.abort, { sessionID: session.id })}?requester=tui`, { method: "POST", headers }).pipe(
+            Effect.map((response) => expect(response.status).toBe(200)),
+            Effect.provideService(HttpClient.HttpClient, client),
+            Effect.orDie,
+          )
+        })
+        yield* Effect.addFinalizer(() => off)
+        const response = yield* request(pathFor(SessionPaths.summarize, { sessionID: session.id }), {
+          method: "POST", headers, body: JSON.stringify({ providerID: "test", modelID: "test" }),
+        })
+
+        expect(response.status).toBe(200)
+        expect(shown.at(0)).toBe("busy")
+        expect(shown.at(-1)).toBe("idle")
+        expect((yield* svc.get(session.id)).revert).toEqual({ messageID: second.info.id })
+        expect((yield* svc.messages({ sessionID: session.id })).map((message) => message.info.id)).toEqual([
+          first.info.id,
+          second.info.id,
+        ])
       }),
     { git: true, config: { formatter: false, lsp: false } },
   )
