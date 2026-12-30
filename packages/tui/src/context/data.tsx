@@ -55,6 +55,30 @@ function locationQuery(ref?: LocationRef) {
   return ref ? { directory: ref.directory, workspace: ref.workspaceID } : undefined
 }
 
+function catalogListRefresh(defaultLocation: () => LocationRef, load: (ref?: LocationRef) => Promise<void>) {
+  const pending = new Map<string, { started: boolean; done: Promise<void> }>()
+  return (ref?: LocationRef) => {
+    const key = locationKey(ref ?? defaultLocation())
+    const previous = pending.get(key)
+    if (previous && !previous.started) return previous.done
+
+    // Events delivered together can share one read; once a read starts, a new
+    // invalidation needs a trailing read because the first snapshot may be stale.
+    const next = {
+      started: false,
+      done: (previous?.done ?? Promise.resolve()).then(run, run).finally(() => {
+        if (pending.get(key) === next) pending.delete(key)
+      }),
+    }
+    function run() {
+      next.started = true
+      return load(ref)
+    }
+    pending.set(key, next)
+    return next.done
+  }
+}
+
 export const { use: useData, provider: DataProvider } = createSimpleContext({
   name: "Data",
   init: () => {
@@ -76,6 +100,22 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
     const [defaultLocation, setDefaultLocation] = createSignal<LocationRef>({
       directory: sdk.directory ?? process.cwd(),
     })
+    const catalogLocations = new Map<string, LocationRef>()
+    const refreshCatalogList = (load: (ref?: LocationRef) => Promise<void>) => {
+      const refresh = catalogListRefresh(defaultLocation, load)
+      return (ref?: LocationRef) => {
+        if (ref) catalogLocations.set(locationKey(ref), ref)
+        return refresh(ref)
+      }
+    }
+
+    function refreshCatalog(ref?: LocationRef) {
+      return Promise.all([result.location.model.refresh(ref), result.location.provider.refresh(ref)])
+    }
+
+    function catalogChanged(ref?: LocationRef) {
+      void refreshCatalog(ref).catch((error: unknown) => console.error("Failed to refresh catalog data", error))
+    }
 
     const message = {
       update(sessionID: string, fn: (messages: SessionMessage[]) => void) {
@@ -124,10 +164,7 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
     function handleEvent(event: V2Event) {
       switch (event.type) {
         case "catalog.updated":
-          void Promise.all([
-            result.location.model.refresh(event.location),
-            result.location.provider.refresh(event.location),
-          ])
+          catalogChanged(event.location?.directory ? event.location : undefined)
           break
         case "session.next.agent.switched":
           message.update(event.data.sessionID, (draft) => {
@@ -393,17 +430,30 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
           void result.location.reference.refresh()
           break
         case "integration.updated":
-          void Promise.all([
-            result.location.integration.refresh(event.location),
-            result.location.model.refresh(event.location),
-            result.location.provider.refresh(event.location),
-          ])
+          void result.location.integration.refresh(event.location)
+          catalogChanged(event.location?.directory ? event.location : undefined)
           break
       }
     }
 
     onMount(() => {
+      let connected = false
       const unsub = events.subscribe((event, metadata) => {
+        if (event.type === "server.connected") {
+          if (connected) {
+            catalogChanged()
+            const current = locationKey(defaultLocation())
+            for (const [key, ref] of catalogLocations) if (key !== current) catalogChanged(ref)
+          }
+          connected = true
+          return
+        }
+        if (event.type === "server.instance.disposed") {
+          catalogChanged(
+            metadata.directory ? { directory: metadata.directory, workspaceID: metadata.workspace } : undefined,
+          )
+          return
+        }
         handleEvent({
           ...event,
           data: event.properties,
@@ -511,21 +561,21 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
           list(location?: LocationRef) {
             return store.location[locationKey(location ?? defaultLocation())]?.model
           },
-          async refresh(ref?: LocationRef) {
+          refresh: refreshCatalogList(async (ref) => {
             const result = await sdk.client.v2.model.list({ location: locationQuery(ref) }, { throwOnError: true })
             const key = locationKey(result.data.location)
             setStore("location", key, { model: result.data.data })
-          },
+          }),
         },
         provider: {
           list(location?: LocationRef) {
             return store.location[locationKey(location ?? defaultLocation())]?.provider
           },
-          async refresh(ref?: LocationRef) {
+          refresh: refreshCatalogList(async (ref) => {
             const result = await sdk.client.v2.provider.list({ location: locationQuery(ref) }, { throwOnError: true })
             const key = locationKey(result.data.location)
             setStore("location", key, { provider: result.data.data })
-          },
+          }),
         },
         reference: {
           list(location?: LocationRef) {

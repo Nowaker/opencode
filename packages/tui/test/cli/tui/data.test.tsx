@@ -248,6 +248,67 @@ test("refreshes effective catalog data after catalog updates", async () => {
   }
 })
 
+test("coalesces catalog invalidations during startup and refreshes after reconnect", async () => {
+  const events = createEventSource()
+  const initial = Promise.withResolvers<void>()
+  const requests = { model: 0, provider: 0 }
+  let integrations = 0
+  const calls = createFetch(async (url) => {
+    const location = { directory, project: { id: "proj_test", directory } }
+    if (url.pathname === "/api/integration") {
+      integrations++
+      return json({ location, data: [] })
+    }
+    const list = url.pathname === "/api/model" ? "model" : url.pathname === "/api/provider" ? "provider" : undefined
+    if (!list) return
+    const generation = ++requests[list]
+    if (generation === 1) await initial.promise
+    return json({ location, data: [{ id: `${list}-${generation}` }] })
+  }, events)
+  let data!: ReturnType<typeof useData>
+  function Probe() {
+    data = useData()
+    return <box />
+  }
+
+  const app = await testRender(() => (
+    <TestTuiContexts>
+      <SDKProvider url="http://test" directory={directory} events={events.source} fetch={calls.fetch}>
+        <ProjectProvider>
+          <DataProvider>
+            <Probe />
+          </DataProvider>
+        </ProjectProvider>
+      </SDKProvider>
+    </TestTuiContexts>
+  ))
+
+  try {
+    await wait(() => requests.model === 1 && requests.provider === 1 && integrations === 1)
+    emitEvent(events, { id: "evt_connected", type: "server.connected", properties: {} })
+    for (let i = 0; i < 5; i++) {
+      emitEvent(events, { id: `evt_catalog_${i}`, type: "catalog.updated", properties: {} })
+      emitEvent(events, { id: `evt_integration_${i}`, type: "integration.updated", properties: {} })
+    }
+    await wait(() => integrations === 6)
+    expect(requests).toEqual({ model: 1, provider: 1 })
+
+    initial.resolve()
+    const loaded = (generation: number) =>
+      data.location.model.list()?.[0]?.id === `model-${generation}` &&
+      data.location.provider.list()?.[0]?.id === `provider-${generation}`
+    await wait(() => loaded(2))
+    emitEvent(events, { id: "evt_disposed", type: "server.instance.disposed", properties: { directory } })
+    await wait(() => loaded(3))
+    emitEvent(events, { id: "evt_reconnected", type: "server.connected", properties: {} })
+    await wait(() => loaded(4))
+    expect(requests).toEqual({ model: 4, provider: 4 })
+  } finally {
+    initial.resolve()
+    app.renderer.destroy()
+  }
+})
+
 test("refreshes references after updates", async () => {
   const events = createEventSource()
   let requests = 0
