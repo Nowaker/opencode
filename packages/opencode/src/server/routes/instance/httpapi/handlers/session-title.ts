@@ -39,6 +39,7 @@ export const sessionTitleHandlers = HttpApiBuilder.group(InstanceHttpApi, "sessi
       const title = yield* titles
         .generate({
           ...route,
+          strict: true,
           // No session exists yet, so the request goes out under IDs of its own that nothing stores.
           user: {
             id: MessageID.ascending(),

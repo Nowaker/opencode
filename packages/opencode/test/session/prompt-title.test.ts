@@ -7,12 +7,16 @@ import { ProviderV2 } from "@opencode-ai/core/provider"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
 import { LLMEvent } from "@opencode-ai/llm"
 import { Context, Deferred, Effect, Fiber, Layer, Stream } from "effect"
+import { Agent } from "@/agent/agent"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { OwnerQuiescence } from "@/owner/quiescence"
+import { Provider } from "@/provider/provider"
 import { LLM } from "@/session/llm"
 import { SessionCompaction } from "@/session/compaction"
 import { SessionPrompt } from "@/session/prompt"
 import { Session } from "@/session/session"
+import { MessageID, SessionID } from "@/session/schema"
+import { SessionTitleGeneration } from "@/session/title-generation"
 import { provideTmpdirServer } from "../fixture/fixture"
 import { awaitWithTimeout, pollWithTimeout, testEffect } from "../lib/effect"
 import { TestLLMServer } from "../lib/llm-server"
@@ -23,6 +27,11 @@ const TitleResponseGate = Context.Reference<{
   readonly received: Deferred.Deferred<Fiber.Fiber<unknown, unknown>>
   readonly release: Deferred.Deferred<void>
 } | undefined>("@test/TitleResponseGate", { defaultValue: () => undefined })
+
+// What only the native runtime sends: an error of the provider as an event of a stream that goes on to its end.
+const TitleProviderError = Context.Reference<string | undefined>("@test/TitleProviderError", {
+  defaultValue: () => undefined,
+})
 
 // The HTTP fixture auto-replies to title requests. Hold the real response's
 // first text delta before handing it to the title worker, whose fiber we join.
@@ -37,6 +46,8 @@ const gatedLLM = Layer.effect(
         return Stream.unwrap(
           Effect.withFiber((fiber) =>
             Effect.gen(function* () {
+              const failed = yield* TitleProviderError
+              if (failed) return Stream.make(LLMEvent.providerError({ message: failed }))
               const gate = yield* TitleResponseGate
               if (!gate) return response
               return response.pipe(
@@ -61,6 +72,9 @@ const it = testEffect(
       SessionCompaction.node,
       Session.node,
       SessionProjector.node,
+      Agent.node,
+      Provider.node,
+      LLM.node,
       CrossSpawnSpawner.node,
       LayerNode.make({ service: TestLLMServer, layer: TestLLMServer.layer, deps: [] }),
     ]),
@@ -190,6 +204,49 @@ it.live("the first prompt saves the title model's answer without its leading lab
         expect(title).toBe("Repair the cache")
         expect(yield* llm.calls).toBe(2)
       }),
+    { config },
+  ),
+)
+
+it.live("a provider's error names the session from the prompt's first line, and fails a title that was asked for", () =>
+  provideTmpdirServer(
+    ({ llm }) =>
+      Effect.gen(function* () {
+        const sessions = yield* Session.Service
+        const prompt = yield* SessionPrompt.Service
+        const session = yield* sessions.create()
+        yield* llm.text("Main response")
+        yield* prompt.prompt({ sessionID: session.id, parts })
+        const title = yield* pollWithTimeout(
+          sessions
+            .get(session.id)
+            .pipe(Effect.map((current) => (Session.isDefaultTitle(current.title) ? undefined : current.title))),
+          "no title was saved",
+        )
+        expect(title).toBe("Explain how to repair the cache.")
+
+        const titles = yield* SessionTitleGeneration.make
+        const model = { providerID: ProviderV2.ID.make("test"), modelID: ModelV2.ID.make("test-model") }
+        const route = yield* titles.resolve({ prompt: model })
+        if (!route) throw new Error("no title agent")
+        const failure = yield* titles
+          .generate({
+            ...route,
+            strict: true,
+            user: {
+              id: MessageID.ascending(),
+              sessionID: SessionID.descending(),
+              role: "user",
+              time: { created: 1 },
+              agent: "title",
+              model,
+            },
+            messages: [],
+            text: "Explain",
+          })
+          .pipe(Effect.flip)
+        expect(String(failure)).toContain("Overloaded")
+      }).pipe(Effect.provideService(TitleProviderError, "Overloaded")),
     { config },
   ),
 )

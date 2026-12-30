@@ -35,6 +35,11 @@ export const make = Effect.gen(function* () {
     messages: ModelMessage[]
     /** The person's own text; its first line names the session when the model's answer has nothing usable. */
     text: string
+    /**
+     * Fail on an error the provider sends in its stream, for a person who asked for this title. After a first prompt it
+     * counts as an answer with nothing usable, so the session is still named.
+     */
+    strict?: boolean
   }) =>
     llm
       .stream({
@@ -51,7 +56,9 @@ export const make = Effect.gen(function* () {
       })
       .pipe(
         Stream.mapEffect((event) =>
-          LLMEvent.is.providerError(event) ? Effect.fail(new Error(event.message)) : Effect.succeed(event),
+          input.strict && LLMEvent.is.providerError(event)
+            ? Effect.fail(new Error(event.message))
+            : Effect.succeed(event),
         ),
         Stream.filter(LLMEvent.is.textDelta),
         Stream.map((event) => event.text),
