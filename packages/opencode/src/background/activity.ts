@@ -82,9 +82,30 @@ type Listed = {
   waiting?: string
   /** The step viewers were last told about, which may have read that one. */
   step?: string
+  /** The calls a stop had left running when viewers were last told or listed them. */
+  left: string
 }
+const textOf = (value: unknown) => (typeof value === "string" ? value : undefined)
+/** The job type of the engine's own subagents, whose jobs are named after their sessions. */
+const TaskID = "task"
 const isItem = Schema.is(BackgroundActivityEvent.Item)
 const isActive = (item: BackgroundActivityEvent.Item) => item.status === "running" || item.status === "paused"
+/** The engine's own `task` tool tells its parent how a subagent ended by starting a turn, which nobody can switch. */
+const subagentOf = (job: BackgroundJob.Info, known: readonly BackgroundActivityEvent.Item[]): BackgroundActivityEvent.Item[] =>
+  job.type !== TaskID || job.status !== "running" || known.some((item) => item.childSessionID === job.id)
+    ? []
+    : [
+        {
+          id: job.id,
+          tool: job.type,
+          title: job.title ?? "",
+          childSessionID: SessionID.make(job.id),
+          startedAt: job.started_at,
+          status: "running",
+          wake: "turn",
+          wakeFixed: true,
+        },
+      ]
 const callOf = (item: BackgroundActivityEvent.Item): ToolBackground.Running => ({
   id: item.id,
   tool: item.tool,
@@ -107,7 +128,7 @@ const layer = Layer.effect(
     const scope = yield* Scope.Scope
     const sessions = new Map<string, Listed>()
     const listedIn = (sessionID: SessionID) => {
-      const listed: Listed = sessions.get(sessionID) ?? { read: new Set() }
+      const listed: Listed = sessions.get(sessionID) ?? { read: new Set(), left: "" }
       sessions.delete(sessionID)
       sessions.set(sessionID, listed)
       for (const old of [...sessions.keys()].slice(0, Math.max(0, sessions.size - READ_SESSIONS))) sessions.delete(old)
@@ -135,9 +156,20 @@ const layer = Layer.effect(
       }
       return false
     }
+    // A stop and the turn after it change what the ends of calls that moved by themselves do. Both are followed by events
+    // of the session, such as its status.
+    const leaves = (sessionID: string) => {
+      const listed = sessions.get(sessionID)
+      const left = ToolBackground.leftIn(sessionID).join()
+      if (!listed || listed.left === left) return false
+      listed.left = left
+      return true
+    }
     const unsubscribe = yield* events.listen((event) =>
       Effect.suspend(() => {
-        if (!isInSession(event.data) || !alters(event.data.sessionID, event)) return Effect.void
+        if (!isInSession(event.data)) return Effect.void
+        const left = leaves(event.data.sessionID)
+        if (!alters(event.data.sessionID, event) && !left) return Effect.void
         // Not in the publication this listens to: that one holds the session's fence, which a live view may wait for.
         return events
           .publish(
@@ -151,22 +183,23 @@ const layer = Layer.effect(
     yield* Effect.addFinalizer(() => unsubscribe)
 
     const list = Effect.fn("BackgroundActivity.list")(function* (sessionID: SessionID) {
-      const commands = (yield* Effect.forEach(
-        (yield* jobs.list()).filter(
-          (job) =>
-            job.type === ShellID.ToolID &&
-            (job.status === "running" || job.status === "cancelled") &&
-            job.metadata?.background === true &&
-            job.metadata.parentSessionId === sessionID,
-        ),
+      const own = (yield* jobs.list()).filter(
+        (job) =>
+          (job.status === "running" || job.status === "cancelled") &&
+          job.metadata?.background === true &&
+          job.metadata.parentSessionId === sessionID,
+      )
+      const calls = (yield* Effect.forEach(
+        own.filter((job) => job.type === ShellID.ToolID || job.type === ToolBackground.JOB_TYPE),
         Effect.fnUntraced(function* (job) {
           const record = yield* ShellJobRecord.find(job.id)
           // A command that may outlive its opencode can run on for a while after its job was cancelled.
           if (job.status === "cancelled" && record?.state !== "stopping") return []
+          const moved = job.type === ToolBackground.JOB_TYPE
           const item: BackgroundActivityEvent.Item = {
             id: job.id,
-            tool: job.type,
-            title: job.title ?? "",
+            tool: (moved && textOf(job.metadata?.tool)) || job.type,
+            title: (moved && textOf(job.metadata?.command)) || (job.title ?? ""),
             // The job of a command followed again after a restart began with that restart.
             startedAt: record?.startedAt ?? job.started_at,
             status: "running",
@@ -176,18 +209,21 @@ const layer = Layer.effect(
           return [item]
         }),
       )).flat()
-      const output = yield* plugin.trigger("background.list", { sessionID }, { items: commands })
+      const leftByStop = ToolBackground.leftIn(sessionID)
+      listedIn(sessionID).left = leftByStop.join()
+      const output = yield* plugin.trigger("background.list", { sessionID, leftByStop }, { items: calls })
+      const valid = output.items.filter(isItem)
       const items = yield* Effect.forEach(
-        output.items.filter(isItem),
+        [...valid, ...own.flatMap((job) => subagentOf(job, valid))],
         Effect.fnUntraced(function* (item): Effect.fn.Return<BackgroundActivityEvent.Item> {
           const run = item.childSessionID && isActive(item) ? yield* runs.current(item.childSessionID) : undefined
           return run ? { ...item, run } : item
         }),
       )
-      if (items.length < output.items.length)
+      if (valid.length < output.items.length)
         yield* Effect.logWarning("a plugin listed malformed background items", {
           sessionID,
-          dropped: output.items.length - items.length,
+          dropped: output.items.length - valid.length,
         })
       const listed = listedIn(sessionID)
       const read = listed.read

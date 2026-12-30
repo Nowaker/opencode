@@ -19,7 +19,7 @@ const item = (input: Partial<BackgroundItem> & { id: string }): BackgroundItem =
 const rows = (items: BackgroundItem[], width = 100, maxRows = 4) =>
   backgroundRows({ items, width, maxRows, now, datetime })
 const line = (row: BackgroundRow) =>
-  ["*", row.tool, row.title, row.elapsed, row.since, row.toggle && toggleText(row.toggle.mark, row.toggle.label)]
+  ["*", row.tool, row.title, row.elapsed, row.since, toggleText(row.toggle.mark, row.toggle.label)]
     .filter(Boolean)
     .join(" ")
 
@@ -85,8 +85,9 @@ describe("background rows", () => {
     expect(rows([item({ id: "a", wakeFixed: true })]).rows[0]?.toggle).toEqual({ mark: "●", label: "starts turn", fixed: true })
   })
 
-  test("an item nobody delivers a result for has no toggle", () => {
-    expect(rows([item({ id: "a", wake: undefined })]).rows[0]?.toggle).toBeUndefined()
+  test("an item nobody delivers a result for says so, and cannot be switched", () => {
+    expect(rows([item({ id: "a", wake: undefined })]).rows[0]?.toggle).toEqual({ mark: "–", label: "not reported", fixed: true })
+    expect(rows([item({ id: "a", wake: undefined })], 24).rows[0]?.toggle).toEqual({ mark: "–", label: "none", fixed: true })
   })
 
   test("a paused item gives its reason after the title", () => {

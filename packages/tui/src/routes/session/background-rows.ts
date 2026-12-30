@@ -12,12 +12,12 @@ export type BackgroundRow = {
   readonly title: string
   readonly elapsed: string
   readonly since: string
-  /** What the item's result does. Absent when nobody delivers it. */
-  readonly toggle?: {
-    readonly mark: "●" | "○"
+  /** What the item's result does. The mark is a dash when nobody delivers it. */
+  readonly toggle: {
+    readonly mark: "●" | "○" | "–"
     /** Empty where only the mark has room. */
     readonly label: string
-    /** The result was handed over with this choice, so a switch comes too late. */
+    /** Nobody can switch it, or no more. */
     readonly fixed: boolean
   }
 }
@@ -37,15 +37,18 @@ export function sortBackground(items: readonly BackgroundItem[]) {
 
 /** What an item's result does, in full. */
 export function wakeLabel(item: BackgroundItem) {
+  if (!item.wake) return "not reported"
   if (item.wake === "turn") return "starts turn"
   if (isEnded(item)) return "queued, read with your next message"
   return item.failureStartsTurn ? "queued, errors start a turn" : "queued"
 }
 
+export const wakeMark = (item: BackgroundItem) => (!item.wake ? "–" : item.wake === "turn" ? "●" : "○")
+
 const labels = {
   full: wakeLabel,
-  plain: (item: BackgroundItem) => (item.wake === "turn" ? "starts turn" : "queued"),
-  short: (item: BackgroundItem) => (item.wake === "turn" ? "turn" : "queue"),
+  plain: (item: BackgroundItem) => (item.wake === "queue" ? "queued" : wakeLabel(item)),
+  short: (item: BackgroundItem) => (!item.wake ? "none" : item.wake === "turn" ? "turn" : "queue"),
   none: () => "",
 }
 
@@ -84,14 +87,15 @@ export function backgroundRows(input: {
   const title = widest((row) => row.title)
 
   const layouts = steps.map((step) => {
-    const toggle = widest((row) => (row.item.wake ? toggleText("●", step.label(row.item)) : ""))
+    const toggle = widest((row) => toggleText(wakeMark(row.item), step.label(row.item)))
     const fixed =
       1 +
       (step.tool ? 1 + tool : 0) +
       (step.tool ? COLUMN_GAP : 1) +
       elapsed +
       (step.since ? COLUMN_GAP + since : 0) +
-      (toggle ? COLUMN_GAP + toggle : 0)
+      COLUMN_GAP +
+      toggle
     // The title also needs the cell before it.
     return { ...step, spare: input.width - fixed, room: step.tool ? input.width - fixed - 1 : 0 }
   })
@@ -109,15 +113,11 @@ export function backgroundRows(input: {
       title: room ? pad(truncate(row.title, room), room) : "",
       elapsed: " ".repeat(elapsed - stringWidth(row.elapsed)) + row.elapsed,
       since: layout.since ? pad(row.since, since) : "",
-      ...(row.item.wake
-        ? {
-            toggle: {
-              mark: row.item.wake === "turn" ? ("●" as const) : ("○" as const),
-              label: layout.label(row.item),
-              fixed: row.item.wakeFixed === true,
-            },
-          }
-        : {}),
+      toggle: {
+        mark: wakeMark(row.item),
+        label: layout.label(row.item),
+        fixed: !row.item.wake || row.item.wakeFixed === true,
+      },
     })),
     more: Math.max(0, input.items.length - input.maxRows),
   }

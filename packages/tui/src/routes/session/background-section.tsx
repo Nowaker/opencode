@@ -11,7 +11,7 @@ import { DialogSelect } from "../../ui/dialog-select"
 import { useToast } from "../../ui/toast"
 import { Locale } from "../../util/locale"
 import { secondTicker } from "../../util/ticker"
-import { backgroundRows, COLUMN_GAP, isEnded, sortBackground, toggleText, wakeLabel, type BackgroundRow } from "./background-rows"
+import { backgroundRows, COLUMN_GAP, isEnded, sortBackground, toggleText, wakeLabel, wakeMark, type BackgroundRow } from "./background-rows"
 
 export const BACKGROUND_MAX_ROWS = 4
 
@@ -25,10 +25,18 @@ function useSwitchWake(sessionID: () => string) {
   const toast = useToast()
   return (id: string) => {
     const wake = sdk.background.items().find((item) => item.id === id)?.wake
-    if (!wake) return
+    if (!wake) return toast.show({ message: "Nothing tells this session how it ends.", variant: "info" })
     void sdk.background.setWake(sessionID(), id, wake === "turn" ? "queue" : "turn").then(
       ({ late }) => {
-        if (late) toast.show({ message: "Too late: its result was already handed over.", variant: "info" })
+        if (!late) return
+        const now = sdk.background.items().find((item) => item.id === id)
+        toast.show({
+          message:
+            now?.wakeFixed && !isEnded(now)
+              ? `This can't be switched: its result ${now.wake === "queue" ? "is queued" : "starts a turn"}.`
+              : "Too late: its result was already handed over.",
+          variant: "info",
+        })
       },
       (error: unknown) =>
         toast.show({ message: error instanceof Error ? error.message : String(error), variant: "error" }),
@@ -93,31 +101,27 @@ function Row(props: { row: BackgroundRow; busy: boolean; now: number; onToggle: 
         {`${props.row.tool ? gap : " "}${props.row.elapsed}`}
         {props.row.since ? `${gap}${props.row.since}` : ""}
       </text>
-      <Show when={props.row.toggle}>
-        {(toggle) => (
-          <box
-            marginLeft={COLUMN_GAP}
-            flexShrink={0}
-            backgroundColor={hover() && !toggle().fixed ? theme.backgroundMenu : undefined}
-            onMouseOver={() => setHover(true)}
-            onMouseOut={() => setHover(false)}
-            onMouseDown={(event) => {
-              click.onMouseDown(event)
-              // Keep the prompt focused.
-              if (event.button === MouseButton.LEFT) event.preventDefault()
-            }}
-            onMouseUp={click.onMouseUp}
-          >
-            <text
-              fg={toggle().mark === "●" && !toggle().fixed ? theme.text : theme.textMuted}
-              attributes={toggle().fixed ? TextAttributes.DIM : undefined}
-              wrapMode="none"
-            >
-              {toggleText(toggle().mark, toggle().label)}
-            </text>
-          </box>
-        )}
-      </Show>
+      <box
+        marginLeft={COLUMN_GAP}
+        flexShrink={0}
+        backgroundColor={hover() && !props.row.toggle.fixed ? theme.backgroundMenu : undefined}
+        onMouseOver={() => setHover(true)}
+        onMouseOut={() => setHover(false)}
+        onMouseDown={(event) => {
+          click.onMouseDown(event)
+          // Keep the prompt focused.
+          if (event.button === MouseButton.LEFT) event.preventDefault()
+        }}
+        onMouseUp={click.onMouseUp}
+      >
+        <text
+          fg={props.row.toggle.mark === "●" && !props.row.toggle.fixed ? theme.text : theme.textMuted}
+          attributes={props.row.toggle.fixed ? TextAttributes.DIM : undefined}
+          wrapMode="none"
+        >
+          {toggleText(props.row.toggle.mark, props.row.toggle.label)}
+        </text>
+      </box>
     </box>
   )
 }
@@ -164,7 +168,7 @@ export function DialogBackground(props: { sessionID: string }) {
         description: [item.tool, item.note, `since ${Locale.todayTimeOrDateFirst(item.startedAt, config.datetime_format)}`]
           .filter(Boolean)
           .join(" · "),
-        footer: item.wake ? `${item.wake === "turn" ? "●" : "○"} ${wakeLabel(item)}` : "",
+        footer: `${wakeMark(item)} ${wakeLabel(item)}`,
       }))}
       onSelect={(option) => switchWake(option.value)}
       emptyView={<EmptyBackground />}

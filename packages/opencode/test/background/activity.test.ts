@@ -6,6 +6,7 @@ import { ModelV2 } from "@opencode-ai/core/model"
 import { Npm } from "@opencode-ai/core/npm"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { BackgroundActivityEvent } from "@opencode-ai/schema/background-activity"
+import { SessionStatusEvent } from "@opencode-ai/schema/session-status-event"
 import { ShellBackgroundEvent } from "@opencode-ai/schema/shell-background-event"
 import { Effect, Layer } from "effect"
 import { mkdir, rm } from "fs/promises"
@@ -22,6 +23,7 @@ import { SessionPrompt } from "../../src/session/prompt"
 import { SessionRunState } from "../../src/session/run-state"
 import { MessageID, PartID, SessionID } from "../../src/session/schema"
 import { Session } from "../../src/session/session"
+import { ToolBackground } from "../../src/tool/background"
 import { ShellJobRecord } from "../../src/tool/shell/job-record"
 import { AccountTest } from "../fake/account"
 import { AuthTest } from "../fake/auth"
@@ -138,6 +140,30 @@ const switching = `export default { id: "owner", async server() {
     "background.wake": async (input, output) => { output.wake = input.wake },
   }
 } }`
+
+// Starts a turn by default, except for a call a stop left running, and keeps what was chosen.
+const choosing = `export default { id: "owner", async server() {
+  const chosen = new Map()
+  return {
+    "background.list": async (input, output) => {
+      for (const item of output.items) item.wake = chosen.get(item.id) ?? (input.leftByStop.includes(item.id) ? "queue" : "turn")
+    },
+    "background.wake": async (input, output) => { chosen.set(input.id, input.wake); output.wake = input.wake },
+  }
+} }`
+
+const startMoved = Effect.fnUntraced(function* (id: string, parent: SessionID) {
+  const jobs = yield* BackgroundJob.Service
+  ToolBackground.noteMoved(id, parent, undefined)
+  yield* Effect.addFinalizer(() => Effect.sync(() => ToolBackground.noteEnded(id)))
+  return yield* jobs.start({
+    id,
+    type: ToolBackground.JOB_TYPE,
+    title: "webfetch https://example.com",
+    metadata: { background: true, parentSessionId: parent, tool: "webfetch", command: "https://example.com" },
+    run: Effect.never,
+  })
+})
 
 // What a command that may outlive its opencode leaves on disk.
 const recorded = (id: string) =>
@@ -451,6 +477,77 @@ describe("background activity", () => {
         { id: "bash_1", tool: "bash", title: "sleep bash_1", startedAt: shell.started_at, status: "running" },
       ])
     }),
+  )
+
+  it.instance("lists any call that moved to the background, under its tool's name, and switches its result", () =>
+    withPlugin(
+      choosing,
+      Effect.gen(function* () {
+        const activity = yield* BackgroundActivity.Service
+        const job = yield* startMoved("job_fetch", sessionID)
+        yield* startMoved("job_elsewhere", other)
+
+        expect(yield* activity.list(sessionID)).toEqual([
+          { id: "job_fetch", tool: "webfetch", title: "https://example.com", startedAt: job.started_at, status: "running", wake: "turn" },
+        ])
+        expect(yield* activity.setWake({ sessionID, id: "job_fetch", wake: "queue" })).toEqual({ wake: "queue", late: false })
+        expect(yield* activity.list(sessionID)).toMatchObject([{ id: "job_fetch", wake: "queue" }])
+      }),
+    ),
+  )
+
+  it.instance("lists a subagent of the engine's own task tool, whose result always starts a turn", () =>
+    withPlugin(
+      choosing,
+      Effect.gen(function* () {
+        const activity = yield* BackgroundActivity.Service
+        const jobs = yield* BackgroundJob.Service
+        const start = (id: string, background: boolean) =>
+          jobs.start({ id, type: "task", title: "Explore", metadata: { parentSessionId: sessionID, sessionId: id, background }, run: Effect.never })
+        const job = yield* start("ses_child", true)
+        yield* start("ses_awaited", false)
+
+        const item = { id: "ses_child", tool: "task", title: "Explore", childSessionID: "ses_child", startedAt: job.started_at, status: "running", wake: "turn", wakeFixed: true }
+        expect(yield* activity.list(sessionID)).toEqual([item as BackgroundActivityEvent.Item])
+        expect(yield* activity.setWake({ sessionID, id: "ses_child", wake: "queue" })).toEqual({ wake: "turn", late: true })
+      }),
+    ),
+  )
+
+  it.instance("a call a stop left running is queued from then on, unless a person switches it, and until the next turn begins", () =>
+    withPlugin(
+      choosing,
+      Effect.gen(function* () {
+        const activity = yield* BackgroundActivity.Service
+        const events = yield* EventV2Bridge.Service
+        const session = yield* (yield* Session.Service).create({ title: "stopped" })
+        const wakes = activity.list(session.id).pipe(Effect.map((items) => items.map(({ id, wake }) => [id, wake])))
+        const status = (type: "idle" | "busy") =>
+          events.publish(SessionStatusEvent.Status, { sessionID: session.id, status: { type } })
+        yield* startMoved("job_left", session.id)
+        yield* startMoved("job_chosen", session.id)
+        expect(yield* wakes).toEqual([["job_left", "turn"], ["job_chosen", "turn"]])
+        const viewers = yield* toldViewers
+        yield* status("busy")
+
+        ToolBackground.stopTurn(session.id)
+        yield* status("idle")
+        yield* viewers.count(1)
+        expect(yield* wakes).toEqual([["job_left", "queue"], ["job_chosen", "queue"]])
+        yield* activity.setWake({ sessionID: session.id, id: "job_chosen", wake: "turn" })
+        yield* viewers.count(2)
+        expect(yield* wakes).toEqual([["job_left", "queue"], ["job_chosen", "turn"]])
+
+        yield* status("idle")
+        ToolBackground.beginTurn(session.id)
+        yield* status("busy")
+        yield* viewers.count(3)
+        expect(yield* wakes).toEqual([["job_left", "turn"], ["job_chosen", "turn"]])
+        yield* status("idle")
+        yield* events.publish(BackgroundActivityEvent.Changed, { sessionID: session.id })
+        expect(viewers.told).toEqual(Array(4).fill(session.id))
+      }),
+    ),
   )
 
   it.instance("a command followed again after a restart keeps its start, and its switch is stored for the next one", () =>

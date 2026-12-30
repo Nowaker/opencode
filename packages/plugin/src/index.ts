@@ -541,13 +541,16 @@ export interface Hooks {
   ) => Promise<void>
   /**
    * List what runs for a session outside its turn. `items` starts with the
-   * session's own background commands; add what this plugin runs, and set
-   * `wake` on a command whose result this plugin delivers. Keep listing an
+   * session's own background commands and other calls that moved there; add
+   * what this plugin runs, and set `wake` on a call whose result this plugin
+   * delivers. `leftByStop` has the IDs of calls that moved by themselves in a
+   * turn a person then stopped: until the next turn begins, their results are
+   * queued unless the person switched them. Keep listing an
    * ended item, with `resultMessageID` once its result is stored: opencode
    * leaves it out when the model has read that message. Call the
    * `experimental.background.changed` route when the list changes.
    */
-  "background.list"?: (input: { sessionID: string }, output: { items: BackgroundItem[] }) => Promise<void>
+  "background.list"?: (input: { sessionID: string; leftByStop: string[] }, output: { items: BackgroundItem[] }) => Promise<void>
   /**
    * The person switched what an item's result does. The plugin that delivers
    * it changes that and sets `wake` to what will really happen, with

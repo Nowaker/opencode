@@ -34,13 +34,15 @@ Damian, relayed verbatim by `ses_d63d4bd4cffe1wuhnRs1HsBQAu`:
 
 ## Non-goals
 
-- ESC changes no toggle.
+- ESC changes no toggle of what was put in the background on purpose.
 - A subagent's own background items show when you look at the subagent.
 
 ## Rationale and constraints
 
 - OpenCode keeps no state for an item. Its owner does, so a plugin can list and switch what it runs without the TUI knowing the plugin.
-- An item without `wake` has no toggle: nobody delivers its result. That is what stock OpenCode's own commands look like.
+- An item without `wake` says "not reported" in place of a toggle: nobody delivers its result. That is what stock OpenCode's own commands look like.
+- Every background job of the session is listed: commands, calls of other tools that moved by themselves (`ToolBackground.JOB_TYPE`), and subagents of the engine's own `task` tool. Those last ones always report with a turn, so their choice is fixed. A plugin's item for the same session replaces them.
+- A call that moved by itself in a turn a person then stopped starts no turn as it ends (`turnStopped`), until the next turn begins. `background.list` names those calls in `leftByStop`, so their row says "queued" from the stop on. The plugin decides, because it alone knows whether a person chose; a choice wins over the stop. Viewers are told by comparing `ToolBackground.leftIn` at each event of a listed session, since neither a stop nor the start of a turn has an event of its own.
 - A background command that may outlive its opencode also has the choice in its `job.json` (`ShellJobRecord.setWake`), so whoever follows it next announces it. Any other command has no record, and Vibeterm's plugin alone keeps the choice. The start time comes from the record too: the job of a command followed again began with the restart.
 - Once a result is stored, its item names the message (`resultMessageID`). OpenCode drops the item once `MessageV2.isRead` says so: the rule of the queued prompts, without summaries that failed or are not written yet, and without records no model wrote, such as a `!` shell command. It starts the turn itself when a person switches a stored, queued result.
 - `wakeFixed` marks a choice that no longer changes. A command's is fixed when it ends (or is told to stop), a subagent's when its notice enters OMO's queue, a monitor's with each batch, some milliseconds before that is first offered, so a switch applies from the next batch on.
@@ -69,6 +71,7 @@ Damian, relayed verbatim by `ses_d63d4bd4cffe1wuhnRs1HsBQAu`:
 | `feat(opencode): one event for every change of the background list` | 2026-12-29 | One event for viewers, the subagent's session, a stop hook for plugins; for Portal | `alters` in `BackgroundActivity`; `childSessionID`; `background.stop` in `packages/plugin/src/index.ts` |
 | `feat(opencode): a stop by name reaches what plugins run` | 2026-12-30 | The stop route and the list of running work ask the plugins; review blocker | `stop`, `running` in `BackgroundActivity`; `ShellJobRecord.stopByID`; `handlers/experimental.ts` |
 | `feat(opencode): an item a person stops by name starts no turn as it ends` | 2026-12-30 | A stopped turn no longer starts again with the notice of a stop | `quiet` in `BackgroundActivity`; `ShellJobRecord.keepQuiet`; `stop` in `background.wake` |
+| `feat(opencode): everything that runs in the background is listed, and a call a stop left running shows as queued` | 2026-12-30 | A moved webfetch had no row; a row said "starts turn" for a result that was queued | `leftIn` in `ToolBackground`; `subagentOf`, `leaves` in `BackgroundActivity`; `leftByStop` in `background.list`; `wakeMark` in `background-rows.ts` |
 
 - Regenerated: `packages/sdk/js/src/v2/gen`, `packages/sdk/openapi.json`.
 - The owners are OMO (subagents, monitors) and Vibeterm's spawn plugin (background commands), each on its branch `running-section-wake`.

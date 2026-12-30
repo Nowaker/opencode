@@ -1243,16 +1243,16 @@ A command run through `sudo`, `env`, `timeout`, `ssh`, `docker exec` or `kubectl
 
 ### Background activity
 
-Between the chat and the prompt, a session lists what runs for it outside its turn: background commands, and what plugins run, such as subagents and monitors. Each takes one line, with its tool, its description or command, how long it has run and when it started. With nothing running, the list takes no space. A narrow terminal drops the start time first, then the description, then the label of the toggle.
+Between the chat and the prompt, a session lists what runs for it outside its turn: background commands, other tool calls that moved to the background, subagents, and what plugins run, such as monitors. Each takes one line, with its tool, its description or command, how long it has run and when it started. With nothing running, the list takes no space. A narrow terminal drops the start time first, then the description, then the label of the toggle.
 
 The toggle at the end of a line says what happens when the item has a result:
 
 - `● starts turn` - The result starts a turn, or joins the one that is running.
 - `○ queued` - The result starts no turn. The model reads it with your next message.
 
-Click the toggle to switch that item, or press <kbd>ctrl+x</kbd> <kbd>j</kbd> (`background_activity`, `/background`) for the whole list, where <kbd>enter</kbd> switches the selected item. You can switch an item until it finishes and its result is handed over. From then on the toggle is dim, and OpenCode answers a switch with "Too late". A queued result that has reached the session is the exception: set it to `● starts turn` and the turn starts at once. A monitor reports its output in batches, and a switch applies from the next batch on. A finished item stays listed until the model has read its result. A command has no toggle when no plugin delivers its result.
+Click the toggle to switch that item, or press <kbd>ctrl+x</kbd> <kbd>j</kbd> (`background_activity`, `/background`) for the whole list, where <kbd>enter</kbd> switches the selected item. You can switch an item until it finishes and its result is handed over. From then on the toggle is dim, and OpenCode answers a switch with "Too late". A queued result that has reached the session is the exception: set it to `● starts turn` and the turn starts at once. A monitor reports its output in batches, and a switch applies from the next batch on. A finished item stays listed until the model has read its result. A line that ends in `– not reported` has nothing to switch, because no plugin tells the session how that call ends. A subagent started by OpenCode's own `task` tool always starts a turn, so its toggle is dim.
 
-Interrupting a turn with <kbd>esc</kbd> changes no toggle.
+Interrupting a turn with <kbd>esc</kbd> changes the toggle only of calls that had moved to the background by themselves in that turn: they show `○ queued` until you switch them or the next turn begins. A command, subagent or monitor that was put in the background on purpose keeps its toggle.
 
 ```json title="tui.json"
 {

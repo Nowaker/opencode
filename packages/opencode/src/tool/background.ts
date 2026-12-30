@@ -212,6 +212,10 @@ function over(id: string) {
 const leftByStop = (call: SelfMoved | undefined) =>
   call !== undefined && (call.stopped || (call.thisTurn && call.run?.canceled?.endsTurn === true))
 
+/** The session's calls whose ends start no turn by themselves, since a person stopped the turn they moved in. */
+export const leftIn = (sessionID: string) =>
+  [...selfMoved].flatMap(([id, call]) => (call.sessionID === sessionID && leftByStop(call) ? [id] : []))
+
 /** Stores with a command what its next follower has to know of its turn. */
 function remember(id: string, call: SelfMoved) {
   if (call.work?.tool !== ShellID.ToolID) return
