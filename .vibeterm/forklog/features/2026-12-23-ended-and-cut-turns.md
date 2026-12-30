@@ -53,6 +53,7 @@ TBD - no request of the user names this. It came out of the reviews of [the matc
 | `c3263191c2` | 2026-12-23 | ESC in an ordinary step also ends older work that a plain cancel left waiting | the `onInterrupt` of `tracked` in `prompt.ts` |
 | the merge that adds this row | 2026-12-30 | On top of the Stop series: all marks of a Stop in one write, a command's step counts as the ended one, and an ended continuation stays out of a kept tail | `storeCanceled`, `storedLinkedTurn` in `prompt.ts`; `withEndedSteps`, `withoutEnded` in `compaction-continuation.ts` |
 | `c851e6adda` | 2026-12-30 | One request to go on behind a summary, not two | `unreadContinuations`, `replaced` in `compaction-continuation.ts`; `processCompaction` in `compaction.ts`; "canceled work whose step is too long to be kept ..." fails without it |
+| `7e412ae63f` | 2026-12-30 | after the review: only a request for canceled work is replaced, so "Do not take that work up again" is not deleted unread | `unreadContinuations` in `compaction-continuation.ts`; test "a /compact before any step has read that a person ended the work ..." |
 
 ## Verification
 
