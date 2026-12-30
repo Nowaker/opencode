@@ -240,6 +240,7 @@ export const experimentalHandlers = HttpApiBuilder.group(InstanceHttpApi, "exper
         const job = yield* background.get(ctx.params.jobID)
         if (job?.status === "running" && backgroundCall(job) && job.metadata?.parentSessionId !== requestedBySessionID)
           return yield* new ConflictError({ message: "The call belongs to another session" })
+        yield* activity.quiet(requestedBySessionID, new Map([[ctx.params.jobID, undefined]]))
       }
       const stopped = yield* background.cancel(
         ctx.params.jobID,
@@ -273,6 +274,7 @@ export const experimentalHandlers = HttpApiBuilder.group(InstanceHttpApi, "exper
       const calls =
         ctx.payload?.calls &&
         new Map(ctx.payload.calls.map((call) => (typeof call === "string" ? [call, undefined] : [call.id, call.run])))
+      if (calls) yield* activity.quiet(ctx.params.sessionID, calls)
       const stopped = (yield* Effect.all(
         [
           ToolBackground.stopLeft(background, ctx.params.sessionID, calls),

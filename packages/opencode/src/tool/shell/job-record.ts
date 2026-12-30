@@ -298,6 +298,7 @@ export const stopByID = Effect.fnUntraced(function* (sessionID: string, id: stri
   const record = open(id)
   if (!info || info.sessionID !== sessionID || info.machine !== machine() || info.state === "foreground") return
   if (info.state !== "ended" && record.handle() && !record.result()) {
+    keepQuiet(id)
     record.stopping("cancelled")
     yield* Effect.promise(() => end(record)).pipe(Effect.timeoutOption(waitMs))
   }
@@ -341,6 +342,13 @@ export function setTurn(id: string, turn: NonNullable<Info["turn"]>) {
   } catch (error) {
     process.emitWarning(`could not store the turn of background command ${id}: ${errorMessage(error)}`)
   }
+}
+
+/** A person is about to stop the command, so its end starts no turn, unless they had chosen what it does. */
+export function keepQuiet(id: string) {
+  const record = open(id)
+  const info = record.read()
+  if (info?.state === "background" && info.wake === undefined) record.write({ ...info, wake: "queue" })
 }
 
 const waiting = new Set<(id: string) => void>()

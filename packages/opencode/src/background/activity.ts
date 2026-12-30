@@ -33,6 +33,11 @@ export interface Interface {
     BackgroundActivityEvent.Switched | undefined,
     Effect.Error<ReturnType<SessionPrompt.Interface["sendNow"]>>
   >
+  /**
+   * A person is about to stop these by name, so their ends are no news to them: they start no turn, unless the person had
+   * switched one to do so. Leaves an item alone whose later run than the one named goes on.
+   */
+  readonly quiet: (sessionID: SessionID, calls: ReadonlyMap<string, string | undefined>) => Effect.Effect<void>
   /** What still runs beside `known`, which opencode found itself: monitors, subagents in a queue and the like. */
   readonly running: (
     sessionID: SessionID,
@@ -251,6 +256,16 @@ const layer = Layer.effect(
       return { wake: output.wake, late: output.late === true }
     })
 
+    const quiet: Interface["quiet"] = Effect.fn("BackgroundActivity.quiet")(function* (sessionID, calls) {
+      const items = calls.values().some((run) => run !== undefined) ? yield* list(sessionID) : []
+      for (const [id, run] of calls) {
+        const now = items.find((item) => item.id === id)?.run
+        if (run !== undefined && now !== undefined && now !== run) continue
+        if ((yield* jobs.get(id))?.metadata?.parentSessionId === sessionID) yield* Effect.sync(() => ShellJobRecord.keepQuiet(id))
+        yield* plugin.trigger("background.wake", { sessionID, id, wake: "queue", stop: true }, {})
+      }
+    })
+
     const active = (sessionID: SessionID) => list(sessionID).pipe(Effect.map((items) => items.filter(isActive)))
 
     const running: Interface["running"] = Effect.fn("BackgroundActivity.running")(function* (sessionID, known) {
@@ -291,7 +306,7 @@ const layer = Layer.effect(
       )
     })
 
-    return Service.of({ list, setWake, running, stop, changed })
+    return Service.of({ list, setWake, quiet, running, stop, changed })
   }),
 )
 

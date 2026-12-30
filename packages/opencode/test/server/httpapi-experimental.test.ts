@@ -193,13 +193,14 @@ describe("experimental HttpApi", () => {
           method: "POST",
           ...(body ? { headers: { "content-type": "application/json" }, body: JSON.stringify(body) } : {}),
         }).pipe(Effect.flatMap((response) => json<unknown[]>(response)))
+      // The plugin's item says in its name that it was told about the stop first.
       const monitor = { id: "mon_1", tool: "monitor", command: "deploy log", leftByStop: false }
 
       expect(yield* running).toEqual([monitor])
       // Without IDs only what a stopped turn left is stopped, which a monitor is not.
       expect(yield* stop()).toEqual([])
       expect(yield* stop({ calls: ["mon_1", "mon_missing"] })).toEqual([
-        { ...monitor, ended: true },
+        { ...monitor, command: "deploy log, queue", ended: true },
         { id: "mon_missing", tool: "", command: "", leftByStop: false, ended: false, unknown: true },
       ])
       expect(yield* running).toEqual([])
@@ -213,6 +214,9 @@ describe("experimental HttpApi", () => {
             `let items = [{ id: "mon_1", tool: "monitor", title: "deploy log", startedAt: 5, status: "running", wake: "turn" }]
             export default { id: "owner", async server() { return {
               "background.list": async (_, output) => { output.items.push(...items) },
+              "background.wake": async (input) => {
+                for (const item of items) if (item.id === input.id && input.stop) item.title += ", " + input.wake
+              },
               "background.stop": async (input, output) => {
                 if (!items.some((item) => item.id === input.id)) return
                 items = []

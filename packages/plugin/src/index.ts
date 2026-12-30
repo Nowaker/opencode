@@ -554,9 +554,13 @@ export interface Hooks {
    * `late: true` when the result had already reached the session. Leave
    * `output` alone for an item of someone else. Not called for a stored
    * result: opencode starts the turn that reads it.
+   *
+   * With `stop` the person is about to stop the item by name, so its end is no
+   * news to them and starts no turn (`wake` is "queue"). That is no choice of
+   * theirs: an item they had switched before keeps what they chose.
    */
   "background.wake"?: (
-    input: { sessionID: string; id: string; wake: "turn" | "queue" },
+    input: { sessionID: string; id: string; wake: "turn" | "queue"; stop?: boolean },
     output: { wake?: "turn" | "queue"; late?: boolean },
   ) => Promise<void>
   /**

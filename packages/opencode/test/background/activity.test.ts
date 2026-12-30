@@ -656,4 +656,43 @@ describe("background activity", () => {
       expect(stays.read()).toMatchObject({ state: "stopping", stopReason: "cancelled" })
     }),
   )
+
+  it.instance("an item a person is about to stop by name is told so, but not one whose later run goes on", () =>
+    withPlugin(
+      `const told = []
+      export default { id: "owner", async server() { return {
+        "background.list": async (_, output) => {
+          output.items.push({ id: "bg_1", tool: "task", title: told.join(" "), childSessionID: "ses_child", startedAt: 5, status: "running" })
+        },
+        "background.wake": async (input) => { told.push([input.id, input.wake, input.stop].join(":")) },
+      } } }`,
+      Effect.gen(function* () {
+        const activity = yield* BackgroundActivity.Service
+        yield* Effect.addFinalizer(() => Effect.sync(() => runs.clear()))
+        const told = activity.list(sessionID).pipe(Effect.map(([item]) => item.title))
+        runs.set("ses_child", "second")
+        yield* activity.quiet(sessionID, new Map([["bg_1", "first"]]))
+        expect(yield* told).toBe("")
+        yield* activity.quiet(sessionID, new Map([["bg_1", "second"], ["bash_1", undefined]]))
+        expect(yield* told).toBe("bg_1:queue:true bash_1:queue:true")
+      }),
+    ),
+  )
+
+  it.instance("the record of a command a person stops by name keeps a choice they made, and is quiet without one", () =>
+    Effect.gen(function* () {
+      const activity = yield* BackgroundActivity.Service
+      for (const id of ["bash_quiet", "bash_chosen"]) {
+        const record = yield* recorded(id)
+        record.update({ state: "background", outputPath: "/dev/null" })
+        yield* startShell(id, { parent: sessionID, background: true })
+      }
+      expect(ShellJobRecord.setWake("bash_chosen", "turn")).toBe(true)
+      yield* activity.quiet(other, named(["bash_quiet"]))
+      expect(ShellJobRecord.open("bash_quiet").read()?.wake).toBeUndefined()
+      yield* activity.quiet(sessionID, named(["bash_quiet", "bash_chosen", "../bash_quiet"]))
+      expect(ShellJobRecord.open("bash_quiet").read()?.wake).toBe("queue")
+      expect(ShellJobRecord.open("bash_chosen").read()?.wake).toBe("turn")
+    }),
+  )
 })
