@@ -1905,7 +1905,7 @@ for (const action of ["revert", "restore"] as const)
       }
       const { kept, used } =
         action === "restore"
-          ? yield* restoreFiles({ ...input, snapshot: hash })
+          ? yield* restoreFiles({ ...input, directory: input.worktree, snapshot: hash })
           : yield* revertFiles({
               ...input,
               earlier: { starts: [], steps: [] },

@@ -19,7 +19,7 @@ import { MessageV2 } from "../../src/session/message-v2"
 import { Snapshot } from "../../src/snapshot"
 import { listRemoved, recoverRemoved, type Undo } from "../../src/snapshot/removed"
 import { MessageID, PartID, SessionID } from "../../src/session/schema"
-import { provideTmpdirInstance } from "../fixture/fixture"
+import { provideInstance, provideTmpdirInstance } from "../fixture/fixture"
 import { testEffect } from "../lib/effect"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
@@ -2237,6 +2237,61 @@ describe("revert + compact workflow", () => {
         { git: true },
       ),
     )
+
+  it.live(
+    "a redo from another folder of the project brings back what the undo took there, but overwrites no edit there",
+    provideTmpdirInstance(
+      (dir) =>
+        Effect.gen(function* () {
+          const session = yield* Session.Service
+          const revert = yield* SessionRevert.Service
+          const events = yield* EventV2Bridge.Service
+          const errors: string[] = []
+          const off = yield* events.listen((evt) => {
+            if (evt.type === Session.Event.Error.type)
+              errors.push((evt.data as { error: { data: { message: string } } }).error.data.message)
+            return Effect.void
+          })
+          yield* Effect.addFinalizer(() => off)
+          const at = (name: string) => path.join(dir, name)
+          yield* Effect.promise(async () => {
+            await fs.mkdir(at("app"))
+            await fs.mkdir(at("other"))
+          })
+          const old = ["app/mine.ts", "other/main.ts", "other/edited.ts", "other/theirs.ts"]
+          for (const name of old) yield* write(at(name), "0")
+          const sid = (yield* session.create({})).id
+          const one = yield* prompt(sid, dir)
+          yield* fileStep(one.a, at("app/mine.ts"), {
+            next: "1",
+            also: async () => {
+              await fs.writeFile(at("other/main.ts"), "1")
+              await fs.writeFile(at("other/edited.ts"), "1")
+              await fs.writeFile(at("other/new.ts"), "NEW")
+            },
+          })
+          yield* revert.revert({ sessionID: sid, messageID: one.u.id })
+          yield* write(at("other/edited.ts"), "THE USER'S")
+          yield* write(at("other/theirs.ts"), "THE USER'S")
+
+          const redone = yield* revert.unrevert({ sessionID: sid }).pipe(provideInstance(at("app")))
+
+          expect(yield* read(at("app/mine.ts"))).toBe("1")
+          expect(yield* read(at("other/main.ts"))).toBe("1")
+          expect(yield* read(at("other/new.ts"))).toBe("NEW")
+          expect(yield* read(at("other/edited.ts"))).toBe("THE USER'S")
+          expect(yield* read(at("other/theirs.ts"))).toBe("THE USER'S")
+          expect(errors).toEqual([
+            "Redo kept 1 file as is because it was changed and lies outside the folder the session is in now (opencode recover has the undone version): other/edited.ts",
+          ])
+          expect(redone.revert).toBeUndefined()
+          const [undo] = yield* undosOf(sid)
+          yield* recoverAll(undo!)
+          expect(yield* read(at("other/edited.recovered.ts"))).toBe("1")
+        }),
+      { git: true },
+    ),
+  )
 
   it.live(
     "a redo of one of two undone prompts says when git put no file back, and the redo of both brings them back",

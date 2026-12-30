@@ -898,8 +898,10 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
 
         const inStore = (options: string[], command: string[], stdin?: string) =>
           git([...options, ...core, ...args(command)], { cwd: state.worktree, stdin })
-        const different = () =>
-          git([...core, ...args(["diff-files", "--name-only", "-z", ignoreSubmodules, "--", "."])], { cwd: state.directory })
+        const different = (scope: "folder" | "worktree") =>
+          git([...core, ...args(["diff-files", "--name-only", "-z", ignoreSubmodules, "--", "."])], {
+            cwd: scope === "folder" ? state.directory : state.worktree,
+          })
 
         // When this fails, the record also names files that are still there, which does no harm.
         const undone = Effect.fnUntraced(function* (
@@ -934,6 +936,7 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
           const { kept, used, unfinished } = yield* writeLocked(
             restoreFiles({
               worktree: state.worktree,
+              directory: state.directory,
               snapshot,
               patches,
               git: inStore,
@@ -954,6 +957,7 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
           const copies = keepRemoved({ worktree: state.worktree, session })
           const input = {
             worktree: state.worktree,
+            directory: state.directory,
             patches,
             git: inStore,
             different,
