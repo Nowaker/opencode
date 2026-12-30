@@ -1228,6 +1228,7 @@ describe("tool.shell truncation", () => {
   for (const { name, split } of [
     { name: "a large piece and a short one", split: (text: string) => [text.slice(0, -5), text.slice(-5)] },
     { name: "two pieces, the second a little less than what is shown", split: (text: string) => [text.slice(0, -45_000), text.slice(-45_000)] },
+    { name: "two pieces, the second exactly what is shown", split: (text: string) => [text.slice(0, -Truncate.MAX_BYTES), text.slice(-Truncate.MAX_BYTES)] },
     { name: "pieces of 4 KB", split: (text: string) => text.match(/[^]{1,4096}/g)! },
     { name: "one line at a time", split: (text: string) => text.match(/.*\n/g)! },
   ])
@@ -1254,9 +1255,10 @@ describe("tool.shell truncation", () => {
               ),
             )
             mustTruncate(result)
-            return result.output.slice(result.output.indexOf("line "))
+            return result.output.replace(/^\.\.\.output truncated\.\.\.\n\nFull output saved to: .+\n\n/, "")
           })
           const whole = yield* shown([text])
+          expect(whole).toMatch(/^line \d+ x/)
           expect(whole).toEndWith("done\n")
           expect(whole.length).toBeGreaterThan(Truncate.MAX_BYTES * 0.95)
           expect(yield* shown(split(text))).toBe(whole)

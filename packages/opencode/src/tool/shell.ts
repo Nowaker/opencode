@@ -603,8 +603,9 @@ export const ShellTool = Tool.define(
               const size = Buffer.byteLength(chunk, "utf-8")
               list.push({ text: chunk, size })
               used += size
-              // A piece can be larger than all that is shown, so one goes only while the rest is enough for that.
-              while (list.length > 1 && used - list[0].size >= limits.maxBytes) {
+              // A piece can be larger than all that is shown, so one goes only while the rest is more than that. With
+              // exactly that much left, nothing would tell that the first line is only the end of one.
+              while (list.length > 1 && used - list[0].size > limits.maxBytes) {
                 used -= list[0].size
                 list.shift()
                 cut = true
