@@ -280,7 +280,7 @@ export const experimentalHandlers = HttpApiBuilder.group(InstanceHttpApi, "exper
         ],
         { concurrency: "unbounded" },
       )).flat()
-      const left = [...(calls?.keys() ?? [])].filter((id) => !stopped.some((call) => call.id === id))
+      const left = new Map([...(calls ?? [])].filter(([id]) => !stopped.some((call) => call.id === id)))
       return [...stopped, ...(yield* activity.stop(ctx.params.sessionID, left))]
     })
 

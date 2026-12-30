@@ -19,6 +19,7 @@ import { RuntimeFlags } from "../../src/effect/runtime-flags"
 import { EventV2Bridge } from "../../src/event-v2-bridge"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
 import { SessionPrompt } from "../../src/session/prompt"
+import { SessionRunState } from "../../src/session/run-state"
 import { MessageID, PartID, SessionID } from "../../src/session/schema"
 import { Session } from "../../src/session/session"
 import { ShellJobRecord } from "../../src/tool/shell/job-record"
@@ -40,6 +41,11 @@ const sendNow = Layer.mock(SessionPrompt.Service)({
     }),
 })
 
+// The run each subagent's session is in.
+const runs = new Map<string, string>()
+const runState = Layer.mock(SessionRunState.Service)({ current: (id) => Effect.sync(() => runs.get(id)) })
+const named = (ids: readonly string[]) => new Map(ids.map((id) => [id, undefined]))
+
 const it = testEffect(
   AppNodeBuilder.build(
     LayerNode.group([
@@ -52,6 +58,7 @@ const it = testEffect(
     ]),
     [
       [SessionPrompt.node, sendNow],
+      [SessionRunState.node, runState],
       [Auth.node, AuthTest.empty],
       [Account.node, AccountTest.empty],
       [Npm.node, NpmTest.noop],
@@ -577,7 +584,7 @@ describe("background activity", () => {
       Effect.gen(function* () {
         const activity = yield* BackgroundActivity.Service
         const ids = ["mon_1", "bg_queued", "mon_mute", "mon_ending", "bg_done", "bg_missing"]
-        const stopped = yield* activity.stop(sessionID, ids)
+        const stopped = yield* activity.stop(sessionID, named(ids))
         expect(stopped.map(({ id, ended, unknown }) => [id, ended, unknown])).toEqual([
           ["mon_1", true, undefined],
           ["bg_queued", false, undefined],
@@ -588,7 +595,33 @@ describe("background activity", () => {
           ["bg_missing", false, true],
         ])
         expect(stopped[0]).toEqual({ id: "mon_1", tool: "monitor", command: "The mon_1", leftByStop: false, ended: true })
-        expect(yield* activity.stop(sessionID, [])).toEqual([])
+        expect(yield* activity.stop(sessionID, new Map())).toEqual([])
+      }),
+    ),
+  )
+
+  it.instance("a stop that names a run leaves a subagent alone that has been continued since", () =>
+    withPlugin(
+      `export default { id: "owner", async server() { return {
+        "background.list": async (_, output) => {
+          output.items.push({ id: "bg_1", tool: "task", title: "Explore", childSessionID: "ses_child", startedAt: 5, status: "running" })
+        },
+        "background.stop": async (input, output) => { if (input.id === "bg_1") output.ended = true },
+      } } }`,
+      Effect.gen(function* () {
+        const activity = yield* BackgroundActivity.Service
+        yield* Effect.addFinalizer(() => Effect.sync(() => runs.clear()))
+        runs.set("ses_child", "first")
+        expect(yield* activity.list(sessionID)).toMatchObject([{ id: "bg_1", run: "first" }])
+        expect(yield* activity.running(sessionID, [])).toMatchObject([{ id: "bg_1", run: "first" }])
+        runs.set("ses_child", "second")
+        const [late] = yield* activity.stop(sessionID, new Map([["bg_1", "first"]]))
+        expect(late).toMatchObject({ id: "bg_1", run: "second", ended: false, continued: true })
+        for (const run of ["second", undefined]) {
+          const [stopped] = yield* activity.stop(sessionID, new Map([["bg_1", run]]))
+          expect(stopped).toMatchObject({ id: "bg_1", ended: true })
+          expect(stopped).not.toHaveProperty("continued")
+        }
       }),
     ),
   )
@@ -608,9 +641,9 @@ describe("background activity", () => {
       for (const record of [ends, stays]) record.update({ state: "background", owner: null })
 
       const call = { tool: "bash", command: "make", leftByStop: false }
-      expect(yield* activity.stop(other, ["bash_ends"])).toMatchObject([{ id: "bash_ends", ended: false, unknown: true }])
+      expect(yield* activity.stop(other, named(["bash_ends"]))).toMatchObject([{ id: "bash_ends", ended: false, unknown: true }])
       expect(ends.read()?.state).toBe("background")
-      expect(yield* activity.stop(sessionID, ["bash_ends", "bash_stays", "../bash_ends"])).toEqual([
+      expect(yield* activity.stop(sessionID, named(["bash_ends", "bash_stays", "../bash_ends"]))).toEqual([
         { ...call, id: "bash_ends", ended: true },
         { ...call, id: "bash_stays", ended: false },
         { id: "../bash_ends", tool: "", command: "", leftByStop: false, ended: false, unknown: true },

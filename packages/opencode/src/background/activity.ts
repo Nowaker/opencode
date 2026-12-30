@@ -11,6 +11,7 @@ import { EventV2Bridge } from "@/event-v2-bridge"
 import { Plugin } from "@/plugin"
 import { MessageV2 } from "@/session/message-v2"
 import { SessionPrompt } from "@/session/prompt"
+import { SessionRunState } from "@/session/run-state"
 import { MessageID, SessionID } from "@/session/schema"
 import { ToolBackground } from "@/tool/background"
 import { ShellID } from "@/tool/shell/id"
@@ -39,9 +40,9 @@ export interface Interface {
   ) => Effect.Effect<ToolBackground.Running[]>
   /**
    * Stops what opencode found no running job for: a command nobody follows right after a restart, and what plugins run.
-   * Answers for every ID.
+   * Answers for every ID. One that comes with a run stops nothing once that run is over.
    */
-  readonly stop: (sessionID: SessionID, ids: readonly string[]) => Effect.Effect<Stopped[]>
+  readonly stop: (sessionID: SessionID, calls: ReadonlyMap<string, string | undefined>) => Effect.Effect<Stopped[]>
   /** Tells viewers to list the session's items again. */
   readonly changed: (sessionID: SessionID) => Effect.Effect<void>
 }
@@ -51,6 +52,8 @@ export interface Stopped extends ToolBackground.Running {
   readonly ended: boolean
   /** Nobody knows this ID: it ended before and is forgotten, or never was the session's. */
   readonly unknown?: true
+  /** The run that was meant is over, and the subagent was left alone. */
+  readonly continued?: true
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/BackgroundActivity") {}
@@ -83,6 +86,7 @@ const callOf = (item: BackgroundActivityEvent.Item): ToolBackground.Running => (
   command: ToolBackground.oneLine(item.title),
   leftByStop: false,
   ...(item.childSessionID ? { childSessionID: item.childSessionID } : {}),
+  ...(item.run ? { run: item.run } : {}),
 })
 
 const layer = Layer.effect(
@@ -92,6 +96,7 @@ const layer = Layer.effect(
     const plugin = yield* Plugin.Service
     const events = yield* EventV2Bridge.Service
     const prompt = yield* SessionPrompt.Service
+    const runs = yield* SessionRunState.Service
     const database = yield* Database.Service
 
     const scope = yield* Scope.Scope
@@ -167,7 +172,13 @@ const layer = Layer.effect(
         }),
       )).flat()
       const output = yield* plugin.trigger("background.list", { sessionID }, { items: commands })
-      const items = output.items.filter(isItem)
+      const items = yield* Effect.forEach(
+        output.items.filter(isItem),
+        Effect.fnUntraced(function* (item): Effect.fn.Return<BackgroundActivityEvent.Item> {
+          const run = item.childSessionID && isActive(item) ? yield* runs.current(item.childSessionID) : undefined
+          return run ? { ...item, run } : item
+        }),
+      )
       if (items.length < output.items.length)
         yield* Effect.logWarning("a plugin listed malformed background items", {
           sessionID,
@@ -250,18 +261,20 @@ const layer = Layer.effect(
         .map(callOf)
     })
 
-    const stop: Interface["stop"] = Effect.fn("BackgroundActivity.stop")(function* (sessionID, ids) {
-      if (ids.length === 0) return []
+    const stop: Interface["stop"] = Effect.fn("BackgroundActivity.stop")(function* (sessionID, calls) {
+      if (calls.size === 0) return []
       const wait = yield* ToolBackground.StopWait
       const before = yield* list(sessionID)
       return yield* Effect.forEach(
-        ids,
-        Effect.fnUntraced(function* (id): Effect.fn.Return<Stopped> {
+        calls,
+        Effect.fnUntraced(function* ([id, run]): Effect.fn.Return<Stopped> {
           const kept = yield* ShellJobRecord.stopByID(sessionID, id, wait)
           if (kept)
             return { id, tool: ShellID.ToolID, command: ToolBackground.oneLine(kept.command), leftByStop: false, ended: kept.ended }
           const item = before.find((item) => item.id === id)
           if (item && !isActive(item)) return { ...callOf(item), ended: true }
+          if (item?.childSessionID && run !== undefined && run !== (yield* runs.current(item.childSessionID)))
+            return { ...callOf(item), ended: false, continued: true }
           const unanswered: { ended?: boolean } = {}
           // What stops an item may never return.
           const asked = yield* plugin
@@ -285,5 +298,5 @@ const layer = Layer.effect(
 export const node = LayerNode.make({
   service: Service,
   layer,
-  deps: [BackgroundJob.node, Plugin.node, EventV2Bridge.node, SessionPrompt.node, Database.node],
+  deps: [BackgroundJob.node, Plugin.node, EventV2Bridge.node, SessionPrompt.node, SessionRunState.node, Database.node],
 })

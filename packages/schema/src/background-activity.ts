@@ -19,6 +19,8 @@ export const Item = Schema.Struct({
   title: Schema.String,
   /** The session it runs in, for a subagent that has one. */
   childSessionID: optional(SessionID),
+  /** Names the current run of that session. A continued subagent keeps its ID, so a stop can say which run it means. */
+  run: optional(Schema.String),
   startedAt: NonNegativeInt,
   endedAt: optional(NonNegativeInt),
   /** An ended item is listed only until the model has read its result. */
