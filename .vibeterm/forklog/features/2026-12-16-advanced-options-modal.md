@@ -77,6 +77,7 @@
 | the commit that added this row | 2026-12-28 | every list selects its first match as the filter changes. Before, Enter within a tick of typing was lost or took another match, so a fast pick could save the wrong model | the filter effect of `DialogSelect` in `ui/dialog-select.tsx` |
 | the commit that added this row | 2026-12-29 | every list scrolls to its selected row once it has a layout. Before, a list opened right after a frame did so too early and stayed at the top: in a low terminal the selected row was hidden, and the current model could be off the screen | `scrollToSelection` in `ui/dialog-select.tsx` |
 | this commit | 2026-12-28 | Escape goes one step back; a choice's `detail`; the home prompt's folder | `back` in `ui/dialog.tsx`; `pick`, `reopen` in `component/dialog-prompt-options.tsx`, `write`, `reopen` in `dialog-next-turn.tsx`; `choices[].detail` of `TuiSessionOptionRow`; `supportsHomeDirectory` of `TuiSessionOptionsSource`; `dimDescription` in `ui/dialog-select.tsx` |
+| the commit that added this row | 2026-12-29 | a read-only model row says when its tab is not answering, wraps a detail too long for its line, and the Spawn model editor is wide and says what `[coordinator]` sessions start on | `blocked`, `wrap` and `COORDINATOR_SESSIONS` (opencode-tools' label, change both together) in `component/dialog-prompt-options.tsx`; `coordinators` in `component/dialog-session-model-default.tsx` |
 
 ## Verification
 
