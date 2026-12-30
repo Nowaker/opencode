@@ -2420,9 +2420,10 @@ it.instance(
     expect(diff).not.toContain("BEHIND THE LINK")
 
     const after = yield* snapshot.track()
-    const files = (yield* snapshot.diffFull(before!, after!)).map((item) => item.file)
-    expect(files).toContain("a.txt")
-    expect(files).not.toContain(".env")
+    const files = new Map((yield* snapshot.diffFull(before!, after!)).map((item) => [item.file, item]))
+    expect(files.get("a.txt")?.patch).toContain("+CHANGED")
+    expect(files.has(".env")).toBe(false)
+    expect(files.get("config/keys.txt")).toMatchObject({ status: "deleted", patch: "" })
   }),
   { git: true },
 )
