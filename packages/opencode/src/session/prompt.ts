@@ -6955,8 +6955,9 @@ const layer = Layer.effect(
       start: Starting,
       request: Effect.Effect<void, E>,
     ) {
-      yield* sessions.requireExecutionHome(input.sessionID)
+      // First, as it tells its caller itself when the session is on another machine and nothing was stored.
       yield* request
+      yield* sessions.requireExecutionHome(input.sessionID)
       // What the caller stored, like a compaction request, needs an answer like a prompt.
       const newest = yield* sessions.findMessage(input.sessionID, (msg) => msg.info.role === "user").pipe(Effect.orDie)
       // A Stop that came while the request was being stored can have looked for it too early. Left as it is, the next prompt
