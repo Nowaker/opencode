@@ -8,9 +8,10 @@ import { InstanceRef } from "@/effect/instance-ref"
 import type { EventV2Bridge } from "@/event-v2-bridge"
 import { OwnerQuiescence } from "@/owner/quiescence"
 import type { SessionAbort } from "@/session/abort"
-import type { MessageID, SessionID } from "@/session/schema"
+import { SessionID, type MessageID } from "@/session/schema"
 import { errorMessage } from "@/util/error"
 import { ShellID } from "./shell/id"
+import { ShellJobRecord } from "./shell/job-record"
 import { ToolID } from "./schema"
 import { tail } from "./tail"
 import { ToolTimeout } from "./timeout"
@@ -177,7 +178,8 @@ type Work = {
 /*
  * The calls that moved to the background by themselves and still run, by job. Once a person stopped the turn a call moved
  * in, its end must not start another one, a second stop ends the call too, and an undo of a bash command ends it. The
- * first two hold until the session's next turn begins: from then on the model waits for the call again.
+ * first two hold until the session's next turn begins: from then on the model waits for the call again. A bash command that
+ * outlives this process has the same in its record, for whoever follows it next.
  */
 type SelfMoved = {
   readonly sessionID: SessionID
@@ -190,6 +192,8 @@ type SelfMoved = {
   stopped: boolean
   /** Set while an undo is about to take the message with the call back. Then nobody has to be told how it ended. */
   undoing: Deferred.Deferred<boolean> | undefined
+  /** False once this process let go of a command that goes on. Another one may follow it to its end. */
+  followed: boolean
 }
 const selfMoved = new Map<string, SelfMoved>()
 const turnsBegan = new Map<SessionID, number>()
@@ -208,19 +212,64 @@ function over(id: string) {
 const leftByStop = (call: SelfMoved | undefined) =>
   call !== undefined && (call.stopped || (call.thisTurn && call.run?.canceled?.endsTurn === true))
 
+/** Stores with a command what its next follower has to know of its turn. */
+function remember(id: string, call: SelfMoved) {
+  if (call.work?.tool !== ShellID.ToolID) return
+  if (leftByStop(call)) return ShellJobRecord.setTurn(id, "stopped")
+  if (!call.thisTurn) ShellJobRecord.setTurn(id, "past")
+}
+
 /** Notes a call as it moves. */
 export function noteMoved(id: string, sessionID: SessionID, run: SessionAbort.State | undefined, work?: Work) {
   // A stopped run can still be ending while the session's next turn has begun, which waits for the call.
   const late = run?.canceled !== undefined && run.canceled.at <= (turnsBegan.get(sessionID) ?? 0)
-  selfMoved.set(id, {
+  const call = {
     sessionID,
     run,
     work,
-    over: Deferred.makeUnsafe(),
+    over: Deferred.makeUnsafe<void>(),
     thisTurn: !late,
     stopped: false,
     undoing: undefined,
-  })
+    followed: true,
+  }
+  selfMoved.set(id, call)
+  remember(id, call)
+}
+
+const movedByItself = (info: ShellJobRecord.Info) =>
+  info.reason !== undefined && info.reason !== "requested" && info.reason !== "user"
+
+/** Before this process lets go of a command that goes on. */
+export function noteReleased(id: string) {
+  const call = selfMoved.get(id)
+  if (!call) return
+  remember(id, call)
+  call.followed = false
+}
+
+/** Notes a command that this process follows from here on, and that moved by itself here or in an earlier opencode. */
+export function noteFollowed(info: ShellJobRecord.Info) {
+  if (!movedByItself(info)) return
+  const sessionID = SessionID.make(info.sessionID)
+  const known = selfMoved.get(info.id)
+  const past = info.turn === "past" || (!known && turnsBegan.has(sessionID))
+  const call: SelfMoved = known ?? {
+    sessionID,
+    run: undefined,
+    work: { tool: ShellID.ToolID, command: info.command, changes: true },
+    over: awaited.get(info.id) ?? Deferred.makeUnsafe(),
+    thisTurn: true,
+    stopped: false,
+    undoing: undefined,
+    followed: true,
+  }
+  call.followed = true
+  if (past) call.thisTurn = false
+  // An undo that is stopping the command goes on over this.
+  if (!call.undoing) call.stopped = !past && (call.stopped || info.turn === "stopped")
+  selfMoved.set(info.id, call)
+  remember(info.id, call)
 }
 
 /** Forgets a call as it ends, and tells whether its turn was stopped, so that its end starts no other. */
@@ -242,16 +291,21 @@ export function takenBack(id: string): Effect.Effect<boolean> {
 
 export function beginTurn(sessionID: SessionID) {
   turnsBegan.set(sessionID, Date.now())
-  for (const call of selfMoved.values()) {
-    if (call.sessionID !== sessionID) continue
+  for (const [id, call] of selfMoved) {
+    if (call.sessionID !== sessionID || !(call.thisTurn || call.stopped)) continue
     call.thisTurn = false
     call.stopped = false
+    remember(id, call)
   }
 }
 
 /** A person ends the session's turn, which a pause may have split into several runs. */
 export function stopTurn(sessionID: SessionID) {
-  for (const call of selfMoved.values()) if (call.sessionID === sessionID && call.thisTurn) call.stopped = true
+  for (const [id, call] of selfMoved) {
+    if (call.sessionID !== sessionID || !call.thisTurn) continue
+    call.stopped = true
+    remember(id, call)
+  }
 }
 
 export interface Running {
@@ -328,6 +382,22 @@ export function changing(sessionID: SessionID, calls: ReadonlySet<string>) {
     owner === sessionID && calls.has(id) && work?.changes && work.tool !== ShellID.ToolID ? [work] : [],
   )
 }
+
+/**
+ * The commands among `calls` that moved by themselves and may still run, but that another opencode follows, or nobody yet
+ * after a restart: a stop from here does not reach them. Forgets those that ended there, which nobody tells this process.
+ */
+export const elsewhere = Effect.fn("ToolBackground.elsewhere")(function* (sessionID: SessionID, calls: ReadonlySet<string>) {
+  if (calls.size === 0) return []
+  const running = yield* ShellJobRecord.running(calls)
+  for (const [id, call] of selfMoved)
+    if (!call.followed && calls.has(id) && !running.some((info) => info.id === id)) noteEnded(id)
+  return running.flatMap((info) =>
+    info.sessionID === sessionID && movedByItself(info) && !selfMoved.get(info.id)?.followed
+      ? [{ tool: ShellID.ToolID, command: oneLine(info.command) }]
+      : [],
+  )
+})
 
 /**
  * Stops the bash commands among `calls` that moved by themselves, whose writes could land on files an undo is about to put

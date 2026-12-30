@@ -174,12 +174,16 @@ const layer = Layer.effect(
           if (Exit.isFailure(exit) && !Cause.hasInterruptsOnly(exit.cause))
             yield* Effect.logError("shell background command could not be followed", { id: info.id, cause: exit.cause })
           yield* Effect.promise(() => ShellJobRecord.finishStop(record))
-          if (record.pendingStop()) return ShellJobRecord.stopLater(record)
+          if (record.pendingStop()) {
+            ToolBackground.noteReleased(info.id)
+            return ShellJobRecord.stopLater(record)
+          }
           const current = record.read()
           const result = record.result()
           if (!current) return void ToolBackground.noteEnded(info.id)
           if (!result) {
             // It runs on without this process, which ends or lost sight of it. Only its shell can say that it is gone.
+            ToolBackground.noteReleased(info.id)
             record.update({ owner: null })
             if (Exit.isSuccess(exit) || !Cause.hasInterruptsOnly(exit.cause)) {
               const tries = (follows.get(info.id) ?? 0) + 1
@@ -210,6 +214,7 @@ const layer = Layer.effect(
         )
 
       const instance = yield* InstanceState.context
+      ToolBackground.noteFollowed(info)
       yield* background
         .start({
           id: info.id,

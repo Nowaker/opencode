@@ -194,7 +194,10 @@ const layer = Layer.effect(
 
       // Before the files are read: a command that goes on would write over what this puts back.
       const calls = jobsIn(all, rev)
-      const changing = ToolBackground.changing(input.sessionID, calls)
+      const changing = [
+        ...ToolBackground.changing(input.sessionID, calls),
+        ...(yield* ToolBackground.elsewhere(input.sessionID, calls)),
+      ]
       if (changing.length)
         return yield* refuse(
           input.sessionID,

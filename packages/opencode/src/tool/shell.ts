@@ -643,6 +643,7 @@ export const ShellTool = Tool.define(
         // Asked before the registry, which is already gone when this process ends.
         if (kept.survives() && kept.result() === undefined && !capped) {
           stillRuns = true
+          ToolBackground.noteReleased(id)
           // The command runs on, and the next process to open its session follows it.
           kept.update({ owner: null })
           if (!interrupted) ShellJobRecord.released(id)
@@ -655,6 +656,7 @@ export const ShellTool = Tool.define(
         // Something of it still runs, or its shell died before it could end it. The record goes once it ended.
         if (!result || !info) {
           stillRuns = true
+          ToolBackground.noteReleased(id)
           return ShellJobRecord.stopLater(kept)
         }
         if (job?.metadata?.background !== true) return kept.remove()

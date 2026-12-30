@@ -10,6 +10,7 @@ import { randomUUID } from "node:crypto"
 import { chmodSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs"
 import os from "node:os"
 import path from "node:path"
+import { errorMessage } from "@/util/error"
 
 /*
  * What is kept on disk about a bash command that may outlive the opencode that started it, one directory per command.
@@ -58,6 +59,8 @@ const Info = Schema.Struct({
   startedAt: Schema.Number,
   timeoutMs: Schema.NullOr(Schema.Number),
   reason: Schema.optional(ShellBackgroundEvent.Started.data.fields.reason),
+  /** What became of the turn it moved in by itself, once a person stopped that or the session's next one began. */
+  turn: Schema.optional(Schema.Literals(["stopped", "past"])),
   wake: Schema.optional(ShellBackgroundEvent.Wake),
   outputPath: Schema.String,
   notify: Schema.Array(Schema.String),
@@ -212,6 +215,19 @@ export const list = Effect.suspend(() => readable(root(), () => readdirSync(root
   Effect.map((found) => found.flatMap((entry) => entry ?? [])),
 )
 
+/** Which of these commands may still run. */
+export const running = (ids: ReadonlySet<string>) =>
+  list.pipe(
+    Effect.flatMap(
+      Effect.filter(({ record, info }) =>
+        ids.has(info.id) && info.state !== "ended" && info.machine === machine()
+          ? readable(record.dir, () => record.result() === undefined).pipe(Effect.map((open) => open !== false))
+          : Effect.succeed(false),
+      ),
+    ),
+    Effect.map((found) => found.map(({ info }) => info)),
+  )
+
 export function follower(info: Info): "self" | "other" | "none" {
   if (!info.owner) return "none"
   if (info.owner.pid === process.pid && info.owner.start === me()?.start) return "self"
@@ -297,6 +313,17 @@ export function setWake(id: string, wake: ShellBackgroundEvent.Wake) {
   if (!info || info.state !== "background" || follower(info) !== "self") return false
   record.write({ ...info, wake })
   return true
+}
+
+/** Stores what became of the turn a command moved in. A stop or a new turn must not fail over it. */
+export function setTurn(id: string, turn: NonNullable<Info["turn"]>) {
+  try {
+    const record = open(id)
+    const info = record.read()
+    if (info && info.state !== "ended" && info.turn !== turn && follower(info) === "self") record.write({ ...info, turn })
+  } catch (error) {
+    process.emitWarning(`could not store the turn of background command ${id}: ${errorMessage(error)}`)
+  }
 }
 
 const waiting = new Set<(id: string) => void>()

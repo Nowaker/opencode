@@ -106,6 +106,11 @@ const project = Effect.fnUntraced(function* (keep = true) {
   return {
     dir, session, seen, wait,
     start: (...input: Parameters<typeof start>) => inside(start(...input)),
+    /** Starts a command that moves to the background by itself, as when a message waits. */
+    moved: (command: string) =>
+      inside(start(command, { run_in_background: false })).pipe(
+        Effect.provideService(ToolBackground.Due, () => Effect.succeed("prompt" as const)),
+      ),
     inside,
     /** What a tab restart does to the server: every instance is disposed. */
     end: store.disposeDirectory(dir, "exit"),
@@ -130,6 +135,8 @@ const alive = (pid: number) => {
 }
 const gone = (pid: number) =>
   pollWithTimeout(Effect.sync(() => (alive(pid) ? undefined : true)), `command ${pid} still runs`, "15 seconds")
+/** This test's opencode ends inside one process. What a real one had only in its memory goes with it. */
+const forget = (id: string) => void ToolBackground.noteEnded(id)
 const DEAD = { pid: 999_999_999, start: "gone" }
 
 describe.skipIf(process.platform === "win32")("a background command and the end of its opencode", () => {
@@ -280,19 +287,39 @@ describe.skipIf(process.platform === "win32")("a background command and the end 
   it.live("has one owner when a message moved it: it survives, and its end is told once, with the stop of its turn", () =>
     Effect.gen(function* () {
       const p = yield* project()
-      const { id, record } = yield* p.start(until("go"), { run_in_background: false }).pipe(
-        Effect.provideService(ToolBackground.Due, () => Effect.succeed("prompt" as const)),
-      )
+      const { id, record } = yield* p.moved(until("go"))
       yield* p.wait("kept", id)
       expect(record.read()).toMatchObject({ state: "background", reason: "message" })
       ToolBackground.stopTurn(p.session.id)
+      // Stored at once, for an opencode that is killed.
+      expect(record.read()?.turn).toBe("stopped")
       yield* p.end
+      forget(id)
       p.seen.length = 0
       yield* p.open()
       expect(yield* p.wait("started", id)).toMatchObject({ reason: "message" })
       yield* p.touch("go")
       expect(yield* p.wait("exited", id)).toMatchObject({ status: "completed", turnStopped: true })
       expect(p.seen.map((event) => event.type)).toEqual(["started", "kept", "exited"])
+    }), 40_000)
+
+  it.live("starts a turn with its end when a later turn waits for it, also after a restart", () =>
+    Effect.gen(function* () {
+      const p = yield* project()
+      const { id, record } = yield* p.moved(until("go"))
+      yield* p.wait("kept", id)
+      ToolBackground.stopTurn(p.session.id)
+      ToolBackground.beginTurn(p.session.id)
+      expect(record.read()?.turn).toBe("past")
+      yield* p.end
+      forget(id)
+      p.seen.length = 0
+      yield* p.open()
+      yield* p.wait("started", id)
+      // Stops a later turn than the one the command moved in.
+      ToolBackground.stopTurn(p.session.id)
+      yield* p.touch("go")
+      expect(yield* p.wait("exited", id)).not.toHaveProperty("turnStopped")
     }), 40_000)
 
   it.live("is announced again by the next opencode when the one that announced its end died right after", () =>
@@ -460,6 +487,51 @@ describe.skipIf(process.platform === "win32")("stopping a background command tha
       )
       expect(stopped).toMatchObject([{ id, ended: true }])
       expect(alive(pidOf(record))).toBe(false)
+    }), 40_000)
+
+  it.live("comes with an undo of its turn after a restart, and nobody is told of its end", () =>
+    Effect.gen(function* () {
+      const p = yield* project()
+      const { id, record } = yield* p.moved(forever)
+      yield* p.wait("kept", id)
+      yield* p.end
+      forget(id)
+      p.seen.length = 0
+      const calls = new Set([id])
+      const elsewhere = p.inside(ToolBackground.elsewhere(p.session.id, calls))
+      // Until somebody follows it again no stop reaches it, so an undo has to wait.
+      expect(yield* elsewhere).toEqual([{ tool: "bash", command: forever }])
+      yield* p.open()
+      yield* p.wait("started", id)
+      expect(yield* elsewhere).toEqual([])
+      const undone = yield* p.inside(
+        Effect.scoped(ToolBackground.stopUndone(yield* BackgroundJob.Service, p.session.id, calls)),
+      )
+      expect(undone).toMatchObject({ stopped: [{ id }], stuck: [], left: [] })
+      expect(alive(pidOf(record))).toBe(false)
+      expect(yield* p.wait("exited", id)).toMatchObject({ status: "cancelled", reportedBy: "background_cancel", turnStopped: true })
+    }), 40_000)
+
+  it.live("is left to the opencode that follows it, and an undo is free once it ended there", () =>
+    Effect.gen(function* () {
+      const p = yield* project()
+      const { ProcessIdentity } = yield* Effect.promise(() => import("@opencode-ai/core/util/process-identity"))
+      const { id, record } = yield* p.moved(until("go"))
+      yield* p.wait("kept", id)
+      yield* p.end
+      // The runner of this test stands in for another live opencode.
+      const owner = { pid: process.ppid, start: ProcessIdentity.of(process.ppid)! }
+      record.update({ owner })
+      const calls = new Set([id])
+      const elsewhere = p.inside(ToolBackground.elsewhere(p.session.id, calls))
+      expect(yield* elsewhere).toMatchObject([{ tool: "bash" }])
+
+      record.update({ state: "ended", ended: { status: "completed", exitCode: 0, durationMs: 1, endedAt: Date.now() } })
+      expect(yield* elsewhere).toEqual([])
+      const undone = yield* p.inside(
+        Effect.scoped(ToolBackground.stopUndone(yield* BackgroundJob.Service, p.session.id, calls)),
+      )
+      expect(undone).toMatchObject({ stopped: [], stuck: [], left: [] })
     }), 40_000)
 
   it.live("ends the command before its end is announced, also when its follower dies without passing the stop on", () =>
