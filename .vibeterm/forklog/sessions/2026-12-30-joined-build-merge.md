@@ -7,9 +7,9 @@
 - Agent/platform: Sisyphus - ultraworker / Linux (nas)
 - Repository: `~/projects/nowaker/opencode`
 - Integration branch: `next-build-0101` at `1ee2b793b9`
-- Development branch(es): `stop-esc-background`
+- Development branch(es): `stop-esc-background`, then `join-0102-final` on the coordinator's `join-0102` `4e18b5be3f`
 - Upstream base: `v1.19.6`
-- Source result commit(s): `783336cc8b` (`d0261a0005` into `44bac48f2e`), `c36b60a823` (`be91b1bf79` into that)
+- Source result commit(s): `783336cc8b` (`d0261a0005` into `44bac48f2e`), `c36b60a823` (`be91b1bf79` into that), `265e76cf4b` (`42e0e03535`), `5c4d100d0a` (`fad1da6a86`), `f413fa4df5` (`67453988ac`)
 - Forklog commit: this file's introducing commit
 
 ## User requests
@@ -28,7 +28,8 @@
 
 `prompt.ts` had twelve conflicts, `revert.ts` and `run-state.ts` one each. The undo merged without one, and changes the same lines as on its own branch.
 
-- Stop by name. The background set cancels one named run (`cancelRun`) and stored what it ended with a helper of its own. The Stop series stores marks at the Stop's own time, makes the next run wait for them, and tells the run's subagents that a person stopped them. Both now go through `beginCancel`, `markCanceled` and `endCancel`. `beginCancel` runs under the runner's lock, where the named run is known to be the current one. A run that is over by then is left alone, and prompts whose run has not begun stay.
+- Stop by name. The background set cancels one named run (`cancelRun`) and stored what it ended with a helper of its own. The Stop series stores marks at the Stop's own time, makes the next run wait for them, and tells the run's subagents that a person stopped them. Both now go through `beginCancel`, `markCanceled` and `endCancel`. `beginCancel` runs under the runner's lock, where the named run is known to be the current one. A run that is over by then is left alone.
+- A prompt whose run has not begun stays when another run is stopped by name. The merge missed that for a prompt that waits behind an aborted run or a shell command: the runner canceled both. The review found it, `34a630c552` keeps the waiting one.
 - What the next request reads. The background set moved that into `unreadHistory`, which also decides whether a message waits for a running call. The marks of ended turns (`withEndedSteps`, `withoutEnded`) went in there, so both ask the same. A step that is settled is still taken from the history without them, or the mark would be stored with it.
 - What was read. The background set keeps what a summary holds apart (`summarizing`), the Stop series asks the last run of a session after it ended (`latestRun`). Each of the places that ask now looks at both.
 - A note asked for by name. Its run ends without reading when the note was unqueued before it began, as for a prompt. Without that it found the aborted turn as the newest one and started it again.
@@ -39,12 +40,12 @@
 ## Looked at, and nothing to change
 
 - A call that moved to the background keeps running after a Stop or ESC, and its end starts no turn. What says so is the call's own note (`leftByStop`), not a mark in the history, and the notice is an ordinary note: no rule about ended work leaves one out.
-- A Stop of a run that a program aborted a moment before cannot be given by name: the session is free by then, so there is no run of that name.
+- A run that a program ended with an ordinary abort a moment before cannot be stopped by name: the session is free by then. One ended by an exact abort keeps its name until it is over, so it can.
 - An undo right after a Stop can come before the marks are stored. They are written to the step as it is by then, or not at all once it is gone.
 
-## Open
+## Resubmission of a paused subagent
 
-- `a1f95d4c2c` (in the background set) registers a subagent's waiter before its pause is stored. `ses_d695bbd88ffe` tests whether that is enough and replaces it; nothing was changed there.
+- `a1f95d4c2c`, which came with the background set, registers a subagent's waiter before its pause is stored. That was not enough: an accepted resubmission could stay unanswered. `42e0e03535` replaces it; its `waitForUnpause` is taken whole.
 
 ## Verification
 
