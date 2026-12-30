@@ -3986,6 +3986,49 @@ it.instance(
 )
 
 it.instance(
+  "the result of a subagent resumed by an engine that never saw its launch is only queued when a person chose that",
+  () =>
+    Effect.gen(function* () {
+      const ctx = yield* setup()
+      const baseline = OwnerQuiescence.status().active
+      const child = yield* ctx.sessions.create({ parentID: ctx.chat.id, title: "Child", permission: allowAll })
+      yield* BackgroundTask.write(ctx.sessions, (yield* Database.Service).db, child.id, {
+        parentSessionID: ctx.chat.id,
+        callID: "call_launch",
+        description: "child work",
+      })
+      yield* ctx.prompt.prompt(text(child.id, "CHILDPROMPT", { noReply: true }))
+      yield* ctx.prompt.pause({ sessionID: ctx.chat.id, source: { kind: "tui" } })
+      const inherited = yield* ctx.pauses.get(child.id)
+      yield* ctx.pauses.write(child.id, { ...inherited!, state: "paused", stoppedAt: Date.now() })
+      const plugin = yield* Plugin.Service
+      const trigger = plugin.trigger
+      const listing = spyOn(plugin, "trigger").mockImplementation(((name: string, input: { sessionID?: string }, output: { items?: unknown[] }) => {
+        if (name === "background.list" && input.sessionID === ctx.chat.id)
+          output.items?.push({ id: "bg_1", tool: "task", title: "child work", childSessionID: child.id, startedAt: 1, status: "running", wake: "queue" })
+        return trigger(name as never, input as never, output as never)
+      }) as typeof trigger)
+      yield* Effect.addFinalizer(() => Effect.sync(() => listing.mockRestore()))
+
+      yield* ctx.llm.textMatch(firstUser("CHILDPROMPT"), "child done")
+      yield* ctx.prompt.unpause({ sessionID: ctx.chat.id })
+      yield* pollWithTimeout(
+        ctx.sessions.messages({ sessionID: ctx.chat.id }).pipe(
+          Effect.map((messages) => (resultParts(messages).length ? true : undefined)),
+        ),
+        "the parent never received the background result",
+        "10 seconds",
+      )
+      yield* ownerSettled(baseline)
+      const messages = yield* ctx.sessions.messages({ sessionID: ctx.chat.id })
+      expect(resultParts(messages)).toHaveLength(1)
+      expect(messages.filter(({ info }) => info.role === "assistant")).toEqual([])
+    }),
+  { git: true },
+  60_000,
+)
+
+it.instance(
   "an engine that never saw the launch resumes a subagent stopped by a pause and reports it to the parent once",
   () =>
     Effect.gen(function* () {
