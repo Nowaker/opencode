@@ -55,6 +55,14 @@ The coordinator's list named `afc3fc4217` first and then only `be91b1bf79`, so t
 - An empty snapshot. `revertMessages` keeps a snapshot only when it isn't empty, and the undo takes a new one when it is (`||`). Both read the failed one as none.
 - `diffFull`. The bounded diffs rebuilt how a patch is made, the undo work marks files behind a link as binary before that. They kept their line counts, which the web app takes for a diff that is too large. `a63e7a5a7e` sets them to 0.
 
+## The Stop change on the undo work
+
+`4bb956b4e2` merges `31d0931676` on the branch `undo-and-stop`, without a conflict; the two touch no code file in common. Where they meet in time:
+
+- An undo right after a Stop. `/undo` in the terminal stops a busy session first. A prompt, a /compact or a `!` command that had not begun does not run any more, so it works on no files that the undo puts back.
+- A Stop during an undo or a redo ends neither: they are no run, and files half put back would be worse. What waits for them, such as a /compact, sees the Stop when they are done.
+- A /compact made an open undo permanent before it read the session, and a Stop in that time left neither an undo nor a compaction. It does that last now, and not at all when a Stop came. Found in a real terminal, 60 ms after a /compact.
+
 ## Verification
 
 - On nas at `c36b60a823`: typecheck of all packages clean. `prompt` 646 pass and 1 skipped (the undo's cases among them), `pause` 267, `runner` 37, `parked-child-resubmission` 244, `compaction` 91 and 1 skipped, `compaction-stop` 8, `compaction-stop-http` 2, `compaction-completion` 5, `summary-request` 44, `message-v2` 100, `revert-compact` 73, `history-read-bound` 5, `background-notice` 50, `async-snapshot` 9, `fork` 13, `live-events` 10, `processor-meridian` 58, `activity` 31, `background` 4, `shell-background` 36, `shell-ordinary` 5, `shell-survival` 28, `session-abort` 1, `httpapi-exact-abort` 7, `httpapi-experimental` 7, `httpapi-session` 88, `prompt-admission` 20, `workspace-routing` 19; 0 fail. TUI: the session routes, the keymap and the prompt's left-running line 778 pass.

@@ -534,14 +534,17 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       if (cut) yield* SessionError.mapCompactionCut(cut.sessionID, compactSvc.checkCut(cut))
       yield* session.requireExecutionHome(ctx.params.sessionID).pipe(Effect.mapError(SessionError.executionConflict))
       const request = Effect.fnUntraced(function* (stopped: () => boolean) {
-        // For a compaction that will not run, neither: the revert stays open.
-        if (stopped()) return
-        yield* revertSvc.settle(ctx.params.sessionID)
         const messages = yield* SessionError.mapStorageNotFound(session.messages({ sessionID: ctx.params.sessionID }))
+        const { revert } = yield* requireSession(ctx.params.sessionID)
+        const reverted = revert ? messages.findIndex(({ info }) => info.id === revert.messageID) : -1
         const defaultAgent = yield* agentSvc.defaultAgent()
         const currentAgent =
-          messages.findLast((message) => message.info.role === "user" && !MessageV2.isOneTurn(message.info))?.info.agent ??
-          defaultAgent
+          messages.findLast(
+            ({ info }, index) =>
+              info.role === "user" && !MessageV2.isOneTurn(info) &&
+              // Without the messages that settling the revert is about to delete.
+              (reverted < 0 || index < reverted || (index === reverted && !!revert?.partID) || revert?.kept?.includes(info.id)),
+          )?.info.agent ?? defaultAgent
 
         const target = {
           sessionID: ctx.params.sessionID,
@@ -551,6 +554,8 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
             modelID: ctx.payload.modelID,
           },
         }
+        // Last, because reading a long session takes a while: a compaction that is stopped by then leaves the revert open.
+        yield* revertSvc.settle(ctx.params.sessionID, stopped)
         if (stopped()) return
         return yield* cut
           ? SessionError.mapCompactionCut(cut.sessionID, compactSvc.cut({ ...target, ...cut }))
