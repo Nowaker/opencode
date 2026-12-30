@@ -451,6 +451,7 @@ describe("session.message-v2.fromError", () => {
     "converts ECONNRESET socket errors to retryable APIError",
     async () => {
       using server = Bun.serve({
+        hostname: "127.0.0.1",
         port: 0,
         idleTimeout: 8,
         async fetch(_req) {
