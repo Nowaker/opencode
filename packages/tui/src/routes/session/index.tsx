@@ -3532,9 +3532,10 @@ function ReasoningPart(props: { active: boolean; part: ReasoningPart; message: A
   const opaque = createMemo(() => !content() && Boolean(props.part.metadata || props.part.text.includes("[REDACTED]")))
   const compact = () => !props.active && ctx.thinkingMode() === "compact"
   const inMinimal = () => !compact() && ctx.thinkingMode() !== "stream"
+  // An engine older than this TUI can send an absent time or end as null.
   const duration = createMemo(() => {
-    const end = props.part.time.end
-    return end === undefined ? 0 : Math.max(0, end - props.part.time.start)
+    const end = props.part.time?.end
+    return end == null ? 0 : Math.max(0, end - props.part.time.start)
   })
   const summary = createMemo(() => reasoningSummary(content()))
   const syntax = createSyntaxStyleMemo(() => generateSubtleSyntax(theme))
@@ -3582,12 +3583,12 @@ function ReasoningPart(props: { active: boolean; part: ReasoningPart; message: A
               done={!props.active}
               title={summary().title}
               time={
-                ctx.footer("time", "reasoning", props.message.id, props.part.id) && props.part.time.end !== undefined
+                ctx.footer("time", "reasoning", props.message.id, props.part.id) && props.part.time?.end != null
                   ? Locale.todayTimeOrDateFirst(props.part.time.end, ctx.tui.datetime_format)
                   : undefined
               }
               duration={
-                props.part.time.end !== undefined &&
+                props.part.time?.end != null &&
                 ctx.footer("duration", "reasoning", props.message.id, props.part.id)
                   ? Locale.duration(duration())
                   : undefined

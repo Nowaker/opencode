@@ -68,7 +68,7 @@ export function activeReasoning(
   activity: { readonly current: boolean; readonly busy: boolean; readonly last: boolean },
 ): boolean {
   return message.role === "assistant" && !message.finish && message.time.completed === undefined &&
-    activity.current && activity.busy && activity.last && part.type === "reasoning" && part.time.end === undefined
+    activity.current && activity.busy && activity.last && part.type === "reasoning" && part.time?.end == null
 }
 
 export function questionAnswers(part: ToolPart): string[][] | undefined {
