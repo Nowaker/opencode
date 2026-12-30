@@ -102,6 +102,7 @@ From the cluster coordinator `ses_db3847fb5ffejnoEK26vSvBe4c`: undo has to work 
 | `e5916a6f69` | 2026-12-29 | `recover --delete --project` leaves an undo that has not finished | `finished` and `mayGoOn` in `packages/opencode/src/snapshot/removed.ts` |
 | `0eea7b6a90` | 2026-12-29 | A saved undo goes by its folder, not by the id in its record | `read` in `packages/opencode/src/snapshot/removed.ts` |
 | `a96227fc0d` | 2026-12-29 | The session diff shows no content of files behind a link | `behind` in `diffFull` in `packages/opencode/src/snapshot/index.ts` |
+| `a63e7a5a7e` | 2026-12-30 | A file behind a link has no line counts in the session diff, or the web app would call its diff too large | `behind` in `diffFull` in `packages/opencode/src/snapshot/index.ts` |
 
 ## Verification
 
@@ -175,6 +176,7 @@ Other:
 - 2026-12-29 the same session - redo no longer loses files, and saved undos can be deleted.
 - 2026-12-29 the same session - snapshots go on while a link stands in place of a folder.
 - 2026-12-29 the same session - what two outside reviews of the redo and undo changes found.
+- 2026-12-30 [`ses_d63614081ffe82fwaUbRl4Y8KI`](../sessions/2026-12-30-joined-build-merge.md) - joined with the build candidate `9d54ab71f0`, which had only `be91b1bf79`.
 
 ## Current maintenance notes
 

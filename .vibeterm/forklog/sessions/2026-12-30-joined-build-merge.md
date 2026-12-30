@@ -47,6 +47,14 @@
 
 - `a1f95d4c2c`, which came with the background set, registers a subagent's waiter before its pause is stored. That was not enough: an accepted resubmission could stay unanswered. `42e0e03535` replaces it; its `waitForUnpause` is taken whole.
 
+## The rest of the undo work
+
+The coordinator's list named `afc3fc4217` first and then only `be91b1bf79`, so the candidate `9d54ab71f0` lacked 21 commits of `undo-on-background-0101`. `715bd2be49` merges them on the branch `undo-keeps-files`. One conflict, a comment beside `withoutContent` in `snapshot/index.ts`. Read for what merges without one:
+
+- `revert.ts`. `be91b1bf79` took the publication lease before the write lock (`inTransaction`) and stores the revert with the notes that came in meanwhile (`updateRevert`). The undo work changes what is computed before that: which patches count as undone, and what is reported. Notes beside an undo have no patches, so `undonePatches` and `kept` don't meet.
+- An empty snapshot. `revertMessages` keeps a snapshot only when it isn't empty, and the undo takes a new one when it is (`||`). Both read the failed one as none.
+- `diffFull`. The bounded diffs rebuilt how a patch is made, the undo work marks files behind a link as binary before that. They kept their line counts, which the web app takes for a diff that is too large. `a63e7a5a7e` sets them to 0.
+
 ## Verification
 
 - On nas at `c36b60a823`: typecheck of all packages clean. `prompt` 646 pass and 1 skipped (the undo's cases among them), `pause` 267, `runner` 37, `parked-child-resubmission` 244, `compaction` 91 and 1 skipped, `compaction-stop` 8, `compaction-stop-http` 2, `compaction-completion` 5, `summary-request` 44, `message-v2` 100, `revert-compact` 73, `history-read-bound` 5, `background-notice` 50, `async-snapshot` 9, `fork` 13, `live-events` 10, `processor-meridian` 58, `activity` 31, `background` 4, `shell-background` 36, `shell-ordinary` 5, `shell-survival` 28, `session-abort` 1, `httpapi-exact-abort` 7, `httpapi-experimental` 7, `httpapi-session` 88, `prompt-admission` 20, `workspace-routing` 19; 0 fail. TUI: the session routes, the keymap and the prompt's left-running line 778 pass.
