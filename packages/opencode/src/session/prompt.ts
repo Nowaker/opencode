@@ -133,7 +133,7 @@ import { currentFence, writeExactOwner } from "./exact-owner-fence"
 import { resolveResubmittedText } from "./resubmitted-text"
 import { BackgroundTask } from "./background-task"
 import { FileWork } from "./file-work"
-import type { ApprovedAction, ApprovedActionReceipt } from "@opencode-ai/plugin"
+import type { ApprovedAction, ApprovedActionReceipt, BackgroundItem } from "@opencode-ai/plugin"
 import { ApprovedActionReceiptPart } from "./approved-action-receipt"
 import { snapshotWorktree, snapshotWriters } from "@/snapshot/writers"
 import { MachineProvenance } from "./machine-provenance"
@@ -3813,10 +3813,20 @@ const layer = Layer.effect(
     const unreadBy = (run: Run | undefined, held: readonly MessageID[]) =>
       held.some((id) => !run?.seen.has(id) && !run?.summarizing.has(id) && !run?.withdrawn.has(id))
 
+    // The plugin that launched it knows what a person chose for its result, and lists it until that is delivered.
+    const listedBackgroundItem = (parentID: string, sessionID: SessionID) =>
+      plugin.trigger("background.list", { sessionID: parentID, leftByStop: [] }, { items: new Array<BackgroundItem>() }).pipe(
+        Effect.map(({ items }) => items.findLast((item) => item.childSessionID === sessionID)),
+        Effect.catchCause((cause) =>
+          Effect.logWarning("could not tell whether a background result is queued", { "session.id": sessionID, cause }).pipe(Effect.as(undefined)),
+        ),
+      )
+
     const resumeOrphan = Effect.fnUntraced(function* (start: Starting, executionRecorded: boolean) {
       const { sessionID } = start
       const child = yield* sessions.requireExecutionHome(sessionID)
       const record = yield* backgroundRecord(child)
+      const listed = record && (yield* listedBackgroundItem(record.parentSessionID, sessionID))
       const answer = (msg: SessionV1.WithParts) => msg.info.role === "assistant"
       const before = Option.getOrUndefined(yield* sessions.findMessage(sessionID, answer).pipe(Effect.orDie))
       const exit = yield* drive(sessionID, undefined, () => true, executionRecorded, start).pipe(Effect.exit)
@@ -3839,8 +3849,12 @@ const layer = Layer.effect(
       if (outcome.messageID && (yield* BackgroundTask.delivered(db, parentID, outcome.messageID))) return
       const parent = yield* sessions.get(parentID).pipe(Effect.orDie)
       const description = record.description ?? sessionID
+      // Asked again: the choice can change until now.
+      const item = (yield* listedBackgroundItem(parentID, sessionID)) ?? listed
+      const queued = item?.wake === "queue" && !(outcome.state === "error" && item.failureStartsTurn)
       yield* prompt({
         sessionID: parentID,
+        ...(queued && { noReply: true }),
         ...(parent.agent && { agent: parent.agent }),
         parts: [
           {
