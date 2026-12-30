@@ -993,6 +993,61 @@ it.instance("a person's prompt during the compaction a linked step refused as to
   }), autoCompact),
 )
 
+it.instance("a person's prompt that waits behind a linked turn is answered although the summary that turn needs fails", () =>
+  withFixture((fixture) => Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const prompts = yield* SessionPrompt.Service
+    const parent = yield* sessions.create({ title: "Parent" })
+    const child = yield* sessions.create({ parentID: parent.id, title: "Child" })
+    const originalID = MessageID.ascending()
+    const arrived = yield* Latch.make()
+    yield* Effect.addFinalizer(() => arrived.open)
+    fixture.enqueue("openai", { refusal: "quota_exhausted" })
+    fixture.enqueue("anthropic", { tool: glob, wait: Effect.runPromise(arrived.await) }, { claudeFailure: "too-large" }, { claudeFailure: "invalid-request" })
+    fixture.enqueue("openai", "Answer to the person")
+    const waiter = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source, variant: source.variant, agent: "general",
+      parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
+    const handoff = yield* request(child.id, originalID, { model: target, operationID: "prompt-behind-failed-summary", waiter })
+    expect(yield* prompts.resubmitParkedChild(handoff)).toMatchObject({ kind: "accepted", messageID: handoff.messageID })
+    yield* pollWithTimeout(Effect.sync(() => fixture.captured.find(({ wire }) => wire === "anthropic")), "the linked step never started", "10 seconds")
+    const admitted = yield* Deferred.make<void, SessionPrompt.AdmissionError>()
+    const asked = yield* prompts.prompt({ sessionID: child.id, model: source, variant: source.variant, agent: "general",
+      parts: [{ type: "text", text: "What did the person ask?" }] }, admitted).pipe(Effect.forkChild)
+    yield* awaitWithTimeout(Deferred.await(admitted), "the person's prompt was not admitted", "10 seconds")
+    yield* arrived.open
+    const linked = yield* awaitWithTimeout(Fiber.join(waiter), "the linked turn never ended", "20 seconds")
+    expect(linked.info.role === "assistant" && linked.info.error).toBeTruthy()
+    const own = yield* awaitWithTimeout(Fiber.join(asked), "the person's prompt was never answered", "10 seconds")
+    expect(textsOf(own)).toEqual(["Answer to the person"])
+  }), autoCompact),
+)
+
+it.instance("a note that arrives while a resubmitted input is answered adds no step, and waits for the next turn", () =>
+  withFixture((fixture) => Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const prompts = yield* SessionPrompt.Service
+    const parent = yield* sessions.create({ title: "Parent" })
+    const child = yield* sessions.create({ parentID: parent.id, title: "Child" })
+    const originalID = MessageID.ascending()
+    const arrived = yield* Latch.make()
+    yield* Effect.addFinalizer(() => arrived.open)
+    fixture.enqueue("openai", { refusal: "quota_exhausted" })
+    fixture.enqueue("anthropic", { text: "Linked answer", wait: Effect.runPromise(arrived.await) }, "Unexpected extra step")
+    const waiter = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source, variant: source.variant, agent: "general",
+      parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
+    const handoff = yield* request(child.id, originalID, { model: target, operationID: "note-during-resubmission", waiter })
+    expect(yield* prompts.resubmitParkedChild(handoff)).toMatchObject({ kind: "accepted", messageID: handoff.messageID })
+    yield* pollWithTimeout(Effect.sync(() => fixture.captured.find(({ wire }) => wire === "anthropic")), "the linked step never started", "10 seconds")
+    const note = yield* prompts.prompt({ sessionID: child.id, model: source, variant: source.variant, agent: "general", noReply: true,
+      parts: [{ type: "text", text: "a note" }] })
+    yield* arrived.open
+    expect(textsOf(yield* awaitWithTimeout(Fiber.join(waiter), "the linked turn never ended", "20 seconds"))).toEqual(["Linked answer"])
+    yield* untilAtRest(child.id)
+    expect(fixture.captured.filter(({ method }) => method === "POST").map(({ wire }) => wire)).toEqual(["openai", "anthropic"])
+    expect(MessageV2.unread(yield* sessions.messages({ sessionID: child.id })).map((msg) => msg.info.id)).toEqual([note.info.id])
+  })),
+)
+
 // What comes in while a linked turn's summary is written is stored again behind it, under a new ID. Its caller gets the answer of the
 // run that reads that copy: the linked turn's for a plain delivery, a later one's for a person's prompt and all that follows it.
 for (const arrivals of ["a person's prompt and then a plain delivery", "a plain delivery"] as const) {

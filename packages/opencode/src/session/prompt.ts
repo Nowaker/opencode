@@ -4827,7 +4827,8 @@ const layer = Layer.effect(
         }
         const wasRead = (id: MessageID): boolean => {
           const copy = moved.get(id)
-          return copy ? wasRead(copy) : run.withdrawn.has(id) || (run.seen.has(id) && !behind.has(id))
+          return copy ? wasRead(copy)
+            : run.withdrawn.has(id) || ((run.seen.has(id) || run.summarizing.has(id)) && !behind.has(id))
         }
         const session = yield* sessions.requireExecutionHome(sessionID)
         // A turn can begin without a prompt of its own, such as one that only reads stored notes.
@@ -5588,6 +5589,12 @@ const layer = Layer.effect(
                 compactAgain = undefined
                 continue
               }
+              // The other engine's summary took them. What it left for this one's callers is told apart from here on.
+              for (const id of run.summarizing) {
+                run.seen.add(id)
+                readBefore.add(id)
+              }
+              run.summarizing.clear()
               if (ended) yield* leaveRead(sessionID, run, ended, compacted !== undefined)
               else for (const id of [...run.seen]) if (!readBefore.has(id)) run.seen.delete(id)
               // Without an answer to wait for, this run's own summary has the error that says why.
@@ -6585,8 +6592,11 @@ const layer = Layer.effect(
           // rejected tool they wait for a run of their own there too, and a compaction the turn asked for waits for the next.
           const tasks = last?.ended ? [] : MessageV2.latest(history).tasks.filter((task) => task.type === "subtask" || !task.auto)
           // Only now: until the run is over, the old ID of a moved input counts as read, so that nobody unqueues it.
-          for (const id of [...run.seen].filter((id) => !wasRead(id))) run.seen.delete(id)
-          for (const { messageID } of tasks) run.seen.delete(messageID)
+          const unread = [...run.seen, ...run.summarizing].filter((id) => !wasRead(id))
+          for (const id of [...unread, ...tasks.map(({ messageID }) => messageID)]) {
+            run.seen.delete(id)
+            run.summarizing.delete(id)
+          }
           input?.finishBeforeRerun(prompted || tasks.length > 0)
         }
         if (!pending && result.info.role === "assistant" && result.info.finish === "stop" && !result.info.error) {
