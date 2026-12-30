@@ -3067,7 +3067,7 @@ describe("SessionNs.getUsage", () => {
     expect(result.cost).toBe(2.75 + 0.6 + 0.05)
   })
 
-  test("falls back to over-200k pricing when no cost tier matches", () => {
+  test("a model with cost tiers of its own is never priced by the over-200k rates", () => {
     const model = createModel({
       context: 1_000_000,
       output: 32_000,
@@ -3095,7 +3095,24 @@ describe("SessionNs.getUsage", () => {
       usage: usage({ inputTokens: 300_000, outputTokens: 100_000, totalTokens: 400_000 }),
     })
 
-    expect(result.cost).toBe(0.9 + 0.4)
+    expect(result.cost).toBe(0.3 + 0.2)
+  })
+
+  test("over-200k rates price a model without cost tiers", () => {
+    const model = createModel({
+      context: 1_000_000,
+      output: 32_000,
+      cost: {
+        input: 1,
+        output: 2,
+        cache: { read: 0.1, write: 0.5 },
+        experimentalOver200K: { input: 3, output: 4, cache: { read: 0.3, write: 1.5 } },
+      },
+    })
+    const cost = (inputTokens: number) => SessionNs.getUsage({ model, usage: usage({ inputTokens, outputTokens: 0 }) }).cost
+
+    expect(cost(200_000)).toBe(0.2)
+    expect(cost(300_000)).toBe(0.9)
   })
 
   test.each(["@ai-sdk/anthropic", "@ai-sdk/amazon-bedrock", "@ai-sdk/google-vertex/anthropic"])(

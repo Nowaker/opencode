@@ -120,6 +120,32 @@ export const Model = Schema.Struct({
 })
 export type Model = Schema.Schema.Type<typeof Model>
 
+type Rates = Omit<typeof Cost.Type, "tiers" | "context_over_200k">
+
+/**
+ * The price of a mode (fast, flex, ultrafast). The catalog lists only a mode's rates for short prompts, so its rates
+ * for long ones are the model's own, raised or lowered as much as the short ones are.
+ */
+export function modeCost(base: Model["cost"], mode: typeof Cost.Type): typeof Cost.Type {
+  if (!base) return mode
+  // A rate only one of the two lists rises as the input rate does.
+  const scale = (key: keyof Rates, rate: number) => {
+    const [from, to] = base[key] && mode[key] !== undefined ? [base[key], mode[key]] : [base.input, mode.input]
+    return from ? (rate / from) * to : rate
+  }
+  const long = (rates: Rates) => ({
+    input: scale("input", rates.input),
+    output: scale("output", rates.output),
+    ...(rates.cache_read !== undefined && { cache_read: scale("cache_read", rates.cache_read) }),
+    ...(rates.cache_write !== undefined && { cache_write: scale("cache_write", rates.cache_write) }),
+  })
+  return {
+    ...(base.tiers && { tiers: base.tiers.map((item) => ({ ...long(item), tier: item.tier })) }),
+    ...(base.context_over_200k && { context_over_200k: long(base.context_over_200k) }),
+    ...mode,
+  }
+}
+
 export const Provider = Schema.Struct({
   api: Schema.optional(Schema.String),
   name: Schema.String,

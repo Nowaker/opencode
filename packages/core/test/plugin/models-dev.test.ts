@@ -110,17 +110,12 @@ describe("ModelsDevPlugin", () => {
         { input: 5, output: 30, cache: { read: 0.5, write: 0 } },
         {
           tier: { type: "context", size: 272_000 },
-          input: 3,
-          output: 18,
-          cache: { read: 0.25, write: 0 },
-        },
-        {
-          tier: { type: "context", size: 200_000 },
-          input: 5,
-          output: 22.5,
+          input: 6,
+          output: 36,
           cache: { read: 0.5, write: 0 },
         },
       ])
+      expect(base?.cost.map((item) => item.tier?.size)).toEqual([undefined, 272_000])
     }),
   )
 

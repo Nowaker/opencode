@@ -30,7 +30,8 @@ function cost(input: ModelsDev.Model["cost"]): ModelV2Info["cost"] {
         write: item.cache_write ?? 0,
       },
     })) ?? []),
-    ...(input?.context_over_200k
+    // The catalog repeats a model's own tier here, whatever size that one starts at.
+    ...(input?.context_over_200k && !input.tiers?.length
       ? [
           {
             tier: {
@@ -47,26 +48,6 @@ function cost(input: ModelsDev.Model["cost"]): ModelV2Info["cost"] {
         ]
       : []),
   ]
-}
-
-function mergeCost(base: ModelV2Info["cost"], override: ModelsDev.Model["cost"] | undefined) {
-  if (!override) return base
-  const next = cost(override)
-  const [baseDefault, ...baseTiers] = base
-  const [nextDefault, ...nextTiers] = next
-  const tierKey = (item: ModelV2Info["cost"][number]) => `${item.tier?.type ?? "base"}:${item.tier?.size ?? 0}`
-  const merge = (left: ModelV2Info["cost"][number], right: ModelV2Info["cost"][number]) => ({
-    ...left,
-    ...right,
-    tier: right.tier ?? left.tier,
-    cache: { ...left.cache, ...right.cache },
-  })
-  const tiers = new Map(baseTiers.map((item) => [tierKey(item), item]))
-  for (const item of nextTiers) {
-    const current = tiers.get(tierKey(item))
-    tiers.set(tierKey(item), current ? merge(current, item) : item)
-  }
-  return [merge(baseDefault ?? { input: 0, output: 0, cache: { read: 0, write: 0 } }, nextDefault), ...tiers.values()]
 }
 
 function modeName(model: ModelsDev.Model, mode: string) {
@@ -166,7 +147,7 @@ export const ModelsDevPlugin = define({
               catalog.model.update(providerID, `${model.id}-${mode}`, (draft) =>
                 applyModel(draft, model, {
                   name: modeName(model, mode),
-                  cost: mergeCost(baseCost, options.cost),
+                  cost: options.cost ? cost(ModelsDev.modeCost(model.cost, options.cost)) : baseCost,
                   request: options.provider,
                 }),
               )
