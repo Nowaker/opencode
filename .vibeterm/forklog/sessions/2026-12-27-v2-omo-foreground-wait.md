@@ -38,7 +38,7 @@ The fork coordinator's decisions on the outside review of round 2, which did not
 ## Constraints and non-goals
 
 - Nothing lands and nothing is installed live.
-- Rollout order: before the merged engine is installed on a machine, that machine needs both this fix and Vibeterm Tools `2393e371b7` (`fix/v2-tools-on-merged-engine` in `nowaker/opencode-tools`). Without the Tools commit, Tools reports every native spawn on the merged engine as refused.
+- Rollout order: before the merged engine is installed on a machine, that machine needs both this fix and the Vibeterm Tools change reviewed as `cdc19b63a4` (`fix/v2-tools-on-merged-engine` in `nowaker/opencode-tools`), landed on Tools master before `v2-nowaker` moves. It lands under another SHA, because it is rebased first. Without the Tools commit, Tools reports every native spawn on the merged engine as refused.
 - `v2-nowaker` is never pushed before the landing is approved and both are in place. The push itself starts the rollout: the collector's fork sync (`fork:opencode2`) rebuilds and installs `opencode2` on every machine that follows the branch.
 - A limit for a stuck child is not part of this work: `syncPollTimeoutMs` and `syncMaxAssistantTurns` have no counterpart in the v2 bridge, so a stuck child blocks its parent. It is on the v2 sub-coordinator's list.
 
@@ -68,7 +68,7 @@ The state after round 3 and its follow-ups:
 
 Reported on 2026-12-29 by the v2 sub-coordinator [`ses_e383ee7faffe6JX8m2EP26dXUC`](https://portal.vibeterm.nas.ts.nowaker.net/session/ses_e383ee7faffe6JX8m2EP26dXUC) from Tools' tests on the merge build; they add to the merge record's list.
 
-- `server.connected` now carries `data.stream`. Tools' event reader accepted only empty data; fixed in Tools `e4576b8da0`, which `2393e371b7` contains.
+- `server.connected` now carries `data.stream`. Tools' event reader accepted only empty data; fixed in the Tools change reviewed as `cdc19b63a4`.
 - A child session sends its last reply to its parent as `<background-result kind="subagent">` each time it finishes, and wakes the parent. A child created with `metadata.subagentNotice: "none"` does neither.
 - Plugins get a missing session as `SessionNotFoundError`, the public API's tag, and no longer as the internal `Session.NotFoundError`.
 - `GET /api/provider`, and `model`, `generate`, `voice` and `websearch`, no longer wait for plugins (upstream `ce7b4252d8`). The provider list can be empty right after start; `provider.updated` follows.
