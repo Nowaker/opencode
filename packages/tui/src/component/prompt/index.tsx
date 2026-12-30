@@ -193,6 +193,8 @@ export type PromptRef = {
     readonly visible: boolean
     readonly disabled: boolean
     readonly ready: boolean
+    /** Everything is loaded, but the autocomplete is open. */
+    readonly popup?: boolean
     readonly busy?: boolean
     submit?(expected: { input: string; parts: number }, typed?: boolean): void
     readonly acceptsTitle?: boolean
@@ -208,7 +210,8 @@ export type PromptRef = {
   blur(): void
   focus(): void
   holdSelection?(): (() => void) | undefined
-  submit(startup?: { readonly input: string; readonly title: string }): void
+  /** `startup`: send this text of the launch, if it is still what the prompt holds, whatever the popup makes of it. */
+  submit(startup?: { readonly input: string; readonly title?: string }): void
 }
 
 type ExpectedPrompt = { readonly input: string; readonly parts: number }
@@ -1758,11 +1761,14 @@ export function Prompt(props: PromptProps) {
       })
     },
     submit(startup) {
-      whileOpen(() => void submit(startup && {
-        expected: { input: startup.input, parts: 0 },
-        initialSessionTitle: startup.title,
-        skipDuplicateGuard: true,
-      }))
+      whileOpen(() => {
+        if (startup) auto()?.close()
+        void submit(startup && {
+          expected: { input: startup.input, parts: 0 },
+          initialSessionTitle: startup.title,
+          skipDuplicateGuard: true,
+        })
+      })
     },
   }
 

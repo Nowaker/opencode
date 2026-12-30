@@ -57,6 +57,10 @@ export async function withPrompt(
     height?: number
     config?: Parameters<typeof createTuiResolvedConfig>[0]
     home?: boolean
+    // `--prompt`, on the home screen.
+    prompt?: string
+    // Runs as soon as plugins could, while the TUI is still loading. `press` types without waiting for a frame.
+    starting?: (rig: { api: TuiPluginApi; press(bytes: string): void; render(): Promise<void> }) => Promise<void>
     plugins?: BuiltinTuiPlugin[]
     // The TUI plugins the host says it loaded.
     status?: TuiPluginStatus[]
@@ -125,7 +129,7 @@ export async function withPrompt(
         fetch: calls.fetch,
         events: events.source,
         clipboard: options?.clipboard,
-        args: options?.home ? {} : { continue: true },
+        args: options?.prompt ? { prompt: options.prompt } : options?.home ? {} : { continue: true },
         pluginHost: {
           async start(input) {
             const host = input.runtime.setupSlots(input.api)
@@ -154,6 +158,7 @@ export async function withPrompt(
     )
 
     const api = await started.promise
+    await options?.starting?.({ api, render, press: (bytes) => void setup.renderer.stdin.emit("data", Buffer.from(bytes)) })
     await wait(() => {
       void render()
       return api.prompt.snapshot().ready
