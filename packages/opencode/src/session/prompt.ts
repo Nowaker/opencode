@@ -1162,6 +1162,10 @@ const layer = Layer.effect(
         yield* cancel(start.sessionID, options)
       }), { concurrency: "unbounded", discard: true }))
 
+    // A Stop that came while subagents were still being released found only the ones before. Asked before they run.
+    const stopReleased = (start: Starting) =>
+      Effect.suspend(() => (start.reached ? stopResumed(start.sessionID, { endsTurn: start.reached === "end" }) : Effect.void))
+
     // Unlike `cancel` it leaves prompts alone whose run has not begun: that is another run.
     const cancelRun: Interface["cancelRun"] = Effect.fn("SessionPrompt.cancelRun")(function* (sessionID, run, options) {
       yield* Effect.logInfo("cancel", { "session.id": sessionID, run })
@@ -3883,6 +3887,8 @@ const layer = Layer.effect(
       // Asked again: the choice can change until now.
       const item = (yield* listedBackgroundItem(parentID, sessionID)) ?? listed
       const queued = item?.wake === "queue" && !(outcome.state === "error" && item.failureStartsTurn)
+      // The parent can have been stopped since the subagent answered.
+      if (start.withParent) return
       yield* prompt({
         sessionID: parentID,
         ...(queued && { noReply: true }),
@@ -4026,12 +4032,14 @@ const layer = Layer.effect(
       const input = request.selection && (yield* storedLinkedTurn(request.sessionID)) ? { ...request, selection: undefined } : request
       const guarded = hasPauseExpectation(input) ? yield* releaseGuarded(input) : undefined
       const current = guarded ? guarded.pause : yield* release(input)
-      if (!current) {
-        const { orphans, orphaned: _, ...result } = yield* finishRelease(input, current)
-        yield* letGoOn(input.sessionID).pipe(orLeave(() => orphans))
-        yield* resumeOrphans(orphans)
-        return { sessionID: input.sessionID, deferred: 0, ...result }
-      }
+      if (!current)
+        return yield* announced(input.sessionID, (start) => Effect.gen(function* () {
+          const { orphans, orphaned: _, ...result } = yield* finishRelease(input, current)
+          yield* letGoOn(input.sessionID).pipe(orLeave(() => orphans))
+          yield* stopReleased(start)
+          yield* resumeOrphans(orphans)
+          return { sessionID: input.sessionID, deferred: 0, ...result }
+        }))
       const start = announce(input.sessionID)
       const { drives, orphans, orphaned, unread, asked, ...result } = yield* prepareResume(input, guarded, current).pipe(
         Effect.onError(() => dropTakingUp(input.sessionID, current).pipe(Effect.andThen(leaveStart(start)))),
@@ -4051,8 +4059,7 @@ const layer = Layer.effect(
         ).pipe(orLeave(() => [start, ...orphans]))
       else if (!orphaned) yield* dropTakingUp(input.sessionID, current).pipe(Effect.andThen(leaveStart(start)))
       if (orphaned) start.resumed = true
-      // A Stop that came while subagents were still being released found only the ones before.
-      if (start.reached) yield* stopResumed(input.sessionID, { endsTurn: start.reached === "end" })
+      yield* stopReleased(start)
       yield* resumeOrphans(orphaned ? [start, ...orphans] : orphans, guarded !== undefined)
       return { sessionID: input.sessionID, ...result }
       // A caller that goes away halfway, as Portal on a phone does, would leave subagents paused and their work idle.
@@ -4866,7 +4873,7 @@ const layer = Layer.effect(
         Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause) ? Effect.void : dropTakingUp(sessionID, cleared)
       return yield* announced(sessionID, (start) => Effect.gen(function* () {
         yield* Deferred.succeed(admission, undefined)
-        if (cleared) yield* releaseAdmitted(sessionID, cleared, origin)
+        if (cleared) yield* releaseAdmitted(start, cleared, origin)
         driven = true
         // A linked turn this prompt unpaused, or found at rest behind a cancelled compaction, goes first; the prompt's caller
         // waits for its own answer. A Stop marks every start of the session, so it stops both. The linked drive has a start
@@ -4892,12 +4899,14 @@ const layer = Layer.effect(
 
     // What an admitted prompt still writes for the pause it cleared, shown as busy although no run exists yet.
     const releaseAdmitted = Effect.fnUntraced(function* (
-      sessionID: SessionID,
+      start: Starting,
       cleared: SessionPause.Info,
       origin: SessionPauseEvent.NoticeSource["origin"],
     ) {
+      const { sessionID } = start
       if ((yield* status.get(sessionID)).type === "idle") yield* status.set(sessionID, { type: "busy" })
       return yield* finishRelease({ sessionID, source: { kind: "api", client: "prompt", ...(origin && { origin }) } }, cleared).pipe(
+        Effect.tap(() => stopReleased(start)),
         Effect.flatMap(({ orphans }) => resumeOrphans(orphans)),
         Effect.uninterruptible,
         Busy.track("session.start", { session: sessionID, root: true }),
