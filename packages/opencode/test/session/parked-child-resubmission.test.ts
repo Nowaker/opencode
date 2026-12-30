@@ -4,6 +4,7 @@ import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { ModelV2 } from "@opencode-ai/core/model"
 import { ProviderV2 } from "@opencode-ai/core/provider"
+import { DatabaseTransaction } from "@opencode-ai/core/database/transaction"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
 import { MessageTable, SessionTable } from "@opencode-ai/core/session/sql"
 import { Ripgrep } from "@opencode-ai/core/ripgrep"
@@ -741,6 +742,151 @@ for (const escape of ["unpause", "resubmit"] as const) {
     })),
   )
 }
+
+/**
+ * Holds the run of a child where it stops for its pause: before that is stored, or once it is stored and before the run goes
+ * on. Everyone else can read the pause by then. A pause the run sets itself is told in the chat first (`noticed`), which names it
+ * too. After `holdUnpause`, the next unpause of the child is held right after its commit.
+ */
+const holdAtPause = Effect.fnUntraced(function* (childID: Session.Info["id"], where: "before it is stored" | "once it is stored",
+  noticed: boolean) {
+  const pauses = yield* SessionPause.Service
+  const run = { reached: yield* Latch.make(), go: yield* Latch.make() }
+  const unpause = { reached: yield* Latch.make(), go: yield* Latch.make() }
+  let passes = noticed ? 1 : 0
+  let armed = true
+  let unpauseArmed = false
+  const mutate = pauses.mutate
+  const spy = spyOn(pauses, "mutate").mockImplementation((input, change) => {
+    if (input.sessionID !== childID) return mutate(input, change)
+    // Only the run names the pause it stops for. An unpause without a guard takes the one there is.
+    if (input.expectedPauseAt === undefined) {
+      if (!unpauseArmed) return mutate(input, change)
+      unpauseArmed = false
+      const held = unpause.reached.open.pipe(Effect.andThen(unpause.go.await))
+      return mutate(input, (current) => DatabaseTransaction.afterCommit(held).pipe(Effect.andThen(change(current))))
+    }
+    if (!armed || passes-- > 0) return mutate(input, change)
+    armed = false
+    const held = run.reached.open.pipe(Effect.andThen(run.go.await))
+    return where === "before it is stored" ? held.pipe(Effect.andThen(mutate(input, change))) : mutate(input, change).pipe(Effect.tap(() => held))
+  })
+  yield* Effect.addFinalizer(() => Effect.all([run.go.open, unpause.go.open]).pipe(Effect.andThen(Effect.sync(() => spy.mockRestore()))))
+  return { run, unpause, holdUnpause: () => { unpauseArmed = true } }
+})
+
+// Between the moment a child\x27s pause can be read and the moment its run waits in it, others may already act on that pause.
+for (const where of ["before it is stored", "once it is stored"] as const)
+for (const [input, action] of [
+  ["a refused linked input", "a resubmission"], ["a refused linked input", "an unpause"], ["a refused linked input", "a Stop"],
+  ["a refused input", "a resubmission"], ["a refused input", "an unpause"], ["a refused input", "a Stop"],
+] as const) {
+  // Only a stored stop can be resubmitted: before that the pause does not say that the child has stopped.
+  if (action === "a resubmission" && where === "before it is stored") continue
+  it.instance(`${action} that comes as a child stops for the pause of ${input}, ${where}, sends it ${action === "a Stop" ? "no more" : "exactly once"}`, () =>
+    withFixture((fixture) => Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const prompts = yield* SessionPrompt.Service
+      const pauses = yield* SessionPause.Service
+      const linked = input === "a refused linked input"
+      const parent = yield* sessions.create({ title: "Parent" })
+      const child = yield* sessions.create({ parentID: parent.id, title: "Child" })
+      const originalID = MessageID.ascending()
+      const boundary = yield* Latch.make()
+      yield* Effect.addFinalizer(() => boundary.open)
+      const refusal = { refusal: "quota_exhausted" as const, wait: Effect.runPromise(boundary.await) }
+      fixture.enqueue("openai", linked ? { refusal: "quota_exhausted" } : refusal, "Answer on the source route")
+      if (linked) fixture.enqueue("anthropic", refusal)
+      fixture.enqueue("anthropic", "Answer on the target route")
+      const posts = () => fixture.captured.filter(({ method }) => method === "POST").map(({ wire }) => wire)
+      const waiter = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source, variant: source.variant,
+        agent: "general", parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
+      const first = linked ? yield* request(child.id, originalID, { model: target, operationID: "first", waiter }) : undefined
+      if (first) expect(yield* prompts.resubmitParkedChild(first)).toMatchObject({ kind: "accepted" })
+      const before = linked ? (["openai", "anthropic"] as const) : (["openai"] as const)
+      yield* pollWithTimeout(Effect.sync(() => posts().length === before.length ? true : undefined), "the input was never sent", "10 seconds")
+      const refusedID = first?.messageID ?? originalID
+      // A person\x27s pause takes the refusal\x27s proof, and the receipt of a linked input stays claimed under it.
+      if (linked) yield* prompts.pause({ sessionID: child.id, source: { kind: "tui" } })
+      const held = yield* holdAtPause(child.id, where, !linked)
+      yield* boundary.open
+      yield* awaitWithTimeout(held.run.reached.await, "the child never came to its pause", "10 seconds")
+      expect((yield* pauses.get(child.id))?.state).toBe(where === "once it is stored" ? "paused" : "pending")
+
+      let resubmitted: MessageID | undefined
+      if (action === "a resubmission") {
+        const next = yield* request(child.id, refusedID, { model: linked ? source : target, operationID: "at-once", waiter })
+        expect(yield* prompts.resubmitParkedChild(next)).toMatchObject({ kind: "accepted", messageID: next.messageID })
+        resubmitted = next.messageID
+        yield* held.run.go.open
+      }
+      if (action === "an unpause") {
+        // The run goes on while the unpause has committed and told nobody yet.
+        held.holdUnpause()
+        const unpausing = yield* prompts.unpause({ sessionID: child.id, source: { kind: "tui" } }).pipe(Effect.forkChild)
+        yield* awaitWithTimeout(held.unpause.reached.await, "the unpause never committed", "10 seconds")
+        yield* held.run.go.open
+        yield* pollWithTimeout(Effect.sync(() => posts().length > before.length || waiter.pollUnsafe() ? true : undefined),
+          "the run never went on", "10 seconds").pipe(Effect.exit)
+        yield* held.unpause.go.open
+        expect(yield* awaitWithTimeout(Fiber.join(unpausing), "the unpause never ended", "10 seconds")).toMatchObject({ changed: true })
+      }
+      if (action === "a Stop") {
+        yield* prompts.cancel(child.id)
+        yield* held.run.go.open
+        expect(Exit.isSuccess(yield* awaitWithTimeout(Fiber.await(waiter), "the stopped child never ended", "10 seconds")) &&
+          posts().length > before.length).toBe(false)
+        expect(posts()).toEqual([...before])
+        return
+      }
+      const result = yield* awaitWithTimeout(Fiber.join(waiter), "the child never answered", "10 seconds")
+      // An unpause goes on on the route that refused, a resubmission on the other one.
+      const route = linked === (action === "a resubmission") ? source : target
+      expect(result.info).toMatchObject({ role: "assistant", parentID: resubmitted ?? refusedID, providerID: route.providerID, finish: "stop" })
+      yield* awaitWithTimeout(untilAtRest(child.id), "the child never came to rest", "20 seconds")
+      expect(posts()).toEqual([...before, route === target ? "anthropic" : "openai"])
+      expect((ParkedChildResubmission.receipts(yield* sessions.get(child.id)) ?? []).filter(({ state }) => state !== "settled")).toEqual([])
+      expect(yield* pauses.get(child.id)).toBeUndefined()
+    })),
+  )
+}
+
+// The run that waited in the pause was stopped, and the pause still names this engine. So it already looks waited in while the
+// run a resubmission starts for it has yet to take it over.
+it.instance("a resubmission accepted while a new run takes over the pause of a stopped one is sent exactly once", () =>
+  withFixture((fixture) => Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const prompts = yield* SessionPrompt.Service
+    const pauses = yield* SessionPause.Service
+    const parent = yield* sessions.create({ title: "Parent" })
+    const child = yield* sessions.create({ parentID: parent.id, title: "Child" })
+    const originalID = MessageID.ascending()
+    fixture.enqueue("openai", { refusal: "quota_exhausted" }, "Answer on the source route")
+    fixture.enqueue("anthropic", { refusal: "quota_exhausted" })
+    const waiter = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source, variant: source.variant,
+      agent: "general", parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
+    const first = yield* request(child.id, originalID, { model: target, operationID: "first", waiter })
+    expect(yield* prompts.resubmitParkedChild(first)).toMatchObject({ kind: "accepted" })
+    const next = yield* request(child.id, first.messageID, { model: source, operationID: "after-the-stop" })
+    yield* prompts.cancel(child.id)
+    yield* awaitWithTimeout(Fiber.await(waiter), "the stopped child never ended", "10 seconds")
+    expect(yield* pauses.get(child.id)).toMatchObject({ recovery: "never-dispatched", waiter: { pid: process.pid } })
+
+    const held = yield* holdAtPause(child.id, "before it is stored", false)
+    const accepting = yield* prompts.resubmitParkedChild(next).pipe(Effect.forkChild)
+    yield* awaitWithTimeout(held.run.reached.await, "no run took the pause over", "10 seconds")
+    expect(yield* awaitWithTimeout(Fiber.join(accepting), "the resubmission was never answered", "10 seconds"))
+      .toMatchObject({ kind: "accepted", messageID: next.messageID })
+    yield* held.run.go.open
+    yield* pollWithTimeout(sessions.messages({ sessionID: child.id }).pipe(Effect.map((messages) =>
+      messages.find(({ info }) => info.role === "assistant" && info.parentID === next.messageID && info.finish === "stop"))),
+      "the accepted input was never answered", "10 seconds")
+    yield* awaitWithTimeout(untilAtRest(child.id), "the child never came to rest", "20 seconds")
+    expect(fixture.captured.filter(({ method }) => method === "POST").map(({ wire }) => wire)).toEqual(["openai", "anthropic", "openai"])
+    expect(yield* linkedReceipt(child.id, next.messageID)).toMatchObject({ state: "settled" })
+    expect(yield* pauses.get(child.id)).toBeUndefined()
+  })),
+)
 
 for (const failure of ["retryable", "invalid-request"] as const) {
   it.instance(`an unpaused linked input whose send fails is not sent again (${failure === "retryable" ? "500" : "400"})`, () =>

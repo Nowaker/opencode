@@ -3805,16 +3805,16 @@ const layer = Layer.effect(
         }
       })
       return yield* Effect.gen(function* () {
-        if (!(yield* stopForPause(sessionID, pause, cutTurn, localOwner))) return
         // Only waiting, so the owner may be sealed and replaced meanwhile: the replacement resumes the turn.
-        return yield* OwnerQuiescence.park(sessionID, Effect.raceFirst(Deferred.await(signal), cleared)).pipe(
-          Effect.andThen(Effect.gen(function* () {
-            const session = yield* sessions.requireExecutionHome(sessionID)
-            return ParkedChildResubmission.receipts(session)?.find((receipt) =>
-              (receipt.waiterID === registered.id && receipt.state === "pending") || ParkedChildRecovery.reopenedHere(receipt))
-          })),
-          Busy.track("pause.wait", { session: sessionID }),
-        )
+        if (yield* stopForPause(sessionID, pause, cutTurn, localOwner))
+          yield* OwnerQuiescence.park(sessionID, Effect.raceFirst(Deferred.await(signal), cleared)).pipe(
+            Busy.track("pause.wait", { session: sessionID }),
+          )
+        // Also when the pause was gone before this run could stop for it: a resubmission or an unpause that came first left
+        // its input here, and nobody else sends it.
+        const session = yield* sessions.requireExecutionHome(sessionID)
+        return ParkedChildResubmission.receipts(session)?.find((receipt) =>
+          (receipt.waiterID === registered.id && receipt.state === "pending") || ParkedChildRecovery.reopenedHere(receipt))
       }).pipe(
         Effect.ensuring(
           Effect.sync(() => {
