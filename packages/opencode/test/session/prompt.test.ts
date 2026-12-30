@@ -4145,7 +4145,7 @@ for (const failed of [false, true]) it.instance(`canceled work whose step is too
   30_000,
 )
 
-it.instance("a /compact before any step has read that a person ended the work leaves the model that word", () =>
+it.instance("a /compact before any step has read that a person ended the work tells the summary so", () =>
   Effect.gen(function* () {
     const { llm, sessions, prompt, compaction, sessionID, requests } = yield* canceledCompaction({ usage: 95_000, endsTurn: true })
     // It cannot move behind the summary, so the turn goes on for it, and is told what a person ended.
@@ -4161,9 +4161,9 @@ it.instance("a /compact before any step has read that a person ended the work le
     yield* compaction.create({ sessionID, agent: "build", model: ref, auto: false })
     yield* prompt.loop({ sessionID })
 
-    const last = (yield* requests).at(-1)!
+    const [summarized, last] = (yield* requests).slice(-2)
+    expect(summarized).toContain("Do not take that work up again")
     expect(last).toContain("the second summary")
-    expect(last).toContain("Do not take that work up again")
   }),
   30_000,
 )
