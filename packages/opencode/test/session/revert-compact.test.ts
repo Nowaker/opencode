@@ -826,6 +826,33 @@ describe("revert + compact workflow", () => {
     ),
   )
 
+  it.live(
+    "the undo of a turn that made git ignore a file sends its content nowhere",
+    provideTmpdirInstance(
+      (dir) =>
+        Effect.gen(function* () {
+          const session = yield* Session.Service
+          const revert = yield* SessionRevert.Service
+          const events = yield* EventV2Bridge.Service
+          yield* write(path.join(dir, ".env"), "SECRET\n")
+          const sid = (yield* session.create({})).id
+          const u = yield* fileTurns(dir, sid)(".gitignore", ".env\n")
+          const sent: string[] = []
+          const off = yield* events.listen((event) => Effect.sync(() => void sent.push(JSON.stringify([event.type, event.data]))))
+          yield* Effect.addFinalizer(() => off)
+
+          const { revert: undone } = yield* revert.revert({ sessionID: sid, messageID: u })
+
+          expect(existsSync(path.join(dir, ".gitignore"))).toBe(false)
+          expect(undone?.diff).toContain("diff --git a/.env b/.env")
+          expect(sent.some((item) => item.startsWith(`["${Session.Event.Diff.type}"`))).toBe(true)
+          expect(sent.filter((item) => item.includes("SECRET"))).toEqual([])
+          expect(yield* read(path.join(dir, ".env"))).toBe("SECRET\n")
+        }),
+      { git: true },
+    ),
+  )
+
   for (const scope of ["prompt", "part"]) {
     it.live(
       `file revert refuses a skipped snapshot at the ${scope} cutoff without changing an armed revert`,
