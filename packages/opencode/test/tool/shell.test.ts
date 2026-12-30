@@ -1266,6 +1266,24 @@ describe("tool.shell truncation", () => {
       ),
     )
 
+  for (const { name, after } of [
+    { name: "alone", after: "" },
+    { name: "with its line end", after: "\n" },
+    { name: "followed by a short line", after: "\ndone\n" },
+  ])
+    it.live(`shows the end of a line that is longer than all that is shown, ${name}`, () =>
+      runIn(
+        projectRoot,
+        Effect.gen(function* () {
+          const text = "a".repeat(Truncate.MAX_BYTES * 3) + after
+          const result = yield* run({ command: `${bin} -e ${evalarg(`process.stdout.write("a".repeat(${Truncate.MAX_BYTES * 3}) + ${JSON.stringify(after)})`)}` })
+          mustTruncate(result)
+          expect(result.output).toContain("The first line below is only the end of a longer line.")
+          expect(result.output).toEndWith("\n\n" + text.slice(-Truncate.MAX_BYTES))
+        }),
+      ),
+    )
+
   it.live("truncates output exceeding line limit", () =>
     runIn(
       projectRoot,

@@ -1224,6 +1224,7 @@ export const ShellTool = Tool.define(
 
       let output = end.text
       if (!output) output = "(no output)"
+      if (end.lineCut) output = `The first line below is only the end of a longer line.\n\n` + output
 
       if (truncated && outputPath && !movedTo) {
         output = `...output truncated...\n\n${snapshot.partial ? "Captured" : "Full"} output saved to: ${outputPath}\n\n` + output
