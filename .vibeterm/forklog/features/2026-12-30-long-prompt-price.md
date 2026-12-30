@@ -21,11 +21,14 @@ From `ses_d63d4bd4cffe1wuhnRs1HsBQAu`, 2026-12-30:
 - A model whose own tier starts at 272,000 tokens keeps its short-prompt rates up to there. Before, the rates for long prompts applied from 200,000.
 - `-fast`, `-flex` and `-ultrafast` cost as much more or less than the model for a long prompt as for a short one. Before, all of them cost what the regular model costs there.
 
+- `gpt-6.2-sol-ultrafast` and `gpt-6.2-astra-ultrafast`, which the catalog lists without a price, cost what OpenAI's page says: 3 times the model's price through February 28, 2027, 6 times from March 1, Pacific time. Before, they cost what the regular model costs.
+- A model that a config only renames or adjusts keeps the catalog's rates for long prompts. A price in the config replaces the catalog's as a whole, and its `context_over_200k` now counts. OpenCode v2 does the same (`packages/core/src/config/plugin/provider.ts`).
+
 ## Non-goals
 
 - Costs already stored.
-- A mode the catalog gives no price at all (`gpt-6.2-sol-ultrafast`, `gpt-6.2-astra-ultrafast` on 2026-12-30). It is still priced as the regular model.
-- Tiers of a model that a config defines or changes. The config merge in `provider.ts` keeps only its short-prompt rates.
+- A mode the catalog gives no price, other than the two ultrafast ones below. It is priced as the regular model.
+- Tiers in a config's own price. The config format has only `context_over_200k`.
 
 ## Rationale and constraints
 
@@ -40,12 +43,22 @@ From `ses_d63d4bd4cffe1wuhnRs1HsBQAu`, 2026-12-30:
 | "a long prompt is priced by the model's own rates" | 2026-12-30 | `experimentalOver200K` counts only for a model without tiers | `costInfo` in `getUsage`, `packages/opencode/src/session/session.ts`; `cost` in `packages/core/src/plugin/models-dev.ts` |
 | the same | 2026-12-30 | A mode's rates for long prompts follow from the model's | `modeCost` in `packages/core/src/models-dev.ts`, used by `fromModelsDevProvider` and the core plugin |
 
+| "ultrafast on GPT-6.2 has OpenAI's price" | 2026-12-30 | The price of the two ultrafast models, until the catalog lists one | `unlistedModeCost` in `packages/core/src/models-dev.ts` |
+| "a config that names no price keeps the long-prompt rates" | 2026-12-30 | The config merge keeps or replaces the whole price | `cost` of `parsedModel` in `packages/opencode/src/provider/provider.ts` |
+
 ## Verification
 
 - `bun test test/session/compaction.test.ts`: 92 pass, 1 skip. `test/provider/provider.test.ts`: 139 pass. `packages/core`: `test/plugin/models-dev.test.ts`: 2 pass. The changed and new expectations failed before the change.
 - The catalog of 2026-12-30: all 73 modes of a model with tiers keep their factor in the long-prompt rates.
 - Two existing tests expected the old prices and were changed: the 200,000 step for a model with a tier at 500,000, and a mode with the regular model's long-prompt rates.
 - Manual surface: none yet. No prompt above 200,000 tokens was sent to a model for this.
+
+- After the two later commits: `packages/core` `test/models.test.ts` 11 pass and `test/plugin/models-dev.test.ts` 2 pass, `test/provider/provider.test.ts` 140 pass, `test/session/compaction.test.ts` 92 pass, 1 skip. The three new tests failed before.
+
+## Current maintenance notes
+
+- The price of the two ultrafast models is worked out when the catalog is loaded, so a process that runs across March 1, 2027 keeps the old one until it loads it again.
+- Remove `unlistedModeCost` once models.dev lists both prices. A listed price already wins.
 
 ## Timeline
 
