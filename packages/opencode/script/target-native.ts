@@ -20,7 +20,7 @@ export async function installTargetNative(dir: string, target: Target) {
     !lock ||
     typeof lock !== "object" ||
     !("lockfileVersion" in lock) ||
-    lock.lockfileVersion !== 1 ||
+    (lock.lockfileVersion !== 1 && lock.lockfileVersion !== 3) ||
     !("configVersion" in lock) ||
     lock.configVersion !== 1 ||
     !("packages" in lock) ||
@@ -97,7 +97,8 @@ export async function installTargetNative(dir: string, target: Target) {
     await Bun.write(
       path.join(stage, "bun.lock"),
       JSON.stringify({
-        lockfileVersion: lock.lockfileVersion,
+        // The standalone native subset has no scoped overrides and still uses format 1.
+        lockfileVersion: 1,
         configVersion: lock.configVersion,
         workspaces: { "": { name, dependencies } },
         packages,
