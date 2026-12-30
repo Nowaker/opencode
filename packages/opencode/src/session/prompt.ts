@@ -1567,6 +1567,8 @@ const layer = Layer.effect(
             const model = input.model ?? agent.model ?? (yield* currentModel(input.sessionID))
             const persist = Effect.gen(function* () {
               const session = yield* SessionArchive.admit(sessions, input)
+              // Stopped while it waited for the undo, it will not run, so it doesn't make the undo permanent either.
+              if (start.stopped && session.revert) return yield* Effect.interrupt
               if (input.messageID) {
                 yield* assertReferencedHistoryWritable({ sessionID: input.sessionID, messageIDs: [input.messageID] })
                 yield* rejectReceiptOverwrite(input.messageID)
