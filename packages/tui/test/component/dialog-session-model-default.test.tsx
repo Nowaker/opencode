@@ -9,7 +9,7 @@ setDefaultTimeout(30_000)
 
 const catalog = {
   key: "session.spawnModel",
-  resolved: { profile: null, label: "test/model", source: { kind: "rule", label: "from a rule" } },
+  resolved: { profile: null, label: "test/model", source: { kind: "rule", label: "rule the-name-of-a-rule-for-one-session" } },
   agents: [
     { id: "build", label: "Build" },
     { id: "plan", label: "Plan" },
@@ -50,7 +50,8 @@ test("shows the saved profile and what is in effect, and never offers a saved ch
   await using app = await mount({ agent: "gone", model: "test/retired", variant: "high" })
   const rig = app.rig
   await rig.until("the editor", () => rig.frame().includes("Spawn model"))
-  expect(rig.frame()).toContain("In effect: test/model · from a rule")
+  // On one line, for which the editor needs the wide dialog.
+  expect(rig.frame()).toContain("In effect: test/model · rule the-name-of-a-rule-for-one-session")
   expect(rig.line("Agent")).toContain("gone (unavailable)")
   expect(rig.line("Model")).toContain("test/retired (unavailable)")
   expect(rig.line("Variant")).toContain("high (unavailable)")
@@ -135,6 +136,24 @@ test("a new model drops a variant it does not have", async () => {
   await rig.press("enter")
   await rig.until("the save", () => rig.writes.length === 1)
   expect(rig.writes).toEqual([{ agent: null, model: "test/other", variant: null }])
+})
+
+test("only a ChatGPT model's default is said to keep auto-switch off", async () => {
+  for (const [model, off] of [["openai/gpt", true], ["anthropic/claude", false]] as const) {
+    await using app = await mount({ agent: null, model, variant: "high" })
+    const rig = app.rig
+    rig.setRow({
+      ...catalog,
+      models: [{ id: model, label: "Model", variants: ["high"] }],
+      stored: { agent: null, model, variant: "high" },
+    })
+    await rig.until("the editor", () => rig.line("Variant").includes("high"))
+    await rig.press("down")
+    await rig.press("down")
+    await rig.press("enter")
+    await rig.until("the variant choices", () => rig.frame().includes("Spawn model: variant"))
+    expect(rig.line("Model's default").includes("auto-switch stays off")).toBe(off)
+  }
 })
 
 test("Inherit drops the saved profile and goes back", async () => {

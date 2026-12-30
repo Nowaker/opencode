@@ -23,6 +23,8 @@ import { InstanceStore } from "@/project/instance-store"
 import { testEffect } from "../lib/effect"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
+import { Usage } from "@opencode-ai/llm"
+import { Session } from "@/session/session"
 
 const originalEnv = new Map<string, string | undefined>()
 
@@ -1867,6 +1869,11 @@ test("mode options and cost are derived from the base model", () => {
   expect(model.cost.cache.read).toEqual(0.5)
   expect(model.cost.cache.write).toEqual(0)
   expect(model.options["serviceTier"]).toEqual("priority")
+  // Its answers carry no Claude `usage.speed`, so it keeps its own name and price whatever they say.
+  expect(model.standard).toBeUndefined()
+  const spent = Session.getUsage({ model, usage: new Usage({ inputTokens: 1_000_000, outputTokens: 0 }) })
+  expect(spent.cost).toEqual(5)
+  expect(spent).not.toHaveProperty("effectiveModelID")
   const pro = Provider.fromModelsDevProvider(provider).models["gpt-5.6-sol-pro"]
   expect(pro.api.id).toEqual("gpt-5.6-sol")
   expect(pro.options).toEqual({ reasoningMode: "pro", serviceTier: "priority" })
@@ -2537,3 +2544,93 @@ it.effect("opencode loader keeps paid models when auth exists", () =>
     expect(keyedCount).toBeGreaterThan(0)
   }).pipe(provideMultiInstance),
 )
+
+// As Vibeterm's loaner-tiers.ts writes a tier provider: the fast model is the regular one with a price and `speed` of its own.
+const fastTierModels = {
+  "claude-opus-4-8": { id: "claude-opus-4-8", name: "Claude Opus 4.8", provider: { npm: "@ai-sdk/anthropic" },
+    cost: { input: 5, output: 25, cache_read: 0.5, cache_write: 6.25 } },
+  "claude-opus-4-8-fast": { id: "claude-opus-4-8", name: "Claude Opus 4.8 Fast", provider: { npm: "@ai-sdk/anthropic" },
+    cost: { input: 10, output: 50, cache_read: 1, cache_write: 12.5 }, options: { speed: "fast" } },
+}
+
+it.instance(
+  "a fast mode model that a config defines knows its regular model",
+  Effect.gen(function* () {
+    const { models } = (yield* list)[ProviderV2.ID.make("anthropic-prioritized")]
+    expect(models["claude-opus-4-8-fast"].standard).toMatchObject({ id: "claude-opus-4-8", cost: { input: 5, output: 25, cache: { read: 0.5, write: 6.25 } } })
+    expect(models["claude-opus-4-8"].standard).toBeUndefined()
+    // Pinned to one Meridian profile: its own regular model, not another profile's with the same wire id.
+    expect(models["work/claude-opus-4-8-fast"].standard?.id).toBe("work/claude-opus-4-8")
+  }),
+  {
+    config: {
+      provider: {
+        "anthropic-prioritized": {
+          npm: "@ai-sdk/anthropic",
+          options: { apiKey: "test-only", baseURL: closedBaseURL },
+          models: {
+            ...fastTierModels,
+            "work/claude-opus-4-8": fastTierModels["claude-opus-4-8"],
+            "work/claude-opus-4-8-fast": fastTierModels["claude-opus-4-8-fast"],
+          },
+        },
+      },
+    },
+  },
+)
+
+it.instance(
+  "a fast mode model takes its regular price from the config, and none on another package",
+  Effect.gen(function* () {
+    const providers = yield* list
+    const { models } = providers[ProviderV2.ID.anthropic]
+    expect(models["claude-opus-4-8-fast"].standard).toMatchObject({ id: "claude-opus-4-8", cost: { input: 3, output: 25 } })
+    expect(models["claude-opus-4-7-fast"].standard).toBeUndefined()
+    const gpt = Object.values(providers[ProviderV2.ID.openai].models).filter((model) => model.id.endsWith("-fast"))
+    expect(gpt.length).toBeGreaterThan(0)
+    expect(gpt.filter((model) => model.standard)).toEqual([])
+  }),
+  {
+    config: {
+      provider: {
+        openai: { options: { apiKey: "test-only" } },
+        anthropic: {
+          options: { apiKey: "test-only" },
+          models: { "claude-opus-4-8": { cost: { input: 3, output: 25 } }, "claude-opus-4-7-fast": { provider: { npm: "@ai-sdk/openai-compatible" } } },
+        },
+      },
+    },
+  },
+)
+
+for (const order of [["work", "home"], ["home", "work"]])
+  it.instance(
+    `a fast mode model without a regular one of its name pairs by price, never by config order (${order[0]} first)`,
+    Effect.gen(function* () {
+      const providers = yield* list
+      const standard = (id: string) => providers[ProviderV2.ID.make(id)].models["claude-opus-4-8-fast"].standard
+      expect(standard("differing")).toBeUndefined()
+      expect(standard("same")?.cost.input).toBe(5)
+      expect(standard("plain")).toMatchObject({ id: "claude-opus-4-8", cost: { input: 5 } })
+    }),
+    {
+      config: () => {
+        const regular = fastTierModels["claude-opus-4-8"]
+        const pinned = (price: (profile: string) => number) =>
+          Object.fromEntries(order.map((profile) => [`${profile}/claude-opus-4-8`, { ...regular, cost: { ...regular.cost, input: price(profile) } }]))
+        const provider = (models: Record<string, unknown>) => ({
+          npm: "@ai-sdk/anthropic",
+          options: { apiKey: "test-only", baseURL: closedBaseURL },
+          models: { "claude-opus-4-8-fast": fastTierModels["claude-opus-4-8-fast"], ...models },
+        })
+        const differing = pinned((profile) => (profile === "work" ? 4 : 6))
+        return {
+          provider: {
+            differing: provider(differing),
+            same: provider(pinned(() => 5)),
+            plain: provider({ ...differing, "claude-opus-4-8": regular }),
+          },
+        } as never
+      },
+    },
+  )

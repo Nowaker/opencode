@@ -467,6 +467,10 @@
                     "session.auto-switch.continues-after-tool-call.v1": {
                       "type": "boolean",
                       "enum": [true]
+                    },
+                    "session.pause.until.v1": {
+                      "type": "boolean",
+                      "enum": [true]
                     }
                   },
                   "required": ["healthy", "version", "sessionUnpauseSelection"],
@@ -11134,6 +11138,10 @@
                   "reason": {
                     "type": "string"
                   },
+                  "until": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
                   "notice": {
                     "type": "string",
                     "description": "Text of the user-only notice, used as given. opencode writes one when omitted."
@@ -20197,6 +20205,10 @@
             "enum": ["cancel", "reject"],
             "description": "A person ended the turn at this step, which has no error to say so: 'reject' by rejecting a permission or dismissing a question, 'cancel' by interrupting it before the next step. Absent when that is not known. Never sent to the model."
           },
+          "effectiveModelID": {
+            "type": "string",
+            "description": "On a Claude fast mode model: the model the latest step ran as, which is not `modelID`, the one asked for, when the provider answered at regular speed. Absent when that answer did not say. `cost` sums the steps, each at its own price."
+          },
           "meridianRequestIDs": {
             "type": "array",
             "items": {
@@ -20808,6 +20820,10 @@
             },
             "required": ["input", "output", "reasoning", "cache"],
             "additionalProperties": false
+          },
+          "effectiveModelID": {
+            "type": "string",
+            "description": "On a Claude fast mode model: the model the answer says this step ran as, fast or regular. Absent when the answer did not say; such a step is priced as regular."
           }
         },
         "required": ["id", "sessionID", "messageID", "type", "reason", "cost", "tokens"],
@@ -21221,6 +21237,10 @@
           "reason": {
             "type": "string"
           },
+          "until": {
+            "type": "integer",
+            "minimum": 0
+          },
           "stoppedAt": {
             "type": "integer",
             "minimum": 0
@@ -21255,6 +21275,23 @@
             "$ref": "#/components/schemas/SessionPauseRefusal"
           },
           "waiter": {
+            "type": "object",
+            "properties": {
+              "owner": {
+                "type": "string"
+              },
+              "pid": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "host": {
+                "type": "string"
+              }
+            },
+            "required": ["owner", "pid", "host"],
+            "additionalProperties": false
+          },
+          "runner": {
             "type": "object",
             "properties": {
               "owner": {
@@ -26592,6 +26629,112 @@
             "additionalProperties": {
               "type": "object"
             }
+          },
+          "standard": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "cost": {
+                "type": "object",
+                "properties": {
+                  "input": {
+                    "type": "number"
+                  },
+                  "output": {
+                    "type": "number"
+                  },
+                  "cache": {
+                    "type": "object",
+                    "properties": {
+                      "read": {
+                        "type": "number"
+                      },
+                      "write": {
+                        "type": "number"
+                      }
+                    },
+                    "required": ["read", "write"],
+                    "additionalProperties": false
+                  },
+                  "tiers": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "input": {
+                          "type": "number"
+                        },
+                        "output": {
+                          "type": "number"
+                        },
+                        "cache": {
+                          "type": "object",
+                          "properties": {
+                            "read": {
+                              "type": "number"
+                            },
+                            "write": {
+                              "type": "number"
+                            }
+                          },
+                          "required": ["read", "write"],
+                          "additionalProperties": false
+                        },
+                        "tier": {
+                          "type": "object",
+                          "properties": {
+                            "type": {
+                              "type": "string",
+                              "enum": ["context"]
+                            },
+                            "size": {
+                              "type": "number"
+                            }
+                          },
+                          "required": ["type", "size"],
+                          "additionalProperties": false
+                        }
+                      },
+                      "required": ["input", "output", "cache", "tier"],
+                      "additionalProperties": false
+                    }
+                  },
+                  "experimentalOver200K": {
+                    "type": "object",
+                    "properties": {
+                      "input": {
+                        "type": "number"
+                      },
+                      "output": {
+                        "type": "number"
+                      },
+                      "cache": {
+                        "type": "object",
+                        "properties": {
+                          "read": {
+                            "type": "number"
+                          },
+                          "write": {
+                            "type": "number"
+                          }
+                        },
+                        "required": ["read", "write"],
+                        "additionalProperties": false
+                      }
+                    },
+                    "required": ["input", "output", "cache"],
+                    "additionalProperties": false
+                  }
+                },
+                "required": ["input", "output", "cache"],
+                "additionalProperties": false
+              }
+            },
+            "required": ["id", "cost"],
+            "additionalProperties": false,
+            "description": "On a Claude fast mode model: the regular model, whose price a step pays unless its answer says it ran fast."
           }
         },
         "required": [

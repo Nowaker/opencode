@@ -45,14 +45,15 @@ const heldSnapshot = LayerNode.make({
     Snapshot.Service,
     Effect.gen(function* () {
       const real = yield* Snapshot.Service
+      const holdCapture = <A>(capture: Effect.Effect<A>) => Effect.gen(function* () {
+        const hold = holds.shift()
+        if (hold) yield* Deferred.await(hold)
+        return yield* capture
+      })
       return Snapshot.Service.of({
         ...real,
-        track: (sessionID) =>
-          Effect.gen(function* () {
-            const hold = holds.shift()
-            if (hold) yield* Deferred.await(hold)
-            return yield* real.track(sessionID)
-          }),
+        track: (sessionID) => holdCapture(real.track(sessionID)),
+        stepEnd: (from, sessionID) => holdCapture(real.stepEnd(from, sessionID)),
       })
     }),
   ).pipe(Layer.provide(realSnapshot)),

@@ -1,5 +1,6 @@
 import { expect, setDefaultTimeout, test } from "bun:test"
 import type { ToolPart } from "@opencode-ai/sdk/v2"
+import { TextRenderable, type Renderable } from "@opentui/core"
 import { sessionID, withApp, type Rig } from "../../fixture/apply-revert"
 import { directory } from "../../fixture/tui-sdk"
 import { SPINNER_FRAMES } from "../../../src/component/spinner"
@@ -137,6 +138,68 @@ test.each([
     expect(row(rig, "second_brain_find")).toContain(still)
     reply("per_2")
     await rig.until("a spinner once it may run too", () => spins(rig, "second_brain_find"))
+  })
+})
+
+test("a call spins only in the newest step of a busy session: one a killed OpenCode left behind stands still", async () => {
+  await withApp({ width: 100, height: 60, config }, async (rig) => {
+    await rig.ready("second answer")
+    prompt(rig, "msg_0010", ago(90_000), "start work")
+    step(rig, "msg_0011", "msg_0010", ago(89_999))
+    const start = ago(89_998)
+    call(rig, "msg_0011", "second_brain_find", { status: "running", input: { query: "old" }, time: { start } })
+    call(rig, "msg_0011", "bash", { status: "running", input: { command: "make old" }, metadata: { output: "" }, time: { start } })
+    call(rig, "msg_0011", "read", { status: "running", input: { filePath: "old.txt" }, time: { start } })
+    const still = () =>
+      row(rig, "second_brain_find [query=old]").includes("⚙ second_brain_find") && row(rig, "make old").includes("$ make old") && row(rig, "old.txt").includes("→ Read")
+    await rig.until("the calls of an idle session, standing still", still)
+    // Nor does a stopwatch count on.
+    expect(rig.frame()).not.toMatch(/\d+h/)
+
+    prompt(rig, "msg_0012", ago(30), "go on")
+    busy(rig)
+    step(rig, "msg_0013", "msg_0012", ago(29))
+    call(rig, "msg_0013", "second_brain_find", { status: "running", input: { query: "new" }, time: { start: ago(20) } })
+    await rig.until("a spinner on the new call", () => spins(rig, "second_brain_find [query=new]"))
+    expect(still()).toBe(true)
+  })
+})
+
+test("a block's title is one text while its call runs and after it", async () => {
+  await withApp({ width: 100, config: { ...config, tool_input: { collapse: { generic: 5 } } } }, async (rig) => {
+    await rig.ready("second answer")
+    prompt(rig, "msg_0010", ago(30), "start work")
+    busy(rig)
+    step(rig, "msg_0011", "msg_0010", ago(29))
+    const input = { query: "needle" }
+    const start = ago(20)
+    const titles = (node: Renderable): TextRenderable[] => [
+      ...(node instanceof TextRenderable && node.plainText === "# second_brain_find" ? [node] : []),
+      ...node.getChildren().flatMap(titles),
+    ]
+    call(rig, "msg_0011", "second_brain_find", { status: "running", input, time: { start } })
+    await rig.until("a spinner in the title", () => spins(rig, "second_brain_find"))
+    const running = titles(rig.api.renderer.root)
+    expect(running).toHaveLength(1)
+    call(rig, "msg_0011", "second_brain_find", { status: "completed", input, output: "found", title: "", metadata: {}, time: { start, end: Date.now() } })
+    await rig.until("the plain title", () => row(rig, "second_brain_find").includes("# second_brain_find"))
+    expect(titles(rig.api.renderer.root)[0]).toBe(running[0])
+  })
+})
+
+test.each([100, 50, 44])("what a queued prompt waits for stays on the badge's row, %i columns wide", async (width) => {
+  await withApp({ width, height: 60, config }, async (rig) => {
+    await rig.ready("second answer")
+    prompt(rig, "msg_0010", ago(90), "start work")
+    busy(rig)
+    step(rig, "msg_0011", "msg_0010", ago(89))
+    call(rig, "msg_0011", "vibeterm_schedule_meridian_restart", { status: "running", input: {}, time: { start: ago(80) } })
+    prompt(rig, "msg_0012", ago(72), "and then this")
+    await rig.until("what it waits for, as far as it fits", () => row(rig, "QUEUED").includes(" · w"))
+    const rows = rig.frame().split("\n")
+    const at = rows.findIndex((line) => line.includes("QUEUED"))
+    expect(rows[at + 1].replaceAll("┃", "").trim()).toBe("")
+    expect(rows[at]).toMatch(width === 100 ? /[AP]M · waits for vibeterm_schedule_meridian_restart, 1m/ : /[AP]M · w[a-z_ ]* +\[ actions \]/)
   })
 })
 

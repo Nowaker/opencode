@@ -6,6 +6,7 @@ This directory is the tracked source of truth for local OpenCode behavior on
 - [A slash command with a space after it runs](./features/2026-12-26-slash-typed-out.md)
 - [The model, agent and command lists of a folder are kept, whichever answer comes first](./features/2026-12-28-location-lists-kept.md)
 - [Listed questions show what became of them](./features/2026-12-25-open-question-marks.md)
+- [Emoji such as ⚠️ keep their place under tmux](./features/2026-12-25-tmux-emoji-width.md)
 - [A session keeps its history when it moves between Meridian account pools](./features/2026-12-24-pool-move-keeps-history.md)
 - [`features/`](./features/) explains why each durable customization exists,
   where its stable seams live, and how its behavior changed over time.
@@ -38,6 +39,9 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Active features
 
+- [The model is told how a failed bash command ended](./features/2026-12-28-bash-exit-code.md)
+- [A process told to stop during a package install stops](./features/2026-12-29-stop-during-package-install.md)
+- [What ChatGPT's safety filter refused is not sent again](./features/2026-12-30-chatgpt-refusal-is-final.md)
 - [A failed step passes the model chosen in an unpause on to the prompt behind it](./features/2026-12-25-choice-after-failed-step.md)
 - [A running plugin or MCP call spins, and a queued prompt names what it waits for](./features/2026-12-25-running-tool-visible.md)
 - [The wheel over a tool call always scrolls the chat](./features/2026-12-29-wheel-scrolls-chat.md)
@@ -54,8 +58,10 @@ carries every feature forward unchanged. That commit includes the full
 - [Text that starts left of the screen no longer hangs the TUI](./features/2026-12-25-text-left-edge-hang.md)
 - [Temporary files go to $TMPDIR, on every machine](./features/2026-12-28-private-temp-folder.md)
 - [Background notices that carry no marker in their text](./features/2026-12-26-background-notice-form.md)
+- [A Claude fast mode step shows and costs the speed it really ran at](./features/2026-12-26-fast-mode-effective-speed.md)
 - [A stored command or /compact waits until a step answers it](./features/2026-12-23-stored-tasks-wait.md)
 - [An agent or model picked by hand stays until a prompt is sent on it](./features/2026-12-24-hand-pick-stays.md)
+- [TUI plugins can require() their own modules](./features/2026-12-23-plugin-require.md)
 - [A very long session can be compacted](./features/2026-12-23-summary-request-fits.md)
 - [A session back from an automatic switch is ordinary again](./features/2026-12-23-switched-session-home.md)
 - [Claude gets the steps ChatGPT made in between](./features/2026-12-25-claude-full-history.md)
@@ -69,6 +75,8 @@ carries every feature forward unchanged. That commit includes the full
 - [A retry after a tool ran goes on in a new step](./features/2026-12-23-retry-after-tool-ran.md)
 - [The model keeps the tool calls of a step that ended with an error](./features/2026-12-23-errored-step-tool-history.md)
 - [Work a person ended stays ended, and work a pause cut goes on](./features/2026-12-23-ended-and-cut-turns.md)
+- [A session update that leaves the metadata as it is doesn't write it](./features/2026-12-29-unchanged-metadata-not-written.md)
+- [A Meridian restart pauses only what is at work](./features/2026-12-29-restart-pause-at-work.md)
 - [An unpause releases only the subagents its own pause stopped](./features/2026-12-23-inherited-pause-identity.md)
 - [Canceled, held and interrupted turns keep their prompts in order](./features/2026-12-23-canceled-and-held-turns.md)
 - [A rejected permission ends the turn in a nearly full conversation](./features/2026-12-23-rejected-permission-ends-turn.md)
@@ -274,6 +282,9 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Session records
 
+- [2026-12-29 a command ended by a signal keeps its last output](./sessions/2026-12-29-signal-keeps-output.md) - `9befeb36d4`. Not installed yet.
+- [2026-12-28 a failed bash command says how it ended](./sessions/2026-12-28-bash-exit-code.md) - `f1a3064268` ends the result of a failed command with its exit code or signal. Not installed yet.
+- [2026-12-29 a click folds what find opened, everywhere in the chat](./sessions/2026-12-29-click-folds-what-find-opened.md) - `d00d23ef8a` gives commands, tool input and output, reads, written files, thoughts and error details the fold of the other labels. Not installed yet.
 - [2026-12-24 a background bash command survives its opencode](./sessions/2026-12-24-bash-survives-restart.md) - `c5ad5c6c4a` leaves a background command running when opencode restarts or crashes, and the next opencode of its session follows it again: output, exit code, limit, cancel and one notice. Needs its opencode-tools and OMO halves. Waiting for review.
 - [2026-12-28 a /compact at rest answers the prompt nothing has read yet](./sessions/2026-12-28-compact-keeps-unread-prompt.md) - on `compact-keeps-unread-prompt`: the prompt waits behind the summary, also after a restart before the compaction and when the summary fails, and a note keeps `noReply` in its stored message. Not landed or installed yet.
 - [2026-12-28 the model lists search model and provider together](./sessions/2026-12-28-model-list-search.md) - `5e11b4903f` makes `/models` and the Next turn model list find words in any order, highlight them and follow `model_label`. Not installed yet.
@@ -287,6 +298,8 @@ carries every feature forward unchanged. That commit includes the full
 - [2026-12-28 a key for every option of the paste dialog](./sessions/2026-12-28-paste-dialog-keys.md) - `0369f5aad2`, `0624e7e1d7`. Not installed yet.
 - [2026-12-28 a prompt says how long it waited](./sessions/2026-12-28-chat-entry-times.md) - `aa38d3f5bd`. Not installed yet.
 - [2026-12-29 a clipboard program that quits early is a failed copy](./sessions/2026-12-29-clipboard-program-quits-early.md) - `a9a631b1b6` handles the broken pipe `xclip` leaves without a display.
+- [2026-12-25 opening a session keeps its model, and Enter means what was typed](./sessions/2026-12-25-enter-means-the-command.md) - branches `open-keeps-bump`, `popup-submit` and `startup-draft-followups`: a model bump survives opening the session, and Enter on `see @foo` or `/one` no longer takes the closest match. The first has landed, the other two not yet.
+- [2026-12-22 a prompt whose Enter came before the TUI had loaded](./sessions/2026-12-22-home-enter-unsent.md) - an Enter pressed while OpenCode loads ends in a sent prompt, a run command or a message, on the agent and model shown; Enter right after `/undo` sends nothing; a hand pick survives a permission. Installed as `1.19.6-vt-1398`.
 - [2026-12-24 stored commands wait](./sessions/2026-12-24-stored-commands.md) - `6a99d6de60` runs commands and /compacts in the order they were typed, each once, and tells the person about one an older engine dropped. Reverted by `3efec95ac5`, because the model could run such a command twice; back with the fixes `f5e38ee502`, `d0f1d55cf2` and `0af06812b1`. Not installed yet.
 - [2026-12-28 a paused session shows its pause whatever project it is filed under](./sessions/2026-12-28-paused-footer-other-project.md) - `6abfc3989b` takes the pause from the open session itself when the status list does not name it; `b94bfa238c` shows times below the prompt on the viewer's clock. Not installed yet.
 - [2026-12-24 a person's pause wins, a hand pick stays, and the status row is safe to click](./sessions/2026-12-24-pauses-picks-status-row.md) - the reviewed work of three sessions put together, plus `ca7a9b5979`, which stops a clicked status message from crashing the TUI. Installed as `1.19.6-vt-1354-f5019b302d` on m4max, m1pro, m2pro and mini.

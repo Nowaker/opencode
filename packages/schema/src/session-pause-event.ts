@@ -57,6 +57,8 @@ export const Refusal = Schema.Struct({
  * The durable pause of a session, stored in `session.metadata.pause`. `pending` while the current step still drains,
  * `paused` once the loop stopped at the step boundary; a `pending` pause with no running loop reads as paused.
  */
+const Engine = Schema.Struct({ owner: Schema.String, pid: NonNegativeInt, host: Schema.String })
+
 export interface Info extends Schema.Schema.Type<typeof Info> {}
 export const Info = Schema.Struct({
   at: NonNegativeInt,
@@ -64,6 +66,8 @@ export const Info = Schema.Struct({
   state: Schema.Literals(["pending", "paused"]),
   source: Source,
   reason: optional(Schema.String),
+  /** Epoch milliseconds. The caller's scheduler, not the engine, lifts this pause. */
+  until: optional(NonNegativeInt),
   stoppedAt: optional(NonNegativeInt),
   /** The pause cut a turn between two steps. `stoppedAt` alone only says that a loop stopped, also one with nothing to do. */
   cutTurn: optional(Schema.Boolean),
@@ -81,7 +85,12 @@ export const Info = Schema.Struct({
    * The engine whose subagent loop waits in this pause for an unpause. An unpause served elsewhere leaves the turn to
    * that engine while it lives, and resumes it itself once that engine is gone.
    */
-  waiter: optional(Schema.Struct({ owner: Schema.String, pid: NonNegativeInt, host: Schema.String })),
+  waiter: optional(Engine),
+  /**
+   * While `state` is `pending`: the engine that runs the step. Once that one is gone without having stopped, nothing
+   * runs in the session. Absent in the record of an older engine, of which that cannot be told.
+   */
+  runner: optional(Engine),
 }).annotate({ identifier: "SessionPause" })
 
 export const Updated = define({

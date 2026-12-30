@@ -135,6 +135,13 @@ export function parseStreamError(input: unknown): ParsedStreamError | undefined 
         isRetryable: false,
         responseBody,
       }
+    case "cyber_policy":
+      return {
+        type: "api_error",
+        message: typeof body?.error?.message === "string" ? body.error.message : "Refused by the safety filter.",
+        isRetryable: false,
+        responseBody,
+      }
     case "server_is_overloaded":
     case "server_error":
       return {

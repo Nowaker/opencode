@@ -68,6 +68,7 @@ User, in [`ses_d63b75b4fffe55RYk6tGVpL6ds`](https://portal.vibeterm.m4max.ts.now
 ## Timeline
 
 - 2026-12-22 `ses_d63b75b4fffe55RYk6tGVpL6ds` - initial build, four reviews. Evidence: the commits above.
+- 2026-12-26 `ses_d63b75b4fffe55RYk6tGVpL6ds` (branch `prompt-after-rejection`) - a prompt sent after a rejected permission was marked "read mid-turn", because the step before had finished on tool calls. A step with `ended` closes the turn, so the prompt started one (`promptReads`). Seen on vt-1398 in a real tab, gone in one from source. In the same tabs on vt-1398: model matching, order, takeover, failed compaction, rejection, find by message ID, `/editor`, retry and Unqueue over an image behave as recorded.
 
 ## Current maintenance notes
 

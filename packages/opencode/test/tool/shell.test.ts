@@ -1059,6 +1059,7 @@ describe("tool.shell abort", () => {
           )
           expect(res.output).toContain("before")
           expect(res.output).toContain("User aborted the command")
+          expect(res.output).not.toContain("Ended by signal")
           expect(collected.length).toBeGreaterThan(0)
         }),
       ),
@@ -1077,6 +1078,7 @@ describe("tool.shell abort", () => {
           })
           expect(result.output).toContain("shell tool terminated command after exceeding timeout")
           expect(result.output).toContain("retry with a larger timeout value in milliseconds")
+          expect(result.output).not.toContain("Ended by signal")
         }),
       ),
     15_000,
@@ -1129,6 +1131,42 @@ describe("tool.shell abort", () => {
       }),
     ),
   )
+
+  if (process.platform !== "win32") {
+    for (const { command, exit, text, told } of [
+      { command: "exit 137", exit: 137, text: "(no output)", told: "Exit code: 137" },
+      { command: "echo seen; exit 3", exit: 3, text: "seen\n", told: "Exit code: 3" },
+      { command: "kill -9 $$", exit: null, text: "(no output)", told: "Ended by signal SIGKILL" },
+      { command: "echo seen; kill -TERM $$", exit: null, text: "seen\n", told: "Ended by signal SIGTERM" },
+    ]) {
+      it.live(`tells the model, and not the screen, how a command failed: ${command}`, () =>
+        runIn(
+          projectRoot,
+          Effect.gen(function* () {
+            const result = yield* run({ command })
+            expect(result.output).toBe(`${text}\n\n<shell_metadata>\n${told}\n</shell_metadata>`)
+            expect(result.metadata).toMatchObject({ exit, output: text })
+          }),
+        ),
+      )
+    }
+
+    for (const { command, text } of [
+      { command: "true", text: "(no output)" },
+      { command: "echo seen", text: "seen\n" },
+    ]) {
+      it.live(`says nothing about the exit of a command that succeeded: ${command}`, () =>
+        runIn(
+          projectRoot,
+          Effect.gen(function* () {
+            const result = yield* run({ command })
+            expect(result.output).toBe(text)
+            expect(result.metadata).toMatchObject({ exit: 0, output: text })
+          }),
+        ),
+      )
+    }
+  }
 
   it.live("streams metadata updates progressively", () =>
     runIn(

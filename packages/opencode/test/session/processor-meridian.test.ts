@@ -119,7 +119,7 @@ const attempt = Effect.fnUntraced(function* (dir: string, ref: typeof claude, ex
     }),
   )
   const handle = yield* processors.create({ assistantMessage: assistant, sessionID, model })
-  const result = yield* handle.process({
+  const input: LLM.StreamInput = {
     user,
     sessionID,
     model,
@@ -128,8 +128,9 @@ const attempt = Effect.fnUntraced(function* (dir: string, ref: typeof claude, ex
     messages: [{ role: "user", content: "sensitive prompt" }],
     tools: {},
     ...extra,
-  }).pipe(Effect.ensuring(unlisten))
-  return { handle, result, errors }
+  }
+  const result = yield* handle.process(input).pipe(Effect.ensuring(unlisten))
+  return { handle, result, errors, input }
 })
 
 it.live("binds trusted Claude refusals to fresh per-fetch IDs and the wire model, without a session error", () =>
@@ -241,6 +242,28 @@ for (const fault of ["wrong id", "wrong model", "sent", "wrong path", "redirect"
     }),
   )
 }
+
+it.live("sends a request ChatGPT's safety filter refused once, although the event carries a number that looks like a server error", () =>
+  Effect.gen(function* () {
+    let requests = 0
+    const server = yield* serve((request) => {
+      if (request.method === "GET") return Response.json({ data: [{ id: wireChatgpt }] })
+      // Another try would end here at once.
+      if (++requests > 1) return Response.json({ error: { message: "no second request" } }, { status: 400 })
+      const event = {
+        type: "error",
+        sequence_number: 500,
+        error: { type: "invalid_request", code: "cyber_policy", message: "flagged", param: null },
+      }
+      return new Response(`event: error\ndata: ${JSON.stringify(event)}\n\n`, { headers: { "content-type": "text/event-stream" } })
+    })
+    const { handle, result, errors } = yield* provideTmpdirInstance((dir) => attempt(dir, chatgpt), fixture(server.url, chatgpt))
+    expect(requests).toBe(1)
+    expect(result).toBe("stop")
+    expect(handle.message.error).toMatchObject({ name: "APIError", data: { message: "flagged", isRetryable: false } })
+    expect(errors).toHaveLength(1)
+  }),
+)
 
 for (const outcome of ["allowed", "mapped effort", "sticky failure", "revoked", "budget rejected", "wire variant mismatch", "untrusted destination"] as const) {
   it.live(`fences the real alternate HTTP request when ${outcome}`, () =>
@@ -565,14 +588,15 @@ const serverTiming = [
   "meridian.broken;dur=soon",
 ].join(", ")
 
-function reply(text: string) {
+function reply(text: string, speed?: string, last?: string) {
   return [
     { type: "message_start", message: { id: "msg_timing", type: "message", role: "assistant", model: wireClaude, content: [],
-      usage: { input_tokens: 10, output_tokens: 0 }, stop_reason: null } },
+      usage: { input_tokens: 10, output_tokens: 0, ...(speed && { speed }) }, stop_reason: null } },
     { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
     { type: "content_block_delta", index: 0, delta: { type: "text_delta", text } },
     { type: "content_block_stop", index: 0 },
-    { type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 5 } },
+    { type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null },
+      usage: { output_tokens: 5, ...(last && { speed: last }) } },
     { type: "message_stop" },
   ].map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join("")
 }
@@ -866,3 +890,80 @@ projected.live("lays out header and comment stages without overlap when the head
     )
   }),
 )
+
+projected.live("a fast mode step is priced as the speed its answer proves, and names the model only when it says", () =>
+  Effect.gen(function* () {
+    const asked: unknown[] = []
+    const answers = ["standard", "fast", undefined, "fast", "standard"]
+    const server = yield* serve(async (request) => {
+      const body = (await request.json()) as { model: string; speed?: string }
+      asked.push([body.model, body.speed])
+      return new Response(reply("ok", answers[asked.length - 1]), { headers: sse(request.headers.get("x-request-id") ?? "") })
+    })
+    const fast = { providerID: claude.providerID, modelID: ModelV2.ID.make("claude-opus-4-8-fast") }
+    const regular = ModelV2.ID.make("claude-opus-4-8")
+    yield* provideTmpdirInstance((dir) => Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const model = yield* (yield* Provider.Service).getModel(fast.providerID, fast.modelID)
+      const price = (cost: { input: number; output: number }) => (10 * cost.input + 5 * cost.output) / 1_000_000
+      const usd = { fast: price({ input: 10, output: 50 }), regular: price({ input: 5, output: 25 }) }
+      const check = Effect.fnUntraced(function* (sessionID: Session.Info["id"], steps: { ran?: ModelV2.ID; cost: number }[]) {
+        const stored = (yield* sessions.messages({ sessionID })).find((item) => item.info.role === "assistant")
+        const finished = stored?.parts.flatMap((part) => (part.type === "step-finish" ? [part] : [])) ?? []
+        expect(finished.map((part) => part.effectiveModelID)).toEqual(steps.map((step) => step.ran))
+        finished.forEach((part, index) => expect(part.cost).toBeCloseTo(steps[index].cost, 10))
+        if (stored?.info.role !== "assistant") throw new Error("the answer was not stored")
+        const total = steps.reduce((sum, step) => sum + step.cost, 0)
+        expect(stored.info.modelID).toBe(fast.modelID)
+        expect(stored.info.effectiveModelID).toBe(steps.at(-1)?.ran)
+        expect(stored.info.cost).toBeCloseTo(total, 10)
+        expect((yield* sessions.get(sessionID)).cost).toBeCloseTo(total, 10)
+      })
+      for (const step of [{ ran: regular, cost: usd.regular }, { ran: fast.modelID, cost: usd.fast }, { cost: usd.regular }]) {
+        const { handle } = yield* attempt(dir, fast)
+        yield* check(handle.message.sessionID, [step])
+      }
+
+      // Two steps in one message, as a summary written in parts has: each at its own price, the message names the last.
+      const { handle, input } = yield* attempt(dir, fast)
+      yield* handle.process(input)
+      const steps = [{ ran: fast.modelID, cost: usd.fast }, { ran: regular, cost: usd.regular }]
+      yield* check(handle.message.sessionID, steps)
+      const copy = yield* sessions.fork({ sessionID: handle.message.sessionID })
+      const copied = (yield* sessions.messages({ sessionID: copy.id })).find((item) => item.info.role === "assistant")
+      expect(copied?.info).toMatchObject({ modelID: fast.modelID, effectiveModelID: regular })
+      expect(copied?.parts.flatMap((part) => (part.type === "step-finish" ? [part.effectiveModelID] : []))).toEqual([fast.modelID, regular])
+      expect(asked).toEqual(answers.map(() => [regular, "fast"]))
+      expect(model.standard?.id).toBe(regular)
+    }), { config: {
+      enabled_providers: [fast.providerID],
+      provider: { [fast.providerID]: { options: { baseURL: new URL("/v1", server.url).href, apiKey: "test-only" }, whitelist: [fast.modelID] } },
+    } })
+  }), 30_000)
+
+const native = testEffect(LayerNode.compile(LayerNode.group([routes, SessionProjector.node]), [
+  [RuntimeFlags.node, RuntimeFlags.layer({ experimentalEventSystem: true, experimentalNativeLlm: true })],
+]))
+
+native.live("the native route leaves fast mode to the AI SDK, which sends the speed and reads it from the last usage too", () =>
+  Effect.gen(function* () {
+    const asked: unknown[] = []
+    const server = yield* serve(async (request) => {
+      asked.push(((await request.json()) as { speed?: string }).speed)
+      return new Response(reply("ok", undefined, "standard"), { headers: sse(request.headers.get("x-request-id") ?? "") })
+    })
+    const fast = { providerID: ProviderV2.ID.anthropic, modelID: ModelV2.ID.make("claude-opus-4-8-fast") }
+    yield* provideTmpdirInstance((dir) => Effect.gen(function* () {
+      const { handle } = yield* attempt(dir, fast)
+      // The variant every attempt asks for, on a model without a regular partner.
+      yield* attempt(dir, { providerID: fast.providerID, modelID: ModelV2.ID.make("claude-alias") })
+      expect(asked).toEqual(["fast", "fast"])
+      expect(handle.message.effectiveModelID).toBe(ModelV2.ID.make("claude-opus-4-8"))
+    }), { config: {
+      enabled_providers: [fast.providerID],
+      provider: { [fast.providerID]: {
+        options: { baseURL: new URL("/v1", server.url).href, apiKey: "test-only" },
+        models: { "claude-alias": { id: wireClaude, name: "Alias", limit: { context: 100_000, output: 10_000 }, variants: { high: { speed: "fast" } } } },
+      } },
+    } })
+  }), 30_000)

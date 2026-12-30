@@ -1,5 +1,5 @@
 import type { TuiSessionModelDefaultProfile, TuiSessionModelDefaultRow } from "@opencode-ai/plugin/tui"
-import { createMemo, type Accessor } from "solid-js"
+import { createMemo, Show, type Accessor } from "solid-js"
 import { useTheme } from "../context/theme"
 import { DialogSelect, type DialogSelectRef } from "../ui/dialog-select"
 import { useSessionDialog } from "../ui/session-dialog"
@@ -13,6 +13,8 @@ type Props = {
   row: Accessor<TuiSessionModelDefaultRow | undefined>
   /** Saves the profile, or drops it with null. False: refused or stale; the owner's catalog is already re-read. */
   write: (profile: TuiSessionModelDefaultProfile | null) => Promise<boolean>
+  /** What the session's `[coordinator]` sessions start on instead, where the host has a rule for them. */
+  coordinators?: string
   /** Back to the advanced options, on this row. */
   onBack: () => void
   draft?: Draft
@@ -33,6 +35,8 @@ const DEFAULT = ""
 export function DialogSessionModelDefault(props: Props) {
   const dialog = useSessionDialog()
   const { theme } = useTheme()
+  // What is in effect, with the rule that decides it, needs the wide dialog.
+  dialog.setSize("large")
   const visit = props.visit ?? { busy: false }
   const draft = createMemo(() => props.draft ?? fromStored(props.row()?.stored ?? null))
   const title = "Spawn model"
@@ -46,6 +50,7 @@ export function DialogSessionModelDefault(props: Props) {
       <DialogSessionModelDefault
         row={props.row}
         write={props.write}
+        coordinators={props.coordinators}
         onBack={props.onBack}
         visit={visit}
         draft={next.draft}
@@ -118,8 +123,12 @@ export function DialogSessionModelDefault(props: Props) {
         title={`${title}: variant`}
         current={value.variant ?? DEFAULT}
         options={[
-          // Auto-switch moves a turn only from an explicit variant.
-          { title: "Model's default", value: DEFAULT, footer: "auto-switch stays off" },
+          // Auto-switch moves a ChatGPT turn only from an explicit variant. A Claude one without it counts as medium.
+          {
+            title: "Model's default",
+            value: DEFAULT,
+            footer: value.model?.startsWith("openai") ? "auto-switch stays off" : undefined,
+          },
           ...variants(value.model).map((variant) => ({ title: variant, value: variant })),
         ]}
         onSelect={(option) => open({ draft: { ...value, variant: option.value || null }, cursor: "variant" })}
@@ -174,9 +183,14 @@ export function DialogSessionModelDefault(props: Props) {
       }
       footer={
         props.row() ? (
-          <text fg={theme.textMuted}>
-            In effect: {props.row()!.resolved.label} · {props.row()!.resolved.source.label}
-          </text>
+          <box>
+            <text fg={theme.textMuted}>
+              In effect: {props.row()!.resolved.label} · {props.row()!.resolved.source.label}
+            </text>
+            <Show when={props.coordinators}>
+              <text fg={theme.textMuted}>[coordinator] sessions: {props.coordinators}</text>
+            </Show>
+          </box>
         ) : undefined
       }
       onSelect={(option) => {

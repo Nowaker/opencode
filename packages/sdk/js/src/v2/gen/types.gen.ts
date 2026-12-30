@@ -438,6 +438,10 @@ export type AssistantMessage = {
    */
   ended?: "cancel" | "reject"
   /**
+   * On a Claude fast mode model: the model the latest step ran as, which is not `modelID`, the one asked for, when the provider answered at regular speed. Absent when that answer did not say. `cost` sums the steps, each at its own price.
+   */
+  effectiveModelID?: string
+  /**
    * The x-request-id of each Meridian request behind this message, keying Meridian's telemetry. Display only; never sent to the model.
    */
   meridianRequestIDs?: Array<string>
@@ -643,6 +647,10 @@ export type StepFinishPart = {
       write: number
     }
   }
+  /**
+   * On a Claude fast mode model: the model the answer says this step ran as, fast or regular. Absent when the answer did not say; such a step is priced as regular.
+   */
+  effectiveModelID?: string
 }
 
 export type SnapshotPart = {
@@ -781,6 +789,7 @@ export type SessionPause = {
   state: "pending" | "paused"
   source: SessionPauseSource
   reason?: string
+  until?: number
   stoppedAt?: number
   cutTurn?: boolean
   root?: string
@@ -791,6 +800,11 @@ export type SessionPause = {
   held?: Array<SessionPauseHeld>
   error?: SessionPauseRefusal
   waiter?: {
+    owner: string
+    pid: number
+    host: string
+  }
+  runner?: {
     owner: string
     pid: number
     host: string
@@ -2459,6 +2473,40 @@ export type Model = {
   variants?: {
     [key: string]: {
       [key: string]: unknown
+    }
+  }
+  /**
+   * On a Claude fast mode model: the regular model, whose price a step pays unless its answer says it ran fast.
+   */
+  standard?: {
+    id: string
+    cost: {
+      input: number
+      output: number
+      cache: {
+        read: number
+        write: number
+      }
+      tiers?: Array<{
+        input: number
+        output: number
+        cache: {
+          read: number
+          write: number
+        }
+        tier: {
+          type: "context"
+          size: number
+        }
+      }>
+      experimentalOver200K?: {
+        input: number
+        output: number
+        cache: {
+          read: number
+          write: number
+        }
+      }
     }
   }
 }
@@ -8355,6 +8403,7 @@ export type GlobalHealthResponses = {
     "inbox.admission.unpaused-guard.v1"?: true
     "session.unpause.archived-guard.v2"?: true
     "session.auto-switch.continues-after-tool-call.v1"?: true
+    "session.pause.until.v1"?: true
   }
 }
 
@@ -12519,6 +12568,7 @@ export type SessionPauseData = {
   body?: {
     source?: SessionPauseSource
     reason?: string
+    until?: number
     /**
      * Text of the user-only notice, used as given. opencode writes one when omitted.
      */

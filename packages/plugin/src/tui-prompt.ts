@@ -330,7 +330,11 @@ export type TuiComposerApi = {
     promptOptions?: TuiPromptOptions
   }): TuiComposerResult
   /** A submitted receipt acknowledges invocation, not server admission. */
-  submit(request: TuiComposerGuard): TuiComposerResult
+  /**
+   * Sends what the composer holds. `typed` says that a person pressed Enter on this text elsewhere, as on Vibeterm's
+   * loading screen: a slash command then runs. Without it `/abort` is sent as text, whoever wrote it.
+   */
+  submit(request: TuiComposerGuard & { typed?: true }): TuiComposerResult
   /**
    * Sends `text` to the shown session as its own turn, with the agent, model and variant the composer would use,
    * without touching the composer: its text, caret, focus and undo history stay as they are, and an open dialog

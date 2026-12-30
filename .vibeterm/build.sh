@@ -379,12 +379,21 @@ detect_version() {
     local upstream_ref="$UPSTREAM_REF"
     if [ "$BUILD_ONLY" = 1 ] && [ -z "${OPENCODE_UPSTREAM_REF-}" ]; then
       upstream_ref=""
-      # An optional refspec fetches tags even without v1. Only the exact branch
-      # fetched into this fresh namespace counts, regardless of copied refs or refspecs.
-      if [ -n "$STAMP_URL" ] \
-        && git fetch --tags --refmap= -- "$TAG_REMOTE" 'refs/heads/v1*:refs/vibeterm/stamp/v1*' >&2 \
-        && git show-ref --verify --quiet refs/vibeterm/stamp/v1; then
-        upstream_ref=refs/vibeterm/stamp/v1
+      if [ -n "$STAMP_URL" ]; then
+        # The wildcard lets a remote without v1 pass. Only the exact branch fetched
+        # into this fresh namespace counts, regardless of copied refs or refspecs.
+        if git fetch --no-tags --refmap= -- "$TAG_REMOTE" 'refs/heads/v1*:refs/vibeterm/stamp/v1*' >&2 \
+          && git show-ref --verify --quiet refs/vibeterm/stamp/v1; then
+          upstream_ref=refs/vibeterm/stamp/v1
+        fi
+        # Exit 1 is a tag moved upstream, which git reports and keeps as it is here.
+        # Any other failure may have left out the newest release.
+        local tags_status=0
+        git fetch --no-tags --refmap= -- "$TAG_REMOTE" 'refs/tags/*:refs/tags/*' >&2 || tags_status=$?
+        if [ "$tags_status" -gt 1 ]; then
+          echo "error: could not fetch version tags from staging remote '$TAG_REMOTE'" >&2
+          upstream_ref=""
+        fi
       fi
     elif [ "$BUILD_ONLY" = 0 ] || [ -n "$STAMP_URL" ]; then
       fetch_version_tags
@@ -402,7 +411,7 @@ detect_version() {
     fi
 
     if [ -z "$upstream_ref" ]; then
-      echo "error: could not verify refs/heads/v1 on staging remote '$TAG_REMOTE'" >&2
+      echo "error: could not verify refs/heads/v1 and the version tags on staging remote '$TAG_REMOTE'" >&2
       echo "       set OPENCODE_VERSION, set OPENCODE_UPSTREAM_REF to a known v1 baseline, or use OPENCODE_TAG_REMOTE to select an upstream remote that advertises v1" >&2
       return 1
     fi
