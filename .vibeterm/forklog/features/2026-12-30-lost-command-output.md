@@ -26,8 +26,8 @@ A user's report on our upstream pull request [#73622](https://github.com/anomaly
 | Suspect | On the fork | Evidence |
 |---|---|---|
 | Whole pieces are dropped from the end that is shown | Yes | Eight commands, 3,840 runs: up to 365 of 400 runs of one showed too little, the least 5 bytes of 219 KB. After the fixes 0 of 7,200 |
-| A taker of Effect's queue misses a message | Yes, rare at the normal budget | With 4 to 160 operations before a yield, 7 of 628 calls hung until their limit. After the fix 0 of 1,884 |
-| An offer to Effect's queue misses a taker (found in the review) | Yes, rare at the normal budget | With 3 to 160 operations before a yield, 6 of 948 merges still hung with the takers alone fixed, and none after both |
+| A taker of Effect's queue misses a message | Yes, but never seen at the normal budget | With 4 to 160 operations before a yield, 7 of 628 calls hung until their limit. After the fix 0 of 1,884 |
+| An offer to Effect's queue misses a taker (found in the review) | Yes, but never seen at the normal budget | With 3 to 160 operations before a yield, 6 of 948 merges still hung with the takers alone fixed, and none after both |
 | A line longer than what is shown disappears (found in the review) | Yes, always | `head -c 150000 /dev/zero \| tr '\0' a; echo` gave "(no output)" |
 | The reader falls behind on hundreds of small pieces | No | The saved file was complete in all 3,840 runs before the fixes, also with updates that take 5 ms each: here they don't hold up the reader |
 
