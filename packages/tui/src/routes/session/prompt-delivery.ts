@@ -32,7 +32,7 @@ type Read = { step: AssistantMessage; midTurn: boolean }
  * still running took in only its compaction request. `gap` is the index unloaded history sits before: a step after
  * the gap whose prompt is not loaded answers one inside it, and a message before the gap was read at an unknown step.
  * The read is mid-turn when the step before had ended on tool calls, so the turn took the message in without ending
- * first, unless the message came in after a compaction that followed that step.
+ * first, unless the message came in after a compaction that followed that step, or a person had ended the turn there.
  */
 function promptReads(messages: readonly Message[], gap?: number) {
   const position = new Map(messages.map((message, index) => [message.id, index]))
@@ -51,7 +51,7 @@ function promptReads(messages: readonly Message[], gap?: number) {
     const reading = unread.filter((item) => (message.summary && !summarized ? item === parent : item <= reach))
     if (reading.length) unread = unread.filter((item) => !reading.includes(item))
     for (const item of reading) {
-      const midTurn = summary > item && (step?.finish === "tool-calls" || step?.finish === "unknown")
+      const midTurn = summary > item && !step?.ended && (step?.finish === "tool-calls" || step?.finish === "unknown")
       const known = (gap === undefined || item >= gap || index < gap) && (!message.summary || item === parent)
       reads.set(messages[item].id, known ? { step: message, midTurn } : undefined)
     }
