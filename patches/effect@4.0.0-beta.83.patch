@@ -55,3 +55,92 @@ index f2920365cf0328146523ce2e2dba04d6a8809a4a..5482d635cdf01a72063ff683d244fab8
  /**
   * Creates a streaming `Uint8Array` success response schema.
   *
+diff --git a/dist/Queue.js b/dist/Queue.js
+index cbda8a1..80e39ca 100644
+--- a/dist/Queue.js
++++ b/dist/Queue.js
+@@ -1031,7 +1031,7 @@ export const takeN = (self, n) => takeBetween(self, n, n);
+  * @category taking
+  * @since 2.0.0
+  */
+-export const takeBetween = (self, min, max) => internalEffect.suspend(() => takeBetweenUnsafe(self, min, max) ?? internalEffect.andThen(awaitTake(self), takeBetween(self, 1, max)));
++export const takeBetween = (self, min, max) => internalEffect.suspend(() => takeBetweenUnsafe(self, min, max) ?? internalEffect.andThen(awaitTake(self, () => self.messages.length >= Math.min(min, self.capacity || 1) || self.capacity <= 0 && self.state._tag !== "Done" && self.state.offers.size > 0), takeBetween(self, 1, max)));
+ /**
+  * Takes a single message from the queue, or wait for a message to be
+  * available.
+@@ -1149,7 +1149,7 @@ export const peek = self => internalEffect.suspend(() => {
+   if (self.messages.length > 0 && self.messages.head) {
+     return internalEffect.succeed(self.messages.head.array[self.messages.head.offset]);
+   }
+-  return internalEffect.andThen(awaitTake(self), peek(self));
++  return internalEffect.andThen(awaitTake(self, () => self.messages.length > 0), peek(self));
+ });
+ /**
+  * Attempts to take one message from the queue synchronously.
+@@ -1547,10 +1547,15 @@ const releaseCapacity = self => {
+   }
+   return false;
+ };
+-const awaitTake = self => internalEffect.callback(resume => {
++const awaitTake = (self, isReady = () => self.messages.length > 0 || self.capacity <= 0 && self.state._tag !== "Done" && self.state.offers.size > 0) => internalEffect.callback(resume => {
+   if (self.state._tag === "Done") {
+     return resume(self.state.exit);
+   }
++  // The caller's check may have yielded before this callback ran, so recheck
++  // here, where nothing can slip in between the check and registering.
++  if (isReady()) {
++    return resume(internalEffect.exitVoid);
++  }
+   self.state.takers.add(resume);
+   return internalEffect.sync(() => {
+     if (self.state._tag !== "Done") {
+diff --git a/src/Queue.ts b/src/Queue.ts
+index 30248f7..456f8a5 100644
+--- a/src/Queue.ts
++++ b/src/Queue.ts
+@@ -1399,7 +1399,12 @@ export const takeBetween = <A, E>(
+   max: number
+ ): Effect<Array<A>, E> =>
+   internalEffect.suspend(() =>
+-    takeBetweenUnsafe(self, min, max) ?? internalEffect.andThen(awaitTake(self), takeBetween(self, 1, max))
++    takeBetweenUnsafe(self, min, max) ?? internalEffect.andThen(
++      awaitTake(self, () =>
++        self.messages.length >= Math.min(min, self.capacity || 1) ||
++        (self.capacity <= 0 && self.state._tag !== "Done" && self.state.offers.size > 0)),
++      takeBetween(self, 1, max)
++    )
+   )
+ 
+ /**
+@@ -1526,7 +1531,7 @@ export const peek = <A, E>(self: Dequeue<A, E>): Effect<A, E> =>
+     if (self.messages.length > 0 && self.messages.head) {
+       return internalEffect.succeed(self.messages.head.array[self.messages.head.offset])
+     }
+-    return internalEffect.andThen(awaitTake(self), peek(self))
++    return internalEffect.andThen(awaitTake(self, () => self.messages.length > 0), peek(self))
+   })
+ 
+ /**
+@@ -2029,11 +2034,21 @@ const releaseCapacity = <A, E>(self: Dequeue<A, E>): boolean => {
+   return false
+ }
+ 
+-const awaitTake = <A, E>(self: Dequeue<A, E>) =>
++const awaitTake = <A, E>(
++  self: Dequeue<A, E>,
++  isReady: () => boolean = () =>
++    self.messages.length > 0 ||
++    (self.capacity <= 0 && self.state._tag !== "Done" && self.state.offers.size > 0)
++) =>
+   internalEffect.callback<void, E>((resume) => {
+     if (self.state._tag === "Done") {
+       return resume(self.state.exit)
+     }
++    // The caller's check may have yielded before this callback ran, so recheck
++    // here, where nothing can slip in between the check and registering.
++    if (isReady()) {
++      return resume(internalEffect.exitVoid)
++    }
+     self.state.takers.add(resume)
+     return internalEffect.sync(() => {
+       if (self.state._tag !== "Done") {
