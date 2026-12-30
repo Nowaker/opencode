@@ -78,6 +78,7 @@ import { ConfigV1 } from "@opencode-ai/core/v1/config/config"
 import { ConfigMarkdown } from "@/config/markdown"
 import { SessionSummary } from "./summary"
 import { SessionTitle } from "./title"
+import { SessionTitleGeneration } from "./title-generation"
 import { NamedError } from "@opencode-ai/core/util/error"
 import { SessionProcessor } from "./processor"
 import { SessionRetry } from "./retry"
@@ -119,7 +120,6 @@ import { MessageTable, PartTable, SessionTable } from "@opencode-ai/core/session
 import { SessionReminders } from "./reminders"
 import { NotFoundError } from "@/storage/storage"
 import { SessionTools } from "./tools"
-import { LLMEvent } from "@opencode-ai/llm"
 import { OwnerQuiescence } from "@/owner/quiescence"
 import { Engine } from "@/owner/engine"
 import { Runner } from "@/effect/runner"
@@ -862,6 +862,7 @@ const layer = Layer.effect(
     const summary = yield* SessionSummary.Service
     const sys = yield* SystemPrompt.Service
     const llm = yield* LLM.Service
+    const titles = yield* SessionTitleGeneration.make
     const events = yield* EventV2Bridge.Service
     const live = yield* LiveEvents.Service
     const flags = yield* RuntimeFlags.Service
@@ -1021,35 +1022,17 @@ const layer = Layer.effect(
         ? subtasks.map((p) => p.prompt).join("\n")
         : firstUser.parts.flatMap((p) => (p.type === "text" && !p.synthetic && !p.ignored ? [p.text] : [])).join("\n")
 
-      const ag = yield* agents.get("title")
-      if (!ag) return
-      const mdl = ag.model
-        ? yield* provider.getModel(ag.model.providerID, ag.model.modelID)
-        : ((yield* provider.getSmallModel(input.providerID)) ??
-          (yield* provider.getModel(input.providerID, input.modelID)))
-      const msgs = onlySubtasks
+      const route = { prompt: { providerID: input.providerID, modelID: input.modelID } }
+      const chosen = SessionTitle.chosenModel(input.session.metadata)
+      // A model picked for this title that is gone since leaves the title to the configured one.
+      const title = yield* titles
+        .resolve({ ...route, chosen })
+        .pipe(Effect.catchTag("ProviderModelNotFoundError", (error) => (chosen ? titles.resolve(route) : Effect.fail(error))))
+      if (!title) return
+      const messages = onlySubtasks
         ? [{ role: "user" as const, content: prompt }]
-        : yield* MessageV2.toModelMessagesEffect(context, mdl)
-      const text = yield* llm
-        .stream({
-          agent: ag,
-          user: firstInfo,
-          system: [],
-          small: true,
-          meridianPurpose: "title",
-          tools: {},
-          model: mdl,
-          sessionID: input.session.id,
-          retries: 2,
-          messages: [{ role: "user", content: "Generate a title for this conversation:\n" }, ...msgs],
-        })
-        .pipe(
-          Stream.filter(LLMEvent.is.textDelta),
-          Stream.map((e) => e.text),
-          Stream.mkString,
-          Effect.orDie,
-        )
-      const t = SessionTitle.clean(text, prompt)
+        : yield* MessageV2.toModelMessagesEffect(context, title.model)
+      const t = yield* titles.generate({ ...title, user: firstInfo, messages, text: prompt }).pipe(Effect.orDie)
       if (!t) return
       yield* sessions
         .setTitle({ sessionID: input.session.id, title: t, onlyIfDefault: true })

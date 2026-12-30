@@ -1163,6 +1163,14 @@ const scenarios: Scenario[] = [
       headers: ctx.headers(),
     }))
     .status(404, undefined, "status"),
+  http.protected.get("/session-title/model", "sessionTitle.model").json(200, (body) => {
+    object(body)
+    check(body.model !== undefined, "the title model should be named, or null")
+  }),
+  http.protected
+    .post("/session-title/generate", "sessionTitle.generate")
+    .at((ctx) => ({ path: "/session-title/generate", headers: ctx.headers(), body: { text: " " } }))
+    .json(400, object, "status"),
   http.protected
     .get("/session", "session.list")
     .seeded((ctx) => ctx.session({ title: "List me" }))

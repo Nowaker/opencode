@@ -2,12 +2,15 @@ import { expect } from "bun:test"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
+import { ModelV2 } from "@opencode-ai/core/model"
+import { ProviderV2 } from "@opencode-ai/core/provider"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
 import { LLMEvent } from "@opencode-ai/llm"
 import { Context, Deferred, Effect, Fiber, Layer, Stream } from "effect"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { OwnerQuiescence } from "@/owner/quiescence"
 import { LLM } from "@/session/llm"
+import { SessionCompaction } from "@/session/compaction"
 import { SessionPrompt } from "@/session/prompt"
 import { Session } from "@/session/session"
 import { provideTmpdirServer } from "../fixture/fixture"
@@ -55,6 +58,7 @@ const it = testEffect(
   AppNodeBuilder.build(
     LayerNode.group([
       SessionPrompt.node,
+      SessionCompaction.node,
       Session.node,
       SessionProjector.node,
       CrossSpawnSpawner.node,
@@ -86,6 +90,80 @@ it.live("the first prompt keeps a preset title without calling the title model",
         expect(result.parts.filter((part) => part.type === "text").map((part) => part.text)).toEqual(["Main response"])
         expect(yield* llm.calls).toBe(1)
         expect((yield* sessions.get(session.id)).title).toBe("Preset title")
+      }),
+    { config },
+  ),
+)
+
+for (const picked of [
+  { modelID: "picked", asks: "picked", name: "the model picked for a session's title writes it" },
+  { modelID: "gone", asks: "test-model", name: "a model picked for a title that is gone since leaves it to the configured one" },
+]) {
+  it.live(picked.name, () =>
+    provideTmpdirServer(
+      ({ llm }) =>
+        Effect.gen(function* () {
+          const sessions = yield* Session.Service
+          const prompt = yield* SessionPrompt.Service
+          const session = yield* sessions.create({
+            titleModel: { providerID: ProviderV2.ID.make("test"), modelID: ModelV2.ID.make(picked.modelID) },
+          })
+          yield* llm.text("Main response")
+          yield* prompt.prompt({ sessionID: session.id, parts })
+          yield* pollWithTimeout(
+            sessions
+              .get(session.id)
+              .pipe(Effect.map((current) => (Session.isDefaultTitle(current.title) ? undefined : current.title))),
+            "the generated title was never saved",
+          )
+          const title = (yield* llm.inputs).find((body) => JSON.stringify(body).includes("Generate a title for this"))
+          expect(title?.model).toBe(picked.asks)
+        }),
+      {
+        config: (url) => {
+          const base = config(url)
+          const model = base.provider.test.models["test-model"]
+          return {
+            ...base,
+            provider: {
+              test: { ...base.provider.test, models: { "test-model": model, picked: { ...model, id: "picked", name: "Picked" } } },
+            },
+          }
+        },
+      },
+    ),
+  )
+}
+
+it.live("a preset title survives a compaction, and a fork is named after it", () =>
+  provideTmpdirServer(
+    ({ llm }) =>
+      Effect.gen(function* () {
+        const sessions = yield* Session.Service
+        const prompt = yield* SessionPrompt.Service
+        const compaction = yield* SessionCompaction.Service
+        const session = yield* sessions.create({ title: "Preset title" })
+        yield* llm.text("Main response")
+        yield* prompt.prompt({ sessionID: session.id, parts })
+        yield* compaction.create({
+          sessionID: session.id,
+          agent: "build",
+          model: { providerID: ProviderV2.ID.make("test"), modelID: ModelV2.ID.make("test-model") },
+          auto: false,
+        })
+        yield* llm.text("Summary")
+        yield* prompt.loop({ sessionID: session.id })
+        const fork = yield* sessions.fork({ sessionID: session.id })
+        yield* llm.text("Fork response")
+        yield* prompt.prompt({ sessionID: fork.id, parts })
+        yield* pollWithTimeout(
+          Effect.sync(() => (OwnerQuiescence.status().active === 0 ? true : undefined)),
+          "prompt background work did not settle",
+        )
+
+        expect((yield* sessions.get(session.id)).title).toBe("Preset title")
+        expect((yield* sessions.get(fork.id)).title).toBe("Preset title (fork #1)")
+        expect((yield* llm.inputs).some((body) => JSON.stringify(body).includes("Generate a title for this"))).toBe(false)
       }),
     { config },
   ),

@@ -3337,6 +3337,13 @@ export type SessionDiscardResult = {
   discarded: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
 }
 
+export type UpstreamError = {
+  _tag: "UpstreamError"
+  message: string
+  service?: string
+  status?: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+}
+
 export type EventTuiPromptAppend = {
   type: "tui.prompt.append"
   properties: {
@@ -8286,6 +8293,10 @@ export type GlobalHealthResponses = {
     "session.unpause.archived-guard.v2"?: true
     "session.auto-switch.continues-after-tool-call.v1"?: true
     "session.pause.until.v1"?: true
+    /**
+     * Serves `/session-title/model` and `/session-title/generate`, and takes `titleModel` when a session is created
+     */
+    "session.title.generate.v1"?: true
   }
 }
 
@@ -10828,6 +10839,10 @@ export type SessionCreateData = {
     }
     permission?: PermissionRuleset
     workspaceID?: string
+    titleModel?: {
+      providerID: string
+      modelID: string
+    }
   }
   path?: never
   query?: {
@@ -12613,6 +12628,92 @@ export type PartUpdateResponses = {
 }
 
 export type PartUpdateResponse = PartUpdateResponses[keyof PartUpdateResponses]
+
+export type SessionTitleModelData = {
+  body?: never
+  path?: never
+  query?: {
+    directory?: string
+    workspace?: string
+    providerID?: string
+    modelID?: string
+  }
+  url: "/session-title/model"
+}
+
+export type SessionTitleModelErrors = {
+  /**
+   * InvalidRequestError
+   */
+  400: InvalidRequestError
+}
+
+export type SessionTitleModelError = SessionTitleModelErrors[keyof SessionTitleModelErrors]
+
+export type SessionTitleModelResponses = {
+  /**
+   * Success
+   */
+  200: {
+    model: {
+      providerID: string
+      modelID: string
+    }
+  }
+}
+
+export type SessionTitleModelResponse = SessionTitleModelResponses[keyof SessionTitleModelResponses]
+
+export type SessionTitleGenerateData = {
+  body?: {
+    /**
+     * The prompt to name the session after
+     */
+    text: string
+    model?: {
+      providerID: string
+      modelID: string
+    }
+    titleModel?: {
+      providerID: string
+      modelID: string
+    }
+  }
+  path?: never
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/session-title/generate"
+}
+
+export type SessionTitleGenerateErrors = {
+  /**
+   * InvalidRequestError
+   */
+  400: InvalidRequestError
+  /**
+   * UpstreamError
+   */
+  502: UpstreamError
+}
+
+export type SessionTitleGenerateError = SessionTitleGenerateErrors[keyof SessionTitleGenerateErrors]
+
+export type SessionTitleGenerateResponses = {
+  /**
+   * Success
+   */
+  200: {
+    title: string
+    model: {
+      providerID: string
+      modelID: string
+    }
+  }
+}
+
+export type SessionTitleGenerateResponse = SessionTitleGenerateResponses[keyof SessionTitleGenerateResponses]
 
 export type SyncStartData = {
   body?: never
