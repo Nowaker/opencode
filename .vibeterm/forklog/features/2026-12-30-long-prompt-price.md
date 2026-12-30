@@ -59,6 +59,7 @@ From `ses_d63d4bd4cffe1wuhnRs1HsBQAu`, 2026-12-30:
 
 ## Current maintenance notes
 
+- `tiers` in a config's price is a candidate for an upstream PR, noted at the request of `ses_d63d4bd4cffe1wuhnRs1HsBQAu` on 2026-12-30. No PR is open.
 - The price of the two ultrafast models is worked out when the catalog is loaded, so a process that runs across March 1, 2027 keeps the old one until it loads it again.
 - Remove `unlistedModeCost` once models.dev lists both prices. A listed price already wins.
 
