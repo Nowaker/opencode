@@ -21,14 +21,15 @@ const names = {
   pendingParentWakes: "undelivered parent wake",
   monitors: "monitor",
   shellJobs: "Bash command",
-  reservations: "OMO start in progress",
+  // OMO holds one for a start, a delivery or a recovery, and for a monitor as long as it runs.
+  reservations: "OMO operation",
 }
 
 function describe(counts: Partial<Record<keyof typeof names, number>>) {
   return Object.entries(names)
     .flatMap(([key, name]) => {
       const count = counts[key as keyof typeof names]
-      return count ? [`${count} ${key === "reservations" || count === 1 ? name : `${name}s`}`] : []
+      return count ? [`${count} ${count === 1 ? name : `${name}s`}`] : []
     })
     .join(", ")
 }
