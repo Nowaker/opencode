@@ -1022,7 +1022,8 @@ const layer = Layer.effect(
 
     // Admitted prompts and unpauses whose run has not started yet: Stop finds no run to end for them, so it marks them.
     // `idles`: a pause release showed the session as busy, and whoever is left without a run has to end that.
-    type Starting = { readonly sessionID: SessionID; stopped: boolean; idles: boolean }
+    // `shell`: a `!` command, which a Stop ends without ending a turn that rests beside it.
+    type Starting = { readonly sessionID: SessionID; readonly shell?: true; stopped: boolean; idles: boolean }
     const starting = new Set<Starting>()
     // Cancels whose marks may still be stored. A run that read the history before them would take the canceled work up.
     // `tried`: marks that cover this cancel's were stored since it came, or at least tried.
@@ -1109,11 +1110,12 @@ const layer = Layer.effect(
     ) {
       yield* Effect.logInfo("cancel", { "session.id": sessionID })
       const done = yield* Deferred.make<void>()
-      const free = yield* state.assertNotBusy(sessionID).pipe(Effect.isSuccess)
+      const idle = yield* state.assertNotBusy(sessionID).pipe(Effect.isSuccess)
       const paused = (yield* status.get(sessionID)).paused !== undefined
-      const starts = [...starting].filter((start) => start.sessionID === sessionID)
-      for (const start of starts) start.stopped = true
-      const begun = beginCancel(sessionID, options?.endsTurn === true, { done, starts: starts.length, free, paused })
+      const all = [...starting].filter((start) => start.sessionID === sessionID)
+      for (const start of all) start.stopped = true
+      const starts = all.filter((start) => !start.shell).length
+      const begun = beginCancel(sessionID, options?.endsTurn === true, { done, starts, free: idle && starts === all.length, paused })
       yield* state.cancel(sessionID, options, markCanceled(sessionID, begun)).pipe(Effect.ensuring(endCancel(begun)))
     }, Effect.uninterruptible)
 
@@ -1515,10 +1517,10 @@ const layer = Layer.effect(
       } satisfies SessionV1.TextPart)
     })
 
-    const shellImpl = Effect.fn("SessionPrompt.shellImpl")(function* (input: ShellInput, ready?: Latch.Latch) {
+    const shellImpl = Effect.fn("SessionPrompt.shellImpl")(function* (input: ShellInput, ready: Latch.Latch, start: Starting) {
       return yield* Effect.uninterruptibleMask((restore) =>
         Effect.gen(function* () {
-          const markReady = ready ? ready.open.pipe(Effect.asVoid) : Effect.void
+          const markReady = ready.open.pipe(Effect.asVoid)
           const prepare = Effect.gen(function* () {
             const ctx = yield* InstanceState.context
             const agent = yield* agents.get(input.agent)
@@ -1627,6 +1629,8 @@ const layer = Layer.effect(
 
           const exit = yield* restore(
             Effect.gen(function* () {
+              // A Stop came before the runner knew of it, and could not interrupt it.
+              if (start.stopped) return yield* Effect.interrupt
               const shellEnv = yield* plugin.trigger(
                 "shell.env",
                 { cwd, sessionID: input.sessionID, messageID: part.messageID, callID: part.callID, source: "shell" },
@@ -4805,10 +4809,10 @@ const layer = Layer.effect(
 
     // For a run nobody admitted a prompt for. Until it is registered, which reads the database and the disk first, a Stop
     // finds only this.
-    const announced = <A, E, R>(sessionID: SessionID, begin: (start: Starting) => Effect.Effect<A, E, R>) =>
+    const announced = <A, E, R>(sessionID: SessionID, begin: (start: Starting) => Effect.Effect<A, E, R>, shell?: true) =>
       Effect.acquireUseRelease(
         Effect.sync((): Starting => {
-          const start = { sessionID, stopped: false, idles: false }
+          const start = { sessionID, ...(shell && { shell }), stopped: false, idles: false }
           starting.add(start)
           return start
         }),
@@ -7083,7 +7087,7 @@ const layer = Layer.effect(
       Effect.uninterruptible,
     )
 
-    const shell = Effect.fn("SessionPrompt.shell")(function* (input: ShellInput) {
+    const shell = Effect.fn("SessionPrompt.shell")(function* (input: ShellInput, start: Starting) {
       if (input.messageID) {
         yield* assertReferencedHistoryWritable({ sessionID: input.sessionID, messageIDs: [input.messageID] })
         yield* rejectReceiptOverwrite(input.messageID)
@@ -7091,7 +7095,7 @@ const layer = Layer.effect(
       const session = yield* sessions.requireExecutionHome(input.sessionID)
       yield* SessionArchive.check(session, input)
       const ready = yield* Latch.make()
-      return yield* state.startShell(input.sessionID, lastAssistant(input.sessionID), shellImpl(input, ready), ready).pipe(
+      return yield* state.startShell(input.sessionID, lastAssistant(input.sessionID), shellImpl(input, ready, start), ready).pipe(
         Effect.catchDefect((error) => error instanceof MachineProvenance.ExecutionHomeChangedAfterAdmission
           ? Effect.fail(error)
           : Effect.die(error)),
@@ -7400,7 +7404,7 @@ const layer = Layer.effect(
       settleApprovedAction: (input) => OwnerQuiescence.activity(settleApprovedAction(input)),
       receiptApprovedAction,
       loop: (input) => withWritableHistory(input.sessionID, loop(input)),
-      shell: (input) => withWritableHistory(input.sessionID, shell(input)),
+      shell: (input) => announced(input.sessionID, (start) => withWritableHistory(input.sessionID, shell(input, start)), true),
       command: (input) => withWritableHistory(input.sessionID, command(input)),
       resolvePromptParts,
       unqueue: (input) => withWritableHistory(input.sessionID, unqueue(input)),

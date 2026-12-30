@@ -351,6 +351,8 @@ const heldRun = LayerNode.make({
             Effect.andThen(real.ensureRunning(...args)),
             Effect.ensuring(Effect.flatMap(AfterRun, (afterRun) => afterRun)),
           ),
+        startShell: (...args) =>
+          Effect.flatMap(BeforeRun, (beforeRun) => beforeRun).pipe(Effect.andThen(real.startShell(...args))),
       })
     }),
   ).pipe(Layer.provide(SessionRunState.node.implementation as Layer.Layer<SessionRunState.Service>)),
@@ -5396,6 +5398,31 @@ for (const [name, begin] of [
     { git: true },
     60_000,
   )
+
+it.instance("Stop just before a shell command begins keeps it from running, and ends nothing else in a paused session", () =>
+  Effect.gen(function* () {
+    const ctx = yield* pausedWithThreeCalls()
+    const sessionID = ctx.chat.id
+    const marker = path.join(ctx.directory, "marker")
+    const [reached, go] = yield* Effect.all([Deferred.make<void>(), Deferred.make<void>()])
+    const shell = yield* ctx.prompt.shell({ sessionID, agent: "build", model: ref, command: `echo ran > '${marker}'` }).pipe(
+      Effect.provideService(BeforeRun, Deferred.succeed(reached, undefined).pipe(Effect.andThen(Deferred.await(go)))),
+      Effect.forkScoped,
+    )
+    yield* awaitWithTimeout(Deferred.await(reached), "the command was never about to begin", "15 seconds")
+    yield* awaitWithTimeout(ctx.prompt.cancel(sessionID, { requester: "tui", endsTurn: true }), "Stop never returned", "15 seconds")
+    yield* Deferred.succeed(go, undefined)
+    const { parts } = yield* awaitWithTimeout(Fiber.join(shell), "the stopped command never returned", "15 seconds")
+
+    // As one that is stopped right after it began: it stays in the chat and says so.
+    expect(parts.map((part) => part.type === "tool" && part.state.status === "completed" && part.state.output.trim()))
+      .toEqual(["<metadata>\nUser aborted the command\n</metadata>"])
+    expect(yield* Effect.promise(() => Bun.file(marker).exists())).toBe(false)
+    expect(toolParts(yield* ctx.sessions.messages({ sessionID })).filter(SessionPause.isDeferred)).toHaveLength(3)
+  }),
+  { git: true },
+  60_000,
+)
 
 it.instance("a prompt that joins the run a Stop ended before it began is answered", () =>
   Effect.gen(function* () {
