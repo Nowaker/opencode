@@ -2244,16 +2244,22 @@ const engineWithNumber = Effect.fnUntraced(function* (start: { readonly ticks?: 
     ...(boot && { boot: { ...boot, startTicks: boot.startTicks + (start.ticks ?? 0) } }) }
 })
 
+/** Gives this engine a machine ID, or none, until the test ends. */
+const machineIs = (id: string | undefined) => {
+  const set = (value: string | undefined) => {
+    if (value === undefined) delete process.env.VIBETERM_MACHINE_ID
+    else process.env.VIBETERM_MACHINE_ID = value
+  }
+  return Effect.acquireRelease(Effect.sync(() => {
+    const before = process.env.VIBETERM_MACHINE_ID
+    set(id)
+    return before
+  }), (before) => Effect.sync(() => set(before)))
+}
+
 /** An engine of another machine. `home` records this one as the session's home, as a move here does. */
 const engineElsewhere = (home: boolean) => Effect.fnUntraced(function* (sessionID: SessionID) {
-  const before = process.env.VIBETERM_MACHINE_ID
-  yield* Effect.acquireRelease(
-    Effect.sync(() => { process.env.VIBETERM_MACHINE_ID = "this-machine" }),
-    () => Effect.sync(() => {
-      if (before === undefined) delete process.env.VIBETERM_MACHINE_ID
-      else process.env.VIBETERM_MACHINE_ID = before
-    }),
-  )
+  yield* machineIs("this-machine")
   if (home) {
     const { db } = yield* Database.Service
     const moved = { sessionId: sessionID, jobId: "moved-here", machineId: "this-machine", machine: "here",
@@ -2282,6 +2288,9 @@ for (const [engine, runner, answered] of [
   ["is on the machine the session moved here from", engineElsewhere(true), true],
   // The unpause records this machine as the session's home. That says nothing about the time before.
   ["is on another machine and no home is recorded", engineElsewhere(false), false],
+  // One started outside Vibeterm has no machine ID to compare with. The host is the same, so the process tells.
+  ["was killed, asked by one without a machine ID,", () => machineIs(undefined).pipe(Effect.andThen(deadEngine()),
+    Effect.map((engine) => ({ ...engine, machineId: "this-machine" }))), true],
 ] as const) {
   it.instance(`a prompt held in a subagent whose step's engine ${engine} is ${answered ? "answered" : "left alone"} after the unpause`, () =>
     Effect.gen(function* () {
@@ -3983,25 +3992,28 @@ for (const claim of ["is handed over", "cannot be written"] as const) {
   )
 }
 
-it.instance("a subagent another living engine waits for is left to that engine", () =>
-  Effect.gen(function* () {
-    const ctx = yield* setup()
-    const baseline = OwnerQuiescence.status().active
-    const child = yield* ctx.sessions.create({ parentID: ctx.chat.id, title: "Child", permission: allowAll })
-    yield* ctx.prompt.prompt(text(child.id, "CHILDPROMPT", { noReply: true }))
-    yield* ctx.prompt.pause({ sessionID: ctx.chat.id, source: { kind: "tui" } })
-    const inherited = yield* ctx.pauses.get(child.id)
-    const waiter = { owner: "another-engine", pid: process.ppid, host: os.hostname() }
-    yield* ctx.pauses.write(child.id, { ...inherited!, state: "paused", stoppedAt: Date.now(), waiter })
-    const calls = yield* ctx.llm.calls
-    yield* ctx.prompt.unpause({ sessionID: ctx.chat.id })
-    yield* ownerSettled(baseline)
-    expect(yield* ctx.llm.calls).toBe(calls)
-    expect(yield* ctx.pauses.get(child.id)).toBeUndefined()
-  }),
-  { git: true },
-  60_000,
-)
+for (const machine of [undefined, { machineId: "this-machine" }]) {
+  it.instance(`a subagent another living engine waits for is left to that engine${machine ? ", also by one without a machine ID" : ""}`, () =>
+    Effect.gen(function* () {
+      const ctx = yield* setup()
+      if (machine) yield* machineIs(undefined)
+      const baseline = OwnerQuiescence.status().active
+      const child = yield* ctx.sessions.create({ parentID: ctx.chat.id, title: "Child", permission: allowAll })
+      yield* ctx.prompt.prompt(text(child.id, "CHILDPROMPT", { noReply: true }))
+      yield* ctx.prompt.pause({ sessionID: ctx.chat.id, source: { kind: "tui" } })
+      const inherited = yield* ctx.pauses.get(child.id)
+      const waiter = { owner: "another-engine", pid: process.ppid, host: os.hostname(), ...machine }
+      yield* ctx.pauses.write(child.id, { ...inherited!, state: "paused", stoppedAt: Date.now(), waiter })
+      const calls = yield* ctx.llm.calls
+      yield* ctx.prompt.unpause({ sessionID: ctx.chat.id })
+      yield* ownerSettled(baseline)
+      expect(yield* ctx.llm.calls).toBe(calls)
+      expect(yield* ctx.pauses.get(child.id)).toBeUndefined()
+    }),
+    { git: true },
+    60_000,
+  )
+}
 
 it.effect("a tool part of the parent describes the background child it launched", () =>
   Effect.sync(() => {

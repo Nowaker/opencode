@@ -103,19 +103,28 @@ function onThisMachine(owner: Owner) {
 /**
  * Whether the engine a pause names is gone, so that nobody goes on with the step it ran or the turn it waited in. An
  * engine that had this process's number is: only one runs in a process at a time. `movedHere` decides about one of
- * another machine, whose process nobody can ask from here.
+ * another machine, whose process nobody can ask from here. Without a machine ID on either side the host tells which
+ * machine it is: an engine started outside Vibeterm has none, and would else take a living one here for one that is away.
  */
 export function pauseEngineGone(engine: Owner, movedHere: boolean) {
-  return onThisMachine(engine) ? engine.pid === process.pid || ownerGone(engine) : movedHere
+  const here = process.env.VIBETERM_MACHINE_ID?.trim() ? onThisMachine(engine) : engine.host === hostname()
+  return here ? engine.pid === process.pid || processGone(engine) : movedHere
 }
 
 /**
- * Whether the engine named in a receipt or pause is proven gone. Only an owner on this machine can be judged. Its own
- * process counts as gone for the caller to check that no local loop or waiter still holds the session. An owner whose
- * number is in use and whose start cannot be compared may live: it is left alone until that process ends.
+ * Whether the engine named in a receipt or pause is proven gone. Only an owner on this machine can be judged, and a
+ * hostname does not prove that for one with a machine ID: another machine can have the same.
  */
 export function ownerGone(owner: SessionPause.Info["waiter"]) {
-  if (!owner || !onThisMachine(owner)) return false
+  return owner !== undefined && onThisMachine(owner) && processGone(owner)
+}
+
+/**
+ * Asks this machine's processes. This process itself counts as gone for the caller to check that no local loop or waiter
+ * still holds the session. An owner whose number is in use and whose start cannot be compared may live: it is left alone
+ * until that process ends.
+ */
+function processGone(owner: Owner) {
   const own = owner.pid === process.pid
   if (own && owner.owner === OwnerQuiescence.status().ownerID) return true
   if (!own) {

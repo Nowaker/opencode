@@ -190,6 +190,34 @@ test("a receipt owner is identified by machine and process start, never by hostn
   expect(ParkedChildRecovery.ownerGone({ owner: "legacy", host: "a-hostname-from-another-boot", pid: exited })).toBe(false)
 })
 
+// An engine started outside Vibeterm has no machine ID, and one that has none left none in the record. Then only the host can
+// be compared, and on this host the process tells, wherever the session's home is recorded.
+test("a pause's engine on this host is judged by its process when either side has no machine ID", async () => {
+  const running = Bun.spawn(["sleep", "30"])
+  const boot = Engine.bootOf(running.pid)
+  const engine = { owner: "another-engine", pid: running.pid, host: hostname(), startedAt: Date.now(), ...(boot && { boot }) }
+  const sides = [[undefined, machineId], [machineId, undefined], [undefined, undefined]] as const
+  const judged = () => sides.flatMap(([own, recorded]) => {
+    if (own === undefined) delete process.env.VIBETERM_MACHINE_ID
+    else process.env.VIBETERM_MACHINE_ID = own
+    return [true, false].map((movedHere) => ParkedChildRecovery.pauseEngineGone({ ...engine, ...(recorded && { machineId: recorded }) }, movedHere))
+  })
+  expect(judged()).toEqual([false, false, false, false, false, false])
+  running.kill()
+  await running.exited
+  expect(judged()).toEqual([true, true, true, true, true, true])
+
+  delete process.env.VIBETERM_MACHINE_ID
+  // On another host the recorded home still decides. A receipt is not taken over by a hostname: another machine can have the same.
+  for (const movedHere of [true, false])
+    expect(ParkedChildRecovery.pauseEngineGone({ ...engine, host: "another-host", machineId }, movedHere)).toBe(movedHere)
+  expect(ParkedChildRecovery.ownerGone({ ...engine, machineId })).toBe(false)
+  // Two IDs that differ are two machines, whatever they are called.
+  process.env.VIBETERM_MACHINE_ID = machineId
+  for (const movedHere of [true, false])
+    expect(ParkedChildRecovery.pauseEngineGone({ ...engine, machineId: "another-machine" }, movedHere)).toBe(movedHere)
+})
+
 test.skipIf(process.platform !== "linux")("on Linux the clock does not decide whether a receipt owner is gone", async () => {
   const running = Bun.spawn(["sleep", "30"])
   const engine = (pid: number) => {
