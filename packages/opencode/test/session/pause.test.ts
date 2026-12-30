@@ -3961,6 +3961,41 @@ it.instance(
   { git: true },
 )
 
+for (const [name, promptOrigin, saved] of [
+  ["work OMO gave a child", { client: "oh-my-openagent", version: "5.0.0+fixture", purpose: "subagent" }, true],
+  ["a person's one-turn prompt", undefined, false],
+] as const) {
+  it.instance(
+    `admitting ${name} saves no choice for the session, and an unpause onto another model ${saved ? "saves" : "leaves"} it`,
+    () =>
+      Effect.gen(function* () {
+        const ctx = yield* setup()
+        const sessionID = ctx.chat.id
+        yield* ctx.llm.text("launched")
+        yield* ctx.prompt.prompt(text(sessionID, "launch"))
+        yield* ctx.prompt.pause({ sessionID })
+        const held = text(sessionID, "go on", {
+          promptOptions: { agent: "build", model: other }, ...(promptOrigin ? { promptOrigin } : {}),
+        })
+        yield* ctx.prompt.prompt(held)
+        expect(yield* ctx.sessions.get(sessionID)).toMatchObject({ agent: "build", model: { id: ref.modelID } })
+
+        yield* ctx.llm.text("resumed")
+        yield* ctx.prompt.unpause({ sessionID, selection: { agent: "plan", model: { ...other, variant: "high" } } })
+        yield* ctx.llm.wait(2)
+        yield* idle(sessionID)
+
+        expect(assistants(yield* ctx.sessions.messages({ sessionID })).at(-1)?.info).toMatchObject({
+          parentID: held.messageID, agent: "plan", modelID: other.modelID,
+        })
+        expect(yield* ctx.sessions.get(sessionID)).toMatchObject(saved
+          ? { agent: "plan", model: { id: other.modelID, variant: "high" } }
+          : { agent: "build", model: { id: ref.modelID } })
+      }),
+    { git: true },
+  )
+}
+
 /*
  * Runs a turn whose first model request Meridian refuses with `first`, and checks the session parked: one request,
  * no retry, the refused step and its partial output gone, the session paused with the refusal. Unpause must then

@@ -4075,6 +4075,31 @@ it.instance("a delivery for another model after a canceled compaction is answere
   30_000,
 )
 
+for (const [name, route] of [["the canceled turn's", { agent: "build", model: ref }], ["another", otherProfile]] as const) {
+  it.instance(`OMO's continuation of a background task on ${name} route runs there and does not bring canceled work back`, () =>
+    Effect.gen(function* () {
+      const { llm, ask, requests, continuations } = yield* canceledCompaction({})
+      yield* llm.text("task continued")
+      yield* llm.text("the answer")
+      const text = "go on with the task"
+      yield* ask(text, {
+        promptOptions: route, promptOrigin: { ...takeoverOrigin, purpose: "subagent" },
+        parts: [{ type: "text", text, metadata: { omoInternal: true } }],
+      })
+
+      expect(yield* requests).toHaveLength(1)
+      expect((yield* llm.hits).at(-1)?.body.model).toBe(route.model.modelID)
+      expect((yield* requests)[0]).toContain(text)
+      expect((yield* requests)[0]).not.toContain(goOn)
+      expect(yield* continuations).toHaveLength(0)
+
+      yield* ask("the person's prompt")
+      expect(occurrences((yield* requests)[1]!, goOn)).toBe(1)
+    }),
+    30_000,
+  )
+}
+
 it.instance("a command runs while canceled work is owed, and the work still waits for the next prompt", () =>
   Effect.gen(function* () {
     const { llm, sessions, prompt, compaction, sessionID, ask, requests, continuations } = yield* canceledCompaction({})
