@@ -45,5 +45,11 @@ Follow-up 1 of that review, an ended continuation in a kept tail: `withoutEnded`
 ## Found on the way
 
 - A prompt that a compaction had stored again under a new ID, and that was then unqueued, ran after all when its sender repeated it under the old ID: the deletion forgets the old ID. `unqueue` now takes back every ID the prompt had. The check in the Stop merge covered only the moment before the deletion.
+- A test of 2026-12-26 (`5c5baad065`) expected canceled work back behind an approved action's outcome although a person had ended the step before it. ESC ends that work too now, so the test expects it to stay away, and a second case keeps the old expectation for a turn nobody ended.
+- `d29fb41a79` of the Stop series already ends the work of subagents that a person's ESC stops. `da82c0aad0` on `esc-ends-subagents`, which did the same in `run-state.ts`, is dropped; its tests are here, and the three with an ESC fail once the subagents no longer hear who asked.
 - After ESC in a compaction behind a slash command, the next run first answers that command's own "Summarize the task tool output". It did so before.
 
+## Verification
+
+- On nas at `137b5645a5`: typecheck of all packages clean. `prompt` 525 pass, 1 skipped, 1 failed (the expectation above, corrected since); `pause` 264, `parked-child-resubmission` 241, `runner` 36, `compaction` 89 and 1 skipped, `compaction-stop` 8, `compaction-completion` 5, `summary-request` 44, `message-v2` 99, `history-read-bound` 5, `revert-compact` 73, `httpapi-exact-abort` 7, `prompt-admission` 20, `session-abort` 1, `httpapi-session` 88.
+- Not installed yet, not tried in a real tab.

@@ -26,7 +26,7 @@
 
 ## A prompt held for a subagent, when its parent is unpaused
 
-Both sides had built this. `answerHeld` in `packages/opencode/src/session/prompt.ts` now decides, in this order:
+Both sides had built this. `answerHeld` in `packages/opencode/src/session/prompt.ts` decided so after the merge, in this order. The review then changed two rows; see below.
 
 | Condition | Then | From |
 |---|---|---|
@@ -39,12 +39,18 @@ Both sides had built this. `answerHeld` in `packages/opencode/src/session/prompt
 | Anything else | a run of its own; the parent is not told | both |
 | A Stop comes before that run exists | it ends before it reads anything | the series (`start`) |
 
+After the review, by commits on the ESC merge (`esc-on-stop-series`):
+
+- `d94502ecd7`: a run that exists here is joined whatever its receipt says; the receipt is asked about only when there is none. A linked run that ends with an error doesn't go again for what waited, so the prompt was left behind.
+- `b585a43e70`: only a recovery pause keeps the prompt. An ordinary new pause doesn't list it as held, so its unpause had nothing to run.
+- `137b5645a5`: the first caller behind an aborted run only waits, as in the series. The merge had it ask for a second run.
+
 ## What else the merge had to decide
 
 - `runner.ts` merged in part without a conflict, and wrong: callers waiting behind a shell or an aborted run were kept as plain checks, while a running run expects one that also says whose result the caller gets. They would have waited forever. All runs use one form now (`Joined`, `join`, `cancelRun`).
 - `storeCanceled` keeps the base's rule for a clock that was set back (`canceledUntil`). A Stop that stores marks of its own, as behind a program's abort, takes the newest message as it comes (`canceledNow`), so nothing sent after it is marked. `coveredBy` and the one-minute wait use the Stop's own time.
 - An unpause compares and reopens receipts on the pause as stored, and looks for work in the pause without its unqueued prompts.
-- A prompt sent again under an ID that a compaction replaced is refused when the prompt was unqueued under its new ID.
+- A prompt sent again under an ID that a compaction replaced is refused when the prompt was unqueued under its new ID. That worked only until the deletion was through; `657be7e9c4` closes it.
 - The run of an unpause gets both the hand-over of its receipt and the mark a Stop can set.
 
 ## Verification

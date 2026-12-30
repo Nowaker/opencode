@@ -286,6 +286,7 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Session records
 
+- [2026-12-30 ESC around an automatic compaction, merged onto the Stop series](./sessions/2026-12-30-esc-compaction-merge.md) - `c4acad8ba3` and four small fixes: the nine merge points, and which rule each test guards. Not installed yet.
 - [2026-12-30 a person's Stop ends the turn for good, merged onto linked resubmission](./sessions/2026-12-30-stop-series-merge.md) - `45efe5ee49`, `7041a92023`: 49 reviewed commits; which side decides about a prompt held for a subagent. Not installed yet.
 - [2026-12-29 a command ended by a signal keeps its last output](./sessions/2026-12-29-signal-keeps-output.md) - `9befeb36d4`. Not installed yet.
 - [2026-12-28 a failed bash command says how it ended](./sessions/2026-12-28-bash-exit-code.md) - `f1a3064268` ends the result of a failed command with its exit code or signal. Not installed yet.
