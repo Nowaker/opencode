@@ -2462,8 +2462,8 @@ export function Prompt(props: PromptProps) {
   }))
 
   let submitting = false
-  // A person pressed Enter while a submit was under way: whatever the prompt holds by then is what they want sent.
-  let enterMeanwhile = false
+  // What the prompt held when a person pressed Enter while a submit was under way: that is what they want sent.
+  let enteredMeanwhile: ExpectedPrompt | undefined
   // `key` is the key press this call handles. It stays out of the options, which a dialog's retry submits again.
   async function submit(options: PromptSubmission = {}, key?: SubmitKey) {
     // Prevent overlapping invocations (e.g. a double-pressed Enter, or the
@@ -2473,11 +2473,11 @@ export function Prompt(props: PromptProps) {
     // ultimately reads the now-empty store — sending a phantom empty prompt
     // to a freshly created session.
     if (submitting) {
-      if (options.typed) enterMeanwhile = true
+      if (options.typed) enteredMeanwhile = { input: input.plainText, parts: store.prompt.parts.length }
       return false
     }
     submitting = true
-    enterMeanwhile = false
+    enteredMeanwhile = undefined
     const timeMs = Date.now()
     try {
       return await submitInner(options, timeMs, key)
@@ -2619,7 +2619,14 @@ export function Prompt(props: PromptProps) {
       if (bindOwner) await bindOwner(sessionID).catch(toast.error)
     }
 
-    if (expected && !enterMeanwhile && (store.prompt.input !== expected.input || store.prompt.parts.length !== expected.parts)) return false
+    // Emptied since, there is nothing to send. Edited since, only what was asked for or a later Enter meant goes out.
+    const holds = (wanted: ExpectedPrompt) => store.prompt.input === wanted.input && store.prompt.parts.length === wanted.parts
+    if (!store.prompt.input || (expected && !holds(expected) && !(enteredMeanwhile && holds(enteredMeanwhile)))) {
+      if (finishMoveProgress) move.finishSubmit()
+      if (store.prompt.input && enteredMeanwhile)
+        toast.show({ message: "Not sent: the text changed after Enter. Press Enter to send it.", variant: "warning" })
+      return false
+    }
     if (startupGuard && !startupGuard()) {
       if (finishMoveProgress) move.finishSubmit()
       return false
