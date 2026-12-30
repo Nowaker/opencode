@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `undo-symlinked-paths`, `undo-hidden-files`, `undo-recover-followups`, `undo-leftovers`, `undo-recover-followups-2`, `undo-folder-becomes-link`
 - First local commit: `e44fcbc0ae`
-- Current local commit(s): `e44fcbc0ae`, `943c64ae7f`, `dc3a2cc9de`, `24169c9510`, `6c5e40a399`, `083ea97de1`, `12652186af`, `288022d5bd`, `f8d61ccbe7`, `4dcdd42013`, `754604138a`, `a45e824fe1`, `ebf07ae791`, `dbbb362908`, `067b5ad442`, `31ea35753b`, `33d1eab1f0`, `1ed17073eb`, `296fd29955`, `3120e231d5`, `429a82d995`, `e198e8c94b`
+- Current local commit(s): `e44fcbc0ae`, `943c64ae7f`, `dc3a2cc9de`, `24169c9510`, `6c5e40a399`, `083ea97de1`, `12652186af`, `288022d5bd`, `f8d61ccbe7`, `4dcdd42013`, `754604138a`, `43f71109be`, `4101079324`, `116518e338`, `90a6e2000c`, `9c02d58fbc`, `99a031910e`, `2fbab33c2f`, `89cc180807`, `f8995f5a71`, `0f08c8d80d`, `9f03bb5de7`
 - Upstream base when introduced: `f5019b302d`
 - Last checked against upstream: TBD
 
@@ -84,24 +84,24 @@ From the cluster coordinator `ses_db3847fb5ffejnoEK26vSvBe4c`: undo has to work 
 | `f8d61ccbe7` | 2026-12-24 | A clock far ahead no longer drops every saved undo | `expireRemoved` in `packages/opencode/src/snapshot/removed.ts` |
 | `4dcdd42013` | 2026-12-24 | Save what redo, a second undo and changing back overwrite; refuse records that name files outside the project | `restoreFiles` and `undoneVersions` in `packages/opencode/src/snapshot/revert.ts`; `report` in `packages/opencode/src/session/revert.ts` |
 | `754604138a` | 2026-12-24 | Limit and show the space that the copies take | `copyLimit`, `spaceLimit` and `refused` in `packages/opencode/src/snapshot/removed.ts` |
-| `a45e824fe1` | 2026-12-29 | Redo saves an edit that git's filters leave out | `asWritten` in `packages/opencode/src/snapshot/revert.ts` |
-| `ebf07ae791` | 2026-12-29 | A redo that does not finish says so and stays open; a file whose earlier content is gone stays | `Unfinished`, `snapshotGone` and `missingContent` in `packages/opencode/src/snapshot/revert.ts`; `unrevert` in `packages/opencode/src/session/revert.ts` |
-| `dbbb362908` | 2026-12-29 | Redo stays inside the session's folder | `different` in `packages/opencode/src/snapshot/index.ts` |
-| `067b5ad442` | 2026-12-29 | Redo compares with the undone part only | `undonePatches` in `packages/opencode/src/session/revert.ts` |
-| `31ea35753b` | 2026-12-29 | `opencode recover --delete` | `deleteUndo` in `packages/opencode/src/snapshot/removed.ts`; `packages/opencode/src/cli/cmd/recover.ts` |
-| `33d1eab1f0` | 2026-12-29 | A failed undo snapshot no longer blocks the next undo | `rev.snapshot` in `SessionRevert.revert` |
-| `1ed17073eb` | 2026-12-29 | Keep a link that somebody put in place of a folder | `restoreBlocked` in `packages/opencode/src/snapshot/revert.ts` |
-| `296fd29955` | 2026-12-29 | Say when a file is still missing or became a folder | `Damage` in `packages/opencode/src/snapshot/revert.ts`; `report` in `packages/opencode/src/session/revert.ts` |
-| `3120e231d5` | 2026-12-29 | Leave the content of ignored files out of the undo diff | `withoutContent` in `packages/opencode/src/snapshot/index.ts` |
-| `429a82d995` | 2026-12-29 | Keep a file that was once too large for a snapshot | `oversized` in `packages/opencode/src/snapshot/index.ts` and `revertFiles` |
-| `e198e8c94b` | 2026-12-29 | A link in place of a folder no longer stops the snapshots | `behindLinks` and `unlist` in `packages/opencode/src/snapshot/index.ts` |
-| `b197ee886b` | 2026-12-29 | A line break in one name no longer turns off the check for missing content | `missingContent` and `blobs` in `packages/opencode/src/snapshot/revert.ts` |
-| `aeccfc1f4e` | 2026-12-29 | A redo of one of several prompts says when git put no file back | `unfinished` in `packages/opencode/src/session/revert.ts`; `before` in `revert` in `packages/opencode/src/snapshot/index.ts` |
-| `a3b4f42f4c` | 2026-12-29 | Redo brings back files outside the session's present folder | `undoneElsewhere` in `packages/opencode/src/snapshot/revert.ts` |
-| `076dd04b73` | 2026-12-29 | The undo diff leaks no ignored content through links or colours | `ignoredShown` and `diff` in `packages/opencode/src/snapshot/index.ts` |
-| `43c19c877c` | 2026-12-29 | `recover --delete --project` leaves an undo that has not finished | `finished` and `mayGoOn` in `packages/opencode/src/snapshot/removed.ts` |
-| `c19bef9b1e` | 2026-12-29 | A saved undo goes by its folder, not by the id in its record | `read` in `packages/opencode/src/snapshot/removed.ts` |
-| `11a14da358` | 2026-12-29 | The session diff shows no content of files behind a link | `behind` in `diffFull` in `packages/opencode/src/snapshot/index.ts` |
+| `43f71109be` | 2026-12-29 | Redo saves an edit that git's filters leave out | `asWritten` in `packages/opencode/src/snapshot/revert.ts` |
+| `4101079324` | 2026-12-29 | A redo that does not finish says so and stays open; a file whose earlier content is gone stays | `Unfinished`, `snapshotGone` and `missingContent` in `packages/opencode/src/snapshot/revert.ts`; `unrevert` in `packages/opencode/src/session/revert.ts` |
+| `116518e338` | 2026-12-29 | Redo stays inside the session's folder | `different` in `packages/opencode/src/snapshot/index.ts` |
+| `90a6e2000c` | 2026-12-29 | Redo compares with the undone part only | `undonePatches` in `packages/opencode/src/session/revert.ts` |
+| `9c02d58fbc` | 2026-12-29 | `opencode recover --delete` | `deleteUndo` in `packages/opencode/src/snapshot/removed.ts`; `packages/opencode/src/cli/cmd/recover.ts` |
+| `99a031910e` | 2026-12-29 | A failed undo snapshot no longer blocks the next undo | `rev.snapshot` in `SessionRevert.revert` |
+| `2fbab33c2f` | 2026-12-29 | Keep a link that somebody put in place of a folder | `restoreBlocked` in `packages/opencode/src/snapshot/revert.ts` |
+| `89cc180807` | 2026-12-29 | Say when a file is still missing or became a folder | `Damage` in `packages/opencode/src/snapshot/revert.ts`; `report` in `packages/opencode/src/session/revert.ts` |
+| `f8995f5a71` | 2026-12-29 | Leave the content of ignored files out of the undo diff | `withoutContent` in `packages/opencode/src/snapshot/index.ts` |
+| `0f08c8d80d` | 2026-12-29 | Keep a file that was once too large for a snapshot | `oversized` in `packages/opencode/src/snapshot/index.ts` and `revertFiles` |
+| `9f03bb5de7` | 2026-12-29 | A link in place of a folder no longer stops the snapshots | `behindLinks` and `unlist` in `packages/opencode/src/snapshot/index.ts` |
+| `c5cf0542d5` | 2026-12-29 | A line break in one name no longer turns off the check for missing content | `missingContent` and `blobs` in `packages/opencode/src/snapshot/revert.ts` |
+| `21167998dd` | 2026-12-29 | A redo of one of several prompts says when git put no file back | `unfinished` in `packages/opencode/src/session/revert.ts`; `before` in `revert` in `packages/opencode/src/snapshot/index.ts` |
+| `340c2441f6` | 2026-12-29 | Redo brings back files outside the session's present folder | `undoneElsewhere` in `packages/opencode/src/snapshot/revert.ts` |
+| `7c1c3aca6c` | 2026-12-29 | The undo diff leaks no ignored content through links or colours | `ignoredShown` and `diff` in `packages/opencode/src/snapshot/index.ts` |
+| `e5916a6f69` | 2026-12-29 | `recover --delete --project` leaves an undo that has not finished | `finished` and `mayGoOn` in `packages/opencode/src/snapshot/removed.ts` |
+| `0eea7b6a90` | 2026-12-29 | A saved undo goes by its folder, not by the id in its record | `read` in `packages/opencode/src/snapshot/removed.ts` |
+| `a96227fc0d` | 2026-12-29 | The session diff shows no content of files behind a link | `behind` in `diffFull` in `packages/opencode/src/snapshot/index.ts` |
 
 ## Verification
 
@@ -141,7 +141,7 @@ Undo can take a file for new that the undone part did not make. It removes it, s
 - A file in a nested repository that never had a commit, when the undone part removed its `.git` and every file in that folder was touched since. Such a repository leaves no link in a snapshot.
 - The prompt that hid the files is no longer in the session, as in a fork without older messages or after "Revert messages". The first undo keeps the files. Another undo removes those that were touched since and that the git index does not list.
 - A folder that no snapshot had, if it is an exact copy of the only matching folder that the undone part deleted. It looks like a moved one. The deleted folder comes back.
-- A file that was over 2 MiB, was left out of snapshots only by a version before `429a82d995`, and has shrunk since. It looks created.
+- A file that was over 2 MiB, was left out of snapshots only by a version before `0f08c8d80d`, and has shrunk since. It looks created.
 - A file the person makes between steps and hides before the next snapshot, when an undone step shows it again and the file was touched since.
 
 What `opencode recover` does not bring back:

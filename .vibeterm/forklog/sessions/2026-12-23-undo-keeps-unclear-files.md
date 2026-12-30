@@ -9,7 +9,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `undo-symlinked-paths`, `undo-hidden-files`, `undo-recover-followups`, `undo-leftovers`, `undo-recover-followups-2`, `undo-folder-becomes-link`
 - Upstream base: `f5019b302d`
-- Source result commit(s): `e44fcbc0ae`, `943c64ae7f`, `dc3a2cc9de`, `24169c9510`, `6c5e40a399`, `083ea97de1`, `12652186af`, `288022d5bd`, `f8d61ccbe7`, `4dcdd42013`, `754604138a`, `a45e824fe1`, `ebf07ae791`, `dbbb362908`, `067b5ad442`, `31ea35753b`, `33d1eab1f0`, `1ed17073eb`, `296fd29955`, `3120e231d5`, `429a82d995`, `e198e8c94b`
+- Source result commit(s): `e44fcbc0ae`, `943c64ae7f`, `dc3a2cc9de`, `24169c9510`, `6c5e40a399`, `083ea97de1`, `12652186af`, `288022d5bd`, `f8d61ccbe7`, `4dcdd42013`, `754604138a`, `43f71109be`, `4101079324`, `116518e338`, `90a6e2000c`, `9c02d58fbc`, `99a031910e`, `2fbab33c2f`, `89cc180807`, `f8995f5a71`, `0f08c8d80d`, `9f03bb5de7`
 - Forklog commit: this file's introducing commit
 
 ## User requests
@@ -126,7 +126,7 @@ Checks of `754604138a` on mini, 2026-12-24:
 | `ses_d70fb513bffeqXIsRGELYGzlR6` | 43 of 43 | 43 of 43 | 43 of 43 | yes | 2 of 2 |
 | `ses_d62dc5dbcffe4NT1yWubfKxJjy` | 191 of 191 | 191 of 191 | 191 of 191 | yes | 40 of 40 |
 
-Checks of `a45e824fe1` to `429a82d995` on the NAS (Linux), 2026-12-29:
+Checks of `43f71109be` to `0f08c8d80d` on the NAS (Linux), 2026-12-29:
 
 - `bun run typecheck` in `packages/opencode`: clean.
 - The new tests of each of the first five commits failed without its change.
@@ -142,7 +142,7 @@ Checks of `a45e824fe1` to `429a82d995` on the NAS (Linux), 2026-12-29:
 | Session in a subfolder, another folder edited meanwhile | the other folder is set back, with a copy | untouched |
 | `opencode recover --delete` | not there | deletes by id, `--project` leaves one under a minute old |
 
-Checks of `e198e8c94b` on desktop (Linux), 2026-12-29:
+Checks of `9f03bb5de7` on desktop (Linux), 2026-12-29:
 
 - The new test failed without the change: the snapshot with the link and the one of the next step were both empty.
 - `bun run typecheck` in `packages/opencode`: clean.
@@ -150,21 +150,23 @@ Checks of `e198e8c94b` on desktop (Linux), 2026-12-29:
 - Through a running opencode with scratch data: a session changed a file, then the folder was replaced by a link by hand. Undo was refused before and now keeps the link and says so.
 - Not run on Windows, where a junction may behave differently.
 
-Checks of `b197ee886b` to `c19bef9b1e` on desktop (Linux), 2026-12-29:
+Checks of `c5cf0542d5` to `0eea7b6a90` on desktop (Linux), 2026-12-29:
 
 - `bun run typecheck` in `packages/opencode`: clean for each commit.
 - The new tests failed without the changes.
 - `test/snapshot`, `revert-compact`, `async-snapshot`, `snapshot-tool-race` and `snapshot-preflight`: 254 pass, 3 skip and 1 fail, the test that `c201357864` fixes. With that commit's change it passes. `recover.test.ts` passes.
 - Through a running opencode with scratch data and a stand-in for the model:
 
-| Case | `ec5a181f05` | `c19bef9b1e` |
+| Case | `ece9e57970` | `0eea7b6a90` |
 |---|---|---|
 | Session moved to a subfolder between undo and redo | the undone files outside it stay undone, no message | they come back; one edited since stays and is named |
 | Redo of one of two prompts while git fails | names the file only | also says that a redo of all tries again |
 | Content of one file gone from the store, another name has a line break | the file is deleted | the file stays, redo says so |
 | Undone step dropped the `.env` rule and replaced a link by a folder | the undo diff shows the content of `.env` | it does not |
 
-Check of `11a14da358` on desktop (Linux), 2026-12-29: its test failed without the change, `bun run typecheck` in `packages/opencode` is clean, `test/snapshot` has 165 pass and 3 skip. Not run through a running opencode.
+Check of `a96227fc0d` on desktop (Linux), 2026-12-29: its test failed without the change, `bun run typecheck` in `packages/opencode` is clean, `test/snapshot` has 165 pass and 3 skip. Through a running opencode, the session diff no longer shows the old content of a `.env` in a folder that a link replaced; the version before did.
+
+The commits of 2026-12-29 were then moved onto `e90ef71304`, which has the background calls and the moved commands. The checks above ran on their earlier versions.
 
 ## Build and install
 
@@ -182,24 +184,24 @@ Check of `11a14da358` on desktop (Linux), 2026-12-29: its test failed without th
 - `f8d61ccbe7` - expiry in two steps
 - `4dcdd42013` - save what redo and undo overwrite
 - `754604138a` - limit and show the space of the copies
-- `a45e824fe1` - Redo saves an edit that git's filters leave out
-- `ebf07ae791` - A redo that does not finish says so and stays open; a file whose earlier content is gone stays
-- `dbbb362908` - Redo stays inside the session's folder
-- `067b5ad442` - Redo compares with the undone part only
-- `31ea35753b` - `opencode recover --delete`
-- `33d1eab1f0` - A failed undo snapshot no longer blocks the next undo
-- `1ed17073eb` - Keep a link that somebody put in place of a folder
-- `296fd29955` - Say when a file is still missing or became a folder
-- `3120e231d5` - Leave the content of ignored files out of the undo diff
-- `429a82d995` - Keep a file that was once too large for a snapshot
-- `e198e8c94b` - A link in place of a folder no longer stops the snapshots
-- `b197ee886b` - A line break in one name no longer turns off the check for missing content
-- `aeccfc1f4e` - A redo of one of several prompts says when git put no file back
-- `a3b4f42f4c` - Redo brings back files outside the session's present folder
-- `076dd04b73` - The undo diff leaks no ignored content through links or colours
-- `43c19c877c` - `recover --delete --project` leaves an undo that has not finished
-- `c19bef9b1e` - A saved undo goes by its folder, not by the id in its record
-- `11a14da358` - The session diff shows no content of files behind a link
+- `43f71109be` - Redo saves an edit that git's filters leave out
+- `4101079324` - A redo that does not finish says so and stays open; a file whose earlier content is gone stays
+- `116518e338` - Redo stays inside the session's folder
+- `90a6e2000c` - Redo compares with the undone part only
+- `9c02d58fbc` - `opencode recover --delete`
+- `99a031910e` - A failed undo snapshot no longer blocks the next undo
+- `2fbab33c2f` - Keep a link that somebody put in place of a folder
+- `89cc180807` - Say when a file is still missing or became a folder
+- `f8995f5a71` - Leave the content of ignored files out of the undo diff
+- `0f08c8d80d` - Keep a file that was once too large for a snapshot
+- `9f03bb5de7` - A link in place of a folder no longer stops the snapshots
+- `c5cf0542d5` - A line break in one name no longer turns off the check for missing content
+- `21167998dd` - A redo of one of several prompts says when git put no file back
+- `340c2441f6` - Redo brings back files outside the session's present folder
+- `7c1c3aca6c` - The undo diff leaks no ignored content through links or colours
+- `e5916a6f69` - `recover --delete --project` leaves an undo that has not finished
+- `0eea7b6a90` - A saved undo goes by its folder, not by the id in its record
+- `a96227fc0d` - The session diff shows no content of files behind a link
 - Required trailer: `AI-Session-ID: ses_d6592fd18ffelC1AL9Kxpn221f`
 
 ## Unknowns and blocked verification
