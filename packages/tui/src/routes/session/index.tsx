@@ -2791,22 +2791,20 @@ function UserMessage(props: {
     const step = read()?.step
     const profiles = step && filterKind() !== "machine_prompts" && overruledProfile(props.message, step)
     if (!profiles) return
-    const name = (profile: typeof profiles.asked, agent: string | undefined) =>
-      [
-        agent,
-        Model.label(ctx.providers(), profile.providerID, profile.modelID, ctx.tui.model_label),
-        profile.variant,
-      ]
-        .filter(Boolean)
-        .join(" · ")
-    const asked = name(profiles.asked, local.agent.label(profiles.asked.agent, "notices"))
-    const ran = name(profiles.ran, local.agent.label(profiles.ran.agent, "notices"))
-    if (asked !== ran) return { asked, ran }
-    // Shortened or hidden agent names can leave no visible difference; the full ones are it.
-    return {
-      asked: name(profiles.asked, Locale.titlecase(profiles.asked.agent)),
-      ran: name(profiles.ran, Locale.titlecase(profiles.ran.agent)),
+    const both = (agent: (name: string) => string | undefined, model: typeof ctx.tui.model_label) => {
+      const name = (profile: typeof profiles.asked) =>
+        [agent(profile.agent), Model.label(ctx.providers(), profile.providerID, profile.modelID, model), profile.variant]
+          .filter(Boolean)
+          .join(" · ")
+      return { asked: name(profiles.asked), ran: name(profiles.ran) }
     }
+    const label = (agent: string) => local.agent.label(agent, "notices")
+    const shown = both(label, ctx.tui.model_label)
+    if (shown.asked !== shown.ran) return shown
+    // Shortened or hidden agent names can leave no visible difference; the full ones are it. Or else it is the provider,
+    // which only a model's ID names.
+    const full = both(Locale.titlecase, ctx.tui.model_label)
+    return full.asked !== full.ran ? full : both(label, "id")
   })
   const time = createMemo(() => ctx.footer("time", "user", props.message.id))
   const messageID = createMemo(() => ctx.footer("message_id", "user", props.message.id))
