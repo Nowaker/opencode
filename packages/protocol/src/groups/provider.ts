@@ -5,11 +5,13 @@ import { HttpApiEndpoint, HttpApiGroup, OpenApi } from "effect/unstable/httpapi"
 import { ProviderNotFoundError, ServiceUnavailableError } from "../errors"
 import { LocationQuery, locationQueryOpenApi } from "./location"
 
+export const ProviderListResponse = Location.response(Schema.Array(Provider.Info))
+
 export const ProviderGroup = HttpApiGroup.make("server.provider")
   .add(
     HttpApiEndpoint.get("provider.list", "/api/provider", {
       query: LocationQuery,
-      success: Location.response(Schema.Array(Provider.Info)),
+      success: ProviderListResponse,
       error: ServiceUnavailableError,
     })
       .annotateMerge(locationQueryOpenApi)
