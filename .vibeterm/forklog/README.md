@@ -243,7 +243,7 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Session records
 
-- [2026-12-27 v2: OMO foreground tasks report exactly once](./sessions/2026-12-27-v2-omo-foreground-wait.md) - the OMO bridge fix the v2.6.4 merge needs, round 3: `c946f5f874` on `review/v2-foreground-wait` (`forks/oh-my-openagent`).
+- [2026-12-27 v2: OMO foreground tasks report exactly once](./sessions/2026-12-27-v2-omo-foreground-wait.md) - the OMO bridge fix the v2.6.4 merge needs: `bd195c5342` on `review/v2-foreground-wait` (`forks/oh-my-openagent`).
 - [2026-12-19 v2: merge upstream v2.6.4](./sessions/2026-12-19-v2-merge-upstream-264.md) - merge `0bbdaef24d` of upstream v2.6.4 into the v2 line on `merge/v2-upstream-dev-2026-12` (152 conflicts), the fixes for what it broke in `d5fffa80fb`, and the headless managed v2 build `2d5ee5d8d5`. `v2-nowaker` is unchanged and nothing is installed.
 - [2026-12-24 stored commands wait](./sessions/2026-12-24-stored-commands.md) - `6a99d6de60` runs commands and /compacts in the order they were typed, each once, and tells the person about one an older engine dropped. Reverted by `3efec95ac5`, because the model could run such a command twice; back with the fixes `f5e38ee502`, `d0f1d55cf2` and `0af06812b1`. Not installed yet.
 - [2026-12-24 a person's pause wins, a hand pick stays, and the status row is safe to click](./sessions/2026-12-24-pauses-picks-status-row.md) - the reviewed work of three sessions put together, plus `ca7a9b5979`, which stops a clicked status message from crashing the TUI. Installed as `1.19.6-vt-1354-f5019b302d` on m4max, m1pro, m2pro and mini.
