@@ -132,6 +132,7 @@ import { ParkedChildRecovery } from "./parked-child-recovery"
 import { currentFence, writeExactOwner } from "./exact-owner-fence"
 import { resolveResubmittedText } from "./resubmitted-text"
 import { BackgroundTask } from "./background-task"
+import { FileWork } from "./file-work"
 import type { ApprovedAction, ApprovedActionReceipt } from "@opencode-ai/plugin"
 import { ApprovedActionReceiptPart } from "./approved-action-receipt"
 import { snapshotWorktree, snapshotWriters } from "@/snapshot/writers"
@@ -4646,7 +4647,8 @@ const layer = Layer.effect(
     ) {
       const session = yield* sessions.requireExecutionHome(input.sessionID)
       yield* MessageHistoryState.assertWritable(session)
-      if (session.revert) return undefined
+      // A note stands beside an open undo, so the copy that a compaction stored is its answer. Only a turn would end the undo.
+      if (session.revert && input.noReply !== true) return undefined
       for (let current = messageID; ; ) {
         yield* rejectReceiptOverwrite(current)
         const message = yield* MessageV2.get({ sessionID: input.sessionID, messageID: current }).pipe(
@@ -5024,8 +5026,27 @@ const layer = Layer.effect(
           sessionID,
           DatabaseTransaction.batch(db, Effect.flatMap(sessions.requireExecutionHome(sessionID), revert.cleanup)),
         )
-        .pipe(Effect.orDie),
+        .pipe(Effect.catchTag("SqlError", Effect.die)),
     )
+
+    // Work a command does itself, a tool or its shell lines, begins no turn. No undo or redo touches files meanwhile. One
+    // that another OpenCode made on this session could not know that, so it ends as well.
+    const commandWork = <A, E, R>({ sessionID, command }: CommandInput, work: Effect.Effect<A, E, R>) => {
+      const stored = sessions.requireExecutionHome(sessionID)
+      return FileWork.command(
+        sessionID,
+        command,
+        stored.pipe(Effect.flatMap(({ revert }) => (revert ? endUndo(sessionID) : Effect.void))),
+        work.pipe(
+          Effect.tap(() =>
+            stored.pipe(
+              Effect.flatMap(({ revert }) => (revert?.snapshot ? endUndo(sessionID) : Effect.void)),
+              Effect.mapError((error) => (MachineProvenance.isExecutionError(error) ? MachineProvenance.afterAdmission(error) : error)),
+            ),
+          ),
+        ),
+      )
+    }
 
     const runLoop = Effect.fn("SessionPrompt.run")(
       function* (sessionID: SessionID, run: Run) {
@@ -5100,7 +5121,8 @@ const layer = Layer.effect(
         }
         const session = yield* sessions.requireExecutionHome(sessionID)
         // A turn can begin without a prompt of its own, such as one that only reads stored notes.
-        if (session.revert) yield* endUndo(sessionID)
+        if (session.revert)
+          yield* endUndo(sessionID).pipe(Effect.catchIf((error) => error instanceof MessageHistoryState.Error, Effect.die))
         yield* inheritPause(session)
         const previousIdle = AutoSwitch.begin(sessionID)
         let declinedReturn = false
@@ -7127,11 +7149,12 @@ const layer = Layer.effect(
       if (shellMatches.length > 0) {
         const cfg = yield* config.get()
         const sh = Shell.preferred(cfg.shell)
-        const current = yield* sessions.requireExecutionHome(input.sessionID)
-        if (current.revert) yield* endUndo(input.sessionID)
-        const results = yield* OwnerQuiescence.promise(() =>
-          Promise.all(
-            shellMatches.map(async ([, cmd]) => (await Process.text([cmd], { shell: sh, nothrow: true })).text),
+        const results = yield* commandWork(
+          input,
+          OwnerQuiescence.promise(() =>
+            Promise.all(
+              shellMatches.map(async ([, cmd]) => (await Process.text([cmd], { shell: sh, nothrow: true })).text),
+            ),
           ),
         )
         let index = 0
@@ -7202,12 +7225,11 @@ const layer = Layer.effect(
 
         const parsed = Command.parseToolCommandArguments(input.arguments ?? "", params)
         const args = parsed.ok ? parsed.args : {}
-        const current = yield* sessions.requireExecutionHome(input.sessionID).pipe(
+        yield* sessions.requireExecutionHome(input.sessionID).pipe(
           Effect.mapError((error) => shellMatches.length > 0 ? MachineProvenance.afterAdmission(error) : error),
         )
-        if (current.revert && parsed.ok && (def || mcpEntry)) yield* endUndo(input.sessionID)
         let executed = false
-        const output = yield* Effect.gen(function* () {
+        const work = Effect.gen(function* () {
           if (!parsed.ok) return `error: ${parsed.error}\n\n${Command.toolCommandUsage(input.command, params)}`
           if (def) {
             executed = true
@@ -7257,6 +7279,13 @@ const layer = Layer.effect(
             onFailure: (cause) => Effect.succeed(`error: ${Cause.pretty(cause)}`),
           }),
         )
+        const output = yield* parsed.ok && (def || mcpEntry)
+          ? commandWork(input, work).pipe(
+              Effect.mapError((error) => shellMatches.length > 0 && MachineProvenance.isExecutionError(error)
+                ? MachineProvenance.afterAdmission(error)
+                : error),
+            )
+          : work
 
         const result = yield* prompt({
           sessionID: input.sessionID,

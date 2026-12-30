@@ -531,9 +531,8 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       const cut = ctx.payload.cut && { sessionID: ctx.params.sessionID, ...ctx.payload.cut }
       // Cleanup deletes a pending revert's messages for good, so a cut that will be refused is refused before it.
       if (cut) yield* SessionError.mapCompactionCut(cut.sessionID, compactSvc.checkCut(cut))
-      yield* revertSvc.cleanup(
-        yield* session.requireExecutionHome(ctx.params.sessionID).pipe(Effect.mapError(SessionError.executionConflict)),
-      )
+      yield* session.requireExecutionHome(ctx.params.sessionID).pipe(Effect.mapError(SessionError.executionConflict))
+      yield* revertSvc.settle(ctx.params.sessionID)
       const messages = yield* SessionError.mapStorageNotFound(session.messages({ sessionID: ctx.params.sessionID }))
       const defaultAgent = yield* agentSvc.defaultAgent()
       const currentAgent =
