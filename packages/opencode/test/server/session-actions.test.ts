@@ -58,8 +58,20 @@ describe("session action routes", () => {
         const fork = (yield* forked.json) as SessionNs.Info
         expect(fork.metadata).toEqual({
           ...next.metadata,
-          vibeterm: { lineage: { sessionId: fork.id, kind: "native-fork", originalObjectId: session.id } },
+          vibeterm: {
+            lineage: { sessionId: fork.id, kind: "native-fork", originalObjectId: session.id },
+            copyRequest: { sessionId: fork.id, route: "http" },
+          },
         })
+
+        for (const route of ["", "x".repeat(129), 7]) {
+          const refused = yield* requestInDirectory(`/session/${session.id}/fork`, test.directory, {
+            method: "POST",
+            headers,
+            body: JSON.stringify({ route }),
+          })
+          expect(refused.status).toBe(400)
+        }
 
         const reset = yield* requestInDirectory(`/session/${session.id}`, test.directory, {
           method: "PATCH",
