@@ -62,7 +62,7 @@ From the cluster coordinator `ses_db3847fb5ffejnoEK26vSvBe4c`: undo has to work 
   - An undo to another message, which a redo of one of several prompts is too, says when the files undone before could not all be put back first.
 - A redo that did not bring back everything keeps the undo open while another try can help, and says so. When the snapshot itself is gone it cannot, so redo brings back the messages and says that the files stay.
 - `opencode recover --delete` names every undo it deletes. With `--project` it leaves one that has not finished, which its record tells. One that was broken off never finishes, so that counts for a day only.
-- `git check-ignore` refuses all names when one lies behind a link. For what is shown, such as the undo diff, the others are asked for again. What undo may delete needs an answer for every name.
+- `git check-ignore` refuses all names when one lies behind a link. For what is shown, such as the undo diff, the others are asked for again, and those behind a link are named without content. What undo may delete needs an answer for every name.
 - Files too large for a snapshot are listed in `opencode-oversized` in the snapshot store. It only grows.
 - git refuses to add a path behind a link, and with it every other path of the same call. So files that have a link in place of a folder above them leave the snapshot index before anything is added. The link itself is recorded as a new file.
   - `read-tree --reset` keeps what the index knows of equal files, so they are not rewritten and keep their change time.
@@ -101,6 +101,7 @@ From the cluster coordinator `ses_db3847fb5ffejnoEK26vSvBe4c`: undo has to work 
 | `076dd04b73` | 2026-12-29 | The undo diff leaks no ignored content through links or colours | `ignoredShown` and `diff` in `packages/opencode/src/snapshot/index.ts` |
 | `43c19c877c` | 2026-12-29 | `recover --delete --project` leaves an undo that has not finished | `finished` and `mayGoOn` in `packages/opencode/src/snapshot/removed.ts` |
 | `c19bef9b1e` | 2026-12-29 | A saved undo goes by its folder, not by the id in its record | `read` in `packages/opencode/src/snapshot/removed.ts` |
+| `11a14da358` | 2026-12-29 | The session diff shows no content of files behind a link | `behind` in `diffFull` in `packages/opencode/src/snapshot/index.ts` |
 
 ## Verification
 
