@@ -41,6 +41,7 @@ carries every feature forward unchanged. That commit includes the full
 
 - [The model is told how a failed bash command ended](./features/2026-12-28-bash-exit-code.md)
 - [A process told to stop during a package install stops](./features/2026-12-29-stop-during-package-install.md)
+- [What ChatGPT's safety filter refused is not sent again](./features/2026-12-30-chatgpt-refusal-is-final.md)
 - [A failed step passes the model chosen in an unpause on to the prompt behind it](./features/2026-12-25-choice-after-failed-step.md)
 - [A running plugin or MCP call spins, and a queued prompt names what it waits for](./features/2026-12-25-running-tool-visible.md)
 - [The wheel over a tool call always scrolls the chat](./features/2026-12-29-wheel-scrolls-chat.md)
