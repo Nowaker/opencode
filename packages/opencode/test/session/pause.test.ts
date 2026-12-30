@@ -2105,8 +2105,8 @@ for (const byName of [false, true]) for (const sent of ["while the run still end
               Deferred.succeed(canceling, undefined).pipe(Effect.andThen(cancel(...args)))),
             // Once it has the run: one that is over by then is left alone.
             spyOn(runs, "cancelRun").mockImplementationOnce((id, name, options) =>
-              cancelRun(id, name, { ...options, taken: () => {
-                options.taken()
+              cancelRun(id, name, { ...options, taken: (waits) => {
+                options.taken(waits)
                 Deferred.doneUnsafe(canceling, Effect.void)
               } })),
           ]),
@@ -6690,6 +6690,26 @@ it.instance("two prompts sent while an aborted run still ends are answered toget
     expect(yield* ctx.llm.calls).toBe(2)
     const input = JSON.stringify((yield* ctx.llm.inputs).at(-1))
     for (const words of ["do this instead", "and this"]) expect(input).toContain(words)
+  })),
+  { git: true },
+  60_000,
+)
+
+it.instance("a stop by name of an aborted run that still ends leaves the prompt behind it its answer", () =>
+  whileAbortedSaves(Effect.fnUntraced(function* (ctx) {
+    for (const words of ["the next answer", "unexpected"]) yield* ctx.llm.text(words)
+    const waiting = yield* ctx.send("do this instead")
+    const run = yield* (yield* SessionRunState.Service).current(ctx.sessionID)
+    if (!run) return yield* Effect.die(new Error("the aborted run has no name"))
+    const stop = yield* ctx.prompt.cancelRun(ctx.sessionID, run, { requester: "tui", endsTurn: true }).pipe(Effect.forkScoped({ startImmediately: true }))
+    yield* ctx.release
+    expect(yield* awaitWithTimeout(Fiber.join(stop), "the stop never returned", "15 seconds")).toBe(true)
+    const answer = yield* waiting.returned
+    expect(answer.info).toMatchObject({ role: "assistant", parentID: waiting.messageID })
+    expect(answerTexts([answer])).toEqual(["the next answer"])
+    yield* awaitWithTimeout(Fiber.await(ctx.aborted), "the aborted prompt never returned", "15 seconds")
+    yield* idle(ctx.sessionID)
+    expect(yield* ctx.llm.calls).toBe(2)
   })),
   { git: true },
   60_000,

@@ -10,8 +10,14 @@ export interface Runner<A, E = never> {
   readonly exactTarget: () => ExactTarget | null
   readonly claimExact: (target: ExactTarget, checkDeadline: () => boolean, beforeInterrupt?: () => void) => ExactClaim
   readonly cancel: Effect.Effect<void>
-  /** Asks `beforeInterrupt` under the lock that starts and ends runs. `false` leaves the run alone. */
-  readonly cancelWith: (beforeInterrupt: () => void | false) => Effect.Effect<void>
+  /**
+   * Asks `beforeInterrupt` under the lock that starts and ends runs, and tells it whether another run waits for this one to
+   * end. `false` leaves the run alone. With `keepWaiting` only this one is canceled, and the other starts as it ends.
+   */
+  readonly cancelWith: (
+    beforeInterrupt: (waits: boolean) => void | false,
+    options?: { readonly keepWaiting?: boolean },
+  ) => Effect.Effect<void>
 }
 
 export class Cancelled extends Schema.TaggedErrorClass<Cancelled>()("RunnerCancelled", {}) {}
@@ -374,9 +380,13 @@ export const make = <A, E = never>(
     }
   }
 
-  const cancelWith: Runner<A, E>["cancelWith"] = (beforeInterrupt) =>
+  const cancelWith: Runner<A, E>["cancelWith"] = (beforeInterrupt, options) =>
     SynchronizedRef.modify(ref, (st) => {
-      if (st._tag !== "Idle" && beforeInterrupt() === false) return [Effect.void, st] as const
+      const waits = st._tag === "ShellThenRun" || (st._tag === "Running" && st.run.next !== undefined)
+      if (st._tag !== "Idle" && beforeInterrupt(waits) === false) return [Effect.void, st] as const
+      // `finishRun` and `finishShell` find the other run in the state and start it.
+      if (waits && options?.keepWaiting)
+        return [st._tag === "Running" ? Fiber.interrupt(st.run.fiber) : stopShell(st.shell), st] as const
       switch (st._tag) {
         case "Idle":
           return [Effect.void, st] as const

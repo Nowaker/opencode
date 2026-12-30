@@ -1066,14 +1066,16 @@ const layer = Layer.effect(
     type Canceling = { readonly entry: Marking; readonly pause: SessionPause.Info | undefined; readonly starts: number }
 
     // Notes what a cancel ends. Nothing in it waits, so no later run can begin before it is done.
-    const beginCancel = (sessionID: SessionID, endsTurn: boolean, { done, starts, free, paused }: {
+    // What a lifted pause or a selection left belongs to a run that `waits` behind this one, if there is one.
+    const beginCancel = (sessionID: SessionID, endsTurn: boolean, { done, starts, free, paused, waits = false }: {
       readonly done: Deferred.Deferred<void>
       readonly starts: number
       readonly free: boolean
       readonly paused: boolean
+      readonly waits?: boolean
     }): Canceling => {
       // The run this ends may not have taken its entry yet, and whoever started it may be gone.
-      const pause = takingUp.get(sessionID)
+      const pause = waits ? undefined : takingUp.get(sessionID)
       const current = runs.get(sessionID)
       // One that is only finishing its snapshots stores no marks any more.
       const run = current?.closing ? undefined : current
@@ -1082,9 +1084,9 @@ const layer = Layer.effect(
       const resting = canceled.endsTurn && (free || !!current)
       // The input a lifted pause was to go on with. Left here, it would hide the next prompt from its own run, which can
       // start as soon as the session is free and so before the canceled run has ended.
-      releasedInput.delete(sessionID)
+      if (!waits) releasedInput.delete(sessionID)
       // Nor does a selection outlive a Stop, which can come before the run it was handed to has read what it is for.
-      LeftSelection.drop(sessionID)
+      if (!waits) LeftSelection.drop(sessionID)
       if (current) current.resume = undefined
       // Before the session is free, and only when there may be marks to wait for: a run that ended by itself and is saving
       // its snapshots has none, but it may have stopped for a pause, and behind a canceled one another run may be waiting
@@ -1123,8 +1125,8 @@ const layer = Layer.effect(
       let begun: Canceling | undefined
       return yield* state.cancelRun(sessionID, run, {
         ...options,
-        taken: () => {
-          begun = beginCancel(sessionID, options?.endsTurn === true, { done, starts: 0, free: false, paused })
+        taken: (waits) => {
+          begun = beginCancel(sessionID, options?.endsTurn === true, { done, starts: 0, free: false, paused, waits })
         },
         stopped: Effect.suspend(() => (begun ? markCanceled(sessionID, begun) : Effect.void)),
       }).pipe(Effect.ensuring(Effect.suspend(() => (begun ? endCancel(begun) : Effect.void))))

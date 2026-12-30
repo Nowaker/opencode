@@ -39,12 +39,12 @@ export interface Interface {
   readonly current: (sessionID: SessionID) => Effect.Effect<string | undefined>
   /**
    * Cancels the run `run`, or nothing once it is over. Tells whether it did; then `taken` is called just before, and
-   * `stopped` runs as for `cancel`.
+   * `stopped` runs as for `cancel`. A run that `waits` for this one to end goes on.
    */
   readonly cancelRun: (
     sessionID: SessionID,
     run: string,
-    options: SessionAbort.CancelOptions & { readonly taken: () => void; readonly stopped: Effect.Effect<void> },
+    options: SessionAbort.CancelOptions & { readonly taken: (waits: boolean) => void; readonly stopped: Effect.Effect<void> },
   ) => Effect.Effect<boolean>
   readonly exactTarget: (sessionID: SessionID) => Effect.Effect<Runner.ExactTarget | null>
   readonly exactAbort: (
@@ -193,12 +193,12 @@ const layer = Layer.effect(
         yield* Effect.all(
           [
             existing.runner
-              .cancelWith(() => {
+              .cancelWith((waits) => {
                 if (existing.run !== run) return false
-                taken()
+                taken(waits)
                 SessionAbort.markCanceled(existing.abort, options)
                 Deferred.doneUnsafe(decided, Effect.succeed(true))
-              })
+              }, { keepWaiting: true })
               .pipe(
                 Effect.ensuring(Deferred.succeed(decided, false)),
                 Effect.andThen(Deferred.await(decided)),

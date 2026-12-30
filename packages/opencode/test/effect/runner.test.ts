@@ -736,6 +736,26 @@ describe("Runner", () => {
   )
 
   it.live(
+    "a cancel that keeps what waits ends the shell only, and tells that a run waits",
+    Effect.gen(function* () {
+      const s = yield* Scope.Scope
+      const runner = Runner.make<string>(s, { onInterrupt: Effect.succeed("stopped") })
+      const sh = yield* runner.startShell(Effect.never.pipe(Effect.as("aborted"))).pipe(Effect.forkChild)
+      yield* waitForState(runner, "Shell")
+      const run = yield* runner.ensureRunning(Effect.succeed("the answer")).pipe(Effect.forkChild)
+      yield* waitForState(runner, "ShellThenRun")
+
+      const told: boolean[] = []
+      yield* runner.cancelWith((waits) => void told.push(waits), { keepWaiting: true })
+
+      expect(told).toEqual([true])
+      expect(yield* Fiber.join(sh)).toBe("stopped")
+      expect(yield* Fiber.join(run)).toBe("the answer")
+      expect(runner.busy).toBe(false)
+    }),
+  )
+
+  it.live(
     "cancel during shell_then_run cancels both",
     Effect.gen(function* () {
       const s = yield* Scope.Scope
