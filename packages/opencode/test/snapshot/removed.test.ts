@@ -5,6 +5,7 @@ import path from "path"
 import { Global } from "@opencode-ai/core/global"
 import {
   copyLimit,
+  deleteUndo,
   expireRemoved,
   keepRemoved,
   listRemoved,
@@ -250,6 +251,14 @@ test("an undo that removed nothing leaves no copies, and one that removed a part
   expect(undo!.finished).toBe(true)
   expect(undo!.files.map((file) => file.path)).toEqual(["y.txt"])
   expect((await fs.readdir(path.join(store, part.id))).toSorted()).toEqual([undo!.files[0]!.copy!, "undo.json"])
+})
+
+test("deleting a copied undo folder leaves the original alone", async () => {
+  await using tmp = await tmpdir()
+  const undo = await removeFiles(tmp.path, { "x.txt": "X" })
+  await fs.cp(path.join(store, undo.id), path.join(store, "u-c0b1ed"), { recursive: true })
+  await deleteUndo((await listRemoved()).find((item) => item.id !== undo.id)!)
+  expect(await fs.readdir(store)).toEqual([undo.id])
 })
 
 posix("nobody else can read the copies", async () => {
