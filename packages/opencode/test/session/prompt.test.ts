@@ -11834,7 +11834,7 @@ describe.skipIf(process.platform === "win32")("tool_background", () => {
       "the command never ended",
       "10 seconds",
     )
-    return { read, jobs, notices, ended, command, asked, sessionID: chat.id, revert: yield* SessionRevert.Service }
+    return { read, jobs, llm, notices, ended, command, asked, sessionID: chat.id, revert: yield* SessionRevert.Service }
   })
 
   it.instance(
@@ -11958,6 +11958,36 @@ describe.skipIf(process.platform === "win32")("tool_background", () => {
 
           expect((yield* Fiber.join(undoing)).revert).toMatchObject({ messageID: run.asked, kept: [...before, meanwhile] })
           expect(yield* run.read).toBe("before\n")
+        }),
+      { git: true },
+      60_000,
+    )
+
+  for (const open of [false, true])
+    it.instance(
+      `${open ? "a further" : "an"} undo changes no file once a prompt has begun a turn while it waited for a command to end`,
+      () =>
+        Effect.gen(function* () {
+          const run = yield* keepsWriting("trap '' TERM; ")
+          const prompt = yield* SessionPrompt.Service
+          if (open) yield* run.revert.revert({ sessionID: run.sessionID, messageID: run.asked, files: false })
+          const undoing = yield* run.revert
+            .revert({ sessionID: run.sessionID, messageID: run.asked })
+            .pipe(Effect.flip, Effect.forkChild({ startImmediately: true }))
+          yield* pollWithTimeout(
+            run.jobs.get(run.command.id).pipe(Effect.map((job) => (job?.status === "cancelled" ? true : undefined))),
+            "the command was not told to end",
+          )
+          yield* run.llm.push(reply().text("the new answer").stop())
+          const answer = yield* prompt.prompt(queuedPrompt(run.sessionID, MessageID.ascending(), "go on"))
+
+          const error = yield* Fiber.join(undoing)
+          expect(error).toBeInstanceOf(SessionRevert.UndoRefused)
+          expect(error.message).toContain("the session went on while a background command was stopping")
+          expect(yield* run.read).toBe("written\n")
+          const sessions = yield* Session.Service
+          expect((yield* sessions.get(run.sessionID)).revert).toBeUndefined()
+          expect((yield* sessions.messages({ sessionID: run.sessionID })).at(-1)?.info.id).toBe(answer.info.id)
         }),
       { git: true },
       60_000,

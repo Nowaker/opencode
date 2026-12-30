@@ -221,6 +221,22 @@ const layer = Layer.effect(
           `No file was changed, because this command did not stop within ${ToolTimeout.format(background.wait)} and could write over them: ${named(background.stuck)}. Undo again once it has ended, or use Revert messages to keep file changes.`,
           backgroundNotice(background),
         )
+      // A prompt sent during that wait has begun a turn, which reads and changes the files this would put back.
+      const newest = all.at(-1)
+      // By its time, because that prompt also deletes what an open undo had taken back.
+      const stored = newest
+        ? newerThan(input.sessionID, MessageV2.cursor.encode({ id: newest.info.id, time: newest.info.time.created }))
+        : Effect.succeed([])
+      const busy = yield* state.assertNotBusy(input.sessionID).pipe(
+        Effect.as(false),
+        Effect.catchTag("SessionBusyError", () => Effect.succeed(true)),
+      )
+      if (busy || (yield* stored).some((msg) => msg.info.role === "assistant"))
+        return yield* refuse(
+          input.sessionID,
+          "No file was changed, because the session went on while a background command was stopping. Undo again once the turn has ended, or use Revert messages to keep file changes.",
+          backgroundNotice(background),
+        )
       rev.snapshot = session.revert?.snapshot ?? (yield* snap.track(input.sessionID))
       // Empty means it failed, undefined that snapshots are off. Without it nothing could bring the current files back.
       if (rev.snapshot === "" && patches.length)
@@ -252,9 +268,7 @@ const layer = Layer.effect(
         yield* events.publish(Session.Event.Diff, { sessionID: input.sessionID, diff: diffs })
       }
       // Stopping commands and putting files back takes time. A notice stored meanwhile is no part of what is undone.
-      const newest = all.at(-1)
-      const meanwhile = newest ? (yield* newerThan(input.sessionID, newest.info.id)).map((msg) => msg.info.id) : []
-      const kept = [...(session.revert?.kept ?? []), ...meanwhile]
+      const kept = [...(session.revert?.kept ?? []), ...(yield* stored).map((msg) => msg.info.id)]
       yield* sessions.setRevert({
         sessionID: input.sessionID,
         revert: { ...rev, kept: kept.length ? kept : undefined },
@@ -332,9 +346,9 @@ const layer = Layer.effect(
       return yield* sessions.get(input.sessionID).pipe(Effect.orDie)
     })
 
-    const newerThan = Effect.fnUntraced(function* (sessionID: SessionID, messageID: MessageID) {
+    const newerThan = Effect.fnUntraced(function* (sessionID: SessionID, position: string) {
       const result: SessionV1.WithParts[] = []
-      let after: string = messageID
+      let after = position
       while (true) {
         const page = yield* MessageV2.page({ sessionID, limit: 100, after }).pipe(
           Effect.provideService(Database.Service, database),
