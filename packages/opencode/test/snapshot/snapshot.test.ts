@@ -2374,24 +2374,55 @@ nonWindowsIt(
   }),
 )
 
+for (const color of ["auto", "always"])
+  it.instance(
+    `diff names a file that git ignores by now, without its content, with color.ui=${color}`,
+    Effect.gen(function* () {
+      const tmp = yield* bootstrap()
+      yield* write(`${tmp.path}/.env`, "SECRET\n@@ -1 +1 @@\n-- SECRET\n")
+      yield* write(`${tmp.path}/gone.txt`, "GONE")
+      const snapshot = yield* Snapshot.Service
+      const before = yield* snapshot.track()
+      yield* storeGit(yield* snapshotStore(tmp.path), ["config", "color.ui", color])
+      yield* write(`${tmp.path}/a.txt`, "CHANGED")
+      yield* rm(`${tmp.path}/gone.txt`)
+      yield* write(`${tmp.path}/.gitignore`, ".env\n")
+
+      const diff = yield* snapshot.diff(before!)
+      expect(diff).toContain("+CHANGED")
+      expect(diff).toContain("-GONE")
+      expect(diff).toContain("+.env")
+      expect(diff).toContain("--- a/.env")
+      expect(diff).not.toContain("SECRET")
+    }),
+    { git: true },
+  )
+
 it.instance(
-  "diff names a file that git ignores by now, without its content",
+  "diffs leave out the content of ignored files also when a link stands in place of a folder",
   Effect.gen(function* () {
     const tmp = yield* bootstrap()
-    yield* write(`${tmp.path}/.env`, "SECRET\n@@ -1 +1 @@\n-- SECRET\n")
-    yield* write(`${tmp.path}/gone.txt`, "GONE")
+    yield* write(`${tmp.path}/.env`, "SECRET")
+    yield* write(`${tmp.path}/config/keys.txt`, "BEHIND THE LINK")
+    yield* mkdirp(`${tmp.path}/elsewhere`)
     const snapshot = yield* Snapshot.Service
     const before = yield* snapshot.track()
     yield* write(`${tmp.path}/a.txt`, "CHANGED")
-    yield* rm(`${tmp.path}/gone.txt`)
     yield* write(`${tmp.path}/.gitignore`, ".env\n")
+    yield* rm(`${tmp.path}/config`)
+    yield* Effect.promise(() => fs.symlink("elsewhere", `${tmp.path}/config`))
 
     const diff = yield* snapshot.diff(before!)
     expect(diff).toContain("+CHANGED")
-    expect(diff).toContain("-GONE")
-    expect(diff).toContain("+.env")
-    expect(diff).toContain("--- a/.env")
+    expect(diff).toContain("+++ b/config\n")
+    expect(diff.split("--- a/config/keys.txt")).toHaveLength(2)
     expect(diff).not.toContain("SECRET")
+    expect(diff).not.toContain("BEHIND THE LINK")
+
+    const after = yield* snapshot.track()
+    const files = (yield* snapshot.diffFull(before!, after!)).map((item) => item.file)
+    expect(files).toContain("a.txt")
+    expect(files).not.toContain(".env")
   }),
   { git: true },
 )
