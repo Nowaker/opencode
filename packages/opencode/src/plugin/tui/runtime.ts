@@ -1054,7 +1054,9 @@ export async function init(input: {
   }
 
   dir = cwd
-  loaded = load({ ...input, runtime: input.runtime ?? createPluginRuntime() })
+  const next = { ...input, runtime: input.runtime ?? createPluginRuntime() }
+  // Started again on new screens after a crash: the plugins of the old ones end first.
+  loaded = ending ? ending.then(() => load(next)) : load(next)
   return loaded
 }
 
@@ -1079,11 +1081,23 @@ export async function installPlugin(spec: string, options?: { global?: boolean }
   return installPluginBySpec(runtime, spec, options?.global)
 }
 
-export async function dispose() {
-  const task = loaded
+// Ended with the screens a crash took, or when the TUI exits. A start from then on waits for it, and so does another end.
+let ending: Promise<void> | undefined
+
+export function dispose() {
+  const started = loaded
+  if (!started) return ending ?? Promise.resolve()
   loaded = undefined
   dir = ""
-  if (task) await task.catch((error) => fail("failed to finish loading tui plugins during disposal", { error }))
+  const task = (ending ?? Promise.resolve()).then(() => end(started)).finally(() => {
+    if (ending === task) ending = undefined
+  })
+  ending = task
+  return task
+}
+
+async function end(started: Promise<void>) {
+  await started.catch((error) => fail("failed to finish loading tui plugins during disposal", { error }))
   const state = runtime
   runtime = undefined
   if (!state) return

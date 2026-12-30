@@ -104,13 +104,21 @@ export function createSlots() {
   const empty: SlotView = () => null
   const [view, setView] = createSignal<SlotView>(empty)
   const Slot: SlotView = (props) => view()(props)
+  // OpenTUI keeps one registry per renderer, with the context it was made with. Restart after a crash brings a new API.
+  const [current, setCurrent] = createSignal<HostPluginApi>()
+  const context: TuiSlotContext = {
+    get theme() {
+      return current()!.theme
+    },
+  }
 
   return {
     Slot,
     setup(api: HostPluginApi, sidebar?: TuiConfig.Sidebar): HostSlots {
+      setCurrent(() => api)
       const registry = createSolidSlotRegistry<RuntimeSlotMap, TuiSlotContext>(
         api.renderer,
-        { theme: api.theme },
+        context,
         {
           onPluginError(event) {
             console.error("[tui.slot] plugin error", {
