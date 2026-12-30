@@ -32,7 +32,10 @@ export const hold = (sessionID: SessionID) => {
   return Effect.acquireRelease(files.take(1), () => files.release(1)).pipe(Effect.asVoid)
 }
 
-/** Runs what a command does itself. `first` ends an open undo, also one that was still at work when the command came. */
+/**
+ * Runs what a command does itself. `first` ends an open undo, also one that was still at work when the command came. The
+ * work cannot be interrupted: nothing ends a tool or a shell whose caller went away, so it still counts until it is over.
+ */
 export const command = <A, E, R, E2, R2>(
   sessionID: SessionID,
   name: string,
@@ -46,7 +49,7 @@ export const command = <A, E, R, E2, R2>(
       state.running.add(entry)
       return { state, entry }
     }),
-    ({ state }) => state.files.withPermit(first).pipe(Effect.andThen(work)),
+    ({ state }) => state.files.withPermit(first).pipe(Effect.andThen(Effect.uninterruptible(work))),
     ({ state, entry }) => Effect.sync(() => state.running.delete(entry)),
   )
 

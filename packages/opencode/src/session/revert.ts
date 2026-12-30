@@ -14,6 +14,7 @@ import { keptReasons, type Step } from "../snapshot/revert"
 import { TuiEvent } from "@/server/tui-event"
 import { Storage } from "@/storage/storage"
 import { FileWork } from "./file-work"
+import { LiveEvents } from "./live-events"
 import { Session } from "./session"
 import { MessageV2 } from "./message-v2"
 import { ParkedChildRecovery } from "./parked-child-recovery"
@@ -75,6 +76,7 @@ const layer = Layer.effect(
     const state = yield* SessionRunState.Service
     const database = yield* Database.Service
     const jobs = yield* BackgroundJob.Service
+    const live = yield* LiveEvents.Service
 
     const withWritableHistory = <A, E, R>(sessionID: SessionID, work: Effect.Effect<A, E, R>) =>
       OwnerQuiescence.activity(Effect.gen(function* () {
@@ -89,18 +91,23 @@ const layer = Layer.effect(
         return yield* work
       }))
 
+    // The publication lease comes before the write lock, as in SessionPause.mutate: taken inside the transaction it would
+    // wait for a live view being attached, which waits for that transaction to read the session.
+    const inTransaction = <A, E, R>(sessionID: SessionID, work: Effect.Effect<A, E, R>) =>
+      live.guard(sessionID, DatabaseTransaction.batch(database.db, work)).pipe(Effect.orDie)
+
     // Every message stored beside an open revert is added to its `kept`, so that is read and written in one transaction.
     const updateRevert = (
       sessionID: SessionID,
       update: (session: Session.Info) => Effect.Effect<Pick<Session.Info, "revert" | "summary"> | undefined>,
     ) =>
-      DatabaseTransaction.batch(
-        database.db,
+      inTransaction(
+        sessionID,
         Effect.gen(function* () {
           const next = yield* update(yield* sessions.get(sessionID).pipe(Effect.orDie))
           if (next) yield* sessions.setRevert({ sessionID, revert: next.revert, summary: next.summary })
         }),
-      ).pipe(Effect.orDie, Effect.andThen(sessions.get(sessionID).pipe(Effect.orDie)))
+      ).pipe(Effect.andThen(sessions.get(sessionID).pipe(Effect.orDie)))
 
     // Messages only: nothing is snapshotted, diffed or written. A revert that already put files back keeps its
     // snapshot, because those files are still put back and unrevert is the only way to restore them.
@@ -449,8 +456,11 @@ const layer = Layer.effect(
       })
     })
 
-    const settle = (sessionID: SessionID) =>
-      DatabaseTransaction.batch(database.db, sessions.get(sessionID).pipe(Effect.orDie, Effect.flatMap(cleanup))).pipe(Effect.orDie)
+    // It deletes messages, so it waits for an undo or a redo that still reads them.
+    const settle = Effect.fnUntraced(function* (sessionID: SessionID) {
+      yield* FileWork.hold(sessionID)
+      yield* inTransaction(sessionID, sessions.get(sessionID).pipe(Effect.orDie, Effect.flatMap(cleanup)))
+    }, Effect.scoped)
 
     const apply = Effect.fn("SessionRevert.apply")(function* (input: { sessionID: SessionID }) {
       yield* state.assertNotBusy(input.sessionID)
@@ -531,6 +541,7 @@ export const node = LayerNode.make({
     SessionSummary.node,
     SessionRunState.node,
     BackgroundJob.node,
+    LiveEvents.node,
   ],
 })
 

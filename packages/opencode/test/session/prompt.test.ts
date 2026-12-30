@@ -47,6 +47,7 @@ import { LLM } from "../../src/session/llm"
 import { MessageV2 } from "../../src/session/message-v2"
 import { FSUtil } from "@opencode-ai/core/fs-util"
 import { SessionCompaction } from "../../src/session/compaction"
+import { LiveEvents } from "../../src/session/live-events"
 import { MovedPromptAliases } from "../../src/session/moved-prompt-aliases"
 import { SessionPause } from "../../src/session/pause"
 import { pendingCompactions } from "../../src/session/compaction-continuation"
@@ -222,6 +223,7 @@ const promptRoot = LayerNode.group([
   SessionPause.node,
   SessionStatus.node,
   SessionRunState.node,
+  LiveEvents.node,
   Database.node,
   EventV2Bridge.node,
   Question.node,
@@ -13181,7 +13183,7 @@ describe("a message that starts no turn while an undo is open", () => {
     yield* prompt.prompt(queuedPrompt(chat.id, asked, "write the file"))
     const read = Effect.promise(() => Bun.file(file).text())
     expect(yield* read).toBe("written\n")
-    /** Starts a slow command and returns once it is at work; the result finishes it. */
+    /** Starts a slow command and returns once it is at work. `go` lets it write, `done` also waits for its end. */
     const startSlow = Effect.fnUntraced(function* (command: string) {
       const running = yield* prompt
         .command({ sessionID: chat.id, command, arguments: "" })
@@ -13191,7 +13193,8 @@ describe("a message that starts no turn while an undo is open", () => {
         "the command never began",
         "10 seconds",
       )
-      return writeText(go, "").pipe(Effect.andThen(Fiber.join(running)))
+      const write = writeText(go, "")
+      return { running, go: write, done: write.pipe(Effect.andThen(Fiber.join(running))) }
     })
     return { llm, prompt, sessions, revert: yield* SessionRevert.Service, sessionID: chat.id, asked, read, startSlow }
   })
@@ -13342,7 +13345,7 @@ describe("a message that starts no turn while an undo is open", () => {
           expect((yield* run.sessions.get(run.sessionID)).revert).toBeUndefined()
           expect(yield* run.read).toBe("written\n")
 
-          yield* finish
+          yield* finish.done
           expect((yield* undo).revert?.messageID).toBe(run.asked)
           expect(yield* run.read).toBe("before\n")
           yield* run.revert.unrevert({ sessionID: run.sessionID })
@@ -13350,6 +13353,68 @@ describe("a message that starts no turn while an undo is open", () => {
         }),
       { git: true },
       30_000,
+    )
+
+  for (const command of ["tool-slow", "by-slow-shell"])
+    it.instance(
+      `undo still changes no file once the caller of a command at work has gone away: ${command}`,
+      () =>
+        Effect.gen(function* () {
+          const run = yield* written()
+          const finish = yield* run.startSlow(command)
+          const leaving = yield* Fiber.interrupt(finish.running).pipe(Effect.forkChild({ startImmediately: true }))
+          const undo = run.revert.revert({ sessionID: run.sessionID, messageID: run.asked })
+          expect(yield* Effect.flip(undo)).toBeInstanceOf(SessionRevert.UndoRefused)
+
+          yield* finish.go
+          yield* Fiber.join(leaving)
+          expect(yield* run.read).toBe("by the command\n")
+          yield* undo
+          yield* run.revert.unrevert({ sessionID: run.sessionID })
+          expect(yield* run.read).toBe("by the command\n")
+        }),
+      { git: true },
+      30_000,
+    )
+
+  for (const act of ["an undo", "making it permanent"])
+    it.instance(
+      `${act} and a live view that is being attached do not wait for each other`,
+      () =>
+        Effect.gen(function* () {
+          const run = yield* written()
+          const live = yield* LiveEvents.Service
+          const permanent = act !== "an undo"
+          const undo = run.revert.revert({ sessionID: run.sessionID, messageID: run.asked, files: false })
+          if (permanent) yield* undo
+          const reading = yield* Deferred.make<void>()
+          const go = yield* Deferred.make<void>()
+          const abort = new AbortController()
+          yield* Effect.addFinalizer(() => Effect.sync(() => abort.abort()))
+          const attaching = yield* live
+            .open(
+              { sessionID: run.sessionID, signal: abort.signal },
+              Effect.gen(function* () {
+                yield* run.sessions.get(run.sessionID)
+                yield* Deferred.succeed(reading, undefined)
+                yield* Deferred.await(go)
+                return { messages: yield* run.sessions.messages({ sessionID: run.sessionID }), status: { type: "idle" as const } }
+              }),
+            )
+            .pipe(Effect.forkChild({ startImmediately: true }))
+          yield* Deferred.await(reading)
+          const acting = yield* (permanent ? run.revert.apply({ sessionID: run.sessionID }) : undo).pipe(
+            Effect.forkChild({ startImmediately: true }),
+          )
+          // Gives it time to open its transaction, so that the wrong order would show. The right one passes without.
+          yield* Effect.sleep("200 millis")
+          yield* Deferred.succeed(go, undefined)
+          yield* awaitWithTimeout(Fiber.join(attaching), "the view was never attached", "10 seconds")
+          const { revert } = yield* awaitWithTimeout(Fiber.join(acting), "the undo never finished", "10 seconds")
+          expect(revert?.messageID).toBe(permanent ? undefined : run.asked)
+        }),
+      { git: true },
+      40_000,
     )
 
   for (const command of ["tool-slow", "by-slow-shell"])
@@ -13365,7 +13430,7 @@ describe("a message that starts no turn while an undo is open", () => {
           yield* run.sessions.setRevert({ sessionID: run.sessionID, revert: other, summary: undefined })
           expect((yield* run.revert.unrevert({ sessionID: run.sessionID })).revert).toEqual(other)
 
-          yield* finish
+          yield* finish.done
           expect((yield* run.sessions.get(run.sessionID)).revert).toBeUndefined()
           yield* run.revert.unrevert({ sessionID: run.sessionID })
           expect(yield* run.read).toBe("by the command\n")
