@@ -53,6 +53,7 @@ Damian, passed on by the forks coordinator `ses_d63d4bd4cffe1wuhnRs1HsBQAu`:
 | `5af1b59a78` | 2026-12-26 | Findings of the review: Esc and `/abort`, a Stop between two writes, a prompt sent twice, a plugin that breaks or hangs | `stoppable` in `packages/tui/src/component/prompt/index.tsx`; `endWait`, `park`, `stopTimer`, `correctedBefore` in `prompt.ts`; `ask` in `step-failure.ts`; `trigger` in `plugin/index.ts` |
 | `b9715ce4b1` | 2026-12-26 | Second review: a Stop just as a wait ends, a wait in another engine, a wait begun during a release | `Start`, `cancel`, `startWait`, `endWait`, `finishRelease`, `unpause`, `reroute` in `prompt.ts`; `halt` in `processor.ts` |
 | `3e7bba12e7`, `f8cf404d6e`, `f80924765a`, `cc4af20af0`, `77058eb375`, `9c090d5657`, `e04e9b586b` | 2026-12-26 | Third to ninth review: a Stop against every way a wait ends, the waiting engine named with the pause | `Start`, `stopping`, `cancel`, `endWait`, `endPause`, `unpause`, `liftPause`, `admit`, `park`, `waitForUnpause` in `prompt.ts` |
+| `29c3e7a85c`, `8ac068a987` | 2026-12-30 | Exact types in a test | `stream-recovery.test.ts` |
 
 ## Verification
 
@@ -60,11 +61,15 @@ Damian, passed on by the forks coordinator `ses_d63d4bd4cffe1wuhnRs1HsBQAu`:
 - On `b9715ce4b1`: `parked-child-resubmission` 207, `processor-effect` 20, `pause` 143, `step-failed` with `own-company` 33 pass, on mini.
 - `pause` and `pause-refusal` 153 pass, `prompt` and `tier-park-wire` 347 pass and 1 skip, `gpt-primary` and `gpt-primary-http` 21 pass, on mini.
 - What waiting costs, on hania-arch under strace, 60 seconds each: ten waiting sessions, five of them subagents, took no database lock and 480 ms CPU. The same server with those ten deleted took 490 and 450 ms. Five subagents under a person's pause, which still polls, took 895 locks.
-- Not tried against a real Meridian that sends `error.recovery`.
+- On `35c96fc36f`, 2026-12-30 on the NAS: the 17 test files around the change, 1,064 pass, 2 skip, none fail. Everything in the table but the two test-only commits is in it.
+- On `8ac068a987`, 2026-12-30: the whole suite on [GitHub](https://github.com/Nowaker/opencode/actions/runs/52655321982). The type check of all packages is green. Red are the files that are red on the base `c3d5302847` too, and two known unstable ones: `prompt-origin.test.ts` (60 s after 19 checks, as without the branch) and `auto-switch.test.tsx` (once, green when repeated).
+- `bun check` reports `core/src/plugin/internal.ts(105)` with and without the branch; `tsgo`, which the fork uses, does not.
+- Meridian's `error.recovery` was read from a real refusal by opencode-tools only, on 2026-12-29. opencode itself has seen it from test servers alone.
 
 ## Timeline
 
 - 2026-12-26 `ses_d4efd2e0bffeWG20iHBbwPauwr` - written.
+- 2026-12-30 `ses_d4efd2e0bffeWG20iHBbwPauwr` - tested on the final code.
 
 ## Current maintenance notes
 
