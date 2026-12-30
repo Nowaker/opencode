@@ -47,7 +47,7 @@ TBD - no request of the user names this. It came out of the reviews of [the matc
 
 ## Verification
 
-- `endsTurn` on the error: `packages/opencode/test/server/session-abort.test.ts`, action "stop". Not run yet; the SDK files were edited by hand in the generator's form.
+- `endsTurn` on the error: `packages/opencode/test/server/session-abort.test.ts`, action "stop", passes on nas (2026-12-30). The SDK files were edited by hand in the generator's form.
 - On m4max, on `ecb22fd9d4`: `prompt.test.ts` 249 pass; compaction and message-v2 127; pause and approved-action 99; pause-refusal and async-snapshot 14; processor-effect and live-events-processor 23; run-state and exact-owner-fence 47; ACP service-session and event 59; `run` queue and transport 46; httpapi-session and httpapi-exact-abort 84. `bun typecheck` clean in `packages/opencode`.
 - Seven rules of `b55280164c`, and seven changes of the two fixes after it, were taken out one at a time; each made a test for it fail. No test covers the `dispose` guard or that `opencode run` and ACP send `endsTurn`.
 - Older readers, run: the installed `1.19.6-vt-1066` opened a database with both fields, listed the messages, kept the session paused, held a prompt and answered it after the unpause. Vibeterm's `_lib/session-pause/record.ts` reads such a pause as paused.

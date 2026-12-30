@@ -35,6 +35,7 @@ The fork coordinator found 79 subagents, paused by a restart a day earlier, that
 | `d7a531970c` | 2026-12-23 | An unpaused root releases only the newest pause; the limit counts from the last release; the TUI names skipped subagents | `releaseInherited`, `RELEASE_STALL_MS`, `RELEASE_LIMIT_MS` in `prompt.ts`; `inherited` in `pause.ts`; `pauseAction` in `packages/tui/src/component/prompt/index.tsx` |
 | `7901e4ac38` | 2026-12-25 | One stuck subagent no longer keeps the older ones paused | `newest` in `releaseInherited` in `prompt.ts` |
 | `c95c9fb0d5` | 2026-12-26 | Nor does one under maintenance, which made the whole unpause fail | the same |
+| the commit that adds this row | 2026-12-30 | The same for the ones that hold the lifted pause: linked resubmission had put a read of the subagent before the point where a failure is caught, so one under maintenance ended the unpause halfway | `attempt` in `releaseInherited` in `prompt.ts` |
 
 ## Verification
 

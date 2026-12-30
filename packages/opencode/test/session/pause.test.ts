@@ -2630,6 +2630,26 @@ for (const [stuck, change] of [
   )
 }
 
+it.instance("a subagent under maintenance does not keep the unpause from the ones that hold the same pause", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const { db } = yield* Database.Service
+    const root = ctx.chat.id
+    yield* Effect.forEach(["One", "Two"], (title) => ctx.sessions.create({ parentID: root, title }))
+    const { pause } = yield* ctx.prompt.pause({ sessionID: root, source: { kind: "tui" } })
+    // The one the unpause comes to first.
+    const [stuck, other] = yield* ctx.pauses.inherited(root, pause)
+    yield* db.run(sql`insert into session_maintenance_fence values(${stuck!}, 'fixture', 'replace')`).pipe(Effect.orDie)
+
+    expect(yield* ctx.prompt.unpause({ sessionID: root, source: { kind: "tui" } })).toMatchObject({ changed: true, skipped: 1 })
+    expect(yield* ctx.pauses.get(root)).toBeUndefined()
+    expect(yield* ctx.pauses.get(other!)).toBeUndefined()
+    const left = yield* db.select({ metadata: SessionTable.metadata }).from(SessionTable).where(eq(SessionTable.id, stuck!)).get()
+      .pipe(Effect.orDie)
+    expect(left?.metadata?.pause).toMatchObject({ root, at: pause.at })
+  }),
+)
+
 for (const lift of ["unpause", "prompt on another model"] as const) {
   it.instance(`a caller that goes away during its ${lift} leaves no subagent paused`, () =>
     Effect.gen(function* () {

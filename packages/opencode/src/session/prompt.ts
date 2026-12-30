@@ -3037,7 +3037,8 @@ const layer = Layer.effect(
       const own = lifted ?? (yield* newest)
       if (!own) return { released, skipped: 0 }
       ParkedChildRecovery.ownStart()
-      // Answers whether the subagent is dealt with. One that cannot get the write lock must not keep the rest paused.
+      // Answers whether the subagent is dealt with. One that cannot get the write lock, or cannot even be read, must not
+      // keep the rest paused.
       const attempt = Effect.fnUntraced(function* (id: SessionID) {
         const gone = yield* runnerJudge(id, yield* pauses.get(id))
         const release = pauses.mutate({ sessionID: id }, (current) =>
@@ -3079,12 +3080,13 @@ const layer = Layer.effect(
               over: pause.state === "paused" || (pause.runner !== undefined && gone(pause.runner)) })
             return true
           }),
-          Effect.catchCause((cause) =>
-            Effect.logWarning("subagent not released", { "session.id": id, root: sessionID, cause: Cause.pretty(cause) }).pipe(
-              Effect.as(false),
-            )),
         )
-      })
+      }, (work, id) => work.pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("subagent not released", { "session.id": id, root: sessionID, cause: Cause.pretty(cause) }).pipe(
+            Effect.as(false),
+          )),
+      ))
       // Each waits its turn for the write lock, and the caller for all of them. A slow release goes on as long as it
       // gets somewhere: no other one is started once none succeeded for a while, or the whole took too long.
       const started = yield* Clock.currentTimeMillis
