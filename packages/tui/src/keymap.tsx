@@ -366,6 +366,9 @@ export function useCommandShortcut(command: string): Accessor<string> {
   )
 }
 
+/** The payload of a command run as `/name` from the prompt, which the palette and key bindings do not send. */
+export const SLASH_COMMAND = Symbol("slash command")
+
 export function useCommandSlashes(): Accessor<readonly CommandSlashEntry[]> {
   const keymap = useOpencodeKeymap()
   const entries = useKeymapSelector((keymap: OpenTuiKeymap) =>
@@ -392,7 +395,7 @@ export function useCommandSlashes(): Accessor<readonly CommandSlashEntry[]> {
         aliases: Array.isArray(slashAliases)
           ? slashAliases.filter((alias): alias is string => typeof alias === "string").map((alias) => `/${alias}`)
           : undefined,
-        onSelect: () => keymap.dispatchCommand(entry.command.name),
+        onSelect: () => keymap.dispatchCommand(entry.command.name, { payload: SLASH_COMMAND }),
       }
     }),
   )

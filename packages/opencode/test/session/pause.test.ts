@@ -14,6 +14,7 @@ import path from "path"
 import { Busy } from "@/busy"
 import { DatabaseTransaction } from "@opencode-ai/core/database/transaction"
 import os from "os"
+import { pathToFileURL } from "node:url"
 import { Agent as AgentSvc } from "../../src/agent/agent"
 import { BackgroundJob } from "@/background/job"
 import { GlobalBus, type GlobalEvent } from "@/bus/global"
@@ -721,7 +722,9 @@ const idle = (sessionID: SessionID) =>
  * A turn whose first response asks for three tool calls, paused while that response streams. Returns once the
  * turn has stopped at the step boundary with the three calls deferred.
  */
-const pausedWithThreeCalls = Effect.fn("test.pausedWithThreeCalls")(function* () {
+const pausedWithThreeCalls = Effect.fn("test.pausedWithThreeCalls")(function* (
+  origin: Promise<"human" | undefined> = Promise.resolve(undefined),
+) {
   const ctx = yield* setup()
   const file = path.join(ctx.directory, "notes.txt")
   yield* (yield* FSUtil.Service).writeWithDirs(file, "read me words")
@@ -736,7 +739,12 @@ const pausedWithThreeCalls = Effect.fn("test.pausedWithThreeCalls")(function* ()
   )
   const turn = yield* ctx.prompt.prompt(text(ctx.chat.id, "do the work")).pipe(Effect.forkChild)
   yield* awaitWithTimeout(ctx.llm.wait(1), "the first step never reached the model", "60 seconds")
-  const paused = yield* ctx.prompt.pause({ sessionID: ctx.chat.id, source: { kind: "tui" }, reason: "testing" })
+  const paused = yield* ctx.prompt
+    .pause({ sessionID: ctx.chat.id, source: { kind: "tui" }, reason: "testing" })
+    .pipe(
+      Effect.provideService(SessionPrompt.HumanSubmission, { sessionID: ctx.chat.id, pauseAction: "pause", origin }),
+      (pause) => awaitWithTimeout(pause, "the pause waited for its measurement", "30 seconds"),
+    )
   expect(paused.changed).toBe(true)
   expect(paused.pause.state).toBe("pending")
   yield* Deferred.succeed(gate, undefined)
@@ -850,6 +858,53 @@ it.instance(
   { git: true },
   240_000,
 )
+
+for (const measurement of ["comes after the turn stopped", "fails"] as const) {
+  it.instance(
+    `a TUI pause whose measurement ${measurement} stops the turn at its next step all the same`,
+    () =>
+      Effect.gen(function* () {
+        const origin = Promise.withResolvers<"human" | undefined>()
+        if (measurement === "fails") {
+          origin.promise.catch(() => {})
+          origin.reject(new Error("no measurement"))
+        }
+        const ctx = yield* pausedWithThreeCalls(origin.promise)
+        const sessionID = ctx.chat.id
+        expect(yield* ctx.llm.calls).toBe(1)
+        const notice = ctx.sessions.messages({ sessionID }).pipe(
+          Effect.map((messages) =>
+            messages.flatMap((message) => message.parts).find(
+              (part): part is SessionV1.TextPart => part.type === "text" && part.metadata?.pause?.action === "pause",
+            ),
+          ),
+        )
+        const written = yield* notice
+        if (!written) throw new Error("the pause left no notice")
+        expect(written.metadata?.pause.source).toStrictEqual({ kind: "tui", origin: "unknown" })
+        if (measurement === "fails") return
+
+        origin.resolve("human")
+        const amended = yield* pollWithTimeout(
+          notice.pipe(Effect.map((part) => (part?.metadata?.pause.source.origin === "human" ? part : undefined))),
+          "the notice never got its origin",
+          "15 seconds",
+        )
+        // Nothing but the origin changes: not what the notice says, nor the pause that others match by its source.
+        const pause = written.metadata?.pause
+        expect(amended).toEqual({ ...written, metadata: { pause: { ...pause, source: { kind: "tui", origin: "human" } } } })
+        expect((yield* ctx.pauses.get(sessionID))?.source).toStrictEqual({ kind: "tui" })
+
+        yield* ctx.llm.text("all three ran")
+        yield* ctx.prompt.unpause({ sessionID, source: { kind: "tui" } })
+        yield* ctx.llm.wait(2)
+        yield* idle(sessionID)
+        expect(JSON.stringify((yield* ctx.llm.inputs)[1])).not.toContain("in the TUI")
+      }),
+    { git: true },
+    240_000,
+  )
+}
 
 /*
  * A session transfer or move that waits for `paused` reads the step whole: the step-finish snapshot and the patch
@@ -1769,6 +1824,46 @@ it.instance(
   { git: true },
   120_000,
 )
+
+for (const origin of ["human", "machine", undefined] as const) {
+  it.instance(`automatic API unpause records a hook's ${origin ?? "unknown"} prompt origin only if it is machine`, () =>
+    Effect.gen(function* () {
+      const { directory } = yield* TestInstance
+      const messageID = MessageID.ascending()
+      const plugin = path.join(directory, "prompt-origin.js")
+      const fs = yield* FSUtil.Service
+      yield* fs.writeWithDirs(plugin, `export default async () => ({
+        "chat.message": async (input, output) => {
+          if (input.messageID === ${JSON.stringify(messageID)}) {
+            output.vibetermPausePromptOrigin = ${JSON.stringify(origin)}
+          }
+        },
+      })`)
+      const ctx = yield* setup({ plugin: [pathToFileURL(plugin).href] })
+      const sessionID = ctx.chat.id
+      yield* ctx.prompt.pause({ sessionID })
+      yield* ctx.llm.text("answer to the unpausing prompt")
+      const input = {
+        ...text(sessionID, "unpausing prompt", { messageID, unpause: true }),
+        vibetermPausePromptOrigin: "machine",
+        parts: [{ type: "text" as const, text: "unpausing prompt", metadata: { vibetermPausePromptOrigin: "machine" } }],
+      }
+
+      yield* ctx.prompt.prompt(input)
+
+      const notices = (yield* ctx.sessions.messages({ sessionID })).flatMap((message) =>
+        message.parts.filter(
+          (part): part is SessionV1.TextPart => part.type === "text" && part.metadata?.pause?.action === "unpause",
+        ),
+      )
+      expect(notices).toHaveLength(1)
+      const [notice] = notices
+      expect(notice?.ignored).toBe(true)
+      expect(notice?.text).toEndWith("Unpaused by the API (prompt).")
+      expect(notice?.metadata?.pause.source).toStrictEqual({ kind: "api", client: "prompt", ...(origin === "machine" && { origin }) })
+    }),
+  )
+}
 
 it.instance("a transfer during prompt preparation leaves the pause and armed revert unchanged", () =>
   Effect.gen(function* () {

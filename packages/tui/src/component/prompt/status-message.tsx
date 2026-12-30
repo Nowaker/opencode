@@ -1,4 +1,4 @@
-import { TextAttributes, type RGBA, type TextRenderable } from "@opentui/core"
+import { TextAttributes, type MouseEvent, type RGBA, type TextRenderable } from "@opentui/core"
 import { createEffect, createMemo, createSignal } from "solid-js"
 import { useClipboard } from "../../context/clipboard"
 import { useTheme } from "../../context/theme"
@@ -60,7 +60,7 @@ export function StatusMessage(props: { title: string; text: string; full?: strin
 }
 
 // A control in the status row, drawn like the focused button of a dialog.
-export function StatusButton(props: { label: string; onPress: () => void }) {
+export function StatusButton(props: { label: string; onPress: (event: MouseEvent) => void }) {
   const { theme } = useTheme()
   return (
     <box
@@ -68,7 +68,7 @@ export function StatusButton(props: { label: string; onPress: () => void }) {
       paddingLeft={1}
       paddingRight={1}
       backgroundColor={theme.primary}
-      {...onClick(() => props.onPress())}
+      {...onClick((event: MouseEvent) => props.onPress(event))}
     >
       <text fg={theme.selectedListItemText} wrapMode="none">
         {props.label}

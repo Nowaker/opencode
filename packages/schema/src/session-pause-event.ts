@@ -16,6 +16,19 @@ export const Source = Schema.Struct({
   client: optional(Schema.String),
 }).annotate({ identifier: "SessionPauseSource" })
 
+export interface NoticeSource extends Schema.Schema.Type<typeof NoticeSource> {}
+export const NoticeSource = Schema.Struct({
+  ...Source.fields,
+  /**
+   * Who acted, as far as the engine has proof. A prompt that lifts a pause has `human` or `machine`, and only when
+   * proven. A TUI action always has it, so that it differs from a notice an older engine wrote. It is written as
+   * `unknown`, which does not mean that it was not a person, and changes once if the TUI measured the key or click: to
+   * `human`, or to `untrusted` when tmux recorded that it did not come from a terminal of its own, as with `send-keys`
+   * or typing through another tmux.
+   */
+  origin: optional(Schema.Literals(["human", "machine", "untrusted", "unknown"])),
+}).annotate({ identifier: "SessionPauseNoticeSource" })
+
 /** A prompt that arrived while the session was paused and waits for unpause. */
 export interface Held extends Schema.Schema.Type<typeof Held> {}
 export const Held = Schema.Struct({

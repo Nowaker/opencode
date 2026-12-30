@@ -144,6 +144,7 @@ export async function whileRunning(
   const lookups: string[] = []
   const streams: URL[] = []
   const posts = queue<HeldPrompt>()
+  const unanswered: ((response: Response) => void)[] = []
   const reads = queue<HeldRead>()
   const loads = queue<Held>()
   const attaches = queue<URL>()
@@ -185,6 +186,7 @@ export async function whileRunning(
       const sent: Sent = await request.clone().json()
       prompts.push(sent)
       const post = withhold(url)
+      unanswered.push(post.answer)
       posts.put({ ...post.held, sent })
       return post.response
     }
@@ -354,6 +356,8 @@ export async function whileRunning(
     } finally {
       timers.release()
       api.keymap.dispatchCommand("app.exit")
+      // The app gives a prompt still being sent time to be stored, on a timer held here. The server ends that wait.
+      unanswered.forEach((answer) => answer(new Response(null, { status: 503 })))
       await task
     }
   } finally {
@@ -388,7 +392,7 @@ function withhold(url: URL) {
       await turn()
     },
   }
-  return { response: response.promise, held }
+  return { response: response.promise, answer: response.resolve, held }
 }
 
 // Hands withheld requests to the test in arrival order, whether the test asks before or after one arrives.

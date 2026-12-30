@@ -559,16 +559,19 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       return true
     })
 
+    const promptInput = (sessionID: SessionID, payload: typeof PromptPayload.Type) => ({
+      ...payload,
+      sessionID,
+      parts: payload.parts.map((part) => SessionPause.withoutClaimedOrigin(part)),
+    })
+
     const prompt = Effect.fn("SessionHttpApi.prompt")(function* (ctx: {
       params: { sessionID: SessionID }
       payload: typeof PromptPayload.Type
     }) {
       yield* requireSession(ctx.params.sessionID)
       const message = yield* promptSvc
-        .prompt({
-          ...ctx.payload,
-          sessionID: ctx.params.sessionID,
-        })
+        .prompt(promptInput(ctx.params.sessionID, ctx.payload))
         .pipe(SessionError.mapPromptRequest)
       return HttpServerResponse.stream(Stream.make(JSON.stringify(message)).pipe(Stream.encodeText), {
         contentType: "application/json",
@@ -582,8 +585,11 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       yield* requireSession(ctx.params.sessionID)
       const admission = yield* Deferred.make<void, SessionPrompt.AdmissionError>()
       const client = yield* SessionError.archiveClient
-      yield* promptSvc.prompt({ ...ctx.payload, sessionID: ctx.params.sessionID }, admission).pipe(
+      const request = yield* HttpServerRequest.HttpServerRequest
+      const attempt = request.headers[SessionPrompt.InboxPromptAttemptHeader]
+      yield* promptSvc.prompt(promptInput(ctx.params.sessionID, ctx.payload), admission).pipe(
         Effect.provideService(SessionArchive.Client, client),
+        Effect.provideService(SessionPrompt.InboxPromptAttempt, attempt ? { admission, value: attempt } : undefined),
         Effect.catchTag("ProtectedMessageHistoryError", (error) => Deferred.fail(admission, error)),
         Effect.onError((cause) => Deferred.failCause(admission, Cause.die(Cause.squash(cause)))),
         Effect.catchCause((cause) =>

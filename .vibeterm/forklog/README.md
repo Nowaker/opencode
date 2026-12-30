@@ -60,6 +60,8 @@ carries every feature forward unchanged. That commit includes the full
 - [Temporary files go to $TMPDIR, on every machine](./features/2026-12-28-private-temp-folder.md)
 - [Background notices that carry no marker in their text](./features/2026-12-26-background-notice-form.md)
 - [A Claude fast mode step shows and costs the speed it really ran at](./features/2026-12-26-fast-mode-effective-speed.md)
+- [The notice of /pause, /unpause and /discard says whether a person's key was proven](./features/2026-12-26-tui-pause-origin.md)
+- [The notice of an unpause by a prompt says whether a person or a machine sent it](./features/2026-12-21-unpause-prompt-origin.md)
 - [A stored command or /compact waits until a step answers it](./features/2026-12-23-stored-tasks-wait.md)
 - [An agent or model picked by hand stays until a prompt is sent on it](./features/2026-12-24-hand-pick-stays.md)
 - [TUI plugins can require() their own modules](./features/2026-12-23-plugin-require.md)
