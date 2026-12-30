@@ -8,6 +8,7 @@ import {
   CliRenderEvents,
   RenderableEvents,
   type KeyEvent,
+  type InputRenderable,
   type Renderable,
 } from "@opentui/core"
 import type { CommandContext } from "@opentui/keymap"
@@ -51,6 +52,7 @@ import { serverAnswer, usePromptAdmission, type FailedRun, type Refusal, type Se
 import { withoutFences, type SubmitKey } from "../../prompt/human-submission"
 import { mergeFailedPrompt, type FailedPromptPlace } from "../../prompt/merge"
 import { Identifier } from "@opencode-ai/core/id/id"
+import { DialogSessionTitleModel } from "../dialog-session-title-model"
 import { DialogStash } from "../dialog-stash"
 import { DialogPaste } from "../dialog-paste"
 import { DialogPasteOptions, type PasteOrigin, type PasteResult } from "../dialog-paste-options"
@@ -68,6 +70,7 @@ import type {
   SessionStatus,
 } from "@opencode-ai/sdk/v2"
 import { Locale } from "../../util/locale"
+import * as Model from "../../util/model"
 import { AgentDisplay } from "../../util/agent-display"
 import { displayPath } from "../../runtime"
 import { errorMessage } from "../../util/error"
@@ -121,6 +124,7 @@ import { TuiLayout } from "../../layout"
 import { isDerivedInput, isMachineInput, isShellInput, sameStamp } from "@opencode-ai/core/v1/derived-input"
 import { AutomaticInput } from "../../routes/session/automatic-input"
 import { PromptFrame } from "./frame"
+import { createSessionTitle, SessionTitleField, type SessionTitleDraft } from "./session-title"
 import { InstantPrompt } from "../../instant"
 import { InstantCaret } from "../../instant/caret"
 import { InstantCache } from "../../instant/cache"
@@ -190,14 +194,15 @@ export type PromptRef = {
     readonly ready: boolean
     readonly busy?: boolean
     submit?(expected: { input: string; parts: number }, typed?: boolean): void
+    readonly acceptsTitle?: boolean
     presetPromptOptions?(take: TakePromptOptions): void
     caret?(): TuiComposerCaret
     place?(caret: TuiComposerCaret): void
   }
   focused: boolean
-  current: PromptInfo & { promptOptions?: TuiPromptOptions }
+  current: PromptInfo & { promptOptions?: TuiPromptOptions } & SessionTitleDraft
   /** With `holdEnter`, Enter does not send the text until another key is pressed or the text changes. */
-  set(prompt: PromptInfo & { promptOptions?: TuiPromptOptions }, options?: { holdEnter?: boolean }): void
+  set(prompt: PromptInfo & { promptOptions?: TuiPromptOptions } & SessionTitleDraft, options?: { holdEnter?: boolean }): void
   reset(): void
   blur(): void
   focus(): void
@@ -321,6 +326,7 @@ let lastPaste: { input: string; origin: PasteOrigin } | undefined
 
 export function Prompt(props: PromptProps) {
   const subagent = useContext(SubagentPlace)
+  const offered = useContext(PromptSpace)
   let input: PromptTextareaRenderable
   let anchor: BoxRenderable
   const [inputTarget, setInputTarget] = createSignal<TextareaRenderable | undefined>()
@@ -869,6 +875,51 @@ export function Prompt(props: PromptProps) {
     interrupt: 0,
   })
 
+  // Rows the prompt takes around its text area, measured once it is laid out: the status row can
+  // wrap. Sizes change one renderable at a time during a layout pass, so it reads them after it. The
+  // text's rows wait as well: the editor counts them anew only once its own event is over.
+  const [chrome, setChrome] = createSignal(TuiLayout.promptChromeRows(1))
+  const measureChrome = () =>
+    queueMicrotask(() => {
+      if (!anchor || !input || anchor.isDestroyed || input.isDestroyed || props.visible === false) return
+      setChrome(anchor.height - input.height)
+      setTextLines(input.editorView.measureForDimensions(input.width, dimensions().height)?.lineCount ?? 1)
+    })
+  // The home prompt (no session) takes the home.prompt_* heights, falling back to prompt.*.
+  const rows = createMemo(() => {
+    const space = offered()
+    return TuiLayout.promptRows({
+      min: (props.sessionID ? undefined : tuiConfig.home?.prompt_min_height) ?? tuiConfig.prompt?.min_height,
+      max: (props.sessionID ? undefined : tuiConfig.home?.prompt_max_height) ?? tuiConfig.prompt?.max_height,
+      terminalHeight: dimensions().height,
+      space: space === undefined ? undefined : space - chrome(),
+      keep: props.sessionID ? TuiLayout.Session.transcriptMinRows : 0,
+    })
+  })
+
+  // The title of the session this prompt will start, a field above it on the home screen.
+  const sessionTitle = createSessionTitle({
+    enabled: () => !props.sessionID && tuiConfig.home?.session_title === true,
+    text: () => (store.prompt.input ? submittedText() : ""),
+    directory: newSessionDirectory,
+    closed: sealed,
+  })
+  const [titleField, setTitleField] = createSignal<InputRenderable>()
+  // Which of the two the keyboard goes back to after a dialog.
+  const [writingTitle, setWritingTitle] = createSignal(false)
+  // Rows the text wraps to, which the text area is as tall as within its bounds. The height it is drawn with says
+  // less: on a screen too short for the title and the prompt it is already squeezed.
+  const [textLines, setTextLines] = createSignal(1)
+  const titleShown = createMemo(() => {
+    if (props.sessionID || !tuiConfig.home?.session_title) return false
+    const text = Math.min(Math.max(textLines(), rows().min), rows().max)
+    return TuiLayout.sessionTitleFits({ space: offered(), prompt: chrome() + text })
+  })
+
+  createEffect(() => {
+    if (!titleShown()) setWritingTitle(false)
+  })
+
   function typingBuffer(): TypingBuffer {
     const text = input.plainText
     const offset = (cell: number) => input.getTextRange(0, cell).length
@@ -1165,6 +1216,35 @@ export function Prompt(props: PromptProps) {
           clearPrompt()
           dialog.clear()
         },
+      },
+      {
+        title: "Name the new session",
+        desc: "Go to the title field above the prompt",
+        name: "session.rename",
+        category: "Session",
+        enabled: titleShown(),
+        run: () => {
+          dialog.clear()
+          setWritingTitle(true)
+        },
+      },
+      {
+        title: "Generate the new session's title",
+        desc: "From the prompt's text so far",
+        name: "session.title.generate",
+        category: "Session",
+        enabled: titleShown() && sessionTitle.configured() !== undefined && !sessionTitle.empty(),
+        run: () => {
+          sessionTitle.generate()
+          dialog.clear()
+        },
+      },
+      {
+        title: "Model for the new session's title",
+        name: "session.title.model",
+        category: "Session",
+        enabled: titleShown() && sessionTitle.configured() !== undefined,
+        run: () => dialog.replace(() => <DialogSessionTitleModel state={sessionTitle} />),
       },
       {
         title: "Submit prompt",
@@ -1481,6 +1561,8 @@ export function Prompt(props: PromptProps) {
       "session.pause",
       "workspace.set",
       "session.move",
+      // The session's screen has its own command of this name for a session that exists.
+      ...(props.sessionID ? [] : ["session.rename"]),
     ]),
   }))
 
@@ -1526,6 +1608,8 @@ export function Prompt(props: PromptProps) {
   const handoffRevision = createMemo<number>((previous) => {
     trackPrompt(store.prompt)
     store.mode
+    sessionTitle.title()
+    sessionTitle.chosen()
     return previous + 1
   }, 0)
   // The edit buffer counts its caret in terminal cells, so a wide glyph or a tab
@@ -1583,6 +1667,7 @@ export function Prompt(props: PromptProps) {
           }
           void submit({ expected, skipDuplicateGuard: true })
         },
+        acceptsTitle: !props.sessionID && tuiConfig.home?.session_title === true,
         // A composer's preset fills the visible control, where later edits keep it and the person can change it.
         presetPromptOptions(take: TakePromptOptions) {
           const preset = take()
@@ -1603,6 +1688,7 @@ export function Prompt(props: PromptProps) {
         mode: store.mode,
         draftID: typing.draftID,
         ...(Object.keys(options).length > 0 && { promptOptions: options }),
+        ...(!props.sessionID && sessionTitle.draft()),
       }
     },
     focus() {
@@ -1618,7 +1704,8 @@ export function Prompt(props: PromptProps) {
       whileOpen(() => {
         typing.replace(prompt.draftID, prompt.draftID === typing.draftID ? undefined : "replaced")
         input.setText(prompt.input)
-        const { promptOptions, ...info } = prompt
+        const { promptOptions, title, titleModel, ...info } = prompt
+        sessionTitle.restore({ title, titleModel })
         setStore("prompt", info)
         if (prompt.mode !== undefined) setStore("mode", prompt.mode)
         if (promptOptions !== undefined) setPromptOptions(readPromptOptions(promptOptions))
@@ -1638,6 +1725,7 @@ export function Prompt(props: PromptProps) {
         })
         setStore("extmarkToPartIndex", new Map())
         setPromptOptions({})
+        sessionTitle.clear()
       })
     },
     submit(startup) {
@@ -1661,8 +1749,15 @@ export function Prompt(props: PromptProps) {
 
   createEffect(() => {
     if (!input || input.isDestroyed) return
+    const field = writingTitle() ? titleField() : undefined
     if (props.visible === false || props.focusSuspended || dialog.stack.length > 0 || disabled()) {
       if (input.focused) input.blur()
+      if (field?.focused) field.blur()
+      typingFocus()
+      return
+    }
+    if (field) {
+      if (!field.focused) field.focus()
       typingFocus()
       return
     }
@@ -2450,10 +2545,14 @@ export function Prompt(props: PromptProps) {
       if (move.pending() && !directory) return false
       finishMoveProgress = Boolean(move.progress())
 
+      // A title still being written is left to the engine, which writes one after the first prompt.
+      sessionTitle.cancel()
+      const named = sessionTitle.draft()
       const res = await sdk.client.session.create({
         directory,
         workspace: workspaceID,
-        title: initialSessionTitle,
+        title: named.title ?? initialSessionTitle,
+        titleModel: named.titleModel,
         agent: pick.agent,
         model: {
           providerID: pick.model.providerID,
@@ -2653,6 +2752,7 @@ export function Prompt(props: PromptProps) {
     })
     setStore("extmarkToPartIndex", new Map())
     setPromptOptions({})
+    sessionTitle.clear()
     props.onSubmit?.()
 
     // temporary hack to make sure the message is sent
@@ -3004,6 +3104,7 @@ export function Prompt(props: PromptProps) {
       setStore("prompt", { input: text, parts: [] })
       InstantCaret.place(input, caret, selection)
       setPromptOptions(readPromptOptions(request.promptOptions))
+      if (!props.sessionID) sessionTitle.restore(request)
       setStartupDraft(request)
     } finally {
       importingStartup = false
@@ -3531,6 +3632,10 @@ export function Prompt(props: PromptProps) {
     keymap.dispatchCommand(command)
   })
 
+  const titleModelLabel = () => {
+    const model = sessionTitle.configured()
+    return model && Model.label(sync.data.provider, model.providerID, model.modelID, tuiConfig.model_label)
+  }
   createEffect(() => {
     const selection = startupSelection()
     const agent = local.agent.current()
@@ -3569,7 +3674,14 @@ export function Prompt(props: PromptProps) {
       },
       shortcuts: { agents: agentShortcut(), commands: paletteShortcut() },
       directory: paths.cwd,
-      entry: props.sessionID ? { branch: sync.data.vcs?.branch } : { ...selected, branch: sync.data.vcs?.branch },
+      entry: props.sessionID
+        ? { branch: sync.data.vcs?.branch }
+        : {
+            ...selected,
+            branch: sync.data.vcs?.branch,
+            // Until the engine has answered, the name from the last start stays.
+            ...(sessionTitle.answered() !== undefined && { titleModel: titleModelLabel() }),
+          },
       session:
         props.sessionID && session
           ? {
@@ -3617,26 +3729,6 @@ export function Prompt(props: PromptProps) {
         : local.agent.current()
     return busyIndicator(tuiConfig.busy_indicator, agent ? local.agent.color(agent.name) : theme.border)
   })
-  // Rows the prompt takes around its text area, measured once it is laid out: the status row can
-  // wrap. Sizes change one renderable at a time during a layout pass, so it reads them after it.
-  const [chrome, setChrome] = createSignal(TuiLayout.promptChromeRows(1))
-  const measureChrome = () =>
-    queueMicrotask(() => {
-      if (!anchor || !input || anchor.isDestroyed || input.isDestroyed || props.visible === false) return
-      setChrome(anchor.height - input.height)
-    })
-  // The home prompt (no session) takes the home.prompt_* heights, falling back to prompt.*.
-  const offered = useContext(PromptSpace)
-  const rows = createMemo(() => {
-    const space = offered()
-    return TuiLayout.promptRows({
-      min: (props.sessionID ? undefined : tuiConfig.home?.prompt_min_height) ?? tuiConfig.prompt?.min_height,
-      max: (props.sessionID ? undefined : tuiConfig.home?.prompt_max_height) ?? tuiConfig.prompt?.max_height,
-      terminalHeight: dimensions().height,
-      space: space === undefined ? undefined : space - chrome(),
-      keep: props.sessionID ? TuiLayout.Session.transcriptMinRows : 0,
-    })
-  })
   // A click on a paste placeholder opens its text; the press has already put the caret there.
   const pasteClick = onClick(() => {
     if (!disabled()) openPaste()
@@ -3645,10 +3737,24 @@ export function Prompt(props: PromptProps) {
 
   return (
     <>
+      {/* Hidden, not removed, where it does not fit: it keeps its place in the text and its undo. */}
+      <Show when={!props.sessionID && tuiConfig.home?.session_title}>
+        <SessionTitleField
+          state={sessionTitle}
+          visible={titleShown()}
+          disabled={disabled()}
+          suspended={dialog.stack.length > 0}
+          onFocus={() => setWritingTitle(true)}
+          onLeave={() => setWritingTitle(false)}
+          ref={setTitleField}
+        />
+      </Show>
       <box
         ref={(r: BoxRenderable) => (anchor = r)}
         visible={props.visible !== false}
         width="100%"
+        // Squeezed by the title above it, the prompt would measure too small to tell that the title has to go.
+        flexShrink={titleShown() ? 0 : 1}
         onSizeChange={measureChrome}
       >
         <PromptFrame color={borderHighlight()}>
@@ -3670,6 +3776,7 @@ export function Prompt(props: PromptProps) {
               if (edited || !(startupDraft() || startupTaken)) auto()?.onInput(value)
               syncExtmarksWithPromptParts()
               setCursorVersion((value) => value + 1)
+              measureChrome()
               observeUndo()
             }}
             onCursorChange={() => {
@@ -3770,6 +3877,7 @@ export function Prompt(props: PromptProps) {
                 r[method] = () => typing.capture(original)
               }
               r.on(RenderableEvents.FOCUSED, typingFocus)
+              r.on(RenderableEvents.FOCUSED, () => setWritingTitle(false))
               r.on(RenderableEvents.BLURRED, typingFocus)
               Object.assign(r, {
                 getClipboardText: (text: string) => expandPastedTextPlaceholders(text, store.prompt.parts),

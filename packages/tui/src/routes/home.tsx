@@ -49,6 +49,7 @@ export function Home() {
       height,
       logo: logoHeight() || logo.left.length,
       notice: notice(),
+      sessionTitle: tuiConfig.home?.session_title,
     })
   })
   const position = () => tuiConfig.home?.prompt_position ?? "middle"

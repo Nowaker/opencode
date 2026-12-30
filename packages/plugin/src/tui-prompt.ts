@@ -28,6 +28,8 @@ export type TuiComposerSnapshot = {
   readonly busy?: boolean
   /** The mounted composer honors `replace({ promptOptions })` for its next submit. */
   readonly acceptsPromptOptions?: true
+  /** The mounted composer has a title field for the session it will start, which `replace({ title, titleModel })` fills. */
+  readonly acceptsTitle?: true
 }
 
 export type TuiComposerGuard = {
@@ -64,6 +66,9 @@ export type TuiComposerDraft = Pick<TuiComposerSnapshot, "generation" | "revisio
   parts: TuiPromptInfo["parts"]
   /** The choices made in the composer's prompt-options control; absent when none differs from its default. */
   promptOptions?: TuiPromptOptions
+  /** The title for the session the home prompt will start, and the model picked to write it; absent while empty. */
+  title?: string
+  titleModel?: { providerID: string; modelID: string }
   /** Null when the composer cannot report its caret. Moving the caret does not advance `revision`. */
   caret: TuiComposerCaret | null
 }
@@ -320,6 +325,9 @@ export type TuiComposerApi = {
    * `promptOptions` sets the composer's prompt-options control to exactly these choices (`{}` resets it to the
    * defaults), which its next submit sends; omitted, the control keeps its choices. A composer whose snapshot lacks
    * `acceptsPromptOptions` answers `not-ready` to a request that has them.
+   * `title` and `titleModel` fill the title field of a composer whose snapshot has `acceptsTitle`; any other, and an
+   * older host, ignores them. Omitted, the field keeps its text and model; a `title`, even an empty one, without a
+   * `titleModel` goes back to the configured model.
    */
   replace(request: TuiComposerGuard & {
     text: string
@@ -328,6 +336,8 @@ export type TuiComposerApi = {
     draftID?: string
     mode?: "normal" | "shell"
     promptOptions?: TuiPromptOptions
+    title?: string
+    titleModel?: { providerID: string; modelID: string }
   }): TuiComposerResult
   /** A submitted receipt acknowledges invocation, not server admission. */
   /**

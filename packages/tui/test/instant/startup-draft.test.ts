@@ -62,6 +62,40 @@ test("a commit in the ownership gap reaches the successor and arms exactly once 
   expect(gap.editor.queued).toBeUndefined()
 })
 
+test("a title for the new session comes with the draft and shows above the prompt, and a malformed one refuses the draft", async () => {
+  await using tmp = await tmpdir()
+  const titled = { title: "Fix the cache", titleModel: { providerID: "provider", modelID: "small" } }
+  const home = fixture(
+    tmp.path,
+    InstantSession.create({ ...init, config: { ...init.config, homeSessionTitle: true } }),
+    transfer(tmp.path, null),
+  )
+  home.request({ ...offer, ...titled, sessionID: null, titleModel: { providerID: "a/b", modelID: "small" } })
+  home.start()?.()
+  expect(fs.existsSync(path.join(tmp.path, "startup-draft.receipt.json"))).toBe(false)
+  home.request({ ...offer, ...titled, sessionID: null })
+  expect(home.receive()).toMatchObject({ phase: "offer", status: "accepted" })
+  expect(home.editor.state().draft?.draft).toMatchObject(titled)
+  const rows = home.editor.compute(80, 24).grid.map((row) => row.map((cell) => cell.ch).join(""))
+  expect(rows.find((row) => row.includes("│"))).toContain("Fix the cache")
+})
+
+test("a click on the title field, its model or its button is run once the TUI has loaded", () => {
+  const editor = InstantSession.create({
+    ...init, config: { ...init.config, homeSessionTitle: true }, entry: { titleModel: "Small One", at: 0 },
+  })
+  const rows = editor.compute(80, 24).grid.map((row) => row.map((cell) => cell.ch).join(""))
+  const y = rows.findIndex((row) => row.includes("│"))
+  for (const [text, action] of [
+    ["Title (optional)", "session.rename"], ["Small One", "session.title.model"], ["Generate now", "session.title.generate"],
+  ]) {
+    const at = { type: "mouse" as const, button: 0, x: rows[y].indexOf(text), y }
+    editor.pointer({ ...at, action: "press" })
+    editor.pointer({ ...at, action: "release" })
+    expect(editor.action).toBe(action)
+  }
+})
+
 test("a competing commit preserves independent Enter on the edited destination", async () => {
   await using tmp = await tmpdir()
   const worker = fixture(tmp.path)

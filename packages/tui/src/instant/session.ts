@@ -140,6 +140,7 @@ export function create(init: Init, state?: State, host: { copy?: (text: string) 
       placeholder: init.session
         ? ""
         : TuiLayout.promptPlaceholder("normal", TuiLayout.HomePlaceholders.normal[init.placeholder]),
+      title: draft?.draft.title,
       scroll,
       queued: !!queued,
       action: clicked,
