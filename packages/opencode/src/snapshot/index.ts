@@ -282,7 +282,11 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
           return yield* Effect.gen(function* () {
             const folder = yield* fs.makeTempDirectoryScoped({ prefix: "opencode-ignore-" })
             for (let from = 0; from < names.length; from += 100) {
-              const tree = yield* git(args(["ls-tree", "-z", snapshot, "--", ...names.slice(from, from + 100)]), root)
+              // A folder's name can begin with a colon, which git otherwise takes for pathspec magic.
+              const tree = yield* git(
+                ["--literal-pathspecs", ...args(["ls-tree", "-z", snapshot, "--", ...names.slice(from, from + 100)])],
+                root,
+              )
               if (tree.code !== 0) return
               // Git follows no link in place of an ignore file.
               for (const [, id, name] of tree.text.matchAll(/100\d+ blob ([\da-f]+)\t([^\0]+)/g)) {
