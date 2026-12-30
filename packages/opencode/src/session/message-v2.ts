@@ -706,7 +706,10 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
     return { type: "json", value: output as never }
   }
 
-  for (const msg of withoutFailedCompactions(input)) {
+  const history = withoutFailedCompactions(input)
+  const summarized = new Set(history.flatMap((msg) =>
+    msg.info.role === "assistant" && isFinishedSummary(msg) ? [msg.info.parentID] : []))
+  for (const msg of history) {
     if (msg.parts.length === 0) continue
 
     if (msg.info.role === "user") {
@@ -762,7 +765,8 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
           }
         }
 
-        if (part.type === "compaction") {
+        // Without its summary behind it the model would take this for a question of the person.
+        if (part.type === "compaction" && summarized.has(msg.info.id)) {
           userMessage.parts.push({
             type: "text",
             text: "What did we do so far?",
@@ -1285,7 +1289,8 @@ export function isOrphanedInterruptedTool(part: SessionV1.ToolPart) {
 
 // A step that finished its turn though it stopped at a tool call: a person ended it there, or the call was the answer.
 export function endsTurn(step: SessionV1.Assistant) {
-  return !!step.ended || step.structured !== undefined
+  // A finished summary answers its request, whatever reason the provider gave for the end of its text.
+  return !!step.ended || step.structured !== undefined || (step.summary === true && !!step.finish && !step.error)
 }
 
 export function hasOutstandingTurn(msg: SessionV1.WithParts) {

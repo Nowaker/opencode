@@ -23,6 +23,7 @@ import { Config } from "@/config/config"
 import { Engine } from "@/owner/engine"
 import { OwnerQuiescence } from "@/owner/quiescence"
 import { Permission } from "@/permission"
+import { InstanceStore } from "@/project/instance-store"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { MeridianRouting } from "@/provider/meridian-routing"
@@ -1014,6 +1015,9 @@ const compactionScenarios: readonly CompactionScenario[] = [
   "below the limit, then too large",
   "below the limit, too large, and the compaction fails",
 ]
+/** The pause of a session whose conversation no longer fits, once every try at compacting it failed. */
+const pausedForRoom = (sessionID: Session.Info["id"], after = 0) => pollWithTimeout(SessionPause.Service.pipe(Effect.flatMap((pauses) => pauses.get(sessionID)), Effect.map((pause) =>
+  pause?.source.client === "compaction" && pause.state === "paused" && pause.at > after ? pause : undefined)), "the session never paused for want of room", "10 seconds")
 for (const scenario of compactionScenarios) {
   it.instance(`every compaction of a linked turn keeps the chosen route: ${scenario}`, () =>
     withFixture((fixture) => Effect.gen(function* () {
@@ -1039,7 +1043,7 @@ for (const scenario of compactionScenarios) {
         "two compactions": [glob(99_000), "First summary", glob(99_000), "Second summary", "Answer"],
         "three compactions": [glob(99_000), "First summary", glob(99_000), "Second summary", glob(99_000), "Third summary", "Answer"],
         "below the limit, then too large": [glob(), tooLarge, "Summary after the rejection", "Answer"],
-        "below the limit, too large, and the compaction fails": [glob(), tooLarge, tooLarge],
+        "below the limit, too large, and the compaction fails": [glob(), tooLarge, tooLarge, tooLarge, tooLarge, "Summary after the unpause", "Answer"],
       }[scenario as Exclude<CompactionScenario, `${string}mid-turn${string}`>] ??
         [glob(99_000), "First summary", { ...glob(99_000), wait: Effect.runPromise(arrived.await) }, "Second summary", glob(), "Answer"]
       fixture.enqueue("openai", { refusal: "quota_exhausted" })
@@ -1053,6 +1057,12 @@ for (const scenario of compactionScenarios) {
         const park = yield* pollWithTimeout(pauses.get(child.id).pipe(Effect.map((pause) =>
           pause?.waiter && pause.error?.retryMessageID === handoff.messageID ? pause : undefined)), "the later step never parked", "10 seconds")
         expect(yield* prompts.unpause({ sessionID: child.id, expectedPauseAt: park.at, expectedPauseSource: park.source })).toMatchObject({ changed: true })
+      }
+      if (scenario.endsWith("the compaction fails")) {
+        // The turn waits with its caller instead of ending with an error, and the request runs again.
+        const waits = yield* pausedForRoom(child.id)
+        expect(fixture.captured.filter(isSummary)).toHaveLength(3)
+        expect(yield* prompts.unpause({ sessionID: child.id, expectedPauseAt: waits.at, expectedPauseSource: waits.source })).toMatchObject({ changed: true })
       }
       const send = Effect.fnUntraced(function* (model: typeof source | typeof target, part: { text: string; metadata?: Record<string, unknown> }) {
         const admitted = yield* Deferred.make<void, SessionPrompt.AdmissionError>()
@@ -1088,12 +1098,7 @@ for (const scenario of compactionScenarios) {
       expect(sentEmpty(posts)).toBe(false)
       expect(ParkedChildResubmission.receipts(yield* sessions.get(child.id))?.find(({ messageID }) => messageID === handoff.messageID))
         .toMatchObject({ state: "settled" })
-      if (scenario === "below the limit, too large, and the compaction fails") {
-        // The compaction was the turn's only way on: it ends with the error instead of trying again.
-        expect(exit.value.info).toMatchObject({ role: "assistant", error: expect.anything() })
-        return
-      }
-      expect(posts.filter(isSummary)).toHaveLength(scenario === "three compactions" ? 3 : scenario.includes("compactions") ||
+      expect(posts.filter(isSummary)).toHaveLength(scenario.endsWith("the compaction fails") ? 4 : scenario === "three compactions" ? 3 : scenario.includes("compactions") ||
         interrupted ? 2 : 1)
       expect(exit.value.parts).toContainEqual(expect.objectContaining({ type: "text", text: "Answer" }))
       expect((yield* sessions.messages({ sessionID: child.id })).filter(({ parts }) =>
@@ -1140,7 +1145,7 @@ it.instance("a person's prompt during the compaction a linked step refused as to
   }), autoCompact),
 )
 
-it.instance("a person's prompt that waits behind a linked turn is answered although the summary that turn needs fails", () =>
+it.instance("a person's prompt that waits behind a linked turn whose summary fails is answered after that turn once it is unpaused", () =>
   withFixture((fixture) => Effect.gen(function* () {
     const sessions = yield* Session.Service
     const prompts = yield* SessionPrompt.Service
@@ -1150,7 +1155,8 @@ it.instance("a person's prompt that waits behind a linked turn is answered altho
     const arrived = yield* Latch.make()
     yield* Effect.addFinalizer(() => arrived.open)
     fixture.enqueue("openai", { refusal: "quota_exhausted" })
-    fixture.enqueue("anthropic", { tool: glob, wait: Effect.runPromise(arrived.await) }, { claudeFailure: "too-large" }, { claudeFailure: "invalid-request" })
+    fixture.enqueue("anthropic", { tool: glob, wait: Effect.runPromise(arrived.await) }, { claudeFailure: "too-large" },
+      ...Array.from({ length: 3 }, () => ({ claudeFailure: "invalid-request" as const })), "The summary", "Linked answer")
     fixture.enqueue("openai", "Answer to the person")
     const waiter = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source, variant: source.variant, agent: "general",
       parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
@@ -1162,10 +1168,51 @@ it.instance("a person's prompt that waits behind a linked turn is answered altho
       parts: [{ type: "text", text: "What did the person ask?" }] }, admitted).pipe(Effect.forkChild)
     yield* awaitWithTimeout(Deferred.await(admitted), "the person's prompt was not admitted", "10 seconds")
     yield* arrived.open
-    const linked = yield* awaitWithTimeout(Fiber.join(waiter), "the linked turn never ended", "20 seconds")
-    expect(linked.info.role === "assistant" && linked.info.error).toBeTruthy()
+    const waits = yield* pausedForRoom(child.id)
+    expect(yield* prompts.unpause({ sessionID: child.id, expectedPauseAt: waits.at, expectedPauseSource: waits.source })).toMatchObject({ changed: true })
+    expect(textsOf(yield* awaitWithTimeout(Fiber.join(waiter), "the linked turn never ended", "20 seconds"))).toEqual(["Linked answer"])
     const own = yield* awaitWithTimeout(Fiber.join(asked), "the person's prompt was never answered", "10 seconds")
     expect(textsOf(own)).toEqual(["Answer to the person"])
+  }), autoCompact),
+)
+
+it.instance("a linked turn that waits for room is paused again, not dropped, when a new engine takes it up and its summary fails too", () =>
+  withFixture((fixture) => Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const prompts = yield* SessionPrompt.Service
+    const store = yield* InstanceStore.Service
+    const { directory } = yield* TestInstance
+    const parent = yield* sessions.create({ title: "Parent" })
+    const child = yield* sessions.create({ parentID: parent.id, title: "Child" })
+    const originalID = MessageID.ascending()
+    const arrived = yield* Latch.make()
+    yield* Effect.addFinalizer(() => arrived.open)
+    fixture.enqueue("openai", { refusal: "quota_exhausted" })
+    fixture.enqueue("anthropic", { tool: glob, wait: Effect.runPromise(arrived.await) }, { claudeFailure: "too-large" },
+      ...Array.from({ length: 6 }, () => ({ claudeFailure: "invalid-request" as const })), "The summary", "Linked answer")
+    fixture.enqueue("openai", "Answer to the person")
+    const waiter = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source, variant: source.variant, agent: "general",
+      parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
+    const handoff = yield* request(child.id, originalID, { model: target, operationID: "failed-summary-new-engine", waiter })
+    expect(yield* prompts.resubmitParkedChild(handoff)).toMatchObject({ kind: "accepted", messageID: handoff.messageID })
+    yield* pollWithTimeout(Effect.sync(() => fixture.captured.find(({ wire }) => wire === "anthropic")), "the linked step never started", "10 seconds")
+    const admitted = yield* Deferred.make<void, SessionPrompt.AdmissionError>()
+    yield* prompts.prompt({ sessionID: child.id, model: source, variant: source.variant, agent: "general",
+      parts: [{ type: "text", text: "What did the person ask?" }] }, admitted).pipe(Effect.forkChild)
+    yield* awaitWithTimeout(Deferred.await(admitted), "the person's prompt was not admitted", "10 seconds")
+    yield* arrived.open
+    const first = yield* pausedForRoom(child.id)
+    yield* store.disposeDirectory(directory, "exit")
+    yield* Fiber.await(waiter)
+
+    expect(yield* prompts.unpause({ sessionID: child.id, expectedPauseAt: first.at, expectedPauseSource: first.source })).toMatchObject({ changed: true })
+    const second = yield* pausedForRoom(child.id, first.at)
+    expect(fixture.captured.filter(isSummary)).toHaveLength(6)
+    expect(yield* prompts.unpause({ sessionID: child.id, expectedPauseAt: second.at, expectedPauseSource: second.source })).toMatchObject({ changed: true })
+    const answers = sessions.messages({ sessionID: child.id }).pipe(Effect.map((all) =>
+      all.filter(({ info }) => info.role === "assistant" && !info.summary).flatMap(textsOf)))
+    yield* pollWithTimeout(answers.pipe(Effect.map((texts) => texts.includes("Answer to the person") || undefined)), "the person's prompt was never answered", "20 seconds")
+    expect(yield* answers).toEqual(["Linked answer", "Answer to the person"])
   }), autoCompact),
 )
 
@@ -2913,14 +2960,14 @@ it.instance("an ordinary turn goes on after a failed compaction although a kille
       parts: [{ type: "text", text: "Second" }] })
     yield* sessions.updateMessage({ ...first.info, id: MessageID.ascending(), parentID: cut.info.id, finish: undefined, time: { created: Date.now() },
       tokens: { ...first.info.tokens, input: 0, output: 0, total: 0 } })
-    fixture.enqueue("anthropic", { claudeFailure: "too-large" }, "Third answer")
+    fixture.enqueue("anthropic", ...Array.from({ length: 3 }, () => ({ claudeFailure: "too-large" as const })), "Third answer")
     const third = yield* awaitWithTimeout(ask("Third"), "the third prompt was never answered", "15 seconds")
     expect(third.info).toMatchObject({ role: "assistant", error: undefined })
     expect(third.parts).toContainEqual(expect.objectContaining({ type: "text", text: "Third answer" }))
     // The failed summary keeps its own error; the prompt the killed engine left must not be told it was too large.
     expect((yield* sessions.messages({ sessionID: session.id })).filter(({ info }) =>
       info.role === "assistant" && !info.summary && info.error !== undefined)).toEqual([])
-    expect(fixture.captured.filter(({ method }) => method === "POST").map(isSummary)).toEqual([false, true, false])
+    expect(fixture.captured.filter(({ method }) => method === "POST").map(isSummary)).toEqual([false, true, true, true, false])
   }), autoCompact),
 )
 

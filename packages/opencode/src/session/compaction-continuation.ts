@@ -66,7 +66,7 @@ export function recoveredHistory(messages: SessionV1.WithParts[]) {
   const markers = new Set(messages.flatMap((msg) => recovered.has(msg.info.id) && msg.info.role === "user" &&
     msg.parts.some((part) => part.type === "compaction") ? [msg.info.id] : []))
   return messages.filter(({ info }) => !markers.has(info.id) &&
-    !(info.role === "assistant" && info.summary && info.error && markers.has(info.parentID)))
+    !(info.role === "assistant" && info.summary && (info.error || !info.finish) && markers.has(info.parentID)))
 }
 
 /** The canceled compactions a continuation has already settled. */
@@ -300,7 +300,7 @@ export function pendingCompactions(messages: SessionV1.WithParts[], canceled: { 
 }
 
 function isAttemptOf(request: SessionV1.User, info: SessionV1.Info) {
-  return info.role === "assistant" && !!info.summary && !!info.error && info.parentID === request.id
+  return info.role === "assistant" && !!info.summary && (!!info.error || !info.finish) && info.parentID === request.id
 }
 
 /** The history without the debts: neither the canceled requests with their attempts nor continuations that wait. */
@@ -338,6 +338,8 @@ type Boundary =
       /** The provider refused the request it cut into as too large. Media count for that, and are gone afterwards. */
       readonly tooLarge?: false | "media" | "tokens"
       readonly tailStart?: { readonly part: SessionV1.CompactionPart; readonly id: MessageID }
+      /** A prompt that no step has answered stays in the kept part, so its answer is not a plugin's to decide. */
+      readonly unanswered?: boolean
     }
 
 type Asked = Pick<SessionV1.User, "promptOptions" | "format" | "system">
@@ -446,14 +448,18 @@ export const settleContinuation = Effect.fnUntraced(function* (input: Input) {
       (aborted || boundary.waits === "canceled" || (boundary.waits === "owed" && !explicit))
     // A replayed prompt is itself the interrupted work, so only a turn that changes profile needs the continuation too.
     const continues = resumed && (!replay || replacement !== undefined)
-    if (continues && !waiting && enabled === undefined) {
+    // Canceled work that is still owed is not part of a replayed prompt.
+    const owed = resumed && boundary.waits === "owed"
+    const unanswered = boundary.kind === "summarized" && boundary.unanswered === true
+    if (continues && !waiting && !owed && !unanswered && enabled === undefined) {
       return { restore: profile } as const
     }
     // `experimental.compaction.autocontinue` decides what follows a completed summary. Work a person canceled comes back
     // because they asked for more, so the plugin is not asked about it.
     // The same goes for a request to go on that this one replaces.
     const replaced = boundary.kind === "summarized" ? boundary.replaced : []
-    const carry = boundary.kind === "canceled" || (resumed && waiting) || (continues && (enabled !== false || replaced.length > 0))
+    const carry = boundary.kind === "canceled" || (resumed && waiting) || owed ||
+      (continues && (enabled !== false || replaced.length > 0))
     const requeue = boundary.kind === "summarized" && !boundary.resume && boundary.queued.length === 0 ? [] : queue
     const tailStart = boundary.kind === "summarized" ? boundary.tailStart : undefined
     if (carry || replay || requeue.length || tailStart) input.claim?.(queue, true)

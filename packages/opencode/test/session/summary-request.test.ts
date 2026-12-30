@@ -197,7 +197,7 @@ test("each part updates the summary of the ones before it", async () => {
     }),
   }))
 
-  expect(result).toEqual({ kind: "written", note: undefined })
+  expect(result).toEqual({ kind: "written", note: undefined, limit: 9_000 })
   expect(sent.map((item) => [item.part, item.parts, item.text.match(/<.*?>/)?.[0]])).toEqual([
     [1, 3, "<earlier>"], [2, 3, "<summary 1>"], [3, 3, "<summary 2>"],
   ])
@@ -222,6 +222,19 @@ test("sends at most three smaller requests, and never the same one again", async
   expect(result.kind).toBe("too-large")
   expect(sent).toHaveLength(4)
   for (const [i, text] of sent.entries()) if (i) expect(bytes(text)).toBeLessThanOrEqual(bytes(sent[i - 1]) / 2)
+})
+
+test("says how large a request may be now, however it ends after a refusal", async () => {
+  const sent: number[] = []
+  const result = await Effect.runPromise(SummaryRequest.summarize({
+    messages: Array.from({ length: 40 }, (_, i) => message("assistant", [tool(`${i} ${"i".repeat(1_500)}`, `${i} ${"o".repeat(1_500)}`)])),
+    limit: 10_000_000, previousSummary: undefined, ask,
+    send: (request) => Effect.sync(() => {
+      sent.push(bytes(request.text))
+      return request.refused ? { kind: "failed" } as const : { kind: "too-large" } as const
+    }),
+  }))
+  expect(result).toEqual({ kind: "failed", limit: Math.floor(sent[0]! / 2) })
 })
 
 test("gives up on a conversation that needs more than twenty requests, before it sends any more", async () => {
@@ -284,4 +297,42 @@ test("counts what came since the newest summary, also when an older one is read 
   const between = message("user", [{ type: "text", text: "covered by the newest" }], { time: { created: 7 } })
   const read = [request(6), summary(8), request(4), summary(5), between, grown]
   expect(SummaryRequest.measure(read, new Map()).grown).toBe(SummaryRequest.segments([grown]).reduce((sum, piece) => sum + piece.bytes + 2, 0))
+})
+
+const answer = (parent: SessionV1.WithParts, size: number) =>
+  message("assistant", [{ type: "text", text: "a".repeat(size) }], { parentID: parent.info.id })
+
+test("cuts back at the last place with at most that share of the conversation before it", () => {
+  const prompt = user("p".repeat(1_000))
+  const messages = [prompt, ...Array.from({ length: 9 }, () => answer(prompt, 1_000))]
+  expect(SummaryRequest.cutBack(messages, 1 / 2)).toBe(5)
+  expect(SummaryRequest.cutBack(messages, 1 / 4)).toBe(2)
+})
+
+test("never cuts between an input and the first step that answers it", () => {
+  const first = user("p".repeat(1_000))
+  const command = user("c".repeat(1_000))
+  // The command waited through a step of the turn before it ran, so its result is further behind.
+  const messages = [first, answer(first, 1_000), command, answer(first, 1_000), answer(command, 1_000), answer(command, 1_000), answer(command, 4_000)]
+  const cuts = Array.from({ length: 100 }, (_, share) => SummaryRequest.cutBack(messages, share / 100))
+  expect([...new Set(cuts)]).toEqual([2, 5, 6])
+})
+
+test("never cuts behind a command whose result is not among the messages, but does behind a prompt nobody answered", () => {
+  const first = user("p".repeat(1_000))
+  const command = message("user", [{ type: "text", text: "c".repeat(1_000) }, { type: "subtask", prompt: "look into it", description: "inspect", agent: "general" }])
+  const messages = (input: SessionV1.WithParts) => [first, answer(first, 1_000), input, answer(first, 1_000), answer(first, 1_000)]
+  expect(SummaryRequest.cutBack(messages(command), 0.9)).toBe(2)
+  expect(SummaryRequest.cutBack(messages(user("c".repeat(1_000))), 0.9)).toBe(4)
+})
+
+test("cuts at the first place there is when none leaves so little, and nowhere in a single turn's start", () => {
+  const prompt = user("p".repeat(9_000))
+  const messages = [prompt, answer(prompt, 100), answer(prompt, 100)]
+  expect(SummaryRequest.cutBack(messages, 1 / 4)).toBe(2)
+  expect(SummaryRequest.cutBack(messages.slice(0, 2), 1 / 2)).toBeUndefined()
+  expect(SummaryRequest.cutBack([], 1 / 2)).toBeUndefined()
+  // By size, not by the number of messages.
+  const uneven = [prompt, answer(prompt, 20_000), ...Array.from({ length: 8 }, () => answer(prompt, 100))]
+  expect(SummaryRequest.cutBack(uneven, 1 / 2)).toBe(2)
 })

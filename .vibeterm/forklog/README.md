@@ -70,6 +70,7 @@ carries every feature forward unchanged. That commit includes the full
 - [The notice of /pause, /unpause and /discard says whether a person's key was proven](./features/2026-12-26-tui-pause-origin.md)
 - [The notice of an unpause by a prompt says whether a person or a machine sent it](./features/2026-12-21-unpause-prompt-origin.md)
 - [A Meridian capture model never becomes the model a new session starts on](./features/2026-12-30-capture-model-not-recent.md)
+- [A failed compaction is tried again, then for the older part only](./features/2026-12-26-compaction-tries.md)
 - [A stored command or /compact waits until a step answers it](./features/2026-12-23-stored-tasks-wait.md)
 - [An agent or model picked by hand stays until a prompt is sent on it](./features/2026-12-24-hand-pick-stays.md)
 - [TUI plugins can require() their own modules](./features/2026-12-23-plugin-require.md)
