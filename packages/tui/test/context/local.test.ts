@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { parseModel, recentModels } from "../../src/context/local"
+import { capturesOnly, parseModel, recentModels } from "../../src/context/local"
 
 test("parses model IDs containing slashes", () => {
   expect(parseModel("provider/family/model")).toEqual({
@@ -19,4 +19,15 @@ test("moves a model to the front, deduplicates, and limits recents", () => {
     ...recent.slice(0, 5),
     ...recent.slice(6, 10),
   ])
+})
+
+test("a capture model is never stored in recents, so the model used before it stays the default", () => {
+  const opus = { providerID: "anthropic", modelID: "claude-opus-5-5" }
+  const debug = { providerID: "anthropic-debug", modelID: "claude-opus-5-5" }
+  const recent = [opus, { providerID: "openai", modelID: "gpt-6.2-sol" }]
+  expect(capturesOnly({ "X-Meridian-Debug": " Capture " })).toBe(true)
+  expect(capturesOnly({ "x-meridian-debug": "off" })).toBe(false)
+  expect(capturesOnly(undefined)).toBe(false)
+  expect(recentModels(debug, recent, capturesOnly({ "x-meridian-debug": "capture" }))).toEqual(recent)
+  expect(recentModels(debug, recent, capturesOnly({}))[0]).toEqual(debug)
 })
