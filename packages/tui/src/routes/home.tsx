@@ -19,7 +19,9 @@ import { useExit } from "../context/exit"
 import { TuiLayout } from "../layout"
 import { isClick } from "../ui/click"
 
-let once = false
+// What became of `--prompt`, per start of the TUI: the home screen comes and goes. `offered`: it is in the prompt, and
+// nothing goes in again. `done`: it was sent, or is no longer the text to send.
+const startups = new WeakMap<object, { offered: boolean; done: boolean }>()
 
 export function Home() {
   const pluginRuntime = usePluginRuntime()
@@ -93,7 +95,8 @@ export function Home() {
       </box>
     </box>
   )
-  let sent = false
+  const startup = startups.get(args) ?? { offered: false, done: false }
+  startups.set(args, startup)
   let startupPrompt: PromptRef | undefined
 
   onMount(() => {
@@ -103,29 +106,37 @@ export function Home() {
   const bind = (r: PromptRef | undefined) => {
     setRef(r)
     promptRef.set(r)
-    if (once || !r) return
+    if (startup.offered || !r) return
     if (route.prompt) {
       r.set(route.prompt)
-      once = true
+      startup.offered = true
+      startup.done = true
       return
     }
     if (!args.prompt) return
     r.set({ input: args.prompt, parts: [] })
     startupPrompt = r
-    once = true
+    startup.offered = true
   }
 
-  // Wait for sync and model store to be ready before auto-submitting --prompt
+  // Sends --prompt once. The prompt turns a submit down without a word while it is locked, has no agent yet or is about
+  // to move, so it is asked only when none of these holds, and each of them runs this again when it ends.
   createEffect(() => {
     const r = ref()
-    if (sent) return
-    if (!r) return
-    if (!sync.ready || !local.model.ready) return
-    if (!args.prompt) return
-    if (r.current.input !== args.prompt) return
-    sent = true
-    const title = router.initial && r === startupPrompt ? args.initialSessionTitle : undefined
-    r.submit(title === undefined ? undefined : { input: args.prompt, title })
+    if (startup.done || !startup.offered || !r || !args.prompt) return
+    if (r.current.input !== args.prompt) {
+      // Edited, or gone with something else that was sent: what is there now is the person's.
+      if (r === startupPrompt) startup.done = true
+      return
+    }
+    if (!sync.ready || !local.model.ready || !local.agent.current()) return
+    const handoff = r.handoff
+    if (handoff && (handoff.disabled || !(handoff.ready || handoff.popup))) return
+    startup.done = true
+    r.submit({
+      input: args.prompt,
+      title: router.initial && r === startupPrompt ? args.initialSessionTitle : undefined,
+    })
   })
 
   return (

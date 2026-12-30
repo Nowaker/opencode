@@ -193,6 +193,8 @@ export type PromptRef = {
     readonly visible: boolean
     readonly disabled: boolean
     readonly ready: boolean
+    /** Everything is loaded, but the autocomplete is open. */
+    readonly popup?: boolean
     readonly busy?: boolean
     submit?(expected: { input: string; parts: number }, typed?: boolean): void
     readonly acceptsTitle?: boolean
@@ -208,7 +210,8 @@ export type PromptRef = {
   blur(): void
   focus(): void
   holdSelection?(): (() => void) | undefined
-  submit(startup?: { readonly input: string; readonly title: string }): void
+  /** `startup`: send this text of the launch, if it is still what the prompt holds, whatever the popup makes of it. */
+  submit(startup?: { readonly input: string; readonly title?: string }): void
 }
 
 type ExpectedPrompt = { readonly input: string; readonly parts: number }
@@ -1758,11 +1761,14 @@ export function Prompt(props: PromptProps) {
       })
     },
     submit(startup) {
-      whileOpen(() => void submit(startup && {
-        expected: { input: startup.input, parts: 0 },
-        initialSessionTitle: startup.title,
-        skipDuplicateGuard: true,
-      }))
+      whileOpen(() => {
+        if (startup) auto()?.close()
+        void submit(startup && {
+          expected: { input: startup.input, parts: 0 },
+          initialSessionTitle: startup.title,
+          skipDuplicateGuard: true,
+        })
+      })
     },
   }
 
@@ -2455,6 +2461,8 @@ export function Prompt(props: PromptProps) {
   }))
 
   let submitting = false
+  // A person pressed Enter while a submit was under way: whatever the prompt holds by then is what they want sent.
+  let enterMeanwhile = false
   // `key` is the key press this call handles. It stays out of the options, which a dialog's retry submits again.
   async function submit(options: PromptSubmission = {}, key?: SubmitKey) {
     // Prevent overlapping invocations (e.g. a double-pressed Enter, or the
@@ -2463,8 +2471,12 @@ export function Prompt(props: PromptProps) {
     // clears `store.prompt.input`, then awaits its own `session.create` and
     // ultimately reads the now-empty store — sending a phantom empty prompt
     // to a freshly created session.
-    if (submitting) return false
+    if (submitting) {
+      if (options.typed) enterMeanwhile = true
+      return false
+    }
     submitting = true
+    enterMeanwhile = false
     const timeMs = Date.now()
     try {
       return await submitInner(options, timeMs, key)
@@ -2606,7 +2618,7 @@ export function Prompt(props: PromptProps) {
       if (bindOwner) await bindOwner(sessionID).catch(toast.error)
     }
 
-    if (expected && (store.prompt.input !== expected.input || store.prompt.parts.length !== expected.parts)) return false
+    if (expected && !enterMeanwhile && (store.prompt.input !== expected.input || store.prompt.parts.length !== expected.parts)) return false
     if (startupGuard && !startupGuard()) {
       if (finishMoveProgress) move.finishSubmit()
       return false
