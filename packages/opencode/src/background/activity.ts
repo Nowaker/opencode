@@ -40,7 +40,7 @@ export interface Interface {
   ) => Effect.Effect<ToolBackground.Running[]>
   /**
    * Stops what opencode found no running job for: a command nobody follows right after a restart, and what plugins run.
-   * Answers for every ID. One that comes with a run stops nothing once that run is over.
+   * Answers for every ID. One that comes with a run stops nothing once a later run goes on.
    */
   readonly stop: (sessionID: SessionID, calls: ReadonlyMap<string, string | undefined>) => Effect.Effect<Stopped[]>
   /** Tells viewers to list the session's items again. */
@@ -52,7 +52,7 @@ export interface Stopped extends ToolBackground.Running {
   readonly ended: boolean
   /** Nobody knows this ID: it ended before and is forgotten, or never was the session's. */
   readonly unknown?: true
-  /** The run that was meant is over, and the subagent was left alone. */
+  /** The run that was meant is over and a later one goes on, which was left alone. */
   readonly continued?: true
 }
 
@@ -273,8 +273,8 @@ const layer = Layer.effect(
             return { id, tool: ShellID.ToolID, command: ToolBackground.oneLine(kept.command), leftByStop: false, ended: kept.ended }
           const item = before.find((item) => item.id === id)
           if (item && !isActive(item)) return { ...callOf(item), ended: true }
-          if (item?.childSessionID && run !== undefined && run !== (yield* runs.current(item.childSessionID)))
-            return { ...callOf(item), ended: false, continued: true }
+          const now = item?.childSessionID && run !== undefined ? yield* runs.current(item.childSessionID) : undefined
+          if (item && now !== undefined && now !== run) return { ...callOf(item), ended: false, continued: true }
           const unanswered: { ended?: boolean } = {}
           // What stops an item may never return.
           const asked = yield* plugin

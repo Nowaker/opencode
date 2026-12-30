@@ -622,6 +622,11 @@ describe("background activity", () => {
           expect(stopped).toMatchObject({ id: "bg_1", ended: true })
           expect(stopped).not.toHaveProperty("continued")
         }
+        // Paused, or between two turns: no later run goes on, so the stop is meant for what is there.
+        runs.clear()
+        const [paused] = yield* activity.stop(sessionID, new Map([["bg_1", "first"]]))
+        expect(paused).toMatchObject({ id: "bg_1", ended: true })
+        expect(paused).not.toHaveProperty("continued")
       }),
     ),
   )
