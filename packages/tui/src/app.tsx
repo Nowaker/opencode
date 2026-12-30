@@ -38,7 +38,7 @@ import { PluginRouteMissing } from "./component/plugin-route-missing"
 import { ProjectProvider, useProject } from "./context/project"
 import { EditorContextProvider } from "./context/editor"
 import { useEvent } from "./context/event"
-import { SDKProvider, useSDK, type BindSessionOwner, type EventSource } from "./context/sdk"
+import { SDKProvider, useSDK, type BindSessionOwner, type EventSource, type HumanSubmissionFetch } from "./context/sdk"
 import type { BashBackgroundOwner } from "./routes/session/bash-background-action"
 import type { ApprovedActivitySource } from "./routes/session/approved-action"
 import type { NextTurnSource } from "./component/prompt/next-turn"
@@ -173,6 +173,8 @@ export type TuiInput = {
   events?: EventSource
   bashBackground?: BashBackgroundOwner
   bindSessionOwner?: BindSessionOwner
+  /** Only for an engine in this process: a claim that a person submitted a prompt must not travel in a request. */
+  humanSubmissionFetch?: HumanSubmissionFetch
   approvedAction?: ApprovedActivitySource
   /** Replaces the engine's own next-turn override source (`engineNextTurn`). */
   nextTurn?: NextTurnSource
@@ -186,6 +188,7 @@ export type TuiInput = {
 export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
   const global = yield* Global.Service
   const exit = { epilogue: undefined as string | undefined, reason: undefined as unknown }
+  let promptsStored: Promise<void> | undefined
   const result = yield* Effect.scoped(
     Effect.gen(function* () {
       const rendererStarted = input.startupProgress?.start("Initialize terminal renderer")
@@ -269,6 +272,14 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
         Effect.sync(() => registerOpencodeKeymap(keymap, renderer, input.config)),
         (unregister) => Effect.sync(unregister),
       )
+      const onSighup = () => destroyRenderer(renderer)
+      yield* Effect.acquireRelease(
+        Effect.sync(() => process.on("SIGHUP", onSighup)),
+        () => Effect.sync(() => process.off("SIGHUP", onSighup)),
+      )
+      // Finalizers run last to first. The plugins' starts before the tree is disposed, so that a plugin still finds the
+      // prompt's text; disposing the tree is what sets the promise. A second SIGHUP must not cut this wait short.
+      yield* Effect.addFinalizer(() => Effect.promise(async () => promptsStored))
       yield* Effect.addFinalizer(() =>
         Effect.promise(async () => {
           try {
@@ -280,11 +291,6 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
       )
       yield* Effect.addFinalizer(() => Effect.sync(TuiAudio.dispose))
       const shutdown = yield* Deferred.make<unknown>()
-      const onSighup = () => destroyRenderer(renderer)
-      yield* Effect.acquireRelease(
-        Effect.sync(() => process.on("SIGHUP", onSighup)),
-        () => Effect.sync(() => process.off("SIGHUP", onSighup)),
-      )
       renderer.once("destroy", () => Deferred.doneUnsafe(shutdown, Effect.void))
       const pluginRuntime = createPluginRuntime()
 
@@ -355,6 +361,7 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
                                           <SDKProvider
                                             bashBackground={input.bashBackground}
                                             bindSessionOwner={input.bindSessionOwner}
+                                            humanSubmissionFetch={input.humanSubmissionFetch}
                                             approvedAction={input.approvedAction}
                                             nextTurn={input.nextTurn}
                                             url={input.url}
@@ -373,7 +380,7 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
                                                           <DialogProvider>
                                                             <FrecencyProvider>
                                                               <PromptHistoryProvider>
-                                                                <PromptAdmissionProvider>
+                                                                <PromptAdmissionProvider onLeave={(stored) => (promptsStored = stored)}>
                                                                   <PromptRefProvider>
                                                                     <EditorContextProvider>
                                                                       <LocationProvider>
@@ -678,7 +685,7 @@ function App(props: { instant: Accessor<boolean>; onSnapshot?: () => Promise<str
   function forkStartupSession(sessionID: string) {
     const finish = startup.progress?.start("Fork startup session")
     void sdk.client.session
-      .fork({ sessionID })
+      .fork({ sessionID, route: "tui:startup-fork" })
       .then((result) => {
         const forkID = result.data?.id
         if (forkID) return openStartupSession(forkID).then(() => finish?.())

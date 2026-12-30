@@ -2,6 +2,7 @@ import { OwnerQuiescence } from "@/owner/quiescence"
 import { ApprovedActionReceiptPart } from "@/session/approved-action-receipt"
 import { AutoSwitchAdmission } from "@/session/auto-switch-admission"
 import { NextTurn } from "@/session/next-turn"
+import { SessionPause } from "@/session/pause"
 import { LiveEvents } from "@/session/live-events"
 import { MessageHistoryState } from "@/session/message-history-state"
 import { MessageV2 } from "@/session/message-v2"
@@ -86,7 +87,7 @@ export const makePartHandlers = Effect.gen(function* () {
         return session.updatePart({ ...editable, ...(owner !== undefined && { continuation_message_id: owner }) })
       }
       if (owner !== undefined) return Effect.fail(new HttpApiError.BadRequest({}))
-      return session.updatePart(payload)
+      return session.updatePart(SessionPause.withoutClaimedOrigin(payload, part))
     })
   })
 

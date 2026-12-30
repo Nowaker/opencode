@@ -49,6 +49,8 @@ export const AbortedError = namedError("MessageAbortedError", {
   cause: optional(AbortCause),
   dispose: optional(AbortDisposal),
   requester: optional(AbortRequester),
+  /** Somebody asked for the turn to end, like `ended: "cancel"` on a step without an error. Absent when that is not known. */
+  endsTurn: optional(Schema.Boolean),
 })
 export const StructuredOutputError = namedError("StructuredOutputError", {
   message: Schema.String,
@@ -379,8 +381,14 @@ export const User = Schema.Struct({
   role: Schema.Literal("user"),
   promptOrigin: Schema.optional(PromptOrigin),
   promptOptions: Schema.optionalKey(PromptOptions),
-  /** A note admitted without asking for its own turn. */
+  resubmittedFrom: Schema.optional(MessageID),
+  /**
+   * True for a note admitted with `noReply`, which asked for no turn of its own. False for a prompt that asked for one.
+   * Absent on a row from before the mark, of which that is not known.
+   */
   noReply: Schema.optionalKey(Schema.Boolean),
+  /** Its sender named an agent, model or variant other than the session's own at that moment, so its turn runs on it. */
+  profileChosen: Schema.optionalKey(Schema.Literal(true)),
   time: Schema.Struct({
     created: Timestamp,
   }),

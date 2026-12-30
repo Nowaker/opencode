@@ -61,7 +61,20 @@ export function read(metadata: Session.Info["metadata"]): Info | undefined {
   const pause = Option.getOrUndefined(decode(value))
   if (!pause?.error || !isRecord(value.error)) return pause
   const retryMessageID = Option.getOrUndefined(decodeRetryMessageID(value.error.retryMessageID))
-  return retryMessageID ? { ...pause, error: { ...pause.error, retryMessageID } } : pause
+  if (!retryMessageID) return pause
+  const evidence = Option.getOrUndefined(decodeResubmissionEvidence(value.error.resubmissionEvidence))
+  const linkedMessageID = Option.getOrUndefined(decodeRetryMessageID(value.error.linkedMessageID))
+  return {
+    ...pause,
+    error: {
+      ...pause.error,
+      retryMessageID,
+      ...(linkedMessageID && { linkedMessageID }),
+      ...(evidence && evidence.retryUserID === retryMessageID && evidence.refusedAssistantID !== retryMessageID && {
+        resubmissionEvidence: evidence,
+      }),
+    },
+  }
 }
 
 export function sameSource(a: Source, b: Source) {
@@ -144,11 +157,29 @@ export function deferredOf(metadata: Record<string, unknown>) {
 }
 
 export const Refusal = SessionPauseEvent.Refusal
+const resubmissionEvidence = Schema.Struct({
+  kind: Schema.Literals(["first-step-no-effects", "never-dispatched", "source-changed"]),
+  refusedAssistantID: MessageID,
+  retryUserID: MessageID,
+  sourceDigest: Schema.optional(Schema.String),
+})
+const decodeResubmissionEvidence = Schema.decodeUnknownOption(resubmissionEvidence)
 // Engine-only binding to the exact user input after a refused assistant row is dropped.
-export type Refusal = SessionPauseEvent.Refusal & { readonly retryMessageID?: MessageID }
+export type Refusal = SessionPauseEvent.Refusal & {
+  readonly retryMessageID?: MessageID
+  /** The linked input whose turn the refused step belonged to. */
+  readonly linkedMessageID?: MessageID
+  readonly resubmissionEvidence?: typeof resubmissionEvidence.Type
+}
 
 export const REFUSAL_CODE = "no_routable_account"
 export const REFUSAL_PREFIX = "No routable Claude account: "
+const isRefusalCode = Schema.is(Refusal.fields.code)
+
+/** Whether opencode parked the session itself for a refusal, of whichever code: that is what its source names as the client. */
+export function isPark(pause: Pick<Info, "source">) {
+  return pause.source.kind === "api" && isRefusalCode(pause.source.client)
+}
 
 /*
  * Pause reasons are read by a person ("paused · /unpause · <reason>"), so each says who paused the session and why.
@@ -235,6 +266,25 @@ function string(value: unknown) {
   return typeof value === "string" ? value : undefined
 }
 
+function noticeSource(part: { readonly type: string } | undefined) {
+  const metadata = part && "metadata" in part ? part.metadata : undefined
+  const pause = isRecord(metadata) ? metadata.pause : undefined
+  if (isRecord(metadata) && isRecord(pause) && isRecord(pause.source)) return { metadata, pause, source: pause.source }
+}
+
+/**
+ * A part that came in over the API, which cannot say who lifted a pause: only the engine writes `source.origin`, on
+ * notices of its own. An edit of a `stored` notice keeps the origin that one has.
+ */
+export function withoutClaimedOrigin<T extends { readonly type: string }>(part: T, stored?: { readonly type: string }): T {
+  const notice = noticeSource(part)
+  if (!notice) return part
+  const { origin: _origin, ...source } = notice.source
+  const origin = noticeSource(stored)?.source.origin
+  const pause = { ...notice.pause, source: { ...source, ...(origin !== undefined && { origin }) } }
+  return { ...part, metadata: { ...notice.metadata, pause } }
+}
+
 export type Action = "pause" | "unpause" | "discard"
 
 /**
@@ -272,9 +322,9 @@ export function noticeText(input: {
       ? input.preserved
         ? "Paused: no routable account. The attempt was preserved."
         : "Paused: no routable account. The refused step was dropped; /unpause runs it again."
-      : `Paused by ${who}. The running step finishes; nothing else runs until /unpause.`,
-    unpause: `Unpaused by ${who}.`,
-    discard: `${input.count ?? 0} deferred tool call${input.count === 1 ? "" : "s"} discarded by ${who}.`,
+      : `Paused ${who}. The running step finishes; nothing else runs until /unpause.`,
+    unpause: `Unpaused ${who}.`,
+    discard: `${input.count ?? 0} deferred tool call${input.count === 1 ? "" : "s"} discarded ${who}.`,
   }[input.action]
   return `${lines.join("\n")}\n\n${text}${input.skipped ? ` ${skippedText(input.skipped)}` : ""}`
 }
@@ -285,10 +335,11 @@ export function skippedText(count: number) {
 
 function describe(source: Source) {
   const where = source.machine ? ` on ${source.machine}` : ""
-  if (source.kind === "tui") return `the user (TUI)${where}`
+  // An agent can type into a TUI too, so the notice names the place and nobody. Its `origin` comes later, if at all.
+  if (source.kind === "tui") return `in the TUI${where}`
   if (source.kind === "tool")
-    return `a tool call${source.tool ? ` (${source.tool})` : ""}${source.sessionID ? ` from session ${source.sessionID}` : ""}${where}`
-  return `the API${source.client ? ` (${source.client})` : ""}${where}`
+    return `by a tool call${source.tool ? ` (${source.tool})` : ""}${source.sessionID ? ` from session ${source.sessionID}` : ""}${where}`
+  return `by the API${source.client ? ` (${source.client})` : ""}${where}`
 }
 
 export interface Interface {

@@ -190,7 +190,9 @@ function buildUserInfo(row: typeof MessageTable.$inferSelect): Info {
     vibeterm: d.vibeterm,
     promptOrigin,
     ...(d.promptOptions === undefined ? {} : { promptOptions: d.promptOptions }),
+    resubmittedFrom: d.resubmittedFrom,
     ...(typeof d.noReply === "boolean" && { noReply: d.noReply }),
+    ...(d.profileChosen && { profileChosen: d.profileChosen }),
     time: d.time,
     format: d.format,
     summary: d.summary,
@@ -1200,10 +1202,13 @@ export function isCompactionNote(part: Part) {
   return part.type === "text" && part.metadata?.compaction_note === true
 }
 
-/** Drops unpublished and failed compactions from model history, not from the pending task scan. */
+/**
+ * Drops every compaction that failed, its request with its attempt: neither says anything about the conversation. So does
+ * one without a finish, which another engine may still be writing.
+ */
 export function withoutFailedCompactions(msgs: WithParts[]) {
-  const attempts = msgs.flatMap(({ info }) => info.role === "assistant" && info.summary ? [info] : [])
-  const failed = new Set(attempts.flatMap((info) => info.error || !info.finish ? [info.id, info.parentID] : []))
+  const attempts = msgs.flatMap(({ info }) => (info.role === "assistant" && info.summary ? [info] : []))
+  const failed = new Set(attempts.flatMap((info) => (info.error || !info.finish ? [info.id, info.parentID] : [])))
   for (const info of attempts) if (info.finish && !info.error) failed.delete(info.parentID)
   return failed.size === 0 ? msgs : msgs.filter((msg) => !failed.has(msg.info.id))
 }
@@ -1242,9 +1247,49 @@ export function withoutSettledCompactions(msgs: WithParts[]) {
   return msgs.filter(({ info }) => !settled.has(info.role === "assistant" && info.summary ? info.parentID : info.id))
 }
 
+export function isOrphanedInterruptedTool(part: SessionV1.ToolPart) {
+  // cleanup() marks abandoned tool_use blocks this way after retries/aborts.
+  // They are not pending work and must not trigger an assistant-prefill request.
+  return part.state.status === "error" && part.state.metadata?.interrupted === true
+}
+
+// A step that finished its turn though it stopped at a tool call: a person ended it there, or the call was the answer.
+export function endsTurn(step: SessionV1.Assistant) {
+  return !!step.ended || step.structured !== undefined
+}
+
+export function hasOutstandingTurn(msg: SessionV1.WithParts) {
+  return (
+    msg.info.role === "assistant" && !endsTurn(msg.info) &&
+    (!msg.info.finish || ["tool-calls", "unknown"].includes(msg.info.finish) || msg.parts.some(
+      (part) => part.type === "tool" && !part.metadata?.providerExecuted && !isOrphanedInterruptedTool(part),
+    ))
+  )
+}
+
+/** Whether an engine that shut down cut this step off: its turn is not over. */
+export function isShutDown(info: Assistant) {
+  return AbortedError.isInstance(info.error) && info.error.data.cause === "dispose"
+}
+
 /** Whether a person stopped this step, rather than an engine that shut down or a request that broke off. */
 export function isCanceled(info: Assistant) {
   return AbortedError.isInstance(info.error) && info.error.data.cause === "cancel"
+}
+
+/**
+ * A summary that is over without a result, in the state of one whose engine shut down: by default because its engine died,
+ * and then it is made again.
+ */
+export function cutOffSummary(
+  { finish: _, ...info }: Assistant,
+  message = "OpenCode stopped before this compaction was complete",
+): Assistant {
+  return {
+    ...info,
+    error: new AbortedError({ message }).toObject(),
+    time: { ...info.time, completed: info.time.completed ?? Date.now() },
+  }
 }
 
 export function filterCompacted(msgs: Iterable<WithParts>) {
@@ -1495,6 +1540,43 @@ function startedElsewhere({ info, parts }: WithParts, command: SubtaskPart, byID
     input.description === command.description && input.subagent_type === command.agent
 }
 
+/*
+ * The user messages whose turn is over: their newest reply ended it, by a finished step with nothing outstanding, a cancel or a
+ * final error. One with no reply, one whose newest reply a shutdown or a killed engine cut off (an error of cause "dispose",
+ * or neither an error nor a finish), and one whose newest step asked for more are still open. A subtask command is over once
+ * the step that ran it settled, unless a model step stored under the command since still asks for more. A compaction request
+ * is over only once a summary of it has a finish, a person cancelled it (its stamp), or an automatic compaction's finished
+ * summary served it: a summary that failed without a finish leaves it waiting, as the loop's task list does.
+ */
+export function endedInputs(msgs: readonly WithParts[]) {
+  const newest = new Map<string, WithParts>()
+  for (const msg of msgs) {
+    const info = msg.info
+    if (info.role === "assistant" && isAfter(info, newest.get(info.parentID)?.info)) newest.set(info.parentID, msg)
+  }
+  const ended = new Set<string>()
+  for (const [request, done] of servedCompactions(msgs)) if (done) ended.add(request)
+  const summarized = new Set(msgs.flatMap(({ info }) => info.role === "assistant" && info.summary && info.finish ? [info.parentID] : []))
+  for (const msg of msgs) {
+    const { info, parts } = msg
+    if (info.role !== "user") continue
+    if (compactionCanceled(parts) || summarized.has(info.id)) {
+      ended.add(info.id)
+      continue
+    }
+    if (parts.some((part) => part.type === "compaction")) continue
+    const reply = newest.get(info.id)
+    if (reply?.info.role !== "assistant") continue
+    const step = reply.info
+    if (step.error) {
+      if (!isShutDown(step)) ended.add(info.id)
+      continue
+    }
+    if (step.finish && (step.summary || !hasOutstandingTurn(reply) || ranSubtask(reply, msgs, () => msg))) ended.add(info.id)
+  }
+  return ended
+}
+
 /** Whether a step answers a stored subtask command: the step that ran it, stored under the command. */
 export function answersSubtask(step: WithParts, msgs: readonly WithParts[]) {
   return ranSubtask(step, msgs, (id) => msgs.find((msg) => msg.info.id === id))
@@ -1517,6 +1599,33 @@ function ranSubtask({ info, parts }: WithParts, msgs: readonly WithParts[], find
   return answered !== undefined && !msgs.some((msg) =>
     msg.info.role === "assistant" && msg.info.parentID === info.parentID && isAfter(info, msg.info))
 }
+
+/** The time for a row stored behind one from `newest`: this machine's clock, or just after that row once the clock was set back. */
+export function timeAfter(newest = 0) {
+  return Math.max(Date.now(), newest + 1)
+}
+
+/** The same behind everything the session has stored, for a compaction's rows: rare, and stored without a history at hand. */
+export const nextTime = (sessionID: SessionID) => newestTime(sessionID).pipe(Effect.map(timeAfter))
+
+/**
+ * The time for input that is stored now: when it `arrived` by this machine's clock, or just behind the newest row if that
+ * is no earlier. The row can be from the future, or have come in while the input was prepared. Input stored before a prompt that
+ * already has its answer counts as read, and is never answered.
+ */
+export function arrivesAfter(newest = 0, arrived = Date.now()) {
+  return newest >= arrived ? newest + 1 : arrived
+}
+
+export const arrivalTime = (sessionID: SessionID, arrived?: number) =>
+  newestTime(sessionID).pipe(Effect.map((newest) => arrivesAfter(newest, arrived)))
+
+const newestTime = Effect.fnUntraced(function* (sessionID: SessionID) {
+  const { db } = yield* Database.Service
+  const row = yield* db.select({ created: MessageTable.time_created }).from(MessageTable).where(eq(MessageTable.session_id, sessionID))
+    .orderBy(desc(MessageTable.time_created)).limit(1).get().pipe(Effect.orDie)
+  return row?.created
+})
 
 // The user messages after the newest assistant message: prompts and notes no step has read yet. Notices are left
 // out, since the model never sees them.

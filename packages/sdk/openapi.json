@@ -8995,6 +8995,12 @@
                   },
                   "permission": {
                     "$ref": "#/components/schemas/PermissionRuleset"
+                  },
+                  "route": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128,
+                    "description": "What asks for the copy, such as tui:fork-dialog, kept in the copy's metadata. Defaults to http."
                   }
                 },
                 "additionalProperties": false
@@ -19782,8 +19788,16 @@
           "promptOptions": {
             "$ref": "#/components/schemas/PromptOptions"
           },
+          "resubmittedFrom": {
+            "type": "string",
+            "pattern": "^msg"
+          },
           "noReply": {
             "type": "boolean"
+          },
+          "profileChosen": {
+            "type": "boolean",
+            "enum": [true]
           },
           "time": {
             "type": "object",
@@ -19937,6 +19951,9 @@
               "requester": {
                 "type": "string",
                 "enum": ["tui", "tui-revert", "api"]
+              },
+              "endsTurn": {
+                "type": "boolean"
               }
             },
             "required": ["message"],
@@ -21274,6 +21291,10 @@
           "error": {
             "$ref": "#/components/schemas/SessionPauseRefusal"
           },
+          "recovery": {
+            "type": "string",
+            "enum": ["never-dispatched", "outcome-unknown", "source-changed"]
+          },
           "waiter": {
             "type": "object",
             "properties": {
@@ -21286,6 +21307,27 @@
               },
               "host": {
                 "type": "string"
+              },
+              "machineId": {
+                "type": "string"
+              },
+              "startedAt": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "boot": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "startTicks": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                },
+                "required": ["id", "startTicks"],
+                "additionalProperties": false
               }
             },
             "required": ["owner", "pid", "host"],
@@ -21303,6 +21345,27 @@
               },
               "host": {
                 "type": "string"
+              },
+              "machineId": {
+                "type": "string"
+              },
+              "startedAt": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "boot": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "startTicks": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                },
+                "required": ["id", "startTicks"],
+                "additionalProperties": false
               }
             },
             "required": ["owner", "pid", "host"],

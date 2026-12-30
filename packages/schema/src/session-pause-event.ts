@@ -16,6 +16,19 @@ export const Source = Schema.Struct({
   client: optional(Schema.String),
 }).annotate({ identifier: "SessionPauseSource" })
 
+export interface NoticeSource extends Schema.Schema.Type<typeof NoticeSource> {}
+export const NoticeSource = Schema.Struct({
+  ...Source.fields,
+  /**
+   * Who acted, as far as the engine has proof. A prompt that lifts a pause has `human` or `machine`, and only when
+   * proven. A TUI action always has it, so that it differs from a notice an older engine wrote. It is written as
+   * `unknown`, which does not mean that it was not a person, and changes once if the TUI measured the key or click: to
+   * `human`, or to `untrusted` when tmux recorded that it did not come from a terminal of its own, as with `send-keys`
+   * or typing through another tmux.
+   */
+  origin: optional(Schema.Literals(["human", "machine", "untrusted", "unknown"])),
+}).annotate({ identifier: "SessionPauseNoticeSource" })
+
 /** A prompt that arrived while the session was paused and waits for unpause. */
 export interface Held extends Schema.Schema.Type<typeof Held> {}
 export const Held = Schema.Struct({
@@ -53,12 +66,23 @@ export const Refusal = Schema.Struct({
   api_error: Schema.Unknown,
 }).annotate({ identifier: "SessionPauseRefusal" })
 
+/** An engine a pause names. */
+const Engine = Schema.Struct({
+  owner: Schema.String,
+  pid: NonNegativeInt,
+  host: Schema.String,
+  /** Its Vibeterm machine identity, which survives hostname changes. */
+  machineId: optional(Schema.String),
+  /** Its process start time (epoch ms): a reused pid started at another time is another process. */
+  startedAt: optional(NonNegativeInt),
+  /** The same on Linux, as the kernel counts it: from this boot, so that setting the clock does not move it. */
+  boot: optional(Schema.Struct({ id: Schema.String, startTicks: NonNegativeInt })),
+})
+
 /**
  * The durable pause of a session, stored in `session.metadata.pause`. `pending` while the current step still drains,
  * `paused` once the loop stopped at the step boundary; a `pending` pause with no running loop reads as paused.
  */
-const Engine = Schema.Struct({ owner: Schema.String, pid: NonNegativeInt, host: Schema.String })
-
 export interface Info extends Schema.Schema.Type<typeof Info> {}
 export const Info = Schema.Struct({
   at: NonNegativeInt,
@@ -81,6 +105,11 @@ export const Info = Schema.Struct({
   held: optional(Schema.Array(Held)),
   /** The refusal that parked the session: its step is dropped and runs again on unpause. */
   error: optional(Refusal),
+  /**
+   * Set on a pause written after a resubmitted subagent input lost its engine. `never-dispatched` and `source-changed`
+   * were never sent and can be sent again; `outcome-unknown` may already have run, so it is never sent again.
+   */
+  recovery: optional(Schema.Literals(["never-dispatched", "outcome-unknown", "source-changed"])),
   /**
    * The engine whose subagent loop waits in this pause for an unpause. An unpause served elsewhere leaves the turn to
    * that engine while it lives, and resumes it itself once that engine is gone.
