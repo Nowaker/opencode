@@ -3548,6 +3548,16 @@ export function Prompt(props: PromptProps) {
     const pick = sessionPick()
     return !pick || !local.agent.list().some((agent) => agent.name === pick.agent) || !local.model.valid(pick.model)
   }
+  // That a choice is not available is news about one draft and the agent and model it got instead. It ends with another
+  // text in the prompt, and once either is changed.
+  let refusedFor: { draftID: string; pick: string } | undefined
+  createEffect(() => {
+    if (startupNotice()?.type !== "unavailable") return void (refusedFor = undefined)
+    // Read for the effect: a draft's ID is no signal, but its text changes with it.
+    const now = { draftID: store.prompt.input ? typing.draftID : "", pick: local.chosen() }
+    refusedFor ??= now
+    if (now.draftID !== refusedFor.draftID || now.pick !== refusedFor.pick) setStartupNotice(undefined)
+  })
   let resolvedProfile: StartupDraft | undefined
   let appliedProfile: ReturnType<typeof startupSelection>
   let profileConfirmed = false

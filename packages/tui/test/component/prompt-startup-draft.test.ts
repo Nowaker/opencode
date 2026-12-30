@@ -32,6 +32,8 @@ async function publish(directory: string, draft: StartupDraft) {
   throw new Error(`no ${draft.phase} receipt`)
 }
 
+type StartupRig = Parameters<Parameters<typeof handedOver>[1]>[0]
+
 test.each([
   { scenario: "late disarmed commit", submit: false, again: false, undo: false },
   { scenario: "late armed commit and second Enter", submit: true, again: true, undo: false },
@@ -739,6 +741,23 @@ test.each([
     rig.input.pressEnter()
     expect((await rig.post()).sent).toMatchObject({ agent: refused ? "build" : "deep" })
     await hides(rig, TuiLayout.StartupNotice.unavailable)
+  })
+})
+
+test.each([
+  ["another text is put into the prompt", (rig: StartupRig) => {
+    const { generation, sha256, partsSha256 } = rig.api.prompt.snapshot()
+    expect(rig.api.prompt.replace({ generation, sha256, partsSha256, correlationId: "other", text: "another text" }).status).toBe("accepted")
+  }],
+  ["the prompt is emptied", (rig: StartupRig) => rig.api.keymap.dispatchCommand("prompt.clear")],
+  ["another agent is picked", (rig: StartupRig) => rig.input.pressTab()],
+] as const)("the notice that a choice is not available ends once %s", async (_, act) => {
+  await handedOver({ draft: { ...drafted("think about it"), profile: { agent: "gone" } }, secondAgent: true }, async (rig, commit) => {
+    expect(await commit(false)).toBe("accepted")
+    await shows(rig, TuiLayout.StartupNotice.unavailable)
+    act(rig)
+    await hides(rig, TuiLayout.StartupNotice.unavailable)
+    expect(rig.prompts).toHaveLength(0)
   })
 })
 
