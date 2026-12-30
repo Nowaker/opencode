@@ -35,6 +35,7 @@ TBD - the wording is in the messages of the fork coordinator [`ses_d63d4bd4cffe1
 | `5e00280824` | 2026-12-30 | OpenAPI snapshot | `packages/sdk/openapi.json` |
 | `aaf4c62a76` | 2026-12-30 | after a rejection: which signal, summary and route count | `parseOmitted`, `comments` in `meridian-timing.ts`; `observeMeridian` in `processor.ts`; `lostHistory` in `prompt.ts` |
 | `54f696cecd` | 2026-12-30 | after a rejection: a summary made from a cut conversation is refused | `send` in `packages/opencode/src/session/compaction.ts` |
+| `596e26c2e9` | 2026-12-30 | after the review: the unused text of a cut summary goes, and the error names Meridian instead of media | the `too-large` branch in `packages/opencode/src/session/compaction.ts`; "never replaces a conversation ..." fails without it |
 
 ## Verification
 
@@ -42,6 +43,7 @@ TBD - the wording is in the messages of the fork coordinator [`ses_d63d4bd4cffe1
 - After the rebase, on mini at `9ab4d780f8`: `meridian-timing`, `processor-meridian`, `processor-effect`, `prompt`, `compaction`, `summary-request` and `pause` 621 pass, 2 skipped; the TUI's `test/routes/session` 437 pass. `bun typecheck` clean in `packages/opencode` and `packages/tui`.
 - A second run of the SDK generators changes nothing.
 - Against the Meridian that runs on nas (`8461cc30`), 2026-12-30, with Claude Haiku and a limit of 1,000,000 tokens in OpenCode's config, so that only Meridian saw the real 200,000: of 101 messages it left out 25, the first note among them. The step stored `{messages: 25, of: 101, tokens: 49656}`, the next prompt compacted the session once from the whole conversation, and the model then answered what only that first note said. A throwaway test did this with the real loop; it is not in the repository.
+- On nas at `953beed261`: typecheck of all packages clean, the whole `prompt` 537 pass and 1 skipped, `compaction` 91 and 1 skipped, and 14 more Meridian and compaction files; 0 fail. `compaction` 91 pass at `596e26c2e9`.
 - On nas, on the ESC merge: `meridian-timing` and `processor-meridian` 74 pass, `compaction` 91, the three cases in `prompt`, the TUI's `history-omitted` 1. The cases for another provider, for a kept older summary and for a cut summary each fail without their rule.
 
 ## Timeline
