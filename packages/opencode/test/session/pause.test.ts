@@ -4565,6 +4565,61 @@ it.instance(
   60_000,
 )
 
+// Nobody but the engine that was replaced knew the turn, so the unpause starts a run for it.
+for (const when of ["its run begins", "another subagent is still released"] as const)
+  for (const endsTurn of [true, false])
+    it.instance(`${endsTurn ? "a person's Stop" : "an abort"} of a subagent an unpause takes up, before ${when}, keeps it from running and tells the parent nothing`, () =>
+      Effect.gen(function* () {
+        const ctx = yield* setup()
+        const root = ctx.chat.id
+        const baseline = OwnerQuiescence.status().active
+        for (const title of ["one", "other"]) yield* ctx.sessions.create({ parentID: root, title, permission: allowAll })
+        yield* ctx.prompt.pause({ sessionID: root, source: { kind: "tui" } })
+        const [child, other] = yield* ctx.pauses.inherited(root)
+        yield* ctx.prompt.unpause({ sessionID: root })
+        yield* BackgroundTask.write(ctx.sessions, (yield* Database.Service).db, child, {
+          parentSessionID: root, callID: "call_launch", description: "child work",
+        })
+        // An answer the parent must not get as the result of the turn that was stopped.
+        yield* ctx.llm.text("an old answer")
+        yield* ctx.prompt.prompt(text(child, "earlier work"))
+        yield* ctx.prompt.prompt(text(child, "the work", { noReply: true }))
+        yield* ctx.prompt.pause({ sessionID: root, source: { kind: "tui" } })
+        yield* ctx.pauses.write(child, { ...(yield* ctx.pauses.get(child))!, state: "paused", stoppedAt: Date.now() })
+        expect(yield* ctx.pauses.inherited(root)).toEqual([child, other])
+
+        const [reached, go] = yield* Effect.all([Deferred.make<void>(), Deferred.make<void>()])
+        const hold = Deferred.succeed(reached, undefined).pipe(Effect.andThen(Deferred.await(go)))
+        const mutate = ctx.pauses.mutate
+        if (when === "another subagent is still released")
+          yield* Effect.acquireRelease(
+            Effect.sync(() => spyOn(ctx.pauses, "mutate").mockImplementation((input, change) =>
+              input.sessionID === other ? hold.pipe(Effect.andThen(mutate(input, change))) : mutate(input, change))),
+            (spy) => Effect.sync(() => spy.mockRestore()),
+          )
+        const unpaused = yield* ctx.prompt.unpause({ sessionID: root }).pipe(
+          Effect.provideService(BeforeRun, when === "its run begins" ? hold : Effect.void),
+          Effect.forkScoped,
+        )
+        yield* awaitWithTimeout(Deferred.await(reached), "the unpause never came that far", "15 seconds")
+        for (const words of ["the next answer", "unexpected"]) yield* ctx.llm.text(words)
+        yield* awaitWithTimeout(ctx.prompt.cancel(child, { requester: "tui", endsTurn }), "the stop never returned", "15 seconds")
+        yield* Deferred.succeed(go, undefined)
+        yield* awaitWithTimeout(Fiber.join(unpaused), "the unpause never returned", "15 seconds")
+        yield* ownerSettled(baseline)
+        yield* idle(child)
+        expect(yield* ctx.llm.calls).toBe(1)
+        expect(resultParts(yield* ctx.sessions.messages({ sessionID: root }))).toEqual([])
+
+        const next = text(child, "do this instead")
+        const answer = yield* awaitWithTimeout(ctx.prompt.prompt(next), "the next prompt never returned", "15 seconds")
+        expect(answer.info).toMatchObject({ role: "assistant", parentID: next.messageID })
+        expect(yield* ctx.llm.calls).toBe(2)
+      }),
+      { git: true },
+      60_000,
+    )
+
 for (const claim of ["is handed over", "cannot be written"] as const) {
   it.instance(
     `a subagent finds a pause it had already stopped for, which ${claim} as it starts to wait`,
