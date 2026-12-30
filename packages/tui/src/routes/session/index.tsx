@@ -1189,7 +1189,8 @@ export function Session(props: {
       if (target.current.input || target.current.parts.length > 0) return keepStartupPrompt()
       startup.done = true
       target.set({ input: text, parts: [], mode: "normal" })
-      target.submit({ input: text })
+      // As the prompt holds it: it has line endings of its own.
+      target.submit({ input: target.current.input })
     })
   })
 

@@ -381,6 +381,30 @@ test.each([
   }
 })
 
+test.each([
+  ["the home screen", undefined, sessionID],
+  ["a session", { sessionID: opened }, opened],
+])("--prompt with Windows line endings goes out on %s", async (_, args, target) => {
+  const run = launch()
+  await withPrompt(async (rig) => {
+    await wait(() => run.sends.length > 0)
+    await rig.settle()
+    expect([run.sends, run.into]).toEqual([["first line\nsecond line"], [target]])
+  }, { prompt: "first line\r\nsecond line", args, fetch: run.fetch, starting: async () => run.load() })
+})
+
+test("--prompt with --continue and no session to continue goes into a new one, also when the sessions load late", async () => {
+  const run = launch()
+  await withPrompt(async (rig) => {
+    await wait(() => run.sends.length > 0)
+    await rig.settle()
+    expect([run.sends, run.into]).toEqual([["say hello"], [sessionID]])
+  }, {
+    prompt: "say hello", args: { continue: true }, starting: async () => run.load(),
+    fetch: (url, request) => request.method === "GET" && url.pathname === "/session" ? json([]) : run.fetch(url, request),
+  })
+})
+
 // OpenCode takes no draft from Vibeterm at a start with `--prompt`: this is what holds if the two ever meet.
 async function withDraft(
   target: string | null,

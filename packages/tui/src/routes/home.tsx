@@ -1,5 +1,5 @@
 import { Prompt, PromptSpace, type PromptRef } from "../component/prompt"
-import { createEffect, createMemo, createSignal, onMount, Show, onCleanup } from "solid-js"
+import { createEffect, createMemo, createSignal, onMount, Show, onCleanup, untrack } from "solid-js"
 import { Logo } from "../component/logo"
 import { logo } from "../logo"
 import { useSync } from "../context/sync"
@@ -93,7 +93,8 @@ export function Home() {
     </box>
   )
   const startup = useStartupPrompt()
-  let offeredIn: PromptRef | undefined
+  // `text` as the prompt holds it: it has line endings of its own.
+  const [offered, setOffered] = createSignal<{ readonly prompt: PromptRef; readonly text: string }>()
 
   onMount(() => {
     editor.clearSelection()
@@ -111,12 +112,25 @@ export function Home() {
     }
     if (!args.prompt) return
     // It was meant for the session this TUI opens. Offered here it would go into a new one, now or whenever somebody
-    // opens the home screen. `--continue` with no session to continue ends here, and starts a new one.
-    if (args.sessionID || (args.continue && (sync.status === "loading" || sync.data.session.some((session) => !session.parentID)))) return
-    r.set({ input: args.prompt, parts: [] })
-    offeredIn = r
-    startup.offered = true
+    // opens the home screen.
+    if (args.sessionID || args.continue) return
+    offer(r, args.prompt)
   }
+
+  function offer(prompt: PromptRef, text: string) {
+    prompt.set({ input: text, parts: [] })
+    startup.offered = true
+    setOffered({ prompt, text: prompt.current.input })
+  }
+
+  // `--continue` with no session to continue ends here, and starts a new one. That is known once the sessions are loaded.
+  createEffect(() => {
+    const r = ref()
+    if (!r || !args.prompt || !args.continue || args.sessionID || startup.offered || startup.done || startup.sessionID) return
+    if (sync.status === "loading" || sync.data.session.some((session) => !session.parentID)) return
+    const text = args.prompt
+    untrack(() => (r.current.input || r.current.parts.length > 0 ? startup.giveBack() : offer(r, text)))
+  })
 
   // Left before it went out, its text goes along into the next prompt, for the person to send.
   onCleanup(() => {
@@ -140,10 +154,11 @@ export function Home() {
   // to move, so it is asked only when none of these holds, and each of them runs this again when it ends.
   createEffect(() => {
     const r = ref()
-    if (startup.done || !startup.offered || !r || !args.prompt) return
-    if (r.current.input !== args.prompt) {
+    const start = offered()
+    if (startup.done || !r || r !== start?.prompt) return
+    if (r.current.input !== start.text) {
       // Edited, or gone with something else that was sent: what is there now is the person's.
-      if (r === offeredIn) startup.done = true
+      startup.done = true
       return
     }
     if (!sync.ready || !local.model.ready || !local.agent.current()) return
@@ -151,8 +166,8 @@ export function Home() {
     if (handoff && (handoff.disabled || !(handoff.ready || handoff.popup))) return
     startup.done = true
     r.submit({
-      input: args.prompt,
-      title: router.initial && r === offeredIn ? args.initialSessionTitle : undefined,
+      input: start.text,
+      title: router.initial ? args.initialSessionTitle : undefined,
     })
   })
 
