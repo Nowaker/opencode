@@ -4721,6 +4721,68 @@ for (const [endsTurn, by] of [[true, "a person's Stop"], [false, "an abort"]] as
     90_000,
   )
 
+it.instance("an exact abort before a resumed subagent has written anything tells the parent that it was stopped", () =>
+  Effect.gen(function* () {
+    const machineId = "exact-abort-machine"
+    yield* machineIs(machineId)
+    const ctx = yield* setup()
+    const root = ctx.chat.id
+    const state = yield* SessionRunState.Service
+    const child = yield* launched(ctx)
+    yield* cutOff(ctx, child)
+    const baseline = OwnerQuiescence.status().active
+    const [chosen, go] = yield* Effect.all([Deferred.make<Runner.ExactTarget>(), Deferred.make<void>()])
+    const unpaused = yield* ctx.prompt.unpause({ sessionID: root }).pipe(
+      Effect.provideService(BeforeGet, Effect.gen(function* () {
+        const target = yield* state.exactTarget(child).pipe(Effect.orDie)
+        if (!target || (yield* Deferred.isDone(chosen))) return
+        yield* Deferred.succeed(chosen, target)
+        yield* Deferred.await(go)
+      }) as Effect.Effect<void>),
+      Effect.forkScoped,
+    )
+    const target = yield* awaitWithTimeout(Deferred.await(chosen), "the run never chose its input", "20 seconds")
+    for (const words of ["parent ack", "unexpected"]) yield* ctx.llm.text(words)
+    const fence = { machineId, authority: { kind: "execution", epoch: 0 }, deadlineMs: Number.MAX_SAFE_INTEGER } as const
+    expect(yield* ctx.prompt.exactAbort(child, target, fence)).toEqual({ kind: "accepted" })
+    yield* Deferred.succeed(go, undefined)
+    yield* Fiber.join(unpaused)
+    yield* ownerSettled(baseline)
+    yield* idle(root)
+    expect(taskNews(yield* ctx.sessions.messages({ sessionID: root }))).toEqual([STOPPED])
+    expect(yield* ctx.llm.calls).toBe(2)
+  }),
+  { git: true },
+  60_000,
+)
+
+fileBacked.instance("a Stop while a /compact waits for another process's write leaves the undo open", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const sessionID = ctx.chat.id
+    const undo = yield* SessionRevert.Service
+    const { info } = yield* ctx.prompt.prompt(text(sessionID, "undone", { noReply: true }))
+    yield* undo.revert({ sessionID, messageID: info.id, files: false })
+    const writer = yield* newSqlite(yield* databaseFile)
+    let stopped = false
+    const waiting = yield* Deferred.make<void>()
+    const off = DatabaseTransaction.observeWait(() => {
+      Effect.runSync(Deferred.succeed(waiting, undefined))
+      return () => {}
+    })
+    yield* Effect.addFinalizer(() => Effect.sync(off))
+    writer.run("BEGIN IMMEDIATE")
+    const settled = yield* undo.settle(sessionID, () => stopped).pipe(Effect.forkScoped)
+    yield* awaitWithTimeout(Deferred.await(waiting), "it never waited for the writer", "15 seconds")
+    stopped = true
+    writer.run("ROLLBACK")
+    yield* awaitWithTimeout(Fiber.join(settled), "it never came to an end", "15 seconds")
+    expect((yield* ctx.sessions.get(sessionID)).revert?.messageID).toBe(info.id)
+  }),
+  { git: true },
+  60_000,
+)
+
 it.instance("a person's Stop by run name, before a resumed subagent has read anything, gives the parent no old answer", () =>
   Effect.gen(function* () {
     const ctx = yield* setup()

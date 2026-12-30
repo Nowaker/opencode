@@ -61,8 +61,8 @@ The coordinator's list named `afc3fc4217` first and then only `be91b1bf79`, so t
 
 - An undo right after a Stop. `/undo` in the terminal stops a busy session first. A prompt, a /compact or a `!` command that had not begun does not run any more, so it works on no files that the undo puts back.
 - A Stop during an undo or a redo ends neither: they are no run, and files half put back would be worse. What waits for them, such as a /compact, sees the Stop when they are done.
-- A /compact made an open undo permanent before it read the session, and a Stop in that time left neither an undo nor a compaction. It does that last now, and not at all when a Stop came. Found in a real terminal, 60 ms after a /compact.
-- An unpause, or any other start, while an undo is at work: known gap, the same on `9d54ab71f0`. The undo asks whether the session is busy before it puts files back, and not again when it stores itself. A run that begins in between doesn't see the undo and goes on with the turn. The undo then hides that turn's prompt, keeps the new answer beside itself, and the deferred calls ran on files that were just put back. An idea, not tried: a run waits for an undo at work (`FileWork`) before it reads the session, as a slash command does.
+- A /compact made an open undo permanent before it read the session, and a Stop in that time left neither an undo nor a compaction. It does that last now, and not at all when a Stop came. Only the two tests show it. In a real terminal a /compact of a small session has begun after 20 ms, ends the undo as every /compact does, and is canceled by the ESC.
+- An unpause, or any other start, while an undo is at work. The undo asks whether the session is busy before it puts files back, and not again when it stores itself. A run that began in between didn't see the undo and went on with the turn, whose prompt the undo then hid. It was so on `9d54ab71f0`, too. A run and a `!` command now wait for the undo, as a slash command does.
 
 ## Verification
 
