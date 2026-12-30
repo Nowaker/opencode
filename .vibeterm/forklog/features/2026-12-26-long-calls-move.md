@@ -68,7 +68,8 @@
 - `b4de9e7193`, the stop that names a run: [run 52659751699](https://github.com/Nowaker/opencode/actions/runs/52659751699), types and focused tests green except `undo changes no file while a command cannot be stopped`. The test's command emptied its file before each write and was stopped in between; the test is corrected in the commits of `2026-12-26-undo-stays-open.md`.
 - [Run 52663237752](https://github.com/Nowaker/opencode/actions/runs/52663237752), the whole suite on `b4de9e7193`: only `snapshot/snapshot` red beyond the baseline, in the test that also fails on `bb46d4af7d` alone.
 - A real OpenCode in real tabs with Vibeterm's half (`opencode-vibeterm-spawn-plugin/tests/background-calls.runtime.test.ts`), built before the rebase: a late result starts one request and is in it once, a paused session holds it, a prompt typed during a call is read before the call ends, and a killed or closed OpenCode is told once as unknown.
-- The same tests, a hand-run script for typed prompts, quiet messages and three Escapes, and the stop of an OMO subagent by its ID, on `b006cd52fb` in real tabs on Dec 30: green. OMO's own note about the cancelled subagent still starts a turn in the stopped session; that fault is worked on separately.
+- The same tests, a hand-run script for typed prompts, quiet messages and three Escapes, and the stop of an OMO subagent by its ID, on `b006cd52fb` in real tabs on Dec 30: green. OMO's own note about the cancelled subagent still started a turn in the stopped session; the running section (`stop-by-name`) fixes that.
+- `afc3fc4217` in real tabs on Dec 30, with Vibeterm's half on that day's tree: all eight cases of `background-calls.runtime.test.ts` green, among them that no call moves while Vibeterm sets no `tool_background`.
 - Not done yet: the installed build in a real tab, with a long worktree call and a long search.
 
 ## Timeline
