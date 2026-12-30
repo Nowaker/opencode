@@ -19752,6 +19752,9 @@
               "requester": {
                 "type": "string",
                 "enum": ["tui", "tui-revert", "api"]
+              },
+              "endsTurn": {
+                "type": "boolean"
               }
             },
             "required": ["message"],

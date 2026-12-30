@@ -13,7 +13,7 @@ export interface CancelOptions {
 }
 
 export type Metadata =
-  | { readonly cause: "cancel"; readonly requester?: typeof SessionV1.AbortRequester.Type }
+  | { readonly cause: "cancel"; readonly requester?: typeof SessionV1.AbortRequester.Type; readonly endsTurn?: true }
   | { readonly cause: "dispose"; readonly dispose?: DisposeReason }
 
 export interface State {
@@ -47,7 +47,7 @@ function newestAhead(sessionID: SessionID | undefined, now: number) {
 export function markCanceled(state: State, options: CancelOptions = {}) {
   if (state.metadata) return
   const { endsTurn = false, ...asked } = options
-  state.metadata = { cause: "cancel", ...asked }
+  state.metadata = { cause: "cancel", ...asked, ...(endsTurn && { endsTurn }) }
   const at = Date.now()
   // What came in while a step ran, such as a /compact, is behind what the run has read, and is canceled with it.
   const newest = Math.max(state.newest ?? 0, newestAhead(state.sessionID, at) ?? 0)

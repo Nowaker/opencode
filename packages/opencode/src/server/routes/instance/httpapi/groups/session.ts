@@ -91,7 +91,7 @@ export const AbortQuery = Schema.Struct({
   }),
   endsTurn: Schema.optional(QueryBoolean).annotate({
     description:
-      "A person asked for this turn to end, so nothing automatic takes its work up again. Implied by requester 'tui' and 'tui-revert'. Omit it for an abort whose caller goes on with the turn, such as a restart or a recovery.",
+      "A person asked for this turn to end, so nothing automatic takes its work up again. Recorded as error.data.endsTurn on the assistant message it aborts, or as ended 'cancel' on the last one when it comes between two steps. Implied by requester 'tui' and 'tui-revert'. Omit it for an abort whose caller goes on with the turn, such as a restart or a recovery.",
   }),
 })
 const ExactAbortTarget = Schema.Struct({
