@@ -1402,6 +1402,36 @@ it.instance(
 )
 
 it.instance(
+  "a config that names no price keeps the catalog's rates for long prompts, and one that does replaces them",
+  Effect.gen(function* () {
+    yield* set("OPENAI_API_KEY", "test-api-key")
+    const models = (yield* list)[ProviderV2.ID.openai].models
+    const cost = (id: string, inputTokens: number) =>
+      Session.getUsage({ model: models[id], usage: new Usage({ inputTokens, outputTokens: 0 }) }).cost
+    expect(cost("gpt-5.4", 250_000)).toBe(0.625)
+    expect(cost("gpt-5.4", 300_000)).toBe(1.5)
+    expect(cost("renamed", 300_000)).toBe(1.5)
+    expect(cost("flat", 300_000)).toBe(0.3)
+    expect(cost("long", 200_000)).toBe(0.2)
+    expect(cost("long", 300_000)).toBe(0.9)
+  }),
+  {
+    config: {
+      provider: {
+        openai: {
+          models: {
+            "gpt-5.4": { name: "Named here" },
+            renamed: { id: "gpt-5.4" },
+            flat: { id: "gpt-5.4", cost: { input: 1, output: 2 } },
+            long: { id: "gpt-5.4", cost: { input: 1, output: 2, context_over_200k: { input: 3, output: 4 } } },
+          },
+        },
+      },
+    },
+  },
+)
+
+it.instance(
   "completely new provider not in database can be configured",
   Effect.gen(function* () {
     const providers = yield* list
