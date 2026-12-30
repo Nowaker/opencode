@@ -164,6 +164,8 @@ Checks of `b197ee886b` to `c19bef9b1e` on desktop (Linux), 2026-12-29:
 | Content of one file gone from the store, another name has a line break | the file is deleted | the file stays, redo says so |
 | Undone step dropped the `.env` rule and replaced a link by a folder | the undo diff shows the content of `.env` | it does not |
 
+Check of `11a14da358` on desktop (Linux), 2026-12-29: its test failed without the change, `bun run typecheck` in `packages/opencode` is clean, `test/snapshot` has 165 pass and 3 skip. Not run through a running opencode.
+
 ## Build and install
 
 - Build command: not run
@@ -197,6 +199,7 @@ Checks of `b197ee886b` to `c19bef9b1e` on desktop (Linux), 2026-12-29:
 - `076dd04b73` - The undo diff leaks no ignored content through links or colours
 - `43c19c877c` - `recover --delete --project` leaves an undo that has not finished
 - `c19bef9b1e` - A saved undo goes by its folder, not by the id in its record
+- `11a14da358` - The session diff shows no content of files behind a link
 - Required trailer: `AI-Session-ID: ses_d6592fd18ffelC1AL9Kxpn221f`
 
 ## Unknowns and blocked verification
