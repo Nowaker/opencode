@@ -35,6 +35,7 @@ import { LLM } from "../../src/session/llm"
 import { MessageV2 } from "../../src/session/message-v2"
 import { FSUtil } from "@opencode-ai/core/fs-util"
 import { SessionCompaction } from "../../src/session/compaction"
+import { ParkedChildRecovery } from "../../src/session/parked-child-recovery"
 import { SessionSummary } from "../../src/session/summary"
 import { Instruction } from "../../src/session/instruction"
 import { SessionProcessor } from "../../src/session/processor"
@@ -2314,6 +2315,43 @@ for (const [label, stopped, guarded] of [
     { git: true },
     60_000,
   )
+
+it.instance("a prompt held for a subagent that is paused again as its parent is unpaused is answered after that pause too", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const baseline = OwnerQuiescence.status().active
+    const root = ctx.chat.id
+    const { id: child } = yield* ctx.sessions.create({ parentID: root, title: "Child", permission: allowAll })
+    yield* ctx.prompt.pause({ sessionID: root, source: { kind: "tui" } })
+    const held = text(child, "do this instead")
+    yield* ctx.prompt.prompt(held)
+    for (const words of ["the next answer", "unexpected"]) yield* ctx.llm.text(words)
+    // The subagent is free by now, and its prompt has no run yet.
+    const { reconcile } = ParkedChildRecovery
+    let again = false
+    yield* Effect.acquireRelease(
+      Effect.sync(() => spyOn(ParkedChildRecovery, "reconcile").mockImplementation((input, deps) => {
+        if (input.sessionID !== child || again) return reconcile(input, deps)
+        again = true
+        return ctx.prompt.pause({ sessionID: child, source: { kind: "tui" } }).pipe(Effect.orDie, Effect.andThen(reconcile(input, deps)))
+      })),
+      (spy) => Effect.sync(() => spy.mockRestore()),
+    )
+    yield* ctx.prompt.unpause({ sessionID: root })
+    yield* ownerSettled(baseline)
+    expect(again).toBe(true)
+    expect(yield* ctx.pauses.get(child)).toBeDefined()
+    expect(yield* ctx.llm.calls).toBe(0)
+
+    yield* ctx.prompt.unpause({ sessionID: child })
+    yield* awaitWithTimeout(ctx.llm.wait(1), "the held prompt never reached the model", "15 seconds")
+    yield* ownerSettled(baseline)
+    expect(assistants(yield* ctx.sessions.messages({ sessionID: child })).at(-1)?.info).toMatchObject({ parentID: held.messageID })
+    expect(yield* ctx.llm.calls).toBe(1)
+  }),
+  { git: true },
+  60_000,
+)
 
 it.instance("a Stop of a subagent whose held prompt is about to run, while others are still released, ends that one only", () =>
   Effect.gen(function* () {

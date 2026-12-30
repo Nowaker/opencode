@@ -3419,7 +3419,7 @@ const layer = Layer.effect(
     const awaitsReceipt = (sessionID: SessionID) => Effect.gen(function* () {
       yield* reconcileChild(sessionID)
       const session = yield* sessions.get(sessionID)
-      return SessionPause.read(session.metadata) !== undefined ||
+      return ParkedChildRecovery.isRecovery(SessionPause.read(session.metadata)) ||
         ParkedChildResubmission.receipts(session)?.some(({ state }) => state !== "settled") !== false
     }).pipe(Effect.catchCause((cause) =>
       Effect.logWarning("held prompt not started", { "session.id": sessionID, cause: Cause.pretty(cause) }).pipe(Effect.as(true))))
