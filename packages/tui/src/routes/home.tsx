@@ -114,6 +114,9 @@ export function Home() {
       return
     }
     if (!args.prompt) return
+    // It was meant for the session this TUI opens. Offered here it would go into a new one, now or whenever somebody
+    // opens the home screen. `--continue` with no session to continue ends here, and starts a new one.
+    if (args.sessionID || (args.continue && (sync.status === "loading" || sync.data.session.some((session) => !session.parentID)))) return
     r.set({ input: args.prompt, parts: [] })
     startupPrompt = r
     startup.offered = true

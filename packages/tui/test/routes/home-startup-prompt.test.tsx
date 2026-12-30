@@ -6,6 +6,8 @@ import { json } from "../fixture/tui-sdk"
 setDefaultTimeout(30_000)
 
 const sessionID = "ses_startup_prompt"
+// The session `withPrompt` serves.
+const opened = "ses_prompt_app"
 const agents = [{ name: "build", mode: "primary", permission: [], options: {}, hidden: false }]
 
 /** A TUI started with `--prompt`, whose agents arrive when the test lets them. */
@@ -112,4 +114,39 @@ test.each([true, false])("what is typed while --prompt goes out is sent with it 
     await rig.settle()
     expect([run.sends, rig.text()]).toEqual(enter ? [["say hello too"], ""] : [[], "say hello too"])
   }, { prompt: "say hello", fetch: run.fetch, starting: async () => run.load() })
+})
+
+test.each([
+  ["--session", { sessionID: opened }],
+  ["--continue", { continue: true }],
+])("--prompt with %s never goes out on the home screen, into a new session", async (_, args) => {
+  const run = launch()
+  await withPrompt(async (rig) => {
+    await wait(() => {
+      const route = rig.api.route.current
+      return route.name === "session" && route.params?.sessionID === opened && rig.api.prompt.snapshot().ready
+    })
+    rig.api.route.navigate("home")
+    await wait(() => rig.api.route.current.name === "home" && rig.api.prompt.snapshot().ready)
+    await rig.settle()
+    expect([rig.text(), run.creating.asked, run.sends]).toEqual(["", false, []])
+  }, { prompt: "say hello", args, fetch: run.fetch, starting: async () => run.load() })
+})
+
+test("--prompt with --session and --fork does not start a new session while the fork is being made", async () => {
+  const run = launch()
+  const forked = Promise.withResolvers<void>()
+  await withPrompt(async (rig) => {
+    await wait(() => rig.paths.includes(`/session/${opened}/fork`))
+    await rig.settle()
+    expect([rig.text(), run.creating.asked, run.sends]).toEqual(["", false, []])
+    forked.resolve()
+  }, {
+    prompt: "say hello", args: { sessionID: opened, fork: true }, starting: async () => run.load(),
+    async fetch(url, request) {
+      if (!url.pathname.endsWith("/fork")) return run.fetch(url, request)
+      await forked.promise
+      return json({ name: "UnknownError", data: { message: "not forked" } }, { status: 500 })
+    },
+  })
 })

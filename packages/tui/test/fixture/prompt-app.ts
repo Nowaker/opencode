@@ -57,8 +57,9 @@ export async function withPrompt(
     height?: number
     config?: Parameters<typeof createTuiResolvedConfig>[0]
     home?: boolean
-    // `--prompt`, on the home screen.
+    // `--prompt`, on the home screen unless `args` opens a session.
     prompt?: string
+    args?: { sessionID?: string; continue?: boolean; fork?: boolean }
     // Runs as soon as plugins could, with the home screen shown before the server's data is there (OPENCODE_FAST_BOOT).
     // `press` types without waiting for a frame.
     starting?: (rig: { api: TuiPluginApi; press(bytes: string): void; render(): Promise<void> }) => Promise<void>
@@ -132,7 +133,7 @@ export async function withPrompt(
         fetch: calls.fetch,
         events: events.source,
         clipboard: options?.clipboard,
-        args: options?.prompt ? { prompt: options.prompt } : options?.home ? {} : { continue: true },
+        args: options?.prompt ? { prompt: options.prompt, ...options.args } : options?.home ? {} : { continue: true },
         pluginHost: {
           async start(input) {
             const host = input.runtime.setupSlots(input.api)
