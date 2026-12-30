@@ -259,10 +259,11 @@ export const experimentalHandlers = HttpApiBuilder.group(InstanceHttpApi, "exper
     const sessionRunning = Effect.fn("ExperimentalHttpApi.sessionRunning")(function* (ctx: {
       params: { sessionID: SessionID }
     }) {
-      return [
+      const calls = [
         ...(yield* ToolBackground.running(background, ctx.params.sessionID)),
         ...(yield* BackgroundTask.running(subagents, ctx.params.sessionID)),
       ]
+      return [...calls, ...(yield* activity.running(ctx.params.sessionID, calls))]
     })
 
     const sessionStopLeft = Effect.fn("ExperimentalHttpApi.sessionStopLeft")(function* (ctx: {
@@ -272,14 +273,15 @@ export const experimentalHandlers = HttpApiBuilder.group(InstanceHttpApi, "exper
       const calls =
         ctx.payload?.calls &&
         new Map(ctx.payload.calls.map((call) => (typeof call === "string" ? [call, undefined] : [call.id, call.run])))
-      const stopped = yield* Effect.all(
+      const stopped = (yield* Effect.all(
         [
           ToolBackground.stopLeft(background, ctx.params.sessionID, calls),
           calls ? BackgroundTask.stop({ ...subagents, cancel, cancelRun }, ctx.params.sessionID, calls) : Effect.succeed([]),
         ],
         { concurrency: "unbounded" },
-      )
-      return stopped.flat()
+      )).flat()
+      const left = [...(calls?.keys() ?? [])].filter((id) => !stopped.some((call) => call.id === id))
+      return [...stopped, ...(yield* activity.stop(ctx.params.sessionID, left))]
     })
 
     const resource = Effect.fn("ExperimentalHttpApi.resource")(function* () {

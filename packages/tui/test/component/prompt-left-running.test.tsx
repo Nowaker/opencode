@@ -119,6 +119,7 @@ test("a stop says which commands go on, and which calls it could only tell to st
       { tool: "bash", command: "bun test", ended: true },
       { tool: "bash", command: "sleep forever", ended: false },
       { tool: "webfetch", command: "https://example.com", ended: false },
+      { tool: "", command: "", ended: false, unknown: true },
     ]),
   ).toEqual({ commands: "sleep forever", told: "webfetch https://example.com" })
 })

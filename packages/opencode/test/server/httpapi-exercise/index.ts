@@ -617,7 +617,10 @@ const scenarios: Scenario[] = [
       body: { calls: ["job_earlier"] },
     }))
     .json(200, (body) => {
-      check(Array.isArray(body) && body.length === 0, "nothing should be stopped without background work")
+      array(body)
+      check(body.length === 1, "every ID should get an answer")
+      object(body[0])
+      check(body[0].unknown === true && body[0].ended === false, "an ID nobody knows should not count as ended")
     }),
   http.protected
     .get("/experimental/session/{sessionID}/background", "experimental.background.list")

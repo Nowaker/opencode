@@ -8,7 +8,6 @@ import { Worktree } from "@/worktree"
 import { NonNegativeInt } from "@opencode-ai/core/schema"
 import { Schema } from "effect"
 import { HttpApi, HttpApiEndpoint, HttpApiError, HttpApiGroup, HttpApiSchema, OpenApi } from "effect/unstable/httpapi"
-import { ConflictError } from "../errors"
 import { Authorization } from "../middleware/authorization"
 import { InstanceContextMiddleware } from "../middleware/instance-context"
 import {
@@ -107,7 +106,7 @@ export const SessionListQuery = Schema.Struct({
 export const RunningCall = Schema.Struct({
   id: Schema.String.annotate({
     description:
-      "The job, which `experimental.background.cancel` takes. For a subagent (`tool` is `task`), the ID its launch gave the model",
+      "The job, which `experimental.background.cancel` takes. For a subagent (`tool` is `task`), the ID its launch gave the model. For what a plugin runs, the plugin's ID",
   }),
   tool: Schema.String,
   command: Schema.String.annotate({ description: "The command, what another tool was asked, or the title of a subagent, on one line" }),
@@ -123,7 +122,11 @@ export const StoppedCall = Schema.Struct({
   ...RunningCall.fields,
   ended: Schema.Boolean.annotate({
     description:
-      "True for a command whose process is gone, for a call that had ended by itself and for a subagent whose turn is over. Otherwise it was only told to stop: a command or a subagent had not ended after 10 seconds, and another tool can ignore it",
+      "True for a command whose process is gone, for a call that had ended by itself and for a subagent whose turn is over or that its plugin told to stop. Otherwise it was only told to stop: a command or a subagent had not ended after 10 seconds, and another tool can ignore it",
+  }),
+  unknown: Schema.optional(Schema.Literal(true)).annotate({
+    description:
+      "Nobody knows this ID, so `ended` is false: it ended before and is forgotten, or never was the session's. `tool` and `command` are empty then",
   }),
   continued: Schema.optional(Schema.Boolean).annotate({
     description: "The stop named an earlier run of this subagent, so nothing was stopped",
@@ -311,21 +314,21 @@ export const ExperimentalApi = HttpApi.make("experimental")
             identifier: "experimental.session.running",
             summary: "List background work",
             description:
-              "The bash commands and other tool calls a session runs in the background, oldest first, then the subagents that work for it in the background. Of several subagents a plugin started with one call it finds only the one that call names, and none that went on in a new session after a failed model. Ask after an abort what still runs.",
+              "The bash commands and other tool calls a session runs in the background, oldest first, then the subagents that work for it in the background. What else plugins run comes last, such as monitors and subagents that wait in a queue. Ask after an abort what still runs.",
           }),
         ),
         HttpApiEndpoint.post("sessionStopLeft", ExperimentalPaths.sessionStopLeft, {
           params: { sessionID: SessionID },
           query: WorkspaceRoutingQuery,
           payload: [HttpApiSchema.NoContent, StopLeftPayload],
-          success: described(Schema.Array(StoppedCall), "Every call it told to stop, and whether it has ended for certain"),
+          success: described(Schema.Array(StoppedCall), "Every call it told to stop, and every ID in `calls`, and whether it has ended"),
           error: HttpApiError.BadRequest,
         }).annotateMerge(
           OpenApi.annotations({
             identifier: "experimental.session.stopLeft",
             summary: "Stop what a stopped turn left running",
             description:
-              "Stop the calls that moved to the background by themselves during the turn a person then stopped (`leftByStop`). Work somebody put in the background on purpose goes on, and once another turn has begun nothing is stopped. With `calls`, stop exactly those instead, whoever put them in the background; a subagent stops together with those it launched.",
+              "Stop the calls that moved to the background by themselves during the turn a person then stopped (`leftByStop`). Work somebody put in the background on purpose goes on, and once another turn has begun nothing is stopped. With `calls`, stop exactly those instead, whoever put them in the background; a subagent stops together with those it launched, and what a plugin runs is stopped by that plugin.",
           }),
         ),
         HttpApiEndpoint.get("sessionBackgroundList", ExperimentalPaths.sessionBackground, {

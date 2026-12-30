@@ -4,7 +4,7 @@
 
 - Status: active
 - Integration branch: `dev-nowaker`
-- Development branch(es): `running-section` (on `queued-note-waits` and `bash-survives-restart`)
+- Development branch(es): `running-section` (on `stage1-with-calls`: the surviving background commands and the background calls; it carries `queued-note-waits`)
 - First local commit: `f13ac4cc78`
 - Current local commit(s): `f13ac4cc78`, `92dc515422`, `a6ebf02c66`, `003445004f`, `a61cca0f53`
 - Upstream base when introduced: `f5019b302d`
@@ -47,7 +47,9 @@ Damian, relayed verbatim by `ses_d63d4bd4cffe1wuhnRs1HsBQAu`:
 - `sendNow(sessionID, messageID)` decides under the owner guard and the write lock, together with the write, whether the session is paused and the note is still unread. Its run starts, or goes again, only while that note needs an answer. The history is read before the lock is taken; under it only `MessageV2.revisionFrom` is compared, one indexed query over the messages from the note on. When that changed it reads again, and after three tries it answers `busy`.
 - A command's record is switched before its owner is asked, so the record and the exit notice cannot disagree.
 - Viewers list again on `session.background.changed` alone, which a live view of the session carries too (`session/live-events.ts`), so Portal needs no other event. `BackgroundActivity` publishes it when a command starts or ends, when a step begins or finishes that may have read a listed result, and when an undo or a compaction moves one. It goes out from a fiber of its own: inside the publication it reacts to, the session's fence is held.
-- A subagent's item names its session (`childSessionID`). `background.stop` asks the plugins to stop what OpenCode cannot, such as a monitor or a subagent that waits in a queue; the stop route that calls it is on `feat/background-calls`.
+- A subagent's item names its session (`childSessionID`). The stop route (`/experimental/session/:sessionID/background/stop`, from the background calls) hands every named ID it finds no running job for to `BackgroundActivity.stop`: a command that nobody follows yet after a restart is stopped through its record, anything else through the plugins' `background.stop`, such as a monitor or a subagent that waits in a queue.
+- An ID nobody knows is answered with `ended: false, unknown: true`, because not known is not ended. Viewers list again and say nothing.
+- `/background/running` ends with what plugins list as running or paused. A subagent OpenCode found itself is not repeated, compared by ID and by session.
 - The checked-in knob catalog of opencode-tools comes from a newer line of the fork and is refreshed once this ships.
 
 ## Changes
@@ -64,6 +66,7 @@ Damian, relayed verbatim by `ses_d63d4bd4cffe1wuhnRs1HsBQAu`:
 | `d965cd42c7` | 2026-12-25 | A requested note is decided under the lock; read marks are bounded | `sendNow`, `requestsMet` in `session/prompt.ts`; `MessageV2.isRead`; `reads` in `BackgroundActivity` |
 | `fix(session): a shell command does not read a note` | 2026-12-25 | Records no model wrote read nothing; no history is read under the write lock | `MessageV2.isRead`, `MessageV2.revisionFrom`; `askForTurn` in `session/prompt.ts` |
 | `feat(opencode): one event for every change of the background list` | 2026-12-29 | One event for viewers, the subagent's session, a stop hook for plugins; for Portal | `alters` in `BackgroundActivity`; `childSessionID`; `background.stop` in `packages/plugin/src/index.ts` |
+| `feat(opencode): a stop by name reaches what plugins run` | 2026-12-30 | The stop route and the list of running work ask the plugins; review blocker | `stop`, `running` in `BackgroundActivity`; `ShellJobRecord.stopByID`; `handlers/experimental.ts` |
 
 - Regenerated: `packages/sdk/js/src/v2/gen`, `packages/sdk/openapi.json`.
 - The owners are OMO (subagents, monitors) and Vibeterm's spawn plugin (background commands), each on its branch `running-section-wake`.

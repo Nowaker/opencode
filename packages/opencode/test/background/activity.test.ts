@@ -101,6 +101,30 @@ const owner = `export default { id: "owner", async server() {
   }
 } }`
 
+const stopping = `export default { id: "owner", async server() {
+  const item = (id, tool, more) => ({ id, tool, title: "The " + id, startedAt: 5, status: "running", wake: "turn", ...more })
+  let items = [
+    item("mon_1", "monitor"),
+    item("bg_queued", "task"),
+    item("bg_known", "task", { childSessionID: "ses_child" }),
+    item("bg_paused", "task", { status: "paused", childSessionID: "ses_paused" }),
+    item("bg_done", "task", { status: "completed", endedAt: 6 }),
+    item("mon_mute", "monitor"),
+    item("mon_ending", "monitor"),
+  ]
+  const drop = (id) => { items = items.filter((item) => item.id !== id) }
+  return {
+    "background.list": async (_, output) => { output.items.push(...items) },
+    "background.stop": async (input, output) => {
+      if (input.sessionID !== "ses_activity") return
+      if (input.id === "mon_1") { drop(input.id); output.ended = true }
+      if (input.id === "bg_queued") output.ended = false
+      // Ends by itself just before it can be stopped.
+      if (input.id === "mon_ending") drop(input.id)
+    },
+  }
+} }`
+
 const switching = `export default { id: "owner", async server() {
   return {
     "background.list": async (_, output) => { for (const item of output.items) item.wake = "turn" },
@@ -531,5 +555,67 @@ describe("background activity", () => {
         expect(yield* activity.setWake({ sessionID, id: "bg_missing", wake: "queue" })).toBeUndefined()
       }),
     ),
+  )
+
+  it.instance("what plugins run is added to what still runs, each subagent once and nothing that has ended", () =>
+    withPlugin(
+      stopping,
+      Effect.gen(function* () {
+        const activity = yield* BackgroundActivity.Service
+        const child = { id: "ses_child", tool: "task", command: "Pinned", leftByStop: false, childSessionID: "ses_child" }
+        const also = yield* activity.running(sessionID, [child])
+        expect(also.map((call) => call.id)).toEqual(["mon_1", "bg_queued", "bg_paused", "mon_mute", "mon_ending"])
+        expect(also[0]).toEqual({ id: "mon_1", tool: "monitor", command: "The mon_1", leftByStop: false })
+        expect(also[2]).toMatchObject({ childSessionID: "ses_paused" })
+      }),
+    ),
+  )
+
+  it.instance("a stop asks the plugins for what opencode does not run, and names an ID nobody knows", () =>
+    withPlugin(
+      stopping,
+      Effect.gen(function* () {
+        const activity = yield* BackgroundActivity.Service
+        const ids = ["mon_1", "bg_queued", "mon_mute", "mon_ending", "bg_done", "bg_missing"]
+        const stopped = yield* activity.stop(sessionID, ids)
+        expect(stopped.map(({ id, ended, unknown }) => [id, ended, unknown])).toEqual([
+          ["mon_1", true, undefined],
+          ["bg_queued", false, undefined],
+          // Nobody stopped it, and it still runs.
+          ["mon_mute", false, undefined],
+          ["mon_ending", true, undefined],
+          ["bg_done", true, undefined],
+          ["bg_missing", false, true],
+        ])
+        expect(stopped[0]).toEqual({ id: "mon_1", tool: "monitor", command: "The mon_1", leftByStop: false, ended: true })
+        expect(yield* activity.stop(sessionID, [])).toEqual([])
+      }),
+    ),
+  )
+
+  it.instance("a stop ends a command nobody follows yet after a restart, and says so only once its shell does", () =>
+    Effect.gen(function* () {
+      const activity = yield* BackgroundActivity.Service
+      const handle = (record: ShellJobRecord.Record, stop: string) =>
+        Bun.write(
+          path.join(record.dir, "handle.json"),
+          JSON.stringify({ version: 2, ready: true, attach: ["true"], stop: ["sh", "-c", stop, record.dir] }),
+        )
+      const result = JSON.stringify({ version: 2, kind: "exit", endedAt: 6_000, stopped: true })
+      const [ends, stays] = [yield* recorded("bash_ends"), yield* recorded("bash_stays")]
+      yield* Effect.promise(() => handle(ends, `echo '${result}' > "$0/result.json"`))
+      yield* Effect.promise(() => handle(stays, "exit 1"))
+      for (const record of [ends, stays]) record.update({ state: "background", owner: null })
+
+      const call = { tool: "bash", command: "make", leftByStop: false }
+      expect(yield* activity.stop(other, ["bash_ends"])).toMatchObject([{ id: "bash_ends", ended: false, unknown: true }])
+      expect(ends.read()?.state).toBe("background")
+      expect(yield* activity.stop(sessionID, ["bash_ends", "bash_stays", "../bash_ends"])).toEqual([
+        { ...call, id: "bash_ends", ended: true },
+        { ...call, id: "bash_stays", ended: false },
+        { id: "../bash_ends", tool: "", command: "", leftByStop: false, ended: false, unknown: true },
+      ])
+      expect(stays.read()).toMatchObject({ state: "stopping", stopReason: "cancelled" })
+    }),
   )
 })

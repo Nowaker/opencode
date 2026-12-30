@@ -562,8 +562,10 @@ export interface Hooks {
   /**
    * The person stops an item that opencode cannot stop itself. The plugin that
    * runs it stops it and sets `ended`: true once nothing of it runs, false when
-   * it was only told to stop. Leave `output` alone for an item of someone else,
-   * or one that has ended already.
+   * it was only told to stop. For a subagent, true means that it was told to
+   * stop and counts as cancelled; for a command, that its process is gone.
+   * Leave `output` alone for an item of someone else, or one that has ended
+   * already.
    */
   "background.stop"?: (input: { sessionID: string; id: string }, output: { ended?: boolean }) => Promise<void>
 }

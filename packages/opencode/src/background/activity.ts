@@ -6,12 +6,13 @@ import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { BackgroundActivityEvent } from "@opencode-ai/schema/background-activity"
 import { SessionCompactionEvent } from "@opencode-ai/schema/session-compaction-event"
 import { ShellBackgroundEvent } from "@opencode-ai/schema/shell-background-event"
-import { Context, Effect, Layer, Schema, Scope } from "effect"
+import { Context, Effect, Fiber, Layer, Option, Schema, Scope } from "effect"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { Plugin } from "@/plugin"
 import { MessageV2 } from "@/session/message-v2"
 import { SessionPrompt } from "@/session/prompt"
 import { MessageID, SessionID } from "@/session/schema"
+import { ToolBackground } from "@/tool/background"
 import { ShellID } from "@/tool/shell/id"
 import { ShellJobRecord } from "@/tool/shell/job-record"
 import { BackgroundJob } from "./job"
@@ -31,8 +32,25 @@ export interface Interface {
     BackgroundActivityEvent.Switched | undefined,
     Effect.Error<ReturnType<SessionPrompt.Interface["sendNow"]>>
   >
+  /** What still runs beside `known`, which opencode found itself: monitors, subagents in a queue and the like. */
+  readonly running: (
+    sessionID: SessionID,
+    known: readonly ToolBackground.Running[],
+  ) => Effect.Effect<ToolBackground.Running[]>
+  /**
+   * Stops what opencode found no running job for: a command nobody follows right after a restart, and what plugins run.
+   * Answers for every ID.
+   */
+  readonly stop: (sessionID: SessionID, ids: readonly string[]) => Effect.Effect<Stopped[]>
   /** Tells viewers to list the session's items again. */
   readonly changed: (sessionID: SessionID) => Effect.Effect<void>
+}
+
+export interface Stopped extends ToolBackground.Running {
+  /** False when it was only told to stop, when nobody could, and when nobody knows. */
+  readonly ended: boolean
+  /** Nobody knows this ID: it ended before and is forgotten, or never was the session's. */
+  readonly unknown?: true
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/BackgroundActivity") {}
@@ -58,6 +76,14 @@ type Listed = {
   step?: string
 }
 const isItem = Schema.is(BackgroundActivityEvent.Item)
+const isActive = (item: BackgroundActivityEvent.Item) => item.status === "running" || item.status === "paused"
+const callOf = (item: BackgroundActivityEvent.Item): ToolBackground.Running => ({
+  id: item.id,
+  tool: item.tool,
+  command: ToolBackground.oneLine(item.title),
+  leftByStop: false,
+  ...(item.childSessionID ? { childSessionID: item.childSessionID } : {}),
+})
 
 const layer = Layer.effect(
   Service,
@@ -214,7 +240,45 @@ const layer = Layer.effect(
       return { wake: output.wake, late: output.late === true }
     })
 
-    return Service.of({ list, setWake, changed })
+    const active = (sessionID: SessionID) => list(sessionID).pipe(Effect.map((items) => items.filter(isActive)))
+
+    const running: Interface["running"] = Effect.fn("BackgroundActivity.running")(function* (sessionID, known) {
+      const ids = new Set(known.map((call) => call.id))
+      const children = new Set(known.flatMap((call) => call.childSessionID ?? []))
+      return (yield* active(sessionID))
+        .filter((item) => !ids.has(item.id) && !(item.childSessionID && children.has(item.childSessionID)))
+        .map(callOf)
+    })
+
+    const stop: Interface["stop"] = Effect.fn("BackgroundActivity.stop")(function* (sessionID, ids) {
+      if (ids.length === 0) return []
+      const wait = yield* ToolBackground.StopWait
+      const before = yield* list(sessionID)
+      return yield* Effect.forEach(
+        ids,
+        Effect.fnUntraced(function* (id): Effect.fn.Return<Stopped> {
+          const kept = yield* ShellJobRecord.stopByID(sessionID, id, wait)
+          if (kept)
+            return { id, tool: ShellID.ToolID, command: ToolBackground.oneLine(kept.command), leftByStop: false, ended: kept.ended }
+          const item = before.find((item) => item.id === id)
+          if (item && !isActive(item)) return { ...callOf(item), ended: true }
+          const unanswered: { ended?: boolean } = {}
+          // What stops an item may never return.
+          const asked = yield* plugin
+            .trigger("background.stop", { sessionID, id }, unanswered)
+            .pipe(Effect.forkIn(scope, { startImmediately: true }))
+          const answer = yield* Fiber.join(asked).pipe(Effect.timeoutOption(wait))
+          const answered = Option.isSome(answer) ? answer.value.ended : false
+          // One that nobody stopped has ended by itself if it is gone.
+          if (item) return { ...callOf(item), ended: answered ?? !(yield* active(sessionID)).some((item) => item.id === id) }
+          const call = { id, tool: "", command: "", leftByStop: false }
+          return answered === undefined ? { ...call, ended: false, unknown: true } : { ...call, ended: answered }
+        }),
+        { concurrency: "unbounded" },
+      )
+    })
+
+    return Service.of({ list, setWake, running, stop, changed })
   }),
 )
 

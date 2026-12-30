@@ -738,7 +738,7 @@ function summary(args: Record<string, unknown>) {
   return oneLine(values.length === 1 && typeof values[0] === "string" ? values[0] : JSON.stringify(args))
 }
 
-function oneLine(value: string) {
+export function oneLine(value: string) {
   const text = value.replace(/\s+/g, " ").trim()
   return text.length > MAX_SUMMARY_LENGTH ? `${text.slice(0, MAX_SUMMARY_LENGTH - 1)}…` : text
 }

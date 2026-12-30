@@ -181,6 +181,50 @@ describe("experimental HttpApi", () => {
     },
   )
 
+  it.instance("lists and stops what a plugin runs beside the session's own calls", () =>
+    Effect.gen(function* () {
+      const { directory } = yield* TestInstance
+      const session = yield* createSession({ title: "background" })
+      const running = request(backgroundPath(ExperimentalPaths.sessionRunning, session.id), directory).pipe(
+        Effect.flatMap((response) => json<unknown[]>(response)),
+      )
+      const stop = (body?: unknown) =>
+        request(backgroundPath(ExperimentalPaths.sessionStopLeft, session.id), directory, {
+          method: "POST",
+          ...(body ? { headers: { "content-type": "application/json" }, body: JSON.stringify(body) } : {}),
+        }).pipe(Effect.flatMap((response) => json<unknown[]>(response)))
+      const monitor = { id: "mon_1", tool: "monitor", command: "deploy log", leftByStop: false }
+
+      expect(yield* running).toEqual([monitor])
+      // Without IDs only what a stopped turn left is stopped, which a monitor is not.
+      expect(yield* stop()).toEqual([])
+      expect(yield* stop({ calls: ["mon_1", "mon_missing"] })).toEqual([
+        { ...monitor, ended: true },
+        { id: "mon_missing", tool: "", command: "", leftByStop: false, ended: false, unknown: true },
+      ])
+      expect(yield* running).toEqual([])
+    }),
+    {
+      init: (directory) =>
+        Effect.promise(async () => {
+          const file = path.join(directory, "plugin.ts")
+          await Bun.write(
+            file,
+            `let items = [{ id: "mon_1", tool: "monitor", title: "deploy log", startedAt: 5, status: "running", wake: "turn" }]
+            export default { id: "owner", async server() { return {
+              "background.list": async (_, output) => { output.items.push(...items) },
+              "background.stop": async (input, output) => {
+                if (!items.some((item) => item.id === input.id)) return
+                items = []
+                output.ended = true
+              },
+            } } }`,
+          )
+          await Bun.write(path.join(directory, "opencode.json"), JSON.stringify({ plugin: [pathToFileURL(file).href] }))
+        }),
+    },
+  )
+
   it.instance(
     "serves read-only experimental endpoints through the default server app",
     () =>
