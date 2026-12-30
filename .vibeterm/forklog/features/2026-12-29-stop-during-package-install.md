@@ -33,6 +33,7 @@ No user prompt. `test/cli/serve/prompt-origin.test.ts` was red on the plain buil
 - The installer's error is no reliable sign of a signal: a download that fails at that moment hides it. A first version relied on it, and its test stayed red.
 - `proper-lockfile` brings `signal-exit`, which ends the process only when nobody else listens. A listener of ours therefore has to end the process itself while the installer does not listen.
 - A program can begin to handle the signal while the install runs. It has had the signal by the time the install ends, so it isn't sent again: for an interactive `opencode run`, a second SIGINT means "exit now".
+- Accepted limit: a listener added after the signal and before the failed install has rolled back is not told of it. Its program then goes on until the next signal.
 
 ## Changes
 

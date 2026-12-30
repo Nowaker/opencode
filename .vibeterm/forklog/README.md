@@ -40,6 +40,8 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Active features
 
+- [Any tool call that takes long moves to the background](./features/2026-12-26-long-calls-move.md)
+- [A message that starts no turn leaves an undo open](./features/2026-12-26-undo-stays-open.md)
 - [A forked session keeps what asked for it](./features/2026-12-25-fork-names-its-maker.md)
 - [The model is told how a failed bash command ended](./features/2026-12-28-bash-exit-code.md)
 - [A process told to stop during a package install stops](./features/2026-12-29-stop-during-package-install.md)
