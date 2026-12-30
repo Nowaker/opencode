@@ -334,7 +334,8 @@ describe("HttpApi Server.listen", () => {
     let listener: Awaited<ReturnType<typeof startListener>> | undefined
     try {
       listener = await startListener()
-      const response = await fetch(new URL("/config", listener.url), {
+      // Any route that starts the instance, and its plugins with it; GET /config only shows the files.
+      const response = await fetch(new URL("/agent", listener.url), {
         headers: { authorization: authorization(), "x-opencode-directory": tmp.path },
       })
       expect(response.status).toBe(200)
