@@ -3,10 +3,8 @@ import type {
   CommandV2Info,
   IntegrationInfo,
   LocationRef,
-  ModelV2Info,
   PermissionSavedInfo,
   PermissionV2Request,
-  ProviderV2Info,
   QuestionV2Request,
   ReferenceInfo,
   SessionMessage,
@@ -28,8 +26,6 @@ type LocationData = {
   agent?: AgentV2Info[]
   command?: CommandV2Info[]
   integration?: IntegrationInfo[]
-  model?: ModelV2Info[]
-  provider?: ProviderV2Info[]
   reference?: ReferenceInfo[]
   skill?: SkillV2Info[]
 }
@@ -123,12 +119,6 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
 
     function handleEvent(event: V2Event) {
       switch (event.type) {
-        case "catalog.updated":
-          void Promise.all([
-            result.location.model.refresh(event.location),
-            result.location.provider.refresh(event.location),
-          ])
-          break
         case "session.next.agent.switched":
           message.update(event.data.sessionID, (draft) => {
             message.prepend(draft, {
@@ -393,11 +383,7 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
           void result.location.reference.refresh()
           break
         case "integration.updated":
-          void Promise.all([
-            result.location.integration.refresh(event.location),
-            result.location.model.refresh(event.location),
-            result.location.provider.refresh(event.location),
-          ])
+          void result.location.integration.refresh(event.location)
           break
       }
     }
@@ -507,26 +493,6 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
             setStore("location", key, { integration: result.data.data })
           },
         },
-        model: {
-          list(location?: LocationRef) {
-            return store.location[locationKey(location ?? defaultLocation())]?.model
-          },
-          async refresh(ref?: LocationRef) {
-            const result = await sdk.client.v2.model.list({ location: locationQuery(ref) }, { throwOnError: true })
-            const key = locationKey(result.data.location)
-            setStore("location", key, { model: result.data.data })
-          },
-        },
-        provider: {
-          list(location?: LocationRef) {
-            return store.location[locationKey(location ?? defaultLocation())]?.provider
-          },
-          async refresh(ref?: LocationRef) {
-            const result = await sdk.client.v2.provider.list({ location: locationQuery(ref) }, { throwOnError: true })
-            const key = locationKey(result.data.location)
-            setStore("location", key, { provider: result.data.data })
-          },
-        },
         reference: {
           list(location?: LocationRef) {
             return store.location[locationKey(location ?? defaultLocation())]?.reference
@@ -555,8 +521,6 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
         result.location.refresh(),
         result.location.agent.refresh(),
         result.location.integration.refresh(),
-        result.location.model.refresh(),
-        result.location.provider.refresh(),
         result.location.reference.refresh(),
         result.location.command.refresh(),
         result.location.skill.refresh(),

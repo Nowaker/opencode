@@ -94,7 +94,7 @@ test("refreshes resources into reactive getters", async () => {
 
 test("keeps the lists of a folder whose location was never refreshed", async () => {
   const events = createEventSource()
-  const lists = ["agent", "command", "integration", "model", "provider", "reference", "skill"] as const
+  const lists = ["agent", "command", "integration", "reference", "skill"] as const
   let names = ["first", "second"]
   const calls = createFetch((url) => {
     const folder = url.searchParams.get("location[directory]")
@@ -135,34 +135,28 @@ test("keeps the lists of a folder whose location was never refreshed", async () 
     for (const list of lists) expect(ids(list, `/elsewhere/${list}`)).toEqual(["first", "second"])
 
     // A second list leaves the first alone, and a newer answer replaces its list.
-    await data.location.provider.refresh({ directory: "/elsewhere/model" })
+    await data.location.command.refresh({ directory: "/elsewhere/skill" })
     names = ["third"]
-    await data.location.model.refresh({ directory: "/elsewhere/model" })
-    expect(ids("provider", "/elsewhere/model")).toEqual(["first", "second"])
-    expect(ids("model", "/elsewhere/model")).toEqual(["third"])
+    await data.location.skill.refresh({ directory: "/elsewhere/skill" })
+    expect(ids("command", "/elsewhere/skill")).toEqual(["first", "second"])
+    expect(ids("skill", "/elsewhere/skill")).toEqual(["third"])
   } finally {
     app.renderer.destroy()
   }
 })
 
-test("refreshes integrations after integration updates", async () => {
+test("loads and refreshes integrations without requesting unused v2 catalogs", async () => {
   const events = createEventSource()
-  const requests = { integration: 0, model: 0, provider: 0 }
+  const catalogRequests: string[] = []
+  let integrations = 0
   const calls = createFetch((url) => {
-    if (url.pathname === "/api/model") {
-      requests.model++
-      return json({ location: { directory, project: { id: "proj_test", directory } }, data: [] })
-    }
-    if (url.pathname === "/api/provider") {
-      requests.provider++
-      return json({ location: { directory, project: { id: "proj_test", directory } }, data: [] })
-    }
+    if (url.pathname === "/api/model" || url.pathname === "/api/provider") catalogRequests.push(url.pathname)
     if (url.pathname !== "/api/integration") return
-    requests.integration++
+    integrations++
     return json({
       location: { directory, project: { id: "proj_test", directory } },
       data:
-        requests.integration === 1
+        integrations === 1
           ? []
           : [
               {
@@ -201,48 +195,13 @@ test("refreshes integrations after integration updates", async () => {
     await mounted
     await wait(() => data.location.integration.list() !== undefined)
     expect(data.location.integration.list()).toEqual([])
-    const before = { ...requests }
+    expect(catalogRequests).toEqual([])
 
+    emitEvent(events, { id: "evt_catalog", type: "catalog.updated", properties: {} })
     emitEvent(events, { id: "evt_integration", type: "integration.updated", properties: {} })
     await wait(() => data.location.integration.list()?.length === 1)
-    await wait(() => requests.model > before.model && requests.provider > before.provider)
+    expect(catalogRequests).toEqual([])
     expect(data.location.integration.list()?.[0]).toMatchObject({ id: "openai", name: "OpenAI" })
-  } finally {
-    app.renderer.destroy()
-  }
-})
-
-test("refreshes effective catalog data after catalog updates", async () => {
-  const events = createEventSource()
-  const requests = { model: 0, provider: 0 }
-  const calls = createFetch((url) => {
-    if (url.pathname === "/api/model") {
-      requests.model++
-      return json({ location: { directory, project: { id: "proj_test", directory } }, data: [] })
-    }
-    if (url.pathname === "/api/provider") {
-      requests.provider++
-      return json({ location: { directory, project: { id: "proj_test", directory } }, data: [] })
-    }
-  }, events)
-
-  const app = await testRender(() => (
-    <TestTuiContexts>
-      <SDKProvider url="http://test" directory={directory} events={events.source} fetch={calls.fetch}>
-        <ProjectProvider>
-          <DataProvider>
-            <box />
-          </DataProvider>
-        </ProjectProvider>
-      </SDKProvider>
-    </TestTuiContexts>
-  ))
-
-  try {
-    await wait(() => requests.model > 0 && requests.provider > 0)
-    const before = { ...requests }
-    emitEvent(events, { id: "evt_catalog", type: "catalog.updated", properties: {} })
-    await wait(() => requests.model > before.model && requests.provider > before.provider)
   } finally {
     app.renderer.destroy()
   }
