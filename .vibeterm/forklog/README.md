@@ -6,6 +6,7 @@ This directory is the tracked source of truth for local OpenCode behavior on
 - [A slash command with a space after it runs](./features/2026-12-26-slash-typed-out.md)
 - [The model, agent and command lists of a folder are kept, whichever answer comes first](./features/2026-12-28-location-lists-kept.md)
 - [Listed questions show what became of them](./features/2026-12-25-open-question-marks.md)
+- [Emoji such as ⚠️ keep their place under tmux](./features/2026-12-25-tmux-emoji-width.md)
 - [A session keeps its history when it moves between Meridian account pools](./features/2026-12-24-pool-move-keeps-history.md)
 - [`features/`](./features/) explains why each durable customization exists,
   where its stable seams live, and how its behavior changed over time.
