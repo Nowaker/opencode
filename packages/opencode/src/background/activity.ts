@@ -311,7 +311,10 @@ const layer = Layer.effect(
           Effect.catchCause((cause) => Effect.logWarning("the owner of a background item was not told of its stop", { id, cause })),
         )
       }
-      if (calls.size > 0) yield* changed(sessionID)
+      if (calls.size > 0)
+        yield* changed(sessionID).pipe(
+          Effect.catchCause((cause) => Effect.logWarning("viewers were not told of a stop", { sessionID, cause })),
+        )
     })
 
     const active = (sessionID: SessionID) => list(sessionID).pipe(Effect.map((items) => items.filter(isActive)))

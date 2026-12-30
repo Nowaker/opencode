@@ -1,4 +1,4 @@
-import { describe, expect } from "bun:test"
+import { describe, expect, spyOn } from "bun:test"
 import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
@@ -799,6 +799,23 @@ describe("background activity", () => {
         expect(yield* activity.list(sessionID)).toMatchObject([{ title: "bg_1,bg_2" }])
       }),
     ),
+  )
+
+  it.instance("a viewer that cannot be told of a stop does not hold it up", () =>
+    Effect.gen(function* () {
+      const activity = yield* BackgroundActivity.Service
+      const events = yield* EventV2Bridge.Service
+      let refused = 0
+      const publish = spyOn(events, "publish").mockImplementation(() =>
+        Effect.suspend(() => {
+          refused++
+          return Effect.die(new Error("disk full"))
+        }),
+      )
+      yield* Effect.addFinalizer(() => Effect.sync(() => publish.mockRestore()))
+      yield* activity.quiet(sessionID, named(["bg_1"]))
+      expect(refused).toBe(1)
+    }),
   )
 
   it.instance("the record of a command a person stops by name keeps a choice they made, and is quiet without one", () =>
