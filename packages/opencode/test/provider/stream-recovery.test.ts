@@ -8,7 +8,7 @@ import { SessionRetry } from "../../src/session/retry"
 
 // What Meridian says ends a refusal has to get through the SDKs, which read a stream's error by a fixed list of fields.
 const recovery = { kind: "wait", retry_at: "2030-01-01T00:00:00.000Z", reason: "account_spent" }
-const said = { kind: "wait", retryAt: Date.parse(recovery.retry_at), message: "Refused." }
+const said = { kind: "wait" as const, retryAt: Date.parse(recovery.retry_at), message: "Refused." }
 
 const streamed = (events: readonly { type: string }[]) => Object.assign(
   async () => new Response(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""), {
