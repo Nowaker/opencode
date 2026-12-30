@@ -397,7 +397,7 @@ describe("cross-spawn spawner", () => {
           const script = String.raw`
             trap '' TERM
             sleep 60 & helper=$!
-            setsid sh -c 'printf "%s %s\n" "$$" "$1" >holder.tmp; mv holder.tmp holder.pid; exec sleep 60' sh "$helper" &
+            setsid sh -c 'printf "%s %s\n" "$$" "$1" >holder.pid; exec sleep 60' sh "$helper" &
             exit 42
           `
           const handle = yield* ChildProcess.make("sh", ["-c", script], {
@@ -413,7 +413,7 @@ describe("cross-spawn spawner", () => {
                   throw error
                 }),
               )
-              if (text !== undefined) return text
+              if (text?.endsWith("\n")) return text
               yield* Effect.sleep("10 millis")
             }
           })

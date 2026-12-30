@@ -4,7 +4,7 @@ import { DatabaseTransaction } from "@opencode-ai/core/database/transaction"
 import type { OmoIdleProof, PluginInput } from "@opencode-ai/plugin"
 import { InstanceActivity } from "@/project/instance-activity"
 import { makeOmoIdleRegistry } from "./omo-idle"
-import { SessionTransferFenceVersion } from "./transfer-fence-version"
+import { LinkedResubmissionRecovery, SessionTransferFenceVersion } from "./transfer-fence-version"
 
 export const Token = Schema.String.pipe(Schema.brand("QuiescenceToken"))
 export type Token = typeof Token.Type
@@ -97,8 +97,7 @@ function acquireOmoIdle() {
   return acquireResult(() => {
     assertNativeIdle()
     const proof = probeOmoIdle()
-    if (proof.status === "unknown") return { status: "unknown" } as const
-    if (proof.status === "busy") throw new Busy({ active: proof.active })
+    if (proof.status !== "idle") return proof
     assertNativeIdle()
     return { status: "acquired", lease: disposableLease(holdSeal({ revision: proof.revision, valid: true })) } as const
   })
@@ -197,6 +196,7 @@ function pluginStatus(): ReturnType<typeof status> & { readonly omoIdle?: OmoIdl
 
 export const control = {
   sessionTransferFence: SessionTransferFenceVersion,
+  linkedResubmissionRecovery: LinkedResubmissionRecovery,
   status: pluginStatus,
   acquireOmoIdle,
   commit(capability) {
@@ -223,7 +223,10 @@ export function openOmoIdleSlot() {
     control: {
       ...control,
       status: (): ReturnType<typeof pluginStatus> => (slot.isReady() ? pluginStatus() : status()),
-      acquireOmoIdle: () => (slot.isReady() ? acquireOmoIdle() : ({ status: "unknown" } as const)),
+      acquireOmoIdle: () =>
+        slot.isReady()
+          ? acquireOmoIdle()
+          : ({ status: "unknown", reason: slot.blocker() ?? "its plugins are not ready" } as const),
     },
   }
 }

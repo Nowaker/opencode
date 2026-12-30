@@ -25,7 +25,7 @@
   user queued before or after it: that prompt is answered after the summary.
 - With nothing queued, the turn the compaction cut into continues after the
   summary instead of stopping.
-- A `/compact` of an idle session still just compacts and stops.
+- A `/compact` of an idle session still just compacts and stops, unless a prompt that asked for an answer is still unread: that one is answered after the summary (2026-12-28, on `compact-keeps-unread-prompt`).
 
 ## Non-goals
 
@@ -90,6 +90,7 @@
 - 2026-10-11 [`ses_ed5f9f826ffeno6fI51rL96d5Q`](../sessions/2026-10-11-upstream-v1-19.md) -
   rebased unchanged onto upstream `v1` `dfb56f76c7` (`v1.19.0`).
   Evidence: patch-identical in `git range-diff`; that session's gates.
+- 2026-12-28 [`ses_d41877f63ffeRrgiWWRj7pWG8w`](../sessions/2026-12-28-compact-keeps-unread-prompt.md) - extended to a `/compact` at rest, on `compact-keeps-unread-prompt`, not landed when written. Evidence: linked session.
 
 ## Upstream
 

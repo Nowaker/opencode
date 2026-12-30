@@ -1,5 +1,6 @@
-import type { AssistantMessage, Message, Part, UserMessage } from "@opencode-ai/sdk/v2"
+import type { AssistantMessage, Message, Part, ToolPart, UserMessage } from "@opencode-ai/sdk/v2"
 import { splitVibetermHead } from "@opencode-ai/core/util/vibeterm-head"
+import { Locale } from "../../util/locale"
 
 export type PromptDelivery =
   | { state: "queued" | "paused" | "inbox"; wakesAt?: number }
@@ -31,7 +32,7 @@ type Read = { step: AssistantMessage; midTurn: boolean }
  * still running took in only its compaction request. `gap` is the index unloaded history sits before: a step after
  * the gap whose prompt is not loaded answers one inside it, and a message before the gap was read at an unknown step.
  * The read is mid-turn when the step before had ended on tool calls, so the turn took the message in without ending
- * first, unless the message came in after a compaction that followed that step.
+ * first, unless the message came in after a compaction that followed that step, or a person had ended the turn there.
  */
 function promptReads(messages: readonly Message[], gap?: number) {
   const position = new Map(messages.map((message, index) => [message.id, index]))
@@ -50,7 +51,7 @@ function promptReads(messages: readonly Message[], gap?: number) {
     const reading = unread.filter((item) => (message.summary && !summarized ? item === parent : item <= reach))
     if (reading.length) unread = unread.filter((item) => !reading.includes(item))
     for (const item of reading) {
-      const midTurn = summary > item && (step?.finish === "tool-calls" || step?.finish === "unknown")
+      const midTurn = summary > item && !step?.ended && (step?.finish === "tool-calls" || step?.finish === "unknown")
       const known = (gap === undefined || item >= gap || index < gap) && (!message.summary || item === parent)
       reads.set(messages[item].id, known ? { step: message, midTurn } : undefined)
     }
@@ -143,6 +144,35 @@ export function promptDeliveries(
       result.set(message.id, { state: "queued" })
   }
   return result
+}
+
+/** Work the newest step has under way, with when it started: a running tool call, or without one a compaction. */
+export type TurnWork = { call?: ToolPart; start: number }
+
+// What holds back the turn's next model request, and with it the prompts that wait for one, longest running first.
+export function turnWork(messages: readonly Message[], parts: (messageID: string) => readonly Part[]): TurnWork[] {
+  const step = messages.findLast((message) => message.role === "assistant")
+  if (!step) return []
+  if (step.summary) return step.time.completed !== undefined || step.error ? [] : [{ start: step.time.created }]
+  return parts(step.id)
+    .flatMap((part) =>
+      part.type === "tool" && part.state.status === "running" ? [{ call: part, start: part.state.time.start }] : [],
+    )
+    .sort((a, b) => a.start - b.start)
+}
+
+// A shorter wait is ordinary and needs no explanation.
+export const QUEUE_WAIT_SHOWN_AFTER_MS = 5_000
+
+// What a queued prompt's footer says it waits for: the longest running work, and how much more runs beside it.
+export function queueWait(
+  work: readonly TurnWork[],
+  input: { created: number; now: number; name: (call: ToolPart) => string },
+) {
+  const longest = work[0]
+  if (!longest || input.now - input.created < QUEUE_WAIT_SHOWN_AFTER_MS) return
+  const more = work.length > 1 ? ` +${work.length - 1}` : ""
+  return `waits for ${longest.call ? input.name(longest.call) : "compaction"}, ${Locale.stopwatch(input.now - longest.start)}${more}`
 }
 
 // opencode-tools `vibeterm-api/prompt-accepted.ts`: what a person queued for the next turn through vibeterm-api

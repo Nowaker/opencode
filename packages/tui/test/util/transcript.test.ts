@@ -88,6 +88,27 @@ describe("transcript", () => {
       expect(result).toBe("## Assistant (Build · Claude Sonnet 4 · 5.4s)\n\n")
     })
 
+    test("names the model that ran when it is not the one asked for", () => {
+      const ran = (effectiveModelID: string) => formatAssistantHeader({ ...baseMsg, effectiveModelID }, true, providers)
+      expect(ran("claude-regular")).toBe("## Assistant (Build · Claude Sonnet 4 (ran as claude-regular) · 5.4s)\n\n")
+      expect(ran(baseMsg.modelID)).toBe("## Assistant (Build · Claude Sonnet 4 · 5.4s)\n\n")
+    })
+
+    test("names the regular model for a fast message from before the model that ran was recorded", () => {
+      const tokens = { input: 0, output: 1000, reasoning: 0, cache: { read: 0, write: 0 } }
+      const past = { ...baseMsg, providerID: "anthropic", modelID: "claude-opus-5-5-fast", tokens, cost: 0.04 }
+      const asked = "## Assistant (Build · claude-opus-5-5-fast"
+      expect(formatAssistantHeader(past, true)).toBe(`${asked} (ran as claude-opus-5-5) · 5.4s)\n\n`)
+      const later = Date.parse("2026-12-27T12:00:00Z")
+      const time = { created: later, completed: later + 5400 }
+      expect(formatAssistantHeader({ ...past, time }, true)).toBe(`${asked} · 5.4s)\n\n`)
+      // The stored cost was corrected since; any other price proves nothing.
+      expect(formatAssistantHeader({ ...past, cost: 0.02 }, true)).toBe(
+        `${asked} (ran as claude-opus-5-5) · 5.4s)\n\n`,
+      )
+      expect(formatAssistantHeader({ ...past, cost: 0.03 }, true)).toBe(`${asked} · 5.4s)\n\n`)
+    })
+
     test("excludes metadata when disabled", () => {
       const result = formatAssistantHeader(baseMsg, false)
       expect(result).toBe("## Assistant\n\n")

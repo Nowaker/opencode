@@ -1,9 +1,9 @@
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { Effect, Layer, Context, Option, Schema } from "effect"
 import { Database } from "@opencode-ai/core/database/database"
-import { SessionTable } from "@opencode-ai/core/session/sql"
+import { MessageTable, SessionTable } from "@opencode-ai/core/session/sql"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
-import { eq } from "drizzle-orm"
+import { and, eq, or, sql } from "drizzle-orm"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { OwnerQuiescence } from "@/owner/quiescence"
 import { MessageHistoryState } from "@/session/message-history-state"
@@ -14,6 +14,8 @@ import { TuiEvent } from "@/server/tui-event"
 import { Storage } from "@/storage/storage"
 import { Session } from "./session"
 import { MessageV2 } from "./message-v2"
+import { ParkedChildRecovery } from "./parked-child-recovery"
+import { ParkedChildResubmission } from "./parked-child-resubmission"
 import { SessionID, MessageID, PartID } from "./schema"
 import { SessionRunState } from "./run-state"
 import { SessionSummary } from "./summary"
@@ -229,8 +231,10 @@ const layer = Layer.effect(
     })
 
     const report = Effect.fnUntraced(function* (sessionID: SessionID, action: "Undo" | "Redo", result: Snapshot.Undone) {
-      const notice = result.undo && takenAway(action, result.undo)
-      if (!result.kept.length) {
+      const notice = [result.undo && takenAway(action, result.undo), result.unfinished && unfinished[result.unfinished]]
+        .filter(Boolean)
+        .join("\n")
+      if (!result.kept.length && !result.unfinished) {
         if (notice) yield* events.publish(TuiEvent.ToastShow, { message: notice, variant: "info", duration: 10_000 })
         return
       }
@@ -268,6 +272,11 @@ const layer = Layer.effect(
           title: session.title,
         })
         yield* report(input.sessionID, "Redo", result)
+        if (result.unfinished === "open") {
+          // Stored again as it is, so that a client which already shows the undo as gone hears that it is not.
+          yield* sessions.setRevert({ sessionID: input.sessionID, revert: session.revert, summary: session.summary })
+          return yield* sessions.get(input.sessionID).pipe(Effect.orDie)
+        }
       }
       yield* sessions.clearRevert(input.sessionID)
       return yield* sessions.get(input.sessionID).pipe(Effect.orDie)
@@ -299,9 +308,25 @@ const layer = Layer.effect(
         ),
       )
       const remove = target ? [...(session.revert.partID ? [] : [target]), ...(yield* newerThan(sessionID, messageID))] : []
-      for (const msg of remove) {
-        yield* sessions.removeMessage({ sessionID, messageID: msg.info.id })
+      const removedIDs = new Set(remove.map(({ info }) => info.id))
+      // A linked input is stored behind its original, so the tail has it already. Should a copy of the session have brought one in
+      // front of it, its receipt names it: left behind, it would fail every later turn of the session. A fork has no receipts,
+      // but refuses such a row. Only the rows since that input are asked for replies, never the whole history.
+      const journal = ParkedChildResubmission.receipts(session)
+      const strays = target ? journal?.filter(({ sourceID, messageID }) => removedIDs.has(sourceID) && !removedIDs.has(messageID)) ?? [] : []
+      for (const receipt of strays) {
+        const rows = yield* database.db.select({ id: MessageTable.id }).from(MessageTable).where(and(
+          ParkedChildRecovery.storedSince(sessionID, receipt),
+          or(eq(MessageTable.id, receipt.messageID), sql`json_extract(${MessageTable.data}, '$.parentID') = ${receipt.messageID}`),
+        )).all().pipe(Effect.orDie)
+        for (const { id } of rows) removedIDs.add(id)
       }
+      for (const id of removedIDs) {
+        yield* sessions.removeMessage({ sessionID, messageID: id })
+      }
+      if (journal?.some(({ messageID }) => removedIDs.has(messageID)))
+        yield* ParkedChildResubmission.write(sessions, yield* sessions.get(sessionID).pipe(Effect.orDie),
+          journal.filter(({ messageID }) => !removedIDs.has(messageID)))
       if (session.revert.partID && target) {
         const partID = session.revert.partID
         const idx = target.parts.findIndex((part) => part.id === partID)
@@ -333,6 +358,11 @@ const layer = Layer.effect(
 
 const patchesIn = (messages: SessionV1.WithParts[]): Snapshot.Patch[] =>
   messages.flatMap((msg) => msg.parts.filter((part) => part.type === "patch"))
+
+const unfinished = {
+  open: "The redo is not finished, so the undo stays open. Redo again to bring back the rest.",
+  gone: "The files were not brought back, because the snapshot from before the undo is gone. Only the messages came back.",
+}
 
 const count = (files: number) => (files === 1 ? "1 file" : `${files} files`)
 

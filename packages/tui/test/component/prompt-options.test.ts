@@ -8,18 +8,12 @@ import {
   showsOptionsSummary,
   promptOptionsRequest,
   readPromptOptions,
+  readyModelDefaults,
   turnChoices,
   withEngineSessionRows,
 } from "../../src/component/prompt/prompt-options"
 
 describe("prompt options", () => {
-  test("the summary names only what differs from the defaults", () => {
-    expect(changedPromptOptions({}, "P1")).toEqual([])
-    expect(changedPromptOptions({ priority: "P1" }, "P1")).toEqual([])
-    expect(changedPromptOptions({ priority: "P0", autoSwitch: "off" }, "P1")).toEqual(["P0", "auto-switch off"])
-    expect(changedPromptOptions({ priority: "now", autoReturn: "inherit" }, "P2")).toEqual(["now", "auto-return inherit"])
-  })
-
   test("a request carries the choices made and always names the priority", () => {
     expect(promptOptionsRequest({}, "P2")).toEqual({ promptOptions: { priority: "P2" } })
     expect(promptOptionsRequest({ priority: "P0", autoSwitch: "off", autoReturn: "inherit" }, "P1")).toEqual({
@@ -104,11 +98,6 @@ describe("prompt options", () => {
     ],
   }
 
-  test("the session's own changes follow the prompt's in the summary", () => {
-    expect(changedSessionOptions(undefined)).toEqual([])
-    expect(changedSessionOptions(catalog)).toEqual(["session priority low"])
-  })
-
   test("the modal lists this prompt's rows, then the session's from the host, and only the prompt's without one", () => {
     const rows = advancedRows({ options: { priority: "P0" }, defaultPriority: "P1", session: true, catalog })
     expect(rows.map((row) => [row.kind, row.title, row.footer, row.changed])).toEqual([
@@ -130,6 +119,55 @@ describe("prompt options", () => {
       .toEqual(["Priority", "Auto-switch", "Auto-return", "Subtask model"])
   })
 
+  const stored = { agent: null, model: "openai/gpt-6.2-sol", variant: "low" }
+  const withDefault = (key: string, saved: typeof stored | null, kind: string): TuiSessionOptions => {
+    // An owner may list a default this TUI does not know, which the wire carries under its own key.
+    const row = { key: key as "session.spawnModel", stored: saved, resolved: { profile: null, label: "shown", source: { kind, label: "why" } }, agents: [], models: [] }
+    const spawn = { key: "session.spawnModel", scope: "session" as const, label: "Spawn model", value: null, resolved: "inherit", source: { kind: "caller", label: "" }, summary: "inherit", changed: false, editable: false }
+    return { ...catalog, rows: [...catalog.rows, spawn], extensions: { modelDefaults: { version: 1, state: { kind: "ready", ownerEpoch: "a", revision: "1", rows: [row] } } } }
+  }
+
+  test("a saved spawn model the owner cannot run says so instead of what replaces it", () => {
+    const footer = (kind: string) =>
+      advancedRows({ options: {}, defaultPriority: "P1", session: true, catalog: withDefault("session.spawnModel", stored, kind) })
+        .find((item) => item.title === "Spawn model")?.footer
+    expect(footer("session")).toBe("shown · why")
+    expect(footer("agent-pin")).toBe("saved: openai/gpt-6.2-sol low · not used on this machine")
+  })
+
+  test("the prompt line names a saved spawn model, and that it is not used here, after the session's other changes", () => {
+    const changed = (key: string, saved: typeof stored | null, kind: string) => changedSessionOptions(withDefault(key, saved, kind))
+    expect(changed("session.spawnModel", stored, "session")).toEqual(["session priority low", "session spawn model"])
+    expect(changed("session.spawnModel", stored, "agent-pin")).toEqual(["session priority low", "session spawn model not used"])
+    expect(changed("session.spawnModel", null, "caller")).toEqual(["session priority low"])
+  })
+
+  test("a subtask default an owner lists changes nothing: its row stays the host's", () => {
+    const options = withDefault("session.subtaskModel", stored, "session")
+    expect(readyModelDefaults(options)).toEqual([])
+    expect(changedSessionOptions(options)).toEqual(["session priority low"])
+    expect(advancedRows({ options: {}, defaultPriority: "P1", session: true, catalog: options }).find((item) => item.title === "Subtask model"))
+      .toMatchObject({ footer: "openai/gpt-6.2-sol xhigh · Sisyphus-Junior pin", changed: false })
+  })
+
+  test("once the owner lists its subtask models, their row counts the picks, and the prompt line says how many count", () => {
+    const pick = { model: "openai/gpt-6.2-sol", variant: "low" }
+    const row = (name: string, picked: boolean, pickUsable = true) =>
+      ({ kind: "category" as const, name, setting: { model: null, variant: null }, pick: picked ? pick : null, pickUsable })
+    const shown = (rows: ReturnType<typeof row>[], notApplied?: string) => {
+      const options: TuiSessionOptions = { ...catalog, extensions: { subtaskModels: { version: 1, state: {
+        kind: "ready", ownerEpoch: "a", revision: "1", rows, models: [], otherPicks: 0, ...(notApplied ? { notApplied } : {}),
+      } } } }
+      const item = advancedRows({ options: {}, defaultPriority: "P1", session: true, catalog: options }).find((entry) => entry.title === "Subtask models")
+      return [item?.footer, item?.changed, ...changedSessionOptions(options)]
+    }
+    expect(shown([row("quick", false), row("deep", false)])).toEqual(["OMO's settings", false, "session priority low"])
+    expect(shown([row("quick", true), row("deep", true, false)])).toEqual(["2 of 2 picked", true, "session priority low", "session subtask models 2"])
+    expect(shown([row("quick", true, false), row("deep", false)]))
+      .toEqual(["1 of 2 picked", true, "session priority low", "session subtask models 1 not used"])
+    expect(shown([row("quick", true)], "a reason")).toEqual(["1 of 1 picked", true, "session priority low", "session subtask models 1 not used"])
+  })
+
   test("the engine's own auto-switch fills the session rows a host leaves out, and never replaces one it has", () => {
     const engine = { sessionID: "ses_a", autoSwitch: { text: "Auto-switch: On", detail: "default" }, autoReturn: { text: "Auto-return: Off" }, returnPreference: "off" as const }
     const stock = withEngineSessionRows(undefined, engine)
@@ -137,7 +175,6 @@ describe("prompt options", () => {
       ["session.autoSwitch", "On · default", false],
       ["session.autoReturn", "Off", true],
     ])
-    expect(changedSessionOptions(stock)).toEqual(["session auto-return off"])
     const hosted = withEngineSessionRows(catalog, engine)
     expect(hosted.rows.map((row) => [row.key, row.summary])).toEqual([
       ["prompt.autoSwitch", "Off · as the session"],

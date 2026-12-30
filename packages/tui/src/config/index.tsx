@@ -58,7 +58,7 @@ export const CopyMode = Schema.Literals(["shown", "expanded"]).annotate({
 export type CopyMode = Schema.Schema.Type<typeof CopyMode>
 export const ModelLabel = Schema.Literals(["name", "id"]).annotate({
   description:
-    "How message footers and the prompt label a model: 'name' (default) shows its display name, 'id' shows providerID/modelID, e.g. anthropic/claude-sonnet-4-5",
+    "How message footers, the prompt and the model lists label a model: 'name' (default) shows its display name, 'id' shows providerID/modelID, e.g. anthropic/claude-sonnet-4-5",
 })
 export const Syntax = Schema.Struct({
   bash: Schema.optional(Schema.Boolean).annotate({
@@ -91,6 +91,10 @@ export const Syntax = Schema.Struct({
   yaml_text: Schema.optional(Schema.Boolean).annotate({
     description:
       "Color YAML in the text of prompts and answers like a tool input block: two or more lines of 'key: value' in a row, with the nested lines among them. Code blocks, lists, inline code and bold text keep their own colors, and copying gives the same as before. A text block with more than 200 such lines stays plain (default: false)",
+  }),
+  answer_colors: Schema.optional(Schema.Boolean).annotate({
+    description:
+      "Draw colors in answers, written as a link whose address is a color, such as '[failed](color:red)': red, green, yellow, blue, purple and gray in the theme's own shades, or '#rrggbb'. When off, or for a '#rrggbb' that could not be read on the theme's background, the word shows plain (default: false)",
   }),
   blocks: Schema.optional(
     Schema.Array(

@@ -7,6 +7,8 @@ import { ModelV2 } from "@opencode-ai/core/model"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { Session } from "@/session/session"
+import { MessageV2 } from "@/session/message-v2"
+import { resolveResubmittedText } from "@/session/resubmitted-text"
 import { MessageID, PartID, SessionID } from "@/session/schema"
 import { testEffect } from "../lib/effect"
 
@@ -123,7 +125,67 @@ const compacted = Effect.fn("test.compacted")(function* (tail: boolean) {
 const texts = (messages: SessionV1.WithParts[]) =>
   messages.map((message) => message.parts.flatMap((part) => (part.type === "text" ? [part.text] : [])).join(""))
 
+const linked = Effect.fn("test.linked")(function* (sessionID: SessionID, resubmittedFrom: MessageID) {
+  const sessions = yield* Session.Service
+  return yield* sessions.updateMessage({
+    id: MessageID.ascending(), sessionID, role: "user", time: { created: Date.now() }, agent: "build", model, resubmittedFrom,
+  })
+})
+
 describe("session fork", () => {
+  it.instance("full history remaps a direct prompt link without modifying the source or materializing copied parts", () =>
+    Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const source = yield* sessions.create({ metadata: { parkedChildResubmissions: { receipts: [] }, example: true } })
+      const original = yield* user(source.id, "original")
+      yield* linked(source.id, original.id)
+      const before = yield* sessions.messages({ sessionID: source.id })
+
+      const fork = yield* sessions.fork({ sessionID: source.id })
+      const [copiedOriginal, copiedLink] = yield* sessions.messages({ sessionID: fork.id })
+      expect(copiedOriginal.info.id).not.toBe(original.id)
+      expect(copiedLink.info).toMatchObject({ sessionID: fork.id, resubmittedFrom: copiedOriginal.info.id })
+      expect(copiedLink.parts).toEqual([])
+      expect(yield* resolveResubmittedText({ sessionID: fork.id, messageID: copiedOriginal.info.id })).toMatchObject([
+        { text: "original" },
+      ])
+      expect(yield* sessions.messages({ sessionID: source.id })).toEqual(before)
+      expect(fork.metadata?.parkedChildResubmissions).toBeUndefined()
+      expect(fork.metadata?.example).toBe(true)
+      expect((yield* sessions.get(source.id)).metadata?.parkedChildResubmissions).toEqual({ receipts: [] })
+    }),
+  )
+
+  it.instance("context history retains only the omitted original needed for lookup, outside model history", () =>
+    Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const source = yield* compacted(false)
+      const [original] = yield* sessions.messages({ sessionID: source.id })
+      yield* linked(source.id, original.info.id)
+
+      const fork = yield* sessions.fork({ sessionID: source.id, history: "context" })
+      const messages = yield* sessions.messages({ sessionID: fork.id })
+      expect(texts(messages)).toEqual(["old", "compact", "summary", "new", "new answer", ""])
+      expect(messages.at(-1)?.info).toMatchObject({ resubmittedFrom: messages[0].info.id })
+      expect(texts(yield* MessageV2.filterCompactedEffect(fork.id))).toEqual(["compact", "summary", "new", "new answer", ""])
+    }),
+  )
+
+  it.instance("refuses a foreign prompt dependency before creating the fork", () =>
+    Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const other = yield* sessions.create({})
+      const original = yield* user(other.id, "foreign")
+      const source = yield* sessions.create({})
+      yield* linked(source.id, original.id)
+      const id = SessionID.descending()
+      const result = yield* Effect.exit(sessions.fork({ sessionID: source.id, id }))
+      if (!Exit.isFailure(result)) throw new Error("expected fork refusal")
+      expect(String(result.cause)).toContain(`original prompt ${original.id} is not available`)
+      expect(Exit.isFailure(yield* Effect.exit(sessions.get(id)))).toBe(true)
+    }),
+  )
+
   it.instance("settle copies the streaming answer completed, its unfinished tools interrupted", () =>
     Effect.gen(function* () {
       const sessions = yield* Session.Service

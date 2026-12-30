@@ -1,6 +1,6 @@
 // First: selects the SQLite library before any database opens (macOS).
 import "@opencode-ai/core/database/sqlite-library"
-import { SessionTransferFenceVersion } from "./owner/transfer-fence-version"
+import { LinkedResubmissionRecovery, SessionTransferFenceVersion } from "./owner/transfer-fence-version"
 
 if (process.env.VIBETERM_STARTUP_PROGRESS_FILE !== undefined) {
   const { consumeStartupSummaryFile } = await import("./cli/tui/startup-summary")
@@ -9,6 +9,8 @@ if (process.env.VIBETERM_STARTUP_PROGRESS_FILE !== undefined) {
 
 if (process.argv.length === 3 && process.argv[2] === "--session-transfer-fence") {
   process.stdout.write(`${SessionTransferFenceVersion}\n`)
+} else if (process.argv.length === 3 && process.argv[2] === "--linked-resubmission-recovery") {
+  process.stdout.write(`${LinkedResubmissionRecovery}\n`)
 } else {
   // Paint the instant startup prompt and start capturing keys before the rest of
   // the CLI is loaded; the dynamic import keeps that load out of this module.

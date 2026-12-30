@@ -49,6 +49,8 @@ export const AbortedError = namedError("MessageAbortedError", {
   cause: optional(AbortCause),
   dispose: optional(AbortDisposal),
   requester: optional(AbortRequester),
+  /** Somebody asked for the turn to end, like `ended: "cancel"` on a step without an error. Absent when that is not known. */
+  endsTurn: optional(Schema.Boolean),
 })
 export const StructuredOutputError = namedError("StructuredOutputError", {
   message: Schema.String,
@@ -267,6 +269,9 @@ export const StepFinishPart = Schema.Struct({
       write: Schema.Finite,
     }),
   }),
+  effectiveModelID: optional(
+    Model.ID.annotate({ description: "On a Claude fast mode model: the model the answer says this step ran as, fast or regular. Absent when the answer did not say; such a step is priced as regular." }),
+  ),
 }).annotate({ identifier: "StepFinishPart" })
 export type StepFinishPart = Types.DeepMutable<Schema.Schema.Type<typeof StepFinishPart>>
 
@@ -376,6 +381,14 @@ export const User = Schema.Struct({
   role: Schema.Literal("user"),
   promptOrigin: Schema.optional(PromptOrigin),
   promptOptions: Schema.optionalKey(PromptOptions),
+  resubmittedFrom: Schema.optional(MessageID),
+  /**
+   * True for a note admitted with `noReply`, which asked for no turn of its own. False for a prompt that asked for one.
+   * Absent on a row from before the mark, of which that is not known.
+   */
+  noReply: Schema.optionalKey(Schema.Boolean),
+  /** Its sender named an agent, model or variant other than the session's own at that moment, so its turn runs on it. */
+  profileChosen: Schema.optionalKey(Schema.Literal(true)),
   time: Schema.Struct({
     created: Timestamp,
   }),
@@ -530,6 +543,12 @@ export const Assistant = Schema.Struct({
     Schema.Literals(["cancel", "reject"]).annotate({
       description:
         "A person ended the turn at this step, which has no error to say so: 'reject' by rejecting a permission or dismissing a question, 'cancel' by interrupting it before the next step. Absent when that is not known. Never sent to the model.",
+    }),
+  ),
+  effectiveModelID: optional(
+    Model.ID.annotate({
+      description:
+        "On a Claude fast mode model: the model the latest step ran as, which is not `modelID`, the one asked for, when the provider answered at regular speed. Absent when that answer did not say. `cost` sums the steps, each at its own price.",
     }),
   ),
   meridianRequestIDs: optional(

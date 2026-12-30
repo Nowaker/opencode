@@ -8,7 +8,10 @@ import {
   overruledProfile,
   promptDeliveries,
   queuedPromptBody,
+  QUEUE_WAIT_SHOWN_AFTER_MS,
+  queueWait,
   transcriptOrder,
+  turnWork,
   type InboxWake,
 } from "../../../src/routes/session/prompt-delivery"
 
@@ -100,6 +103,11 @@ describe("promptDeliveries", () => {
   test("a prompt answered after the turn's final answer was not read mid-turn", () => {
     const messages = [user("p"), assistant("a1", "p", "stop"), user("q"), assistant("a2", "q", "stop")]
     expect(states(messages, false)).toEqual({ p: "started", q: "started" })
+  })
+
+  test.each(["reject", "cancel"] as const)("a prompt sent after a person ended the turn at a tool call (%s) started a turn", (ended) => {
+    const stopped = { ...assistant("a1", "p", "tool-calls"), ended } as Message
+    expect(states([user("p"), stopped, user("q"), assistant("a2", "q")], true)).toEqual({ p: "started", q: "started" })
   })
 
   test("the prompt that starts a turn is never queued, and nothing is queued while idle", () => {
@@ -341,5 +349,44 @@ describe("overruledProfile", () => {
     })
     const asked = { ...prompt, model: { ...prompt.model, modelID: "other" } }
     expect(overruledProfile(asked, step)?.asked.modelID).toBe("other")
+  })
+})
+
+describe("what a queued prompt waits for", () => {
+  const tool = (name: string, start: number, status: "running" | "completed" = "running") =>
+    ({
+      id: `prt_${name}`,
+      sessionID,
+      messageID: "msg_2",
+      type: "tool",
+      callID: name,
+      tool: name,
+      state: status === "running" ? { status, input: {}, time: { start } } : { status, input: {}, output: "", title: "", metadata: {}, time: { start, end: start + 1 } },
+    }) as Part
+  const work = (messages: Message[], parts: Record<string, Part[]> = {}) => turnWork(messages, (id) => parts[id] ?? [])
+
+  test("is the running calls of the newest step, longest first", () => {
+    const messages = [user("msg_1"), assistant("msg_0", "msg_1", "tool-calls"), assistant("msg_2", "msg_1"), user("msg_3")]
+    const running = work(messages, {
+      msg_0: [tool("left_over", 1)],
+      msg_2: [tool("done", 2, "completed"), tool("bash", 40), tool("second_brain_find", 10)],
+    })
+    expect(running.map((item) => [item.call?.tool, item.start])).toEqual([["second_brain_find", 10], ["bash", 40]])
+  })
+
+  test("is a compaction only while its summary is being written", () => {
+    expect(work([user("msg_1"), summary("msg_2", "msg_1", "running")])).toEqual([{ start: 0 }])
+    expect(work([user("msg_1"), summary("msg_2", "msg_1")])).toEqual([])
+    expect(work([user("msg_1"), summary("msg_2", "msg_1", "failed")])).toEqual([])
+  })
+
+  test("is said once the prompt has waited long enough, with the longest call's time", () => {
+    const running = work([user("msg_1"), assistant("msg_2", "msg_1")], { msg_2: [tool("second_brain_find", 1_000), tool("bash", 2_000), tool("glob", 3_000)] })
+    const wait = (created: number, now: number, items = running) => queueWait(items, { created, now, name: (call) => call.tool })
+    expect(wait(68_000, 68_000 + QUEUE_WAIT_SHOWN_AFTER_MS - 1)).toBeUndefined()
+    expect(wait(68_000, 68_000 + QUEUE_WAIT_SHOWN_AFTER_MS)).toBe("waits for second_brain_find, 1m 12s +2")
+    expect(wait(68_000, 73_000, running.slice(0, 1))).toBe("waits for second_brain_find, 1m 12s")
+    expect(wait(0, 9_000, [{ start: 0 }])).toBe("waits for compaction, 9s")
+    expect(wait(0, 60_000, [])).toBeUndefined()
   })
 })

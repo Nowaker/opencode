@@ -2065,6 +2065,10 @@ describe("session.message-v2.fromError", () => {
         code: "invalid_prompt",
         message: "Invalid prompt from test",
       },
+      {
+        code: "cyber_policy",
+        message: "This content was flagged for possible cybersecurity risk.",
+      },
     ]
 
     cases.forEach((item) => {
@@ -2072,7 +2076,7 @@ describe("session.message-v2.fromError", () => {
         type: "error",
         error: {
           code: item.code,
-          message: item.code === "invalid_prompt" ? item.message : undefined,
+          message: item.code === "invalid_prompt" || item.code === "cyber_policy" ? item.message : undefined,
         },
       }
       const result = MessageV2.fromError(input, { providerID })
@@ -2687,6 +2691,45 @@ describe("session.message-v2.latest", () => {
     const both = MessageV2.latest([step, request("msg_b_auto", 200, true), request("msg_c_typed", 300, false)])
     expect(both.tasks.map((task): string => task.messageID)).toEqual(["msg_b_auto", "msg_c_typed"])
   })
+
+  // A compaction request's turn is over only by a summary with a finish, its cancel stamp or an automatic one that served it:
+  // a summary that failed without a finish leaves it waiting, as the loop's task list does.
+  test("a compaction request is over only by a finished summary, a stamp or being served", () => {
+    const summary = (id: string, parentID: string, created: number, extra: Partial<SessionV1.Assistant>) => ({
+      info: { ...assistantInfo(id, parentID), time: { created }, summary: true, ...extra } as SessionV1.Assistant, parts: [] })
+    const failed = { error: new SessionV1.APIError({ message: "summary refused", isRetryable: false }).toObject() }
+    const ended = MessageV2.endedInputs([
+      step,
+      request("msg_b_failed", 200, false), summary("msg_b_attempt", "msg_b_failed", 210, failed),
+      request("msg_c_given_up", 300, false), summary("msg_c_attempt", "msg_c_given_up", 310, { ...failed, finish: "error" }),
+      request("msg_d_cancelled", 400, false, true),
+      request("msg_e_typed", 500, false), request("msg_f_auto", 510, true), summary("msg_f_summary", "msg_f_auto", 520, { finish: "stop" }),
+    ])
+    expect(["msg_b_failed", "msg_c_given_up", "msg_d_cancelled", "msg_e_typed", "msg_f_auto"].filter((id) => ended.has(id)))
+      .toEqual(["msg_c_given_up", "msg_d_cancelled", "msg_e_typed", "msg_f_auto"])
+  })
+
+  // The step that ran a command settles it, but a model step can be stored under the command after that: the turn that read the
+  // command's result, which is still open while it asks for more.
+  test("a command is over by the step that ran it, not by a model step under it that asks for more", () => {
+    const command: SessionV1.WithParts = {
+      info: { ...userInfo("msg_b_command"), time: { created: 200 } },
+      parts: [{ ...basePart("msg_b_command", "t"), type: "subtask", agent: "general", description: "inspect", prompt: "inspect", command: "inspect" }] as SessionV1.Part[],
+    }
+    const under = (id: string, created: number, tool: string, started: boolean): SessionV1.WithParts => ({
+      info: { ...assistantInfo(id, "msg_b_command"), time: { created }, finish: "tool-calls" } as SessionV1.Assistant,
+      parts: [
+        ...(started ? [{ ...basePart(id, "s"), type: "step-start" }] : []),
+        { ...basePart(id, "t"), type: "tool", tool, callID: `call_${id}`,
+          state: { status: "completed", input: {}, output: "done", title: tool, metadata: {}, time: { start: created, end: created } } },
+      ] as SessionV1.Part[],
+    })
+    const own = under("msg_c_own", 300, "task", false)
+    expect([...MessageV2.endedInputs([step, command, own])]).toEqual(["msg_b_command"])
+    expect([...MessageV2.endedInputs([step, command, own, under("msg_d_model", 400, "glob", true)])]).toEqual([])
+    const answered = { ...assistantInfo("msg_d_model", "msg_b_command"), time: { created: 400 }, finish: "stop" } as SessionV1.Assistant
+    expect([...MessageV2.endedInputs([step, command, own, { info: answered, parts: [] }])]).toEqual(["msg_b_command"])
+  })
 })
 
 describe("session.message-v2.answered", () => {
@@ -2719,17 +2762,19 @@ describe("session.message-v2.answered", () => {
     expect(MessageV2.answered([at(userInfo("msg_other"), 1)], "msg_gone")).toBe(true)
   })
 
-  test("a summary answers every prompt stored before it, though its parent is the older compaction marker", () => {
-    const summary = { ...assistantInfo("msg_summary", "msg_marker"), summary: true } as SessionV1.Assistant
-    const history = [
-      at(userInfo("msg_marker"), 1),
-      at(userInfo("msg_summarized"), 2),
-      at(summary, 3),
-      at(userInfo("msg_after"), 4),
-    ]
-    expect(MessageV2.answered(history, "msg_summarized")).toBe(true)
-    expect(MessageV2.answered(history, "msg_after")).toBe(false)
-  })
+  for (const finish of ["stop", undefined]) {
+    test(`a ${finish ? "published" : "unfinished"} summary ${finish ? "answers" : "does not answer"} a prompt before it`, () => {
+      const summary = { ...assistantInfo("msg_summary", "msg_marker"), summary: true, finish }
+      const history = [
+        at(userInfo("msg_marker"), 1),
+        at(userInfo("msg_summarized"), 2),
+        at(summary, 3),
+        at(userInfo("msg_after"), 4),
+      ]
+      expect(MessageV2.answered(history, "msg_summarized")).toBe(finish !== undefined)
+      expect(MessageV2.answered(history, "msg_after")).toBe(false)
+    })
+  }
 
   test("a reply whose parent is outside the history answers everything older than itself", () => {
     const history = [at(userInfo("msg_prompt"), 1), at(assistantInfo("msg_reply", "msg_compacted"), 2)]

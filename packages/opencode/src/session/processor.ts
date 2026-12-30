@@ -76,7 +76,17 @@ type SnapshotSkip = {
 
 export interface ProcessOptions {
   readonly draft?: boolean
+  /** The caller goes on with the step itself when this provider fails for good before the step did anything. */
+  readonly elsewhere?: boolean
+  /** The step runs away from the session's own provider, where the same input is sent again only while nothing came of it. */
+  readonly away?: boolean
+  readonly deferCompletion?: boolean
   readonly dropped?: Effect.Effect<boolean>
+  /**
+   * For a step that is sent only once (`beforeDispatch` without retries): when its stream breaks after a tool ran, a new step
+   * goes on from the tool's result, as after any other step. That sends the conversation as it is by then, not this request.
+   */
+  readonly goesOnAfterTool?: boolean
 }
 
 export interface Handle {
@@ -91,6 +101,8 @@ export interface Handle {
   readonly tierRefusedBeforeInference: boolean
   readonly hasEffects: boolean
   readonly dispatchBlocked: boolean
+  /** With `elsewhere`: the provider could not be reached, or failed, until its retries, if any, ran out, and nothing came of the step. */
+  readonly unavailable?: boolean
   /** Whether a tool was called. `hasEffects` says so too, but also of text and reasoning. */
   readonly toolCalled: boolean
   /**
@@ -303,13 +315,23 @@ const layer = Layer.effect(
       let acceptedNarrative = false
       let completingText = false
       let draft = false
+      let deferCompletion = false
+      const storedMessage = () => {
+        const message = ctx.assistantMessage
+        if (!deferCompletion || message.error) return message
+        return { ...message, finish: undefined, time: { created: message.time.created } }
+      }
       let overflow: string | undefined
       let hasEffects = false
       let dispatchBlocked = false
+      let elsewhere = false
+      let away = false
+      let unavailable = false
       let routeRefusal: MeridianRouting.Refusal | undefined
       let tierRefusedBeforeInference = false
       let attempts = 0
       let singleDispatch = false
+      let goesOnAfterTool = false
       let toolCalled = false
       let streamAttempt: object | undefined
       // The model request of the current attempt and what it is doing: waiting for its first byte, reasoning, text.
@@ -888,11 +910,11 @@ const layer = Layer.effect(
       // though the patch itself is computed later.
       const recordPatch = (start: SnapshotWork<string | undefined>) => {
         const id = PartID.ascending()
-        return (publication: SnapshotPublication) =>
+        return (publication: SnapshotPublication, captured?: Snapshot.Patch) =>
           Effect.gen(function* () {
             const from = yield* hashOf(start)
             if (!from || !publication.allowed) return
-            const patch = yield* snapshot.patch(from, ctx.sessionID)
+            const patch = captured ?? (yield* snapshot.patch(from, ctx.sessionID))
             if (!patch.files.length) return
             yield* publishSnapshot(publication, {
               id,
@@ -1279,6 +1301,7 @@ const layer = Layer.effect(
             if (!draft) ctx.assistantMessage.finish = value.reason
             ctx.assistantMessage.cost += usage.cost
             ctx.assistantMessage.tokens = usage.tokens
+            ctx.assistantMessage.effectiveModelID = usage.effectiveModelID
             const finish = {
               id: PartID.ascending(),
               reason: value.reason,
@@ -1287,9 +1310,10 @@ const layer = Layer.effect(
               type: "step-finish",
               tokens: usage.tokens,
               cost: usage.cost,
+              ...(usage.effectiveModelID && { effectiveModelID: usage.effectiveModelID }),
             } satisfies SessionV1.StepFinishPart
             yield* session.updatePart(finish)
-            yield* session.updateMessage(ctx.assistantMessage)
+            yield* session.updateMessage(storedMessage())
             const start = ctx.snapshot
             ctx.snapshot = undefined
             const patch = start ? recordPatch(start) : undefined
@@ -1299,12 +1323,13 @@ const layer = Layer.effect(
               ctx.sessionID,
               publish,
               (publication) => Effect.gen(function* () {
-                if (start) yield* awaitSnapshot(start)
+                const from = start ? yield* hashOf(start) : undefined
                 if (!publication.allowed) return
-                const completed = yield* snapshot.track(ctx.sessionID)
+                const end = from ? yield* snapshot.stepEnd(from, ctx.sessionID) : undefined
+                const completed = from ? (end ? end.hash : end) : yield* snapshot.track(ctx.sessionID)
                 if (completed) yield* publishSnapshot(publication, { ...finish, snapshot: completed })
                 if (!publication.allowed) return
-                if (patch) yield* patch(publication)
+                if (patch) yield* patch(publication, end ? end.patch : undefined)
                 if (!publication.allowed) return
                 yield* summarizeSnapshots
                 return completed
@@ -1426,6 +1451,8 @@ const layer = Layer.effect(
                   state: {
                     ...part.state,
                     status: "error",
+                    // OMO tells a stop by the user from `interrupted: true` below, not from this text (its
+                    // prompt-message-state.ts); keep that mark on every call stopped this way.
                     error: started ? MessageV2.INTERRUPTED_CALL : "Tool execution aborted",
                     metadata: { ...metadata, interrupted: true },
                     time: { start: part.state.status === "running" ? part.state.time.start : end, end },
@@ -1443,13 +1470,13 @@ const layer = Layer.effect(
             foreground.clear()
           }),
         )
-        ctx.assistantMessage.time.completed = Date.now()
+        ctx.assistantMessage.time.completed = Math.max(Date.now(), ctx.assistantMessage.time.created)
         yield* recordCompletion(
           mutate(
             DatabaseTransaction.boundedBatch(
               database.db,
               Effect.forEach(closing, session.updatePart, { discard: true }).pipe(
-                Effect.andThen(session.updateMessage(ctx.assistantMessage)),
+                Effect.andThen(session.updateMessage(storedMessage())),
               ),
             ),
           ).pipe(Effect.catchTag("SqlError", Effect.die), Effect.withSpan("SessionProcessor.closeStep")),
@@ -1496,7 +1523,7 @@ const layer = Layer.effect(
           api_error: { name: error.name, statusCode: e.statusCode },
         } : MeridianRouting.loanerTier(input.model.providerID) ? undefined : SessionPause.refusal(error)
         const attempt = failures + attempts
-        const retry = toolCalled && !singleDispatch && !refusal
+        const retry = toolCalled && (!singleDispatch || goesOnAfterTool) && !refusal
           ? SessionRetry.next({ attempt, cause: e, provider: input.model.providerID, parse })
           : undefined
         if (toolCalled && (retry || refusal)) {
@@ -1521,6 +1548,11 @@ const layer = Layer.effect(
         }
         if (retry) {
           ctx.retry = retry
+          return
+        }
+        // Only what is worth a retry at all: anything else would fail there too, or is an answer.
+        if (elsewhere && !hasEffects && SessionRetry.next({ attempt: 1, cause: e, provider: input.model.providerID, parse })) {
+          unavailable = true
           return
         }
         ctx.assistantMessage.error = error
@@ -1636,6 +1668,10 @@ const layer = Layer.effect(
           messageID: input.assistantMessage.id,
         })
         draft = options?.draft === true
+        elsewhere = options?.elsewhere === true
+        away = options?.away === true
+        unavailable = false
+        deferCompletion = options?.deferCompletion === true
         overflow = undefined
         ctx.needsCompaction = false
         ctx.refusal = undefined
@@ -1647,6 +1683,7 @@ const layer = Layer.effect(
         dispatchBlocked = false
         attempts = 0
         singleDispatch = !!streamInput.beforeDispatch && streamInput.retries === 0
+        goesOnAfterTool = options?.goesOnAfterTool === true
         const replacement = singleDispatch && !streamInput.preferredReturn
         ctx.shouldBreak = (yield* config.get()).experimental?.continue_loop_on_deny !== true
         const tools = Object.fromEntries(Object.entries(streamInput.tools).map(([name, tool]) => {
@@ -1760,6 +1797,7 @@ const layer = Layer.effect(
                 while: (error) =>
                   !singleDispatch &&
                   !toolCalled &&
+                  !(away && hasEffects) &&
                   !(error instanceof MeridianRouting.DispatchBlocked) &&
                   !(error instanceof MeridianRouting.TierEmpty) &&
                   !SessionPause.refusal(parse(error)),
@@ -1810,7 +1848,7 @@ const layer = Layer.effect(
             })),
           )
 
-          if (ctx.refusal || dispatchBlocked) return "stop"
+          if (ctx.refusal || dispatchBlocked || unavailable) return "stop"
           // A rejection ends the turn. A compaction would go on with it afterwards, and the next prompt gets one anyway.
           if (ctx.blocked) return "stop"
           if (ctx.needsCompaction) return "compact"
@@ -1843,6 +1881,9 @@ const layer = Layer.effect(
         },
         get dispatchBlocked() {
           return dispatchBlocked
+        },
+        get unavailable() {
+          return unavailable
         },
         get toolCalled() {
           return toolCalled

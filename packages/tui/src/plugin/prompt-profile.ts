@@ -32,7 +32,7 @@ export function createPromptProfile(
     if (refusal) return { status: "refused", reason: refusal, profile: profile() }
     if (request.agent !== undefined) local.agent.set(request.agent)
     if (request.model) local.model.set({ providerID: request.model.providerID, modelID: request.model.modelID }, { recent: true })
-    if (request.variant !== undefined) local.model.variant.set(request.variant ?? undefined)
+    if (request.variant !== undefined) local.model.variant.set(request.variant ?? "default")
     return { status: "applied", profile: profile() }
   }
 

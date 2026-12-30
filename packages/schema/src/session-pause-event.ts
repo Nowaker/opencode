@@ -53,6 +53,19 @@ export const Refusal = Schema.Struct({
   api_error: Schema.Unknown,
 }).annotate({ identifier: "SessionPauseRefusal" })
 
+/** An engine a pause names. */
+const Engine = Schema.Struct({
+  owner: Schema.String,
+  pid: NonNegativeInt,
+  host: Schema.String,
+  /** Its Vibeterm machine identity, which survives hostname changes. */
+  machineId: optional(Schema.String),
+  /** Its process start time (epoch ms): a reused pid started at another time is another process. */
+  startedAt: optional(NonNegativeInt),
+  /** The same on Linux, as the kernel counts it: from this boot, so that setting the clock does not move it. */
+  boot: optional(Schema.Struct({ id: Schema.String, startTicks: NonNegativeInt })),
+})
+
 /**
  * The durable pause of a session, stored in `session.metadata.pause`. `pending` while the current step still drains,
  * `paused` once the loop stopped at the step boundary; a `pending` pause with no running loop reads as paused.
@@ -64,6 +77,8 @@ export const Info = Schema.Struct({
   state: Schema.Literals(["pending", "paused"]),
   source: Source,
   reason: optional(Schema.String),
+  /** Epoch milliseconds. The caller's scheduler, not the engine, lifts this pause. */
+  until: optional(NonNegativeInt),
   stoppedAt: optional(NonNegativeInt),
   /** The pause cut a turn between two steps. `stoppedAt` alone only says that a loop stopped, also one with nothing to do. */
   cutTurn: optional(Schema.Boolean),
@@ -78,10 +93,20 @@ export const Info = Schema.Struct({
   /** The refusal that parked the session: its step is dropped and runs again on unpause. */
   error: optional(Refusal),
   /**
+   * Set on a pause written after a resubmitted subagent input lost its engine. `never-dispatched` and `source-changed`
+   * were never sent and can be sent again; `outcome-unknown` may already have run, so it is never sent again.
+   */
+  recovery: optional(Schema.Literals(["never-dispatched", "outcome-unknown", "source-changed"])),
+  /**
    * The engine whose subagent loop waits in this pause for an unpause. An unpause served elsewhere leaves the turn to
    * that engine while it lives, and resumes it itself once that engine is gone.
    */
-  waiter: optional(Schema.Struct({ owner: Schema.String, pid: NonNegativeInt, host: Schema.String })),
+  waiter: optional(Engine),
+  /**
+   * While `state` is `pending`: the engine that runs the step. Once that one is gone without having stopped, nothing
+   * runs in the session. Absent in the record of an older engine, of which that cannot be told.
+   */
+  runner: optional(Engine),
 }).annotate({ identifier: "SessionPause" })
 
 export const Updated = define({

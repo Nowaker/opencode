@@ -75,6 +75,66 @@ test("loads npm tui plugin from package ./tui export", async () => {
   }
 })
 
+test("a local tui plugin can require() its own modules, before and after they are loaded, and each runs once", async () => {
+  await using tmp = await tmpdir({
+    init: async (dir) => {
+      const marker = path.join(dir, "required.json")
+      await Bun.write(path.join(dir, "value.ts"), "export const value: number = 41\n")
+      await Bun.write(path.join(dir, "lazy.ts"), 'import { value } from "./value.ts"\nexport const next = value + 1\n')
+      // Each says how often it ran and hands out an object, so a second copy of the module shows either way.
+      for (const name of ["first", "second"])
+        await Bun.write(
+          path.join(dir, `${name}.ts`),
+          `const runs = ((globalThis as Record<string, unknown>).requireRuns ??= {}) as Record<string, number>
+runs.${name} = (runs.${name} ?? 0) + 1
+export const shared: object = {}
+`,
+        )
+      await Bun.write(
+        path.join(dir, "plugin.ts"),
+        `export default {
+  id: "demo.tui.require",
+  tui: async (_api: unknown, options: { marker: string }) => {
+    const { next } = require("./lazy.ts") as typeof import("./lazy.ts")
+    const required = require("./first.ts") as typeof import("./first.ts")
+    const imported = await import("./second.ts")
+    const same = [
+      (await import("./first.ts")).shared === required.shared,
+      (require("./second.ts") as typeof import("./second.ts")).shared === imported.shared,
+    ]
+    const runs = (globalThis as Record<string, unknown>).requireRuns
+    await Bun.write(options.marker, JSON.stringify({ next, same, runs }))
+  },
+}
+`,
+      )
+      return { marker, spec: pathToFileURL(path.join(dir, "plugin.ts")).href }
+    },
+  })
+
+  process.env.OPENCODE_PLUGIN_META_FILE = path.join(tmp.path, "plugin-meta.json")
+  const plugin: [string, { marker: string }] = [tmp.extra.spec, { marker: tmp.extra.marker }]
+  const config = createTuiResolvedConfig({
+    plugin: [plugin],
+    plugin_origins: [{ spec: plugin, scope: "local", source: path.join(tmp.path, "tui.json") }],
+  })
+  const wait = spyOn(TuiConfig, "waitForDependencies").mockResolvedValue()
+  const cwd = spyOn(process, "cwd").mockImplementation(() => tmp.path)
+
+  try {
+    await TuiPluginRuntime.init({ api: createTuiPluginApi(), config })
+    await expect(fs.readFile(tmp.extra.marker, "utf8")).resolves.toBe(
+      '{"next":42,"same":[true,true],"runs":{"first":1,"second":1}}',
+    )
+  } finally {
+    await TuiPluginRuntime.dispose()
+    cwd.mockRestore()
+    wait.mockRestore()
+    delete process.env.OPENCODE_PLUGIN_META_FILE
+    Reflect.deleteProperty(globalThis, "requireRuns")
+  }
+})
+
 test("does not use npm package exports dot for tui entry", async () => {
   await using tmp = await tmpdir({
     init: async (dir) => {

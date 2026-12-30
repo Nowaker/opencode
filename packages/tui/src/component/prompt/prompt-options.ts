@@ -1,4 +1,5 @@
-import type { TuiPromptOptions, TuiSessionOptionRow, TuiSessionOptions } from "@opencode-ai/plugin/tui"
+import type { TuiPromptOptions, TuiSessionModelDefaultRow, TuiSessionOptionRow, TuiSessionOptions } from "@opencode-ai/plugin/tui"
+import { readySubtaskModels, SubtaskModelKey, subtaskModelsChange, subtaskSummary } from "./subtask-models"
 
 // One prompt's own priority, auto-switch and auto-return, in the prompt's advanced options modal. The
 // vocabulary is Vibeterm's per-prompt options (opencode-tools `_lib/prompt-options/wire.ts`), sent as
@@ -104,12 +105,31 @@ export function advancedWidth(parts: readonly AdvancedPart[], width: (text: stri
   return width(parts.map((part) => part.text).join(" "))
 }
 
-/** The session's own changed options, as the summary names them after the prompt's: `session priority low`. */
+/**
+ * The session's own changed options, as the summary names them after the prompt's: `session priority low`. A saved
+ * model default is only named, `session spawn model`, because its value would take most of the line, and of the
+ * subtask models only how many are picked, `session subtask models 2`.
+ */
 export function changedSessionOptions(options: TuiSessionOptions | undefined) {
-  return (options?.rows ?? [])
-    .filter((row) => row.scope === "session" && row.changed)
-    .map((row) => `session ${row.label.toLowerCase().replace(/^session /, "")} ${row.value ?? row.resolved.toLowerCase()}`)
+  const defaults = readyModelDefaults(options)
+  const subtasks = readySubtaskModels(options)
+  return (options?.rows ?? []).flatMap((row) => {
+    if (row.scope !== "session") return []
+    if (row.key === SubtaskModelKey && subtasks) return subtaskModelsChange(subtasks)
+    const name = `session ${row.label.toLowerCase().replace(/^session /, "")}`
+    const saved = defaults.find((item) => item.key === row.key)
+    if (saved) return saved.stored ? [saved.resolved.source.kind === "session" ? name : `${name} not used`] : []
+    return row.changed ? [`${name} ${row.value ?? row.resolved.toLowerCase()}`] : []
+  })
 }
+
+/** The model defaults this TUI can edit. An owner may list others, such as one for subtasks; their rows stay read-only. */
+export function readyModelDefaults(options: TuiSessionOptions | undefined): readonly TuiSessionModelDefaultRow[] {
+  const state = options?.extensions?.modelDefaults?.state
+  return state?.kind === "ready" ? state.rows.filter((row) => row.key === SpawnModelKey) : []
+}
+
+export const SpawnModelKey = "session.spawnModel"
 
 type EngineToggle = { text: string; detail?: string }
 
@@ -149,7 +169,14 @@ export function withEngineSessionRows(
   const missing = own.filter((item) => !rows.some((known) => known.key === item.key))
   const firstSession = rows.findIndex((item) => item.scope === "session")
   const at = firstSession === -1 ? rows.length : firstSession
-  return { sessionID: engine.sessionID, rows: [...rows.slice(0, at), ...missing, ...rows.slice(at)] }
+  return { ...catalog, sessionID: engine.sessionID, rows: [...rows.slice(0, at), ...missing, ...rows.slice(at)] }
+}
+
+/** What a saved model default comes to, or that the saved one is not used here: the owner then resolves to another source. */
+function modelDefaultFooter({ stored, resolved }: TuiSessionModelDefaultRow) {
+  if (stored && resolved.source.kind !== "session")
+    return `saved: ${stored.model}${stored.variant ? ` ${stored.variant}` : ""} · not used on this machine`
+  return `${resolved.label} · ${resolved.source.label}`
 }
 
 export type NextTurnAgent = { name: string; title: string }
@@ -177,6 +204,8 @@ export function advancedRows(input: {
   const resolved = (key: string) => input.catalog?.rows.find((row) => row.key === key)
   const priority = input.options.priority ?? input.defaultPriority
   const priorityLabel = PriorityChoices.find((choice) => choice.value === priority)?.label ?? priority
+  const defaults = readyModelDefaults(input.catalog)
+  const subtasks = readySubtaskModels(input.catalog)
   const switchRow = (key: "autoSwitch" | "autoReturn", title: string): AdvancedRow => {
     const value = input.options[key]
     const chosen = turnChoices(input.session).find((choice) => choice.value === value)?.label ?? value ?? ""
@@ -204,6 +233,15 @@ export function advancedRows(input: {
       : []),
     ...(input.catalog?.rows ?? [])
       .filter((row) => row.scope === "session")
-      .map((row): AdvancedRow => ({ kind: "session", row, title: row.label, footer: row.summary, changed: row.changed })),
+      .map((row): AdvancedRow => {
+        if (row.key === SubtaskModelKey && subtasks) {
+          const summary = subtaskSummary(subtasks)
+          return { kind: "session", row, title: "Subtask models", footer: summary.text, changed: summary.changed }
+        }
+        const current = defaults.find((item) => item.key === row.key)
+        return current
+          ? { kind: "session", row, title: row.label, footer: modelDefaultFooter(current), changed: current.stored !== null }
+          : { kind: "session", row, title: row.label, footer: row.summary, changed: row.changed }
+      }),
   ]
 }

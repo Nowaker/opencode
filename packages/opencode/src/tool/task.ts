@@ -207,9 +207,10 @@ export const TaskTool = Tool.define(
         text: string,
       ) {
         const currentParent = yield* sessions.get(ctx.sessionID)
-        // The child message reported, so its delivery to the parent is recognised by any engine.
+        // The child message reported, so its delivery to the parent is recognised by any engine. A summary behind it is
+        // never a result.
         const reported = yield* sessions
-          .findMessage(nextSession.id, (msg) => msg.info.role === "assistant")
+          .findMessage(nextSession.id, ({ info }) => info.role === "assistant" && !(state === "completed" && info.summary))
           .pipe(Effect.orDie, Effect.map(Option.getOrUndefined))
         yield* ops
           .prompt({

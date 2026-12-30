@@ -9,11 +9,24 @@ export type Reply = string | boolean | {
   readonly tooLarge?: boolean
   readonly refusal?: boolean | "quota_exhausted" | "reserve_held" | "managed_pool_blocked"
   readonly ordinaryRefusal?: boolean
-  readonly claudeFailure?: "missing-proof" | "wrong-request" | "retryable"
+  /** Refuse as Meridian does when a loaner tier has no eligible profile. Tier requests come to `/loaner-tiers/v1` + the wire's path. */
+  readonly tierEmpty?: boolean
+  readonly claudeFailure?: "missing-proof" | "wrong-request" | "retryable" | "invalid-request" | "too-large"
   readonly omitResponseMarker?: boolean
+  /** Fail as a provider that is down does, to be tried again at once. */
+  readonly down?: boolean
+  /** Break off after the text, before the answer is complete. */
+  readonly brokenOff?: boolean
   readonly available?: boolean
   readonly routableAllotment?: number
   readonly observedAt?: number
+  readonly wait?: Promise<void>
+  /** An Anthropic stop_reason in place of the one the reply implies, such as one the SDK does not know. */
+  readonly stopReason?: string
+  /** Anthropic only: the stream stops after its tool call and, once `wait` resolves, ends with this error instead. */
+  readonly breakAfterTool?: { readonly error: "refusal" | "overloaded"; readonly wait?: Promise<void> }
+  /** Anthropic only: the stream stands still in the middle of this call, which follows its tool call, and never ends. */
+  readonly stallsInCall?: string
 }
 export type Captured = {
   readonly wire: Wire
@@ -56,6 +69,14 @@ function anthropic(reply: StreamReply, id: number) {
     )
     index++
   }
+  if (reply.breakAfterTool) return events
+  if (reply.stallsInCall) {
+    events.push(
+      { type: "content_block_start", index, content_block: { type: "tool_use", id: `toolu_${id}_half`, name: reply.stallsInCall, input: {} } },
+      { type: "content_block_delta", index, delta: { type: "input_json_delta", partial_json: '{"half":' } },
+    )
+    return events
+  }
   if (reply.text !== undefined) {
     events.push(
       { type: "content_block_start", index, content_block: { type: "text", text: "" } },
@@ -64,7 +85,7 @@ function anthropic(reply: StreamReply, id: number) {
     )
   }
   events.push(
-    { type: "message_delta", delta: { stop_reason: reply.tool ? "tool_use" : "end_turn", stop_sequence: null }, usage: { output_tokens: 2 } },
+    { type: "message_delta", delta: { stop_reason: reply.stopReason ?? (reply.tool ? "tool_use" : "end_turn"), stop_sequence: null }, usage: { output_tokens: 2 } },
     { type: "message_stop" },
   )
   return events
@@ -111,10 +132,34 @@ function openai(reply: StreamReply, id: number) {
   return events
 }
 
+const streamHeaders = { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-cache" }
+
 function eventStream(events: ReadonlyArray<Record<string, unknown>>) {
-  return new Response(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""), {
-    headers: { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-cache" },
-  })
+  return new Response(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""), { headers: streamHeaders })
+}
+
+function stalledStream(events: ReadonlyArray<Record<string, unknown>>) {
+  return new Response(new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const event of events) controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`))
+    },
+  }), { headers: streamHeaders })
+}
+
+function brokenStream(events: ReadonlyArray<Record<string, unknown>>, broken: NonNullable<StreamReply["breakAfterTool"]>) {
+  const encoder = new TextEncoder()
+  const line = (event: Record<string, unknown>) => encoder.encode(`data: ${JSON.stringify(event)}\n\n`)
+  const error = broken.error === "refusal"
+    ? { type: "rate_limit_error", message: "No routable Claude account: 3 accounts spent (incident inc_1763330000000_7)" }
+    : { type: "overloaded_error", message: "Overloaded" }
+  return new Response(new ReadableStream<Uint8Array>({
+    async start(controller) {
+      for (const event of events) controller.enqueue(line(event))
+      await broken.wait
+      controller.enqueue(line({ type: "error", error }))
+      controller.close()
+    },
+  }), { headers: streamHeaders })
 }
 
 async function requestBody(request: Request) {
@@ -123,7 +168,7 @@ async function requestBody(request: Request) {
   return value as Record<string, unknown>
 }
 
-export function createProviderFixture(gptModel = "gpt-6.2-sol", port = 0) {
+export function createProviderFixture(gptModel = "gpt-6.2-sol", port = 0, moreGptModels: readonly string[] = []) {
   const captured: Captured[] = []
   const unexpected: string[] = []
   const queues: Record<Wire, Reply[]> = { anthropic: [], openai: [], availability: [] }
@@ -133,9 +178,9 @@ export function createProviderFixture(gptModel = "gpt-6.2-sol", port = 0) {
     port,
     async fetch(request) {
       const url = new URL(request.url)
-      const path = url.pathname
+      const path = url.pathname.replace(/^\/loaner-tiers\/v1(?=\/)/, "")
       const query = Object.fromEntries(url.searchParams)
-      if (request.method === "GET" && path === "/v1/models") return Response.json({ data: [{ id: gptModel }] })
+      if (request.method === "GET" && path === "/v1/models") return Response.json({ data: [gptModel, ...moreGptModels].map((id) => ({ id })) })
       if (request.method === "GET" && path === "/profiles/route-availability") {
         const capturedRequest: Captured = { wire: "availability", method: request.method, path, query, headers: Object.fromEntries(request.headers), body: {} }
         captured.push(capturedRequest)
@@ -166,9 +211,16 @@ export function createProviderFixture(gptModel = "gpt-6.2-sol", port = 0) {
         const queued = queues[wire].shift()
         if (queued === undefined) return Response.json({ error: `No ${wire} fixture reply queued` }, { status: 409 })
         const reply = normalize(queued)
+        if (reply.wait) await reply.wait
         id++
         if (wire === "anthropic" && reply.claudeFailure === "retryable") {
           return Response.json({ type: "error", error: { type: "api_error", message: "Inference outcome unknown" } }, { status: 500 })
+        }
+        if (wire === "anthropic" && reply.claudeFailure === "too-large") {
+          return Response.json({ type: "error", error: { type: "invalid_request_error", message: "prompt is too long: 210000 tokens > 200000 maximum" } }, { status: 400 })
+        }
+        if (wire === "anthropic" && reply.claudeFailure === "invalid-request") {
+          return Response.json({ type: "error", error: { type: "invalid_request_error", message: "Fixture rejected the request" } }, { status: 400 })
         }
         if (wire === "openai" && reply.ordinaryRefusal) {
           return Response.json({
@@ -180,6 +232,11 @@ export function createProviderFixture(gptModel = "gpt-6.2-sol", port = 0) {
           }, { status: 429 })
         }
 
+        if (reply.tierEmpty) return Response.json({ error: { code: "loaner_tier_unavailable", reason: "tier_empty", message: "No eligible profile" } },
+          { status: 503, headers: { "x-meridian-loaner-tier-refusal": "tier_empty" } })
+        if (reply.down) {
+          return Response.json({ type: "error", error: { type: "api_error", message: "Service unavailable" } }, { status: 503, headers: { "retry-after-ms": "1" } })
+        }
         if (reply.tooLarge) return Response.json({ error: { type: "invalid_request_error", message: "request entity too large" } }, { status: 413 })
         if (reply.refusal) {
           const requestID = request.headers.get("x-request-id")
@@ -210,7 +267,14 @@ export function createProviderFixture(gptModel = "gpt-6.2-sol", port = 0) {
             },
           }, { status: 429, headers: reply.omitResponseMarker ? {} : { "x-meridian-route-refusal": "1" } })
         }
-        return eventStream(wire === "anthropic" ? anthropic(reply, id) : openai(reply, id))
+        if (wire === "anthropic" && reply.breakAfterTool) return brokenStream(anthropic(reply, id), reply.breakAfterTool)
+        if (wire === "anthropic" && reply.stallsInCall) return stalledStream(anthropic(reply, id))
+        const events = wire === "anthropic" ? anthropic(reply, id) : openai(reply, id)
+        if (!reply.brokenOff) return eventStream(events)
+        const end = events.findIndex(({ type }) => type === "content_block_stop" || type === "response.output_item.done")
+        return eventStream([...events.slice(0, end), {
+          type: "error", sequence_number: end, error: { type: "overloaded_error", code: "server_is_overloaded", message: "Overloaded" },
+        }])
       } catch (error) {
         return Response.json({ error: String(error) }, { status: 400 })
       }

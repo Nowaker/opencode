@@ -1,0 +1,75 @@
+diff --git a/scripts/solid-plugin.js b/scripts/solid-plugin.js
+index 28c0b12..9d1ba84 100644
+--- a/scripts/solid-plugin.js
++++ b/scripts/solid-plugin.js
+@@ -1,3 +1,4 @@
++import { readFileSync } from "node:fs";
+ import { plugin as registerBunPlugin } from "bun";
+ import { stripQueryAndHash, transformSolidSource } from "./solid-transform.js";
+ const solidTransformStateKey = Symbol.for("opentui.solid.transform");
+@@ -36,29 +37,27 @@ export function createSolidTransformPlugin(input = {}) {
+     const sourceFilter = input.resolvePath
+         ? /^(?!.*[/\\]node_modules[/\\]).*\.[cm]?[jt]sx?(?:[?#].*)?$/
+         : /^(?!.*[/\\]node_modules[/\\]).*\.[cm]?[jt]sx(?:[?#].*)?$/;
++    // Synchronous on purpose: Bun refuses to require() a module that an asynchronous onLoad handles, loaded already or not.
+     return {
+         name: "bun-plugin-solid",
+         setup: (build) => {
+-            build.onLoad({ filter: /[/\\]node_modules[/\\]solid-js[/\\]dist[/\\]server\.js(?:[?#].*)?$/ }, async (args) => {
++            build.onLoad({ filter: /[/\\]node_modules[/\\]solid-js[/\\]dist[/\\]server\.js(?:[?#].*)?$/ }, (args) => {
+                 const path = stripQueryAndHash(args.path).replace("server.js", "solid.js");
+-                const file = Bun.file(path);
+-                const code = await file.text();
++                const code = readFileSync(path, "utf8");
+                 return { contents: code, loader: "js" };
+             });
+-            build.onLoad({ filter: /[/\\]node_modules[/\\]solid-js[/\\]store[/\\]dist[/\\]server\.js(?:[?#].*)?$/ }, async (args) => {
++            build.onLoad({ filter: /[/\\]node_modules[/\\]solid-js[/\\]store[/\\]dist[/\\]server\.js(?:[?#].*)?$/ }, (args) => {
+                 const path = stripQueryAndHash(args.path).replace("server.js", "store.js");
+-                const file = Bun.file(path);
+-                const code = await file.text();
++                const code = readFileSync(path, "utf8");
+                 return { contents: code, loader: "js" };
+             });
+-            build.onLoad({ filter: sourceFilter }, async (args) => {
++            build.onLoad({ filter: sourceFilter }, (args) => {
+                 const path = stripQueryAndHash(args.path);
+-                const file = Bun.file(path);
+-                const code = await file.text();
++                const code = readFileSync(path, "utf8");
+                 const runtime = getSolidTransformRuntime();
+                 const moduleName = input.moduleName ?? runtime.moduleName ?? "@opentui/solid";
+                 const resolvePath = input.resolvePath ?? runtime.resolvePath;
+-                const contents = await transformSolidSource(code, {
++                const contents = transformSolidSource(code, {
+                     filename: path,
+                     moduleName,
+                     resolvePath,
+diff --git a/scripts/solid-transform.js b/scripts/solid-transform.js
+index 6987446..417c54a 100644
+--- a/scripts/solid-transform.js
++++ b/scripts/solid-transform.js
+@@ -1,4 +1,4 @@
+-import { transformAsync } from "@babel/core";
++import { transformSync } from "@babel/core";
+ // @ts-expect-error - Types not important.
+ import ts from "@babel/preset-typescript";
+ // @ts-expect-error - Types not important.
+@@ -27,7 +27,7 @@ export function resolveNodeSolidRuntimeImport(specifier) {
+             return null;
+     }
+ }
+-export async function transformSolidSource(code, options) {
++export function transformSolidSource(code, options) {
+     const filename = stripQueryAndHash(options.filename);
+     const plugins = options.resolvePath
+         ? [
+@@ -54,7 +54,7 @@ export async function transformSolidSource(code, options) {
+     if (tsPattern.test(filename)) {
+         presets.push([ts]);
+     }
+-    const transformed = await transformAsync(code, {
++    const transformed = transformSync(code, {
+         filename,
+         configFile: false,
+         babelrc: false,

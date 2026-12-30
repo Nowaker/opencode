@@ -18,8 +18,9 @@ import { Config } from "@/config/config"
 import { NotFoundError } from "@/storage/storage"
 import { NamedError } from "@opencode-ai/core/util/error"
 
-import { Deferred, Effect, Exit, Fiber, Layer, Context, Option, Schema } from "effect"
+import { Cause, Deferred, Effect, Exit, Fiber, Layer, Context, Option, Schema } from "effect"
 import { InstanceState } from "@/effect/instance-state"
+import { EffectBridge } from "@/effect/bridge"
 import { isOverflow as overflow, usable } from "./overflow"
 import { serviceUse } from "@opencode-ai/core/effect/service-use"
 import { RuntimeFlags } from "@/effect/runtime-flags"
@@ -28,10 +29,11 @@ import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
 import { buildPrompt } from "@opencode-ai/core/session/compaction"
 import { SessionCompactionEvent } from "@opencode-ai/schema/session-compaction-event"
-import { canceledPart, isPersonsInput, isQueuedInput, settleContinuation } from "./compaction-continuation"
+import { canceledPart, closedPart, isPersonsInput, isQueuedInput, openPart, openParts, settleContinuation } from "./compaction-continuation"
 import { compareMessageTime, isMachineInput, queueRule, type Profile } from "./prompt-profile"
 import { LiveEvents } from "./live-events"
 import { SessionPause } from "./pause"
+import { Engine } from "@/owner/engine"
 import { SessionAbort } from "./abort"
 import { SummaryRequest } from "./summary-request"
 
@@ -152,6 +154,27 @@ function hookModel(model: Provider.Model) {
   }
 }
 
+function indexTransformed(messages: SessionV1.WithParts[]) {
+  const index = new Map<MessageID, SessionV1.WithParts | undefined>()
+  for (const msg of messages) index.set(msg.info.id, index.has(msg.info.id) ? undefined : msg)
+  return index
+}
+
+function projectHistoricalPrompt(source: SessionV1.WithParts, msg: SessionV1.WithParts | undefined) {
+  const { id, sessionID } = source.info
+  const original = new Set(source.parts.flatMap((part) =>
+    part.type === "text" && part.sessionID === sessionID && part.messageID === id ? [part.id] : [],
+  ))
+  const parts = msg?.info.sessionID === sessionID && msg.info.role === "user"
+    ? msg.parts.flatMap((part) => {
+        if (part.type !== "text" || typeof part.text !== "string" || part.sessionID !== sessionID || part.messageID !== id ||
+          !original.delete(part.id)) return []
+        return [{ id: part.id, type: part.type, text: part.text, synthetic: part.synthetic, ignored: part.ignored }]
+      })
+    : []
+  return { id, parts }
+}
+
 function preserveRecentBudget(input: { cfg: ConfigV1.Info; model: Provider.Model }) {
   return (
     input.cfg.compaction?.preserve_recent_tokens ??
@@ -223,17 +246,24 @@ type ProcessInput = {
   readonly needed?: boolean
   /** A person ended the turn before this compaction: nothing goes on after the summary but what is queued. */
   readonly ended?: boolean
+  /** A person ended the turn, but input that cannot move behind the summary still wants an answer. */
+  readonly answersOnly?: boolean
   readonly profileDeferred?: ReadonlySet<MessageID>
   /** Earlier compactions left out of `messages` because they failed; the note of a chosen cut counts them. */
   readonly settled?: readonly SessionV1.WithParts[]
   readonly claimQueued?: (messages: SessionV1.WithParts[], commit: boolean) => SessionV1.WithParts[]
   readonly onContinuation?: (part: SessionV1.TextPart) => void
+  readonly onMoved?: (moves: ReadonlyMap<string, MessageID>) => void
+  readonly onReplayed?: (from: MessageID, to: MessageID) => void
+  readonly onFinished?: (mark: SessionV1.TextPart | undefined) => void
   /** There is work to go on with: continue it after the summary even though the compaction was manual. */
   readonly resume?: boolean
   /** Whose canceled work is still owed: its continuation waits for a person's next prompt instead of resuming now. */
   readonly owes?: SessionV1.User
   /** The session's chosen profile now. An automatic compaction runs and continues on it, not on its request's stamp. */
   readonly route?: Pick<SessionV1.User, "agent" | "model">
+  /** It compacts a linked turn, whose continuation goes on on `route`, taken over by no prompt waiting behind it. */
+  readonly linked?: boolean
 } & (
   | { readonly part: SessionV1.CompactionPart }
   | { readonly part?: never; readonly parentID: MessageID; readonly auto: boolean; readonly overflow?: boolean }
@@ -261,7 +291,8 @@ export interface Interface {
     sizes: SummaryRequest.Sizes
   }) => Effect.Effect<{ readonly bytes: number; readonly limit: number; readonly due: boolean }>
   readonly prune: (input: { sessionID: SessionID }) => Effect.Effect<void>
-  readonly process: (input: ProcessInput) => Effect.Effect<"continue" | "stop", MachineProvenance.ExecutionError>
+  /** `superseded`: another engine compacted for the same request meanwhile and was first, so that one goes on. */
+  readonly process: (input: ProcessInput) => Effect.Effect<"continue" | "stop" | "superseded", MachineProvenance.ExecutionError>
   readonly create: (input: {
     sessionID: SessionID
     agent: string
@@ -269,6 +300,8 @@ export interface Interface {
     auto: boolean
     overflow?: boolean
     continuationMessageID?: MessageID
+    /** The request's time, from a run that knows its history. */
+    created?: number
   }) => Effect.Effect<void, MachineProvenance.ExecutionError>
   /**
    * Requests a compaction cut at a chosen message: everything older is summarized, everything from the cut on stays
@@ -441,6 +474,8 @@ const layer = Layer.effect(
       }
     })
 
+    const nextTime = (sessionID: SessionID) => MessageV2.nextTime(sessionID).pipe(Effect.provideService(Database.Service, database))
+
     const processCompaction = Effect.fn("SessionCompaction.process")(function* (input: ProcessInput) {
       const parentID = input.part ? input.part.messageID : input.parentID
       const { auto, overflow } = input.part ?? input
@@ -457,7 +492,19 @@ const layer = Layer.effect(
       const compactionPart = input.part ?? MessageV2.ownedCompactionPart(parent.parts) ??
         parent.parts.find((part) => part.type === "compaction")
 
-      let messages = input.messages
+      // A killed engine leaves the summary it was writing without a word about that. It stays, as another machine can hold
+      // a copy, but reads like one whose engine shut down in good order.
+      const cutOff = input.messages.filter(({ info }) =>
+        info.role === "assistant" && info.summary && info.parentID === parentID && !info.finish && !info.error)
+      // One that is still being written by an engine that lives, or may live, is not this one's to end. This one writes its
+      // own beside it.
+      const marks = openParts(parent)
+      const living = yield* Effect.filter(marks, ({ engine }) =>
+        Engine.livesElsewhere(engine).pipe(Effect.map((lives) => lives !== false)))
+      if (!living.length) for (const { info } of cutOff)
+        if (info.role === "assistant") yield* session.updateMessage(MessageV2.cutOffSummary(info))
+      const all = cutOff.length ? input.messages.filter((msg) => !cutOff.includes(msg)) : input.messages
+      let messages = all
       let replay:
         | {
             info: SessionV1.User
@@ -465,7 +512,7 @@ const layer = Layer.effect(
           }
         | undefined
       if (overflow) {
-        const before = input.messages.slice(0, input.messages.findIndex((m) => m.info.id === parentID))
+        const before = all.slice(0, all.findIndex((m) => m.info.id === parentID))
         const prompts = before.filter((m) =>
           m.info.role === "user" && !m.parts.some((p) => p.type === "compaction") && !MessageV2.isNotice(m))
         // The one the refused step answered. Behind it, prompts can wait that the step has not read.
@@ -482,7 +529,7 @@ const layer = Layer.effect(
           replay && messages.some((m) => m.info.role === "user" && !m.parts.some((p) => p.type === "compaction"))
         if (!hasContent) {
           replay = undefined
-          messages = input.messages
+          messages = all
         }
       }
 
@@ -510,12 +557,15 @@ const layer = Layer.effect(
       const newer = (replay ? MessageV2.withoutFailedCompactions(input.messages).filter((msg) => !deferred.has(msg.info.id)) : visible)
         .filter(behind)
       // `cut` checked the message; a revert or removal since then leaves nothing to cut at, so the usual tail applies.
-      const cutIndex = visible.findIndex((msg) => msg.info.id === compactionPart?.cut)
-      const cut = cutIndex > 0 ? compactionPart?.cut : undefined
+      const cursor = older.find((msg) => msg.info.id === compactionPart?.cut) ??
+        queued.find((msg) => msg.info.id === compactionPart?.cut && !behind(msg))
+      const cutIndex = cursor ? older.findIndex((msg) => !MessageV2.isAfter(cursor.info, msg.info)) : -1
+      const headEnd = cursor && cutIndex === -1 ? older.length : cutIndex
+      const cut = headEnd > 0 ? cursor : undefined
       // The tail reaches up to the compaction, so with one the prompt would be there twice, once with the media it was
       // refused for.
       const selected = cut
-        ? { head: visible.slice(0, cutIndex), tail_start_id: cut }
+        ? { head: older.slice(0, headEnd), tail_start_id: older[headEnd]?.info.id }
         : replay ? { head: older, tail_start_id: undefined }
         : yield* select({
             messages: older,
@@ -551,9 +601,13 @@ const layer = Layer.effect(
       // that turn's own prompt did.
       const continuationID = compactionPart?.continuation_message_id ??
         (!auto && input.resume ? MessageV2.latest(history).assistant?.parentID : undefined)
-      const continuationUser = continuationID
-        ? input.messages.find((msg) => msg.info.id === continuationID && !MessageV2.isNotice(msg))
+      // A linked turn's continuation names its linked input, which an earlier summary may have taken out of the messages.
+      const continuationMsg = continuationID
+        ? input.messages.find((msg) => msg.info.id === continuationID) ?? Option.getOrUndefined(yield* MessageV2.get({
+            sessionID: input.sessionID, messageID: continuationID,
+          }).pipe(Effect.provideService(Database.Service, database), Effect.option))
         : undefined
+      const continuationUser = continuationMsg && !MessageV2.isNotice(continuationMsg) ? continuationMsg : undefined
       const continueAs = auto
         ? userMessage
         : continuationUser?.info.role === "user" && !isMachineInput(continuationUser)
@@ -574,6 +628,52 @@ const layer = Layer.effect(
       const conversationModel = yield* provider
         .getModel(continueAs.model.providerID, continueAs.model.modelID)
         .pipe(Effect.catch(() => Effect.succeed(undefined)))
+      const transform = Effect.fnUntraced(function* (messages: SessionV1.WithParts[], context: { compactionID?: string }) {
+        const output = yield* plugin.trigger("experimental.chat.messages.transform", context, { messages: structuredClone(messages) })
+        return output.messages
+      })
+      // The summary (including provider retries) and hook readers share this one transform of the head.
+      const transformedHead = yield* Effect.cached(transform(selected.head, {}))
+      const transformedHeadIndex = yield* Effect.cached(transformedHead.pipe(Effect.map(indexTransformed)))
+      const headByID = new Map(selected.head.map((msg) => [msg.info.id, msg]))
+      const bridge = yield* EffectBridge.make()
+      const projected = new Map<string, ReturnType<typeof projectHistoricalPrompt> | undefined>()
+      const decodeID = Schema.decodeUnknownOption(MessageID)
+      let hookOpen = true
+      let pending = Promise.resolve()
+      const transformHistoricalPrompts = (messageIDs: readonly string[]) => {
+        const requested = [...new Set(messageIDs)]
+        const result = pending.then(() => bridge.promise(Effect.gen(function* () {
+          if (!hookOpen) return []
+          const sources: SessionV1.WithParts[] = []
+          for (const id of requested) {
+            if (projected.has(id)) continue
+            const parsed = decodeID(id)
+            if (Option.isNone(parsed)) continue
+            const source = headByID.get(parsed.value) ?? (yield* MessageV2.getUserText({ sessionID: input.sessionID, messageID: parsed.value }).pipe(
+              Effect.provideService(Database.Service, database),
+            ))
+            if (source?.info.role !== "user" || source.info.id !== id || source.info.sessionID !== input.sessionID) {
+              projected.set(id, undefined)
+              continue
+            }
+            sources.push(source)
+          }
+          const outside = sources.filter((msg) => !headByID.has(msg.info.id))
+          const head = sources.length > outside.length ? yield* transformedHeadIndex : undefined
+          const historical = outside.length
+            ? indexTransformed(yield* transform(outside.sort((a, b) => compareMessageTime(a.info, b.info)), { compactionID: parentID }))
+            : undefined
+          for (const source of sources) {
+            const id = source.info.id
+            const result = headByID.has(id) ? head : historical
+            projected.set(id, projectHistoricalPrompt(source, result?.get(id)))
+          }
+          return structuredClone(requested.flatMap((id) => projected.get(id) ?? []))
+        })))
+        pending = result.then(() => undefined, () => undefined)
+        return result
+      }
       // Allow plugins to inject context, replace the compaction prompt, or project the prior summary.
       const compacting = yield* plugin.trigger<"experimental.session.compacting">(
         "experimental.session.compacting",
@@ -583,11 +683,11 @@ const layer = Layer.effect(
           model: hookModel(model),
           conversationModel: conversationModel && hookModel(conversationModel),
           retainedMessages: retained,
+          transformHistoricalPrompts,
         },
         { context: [], prompt: undefined, previousSummary, stopSequences: [] },
-      )
-      const msgs = structuredClone(selected.head)
-      yield* plugin.trigger("experimental.chat.messages.transform", {}, { messages: msgs })
+      ).pipe(Effect.ensuring(Effect.sync(() => { hookOpen = false })))
+      const msgs = yield* transformedHead
       const ask = (conversation: string, previousSummary: string | undefined, part: number) =>
         (compacting.prompt
           ? [
@@ -624,10 +724,13 @@ const layer = Layer.effect(
         },
         modelID: model.id,
         providerID: model.providerID,
-        time: {
-          created: Date.now(),
-        },
+        time: { created: yield* nextTime(input.sessionID) },
       }
+      const open = yield* session.updatePart(openPart({ sessionID: input.sessionID, messageID: parentID }))
+      for (const { part } of marks) if (!living.some((mark) => mark.part === part))
+        yield* session.updatePart(closedPart(part))
+      // For an attempt that ends without a summary: this engine is done with it, and the request may be tried again.
+      const stop = session.updatePart(closedPart(open)).pipe(Effect.as("stop" as const))
       yield* session.createMessage(msg)
       const processor = yield* processors.create({
         assistantMessage: msg,
@@ -644,6 +747,7 @@ const layer = Layer.effect(
         const texts = parts.filter((part) => part.type === "text" || part.type === "reasoning")
         for (const part of texts)
           yield* session.removePart({ sessionID: input.sessionID, messageID: msg.id, partID: part.id })
+        delete processor.message.finish
         delete processor.message.time.completed
         yield* session.updateMessage(processor.message)
         return texts.flatMap((part) => (part.type === "text" ? [part.text.trim()] : [])).filter(Boolean).join("\n\n")
@@ -701,7 +805,7 @@ const layer = Layer.effect(
                   messages: [{ role: "user", content: [{ type: "text", text: request.text }] }],
                   model,
                 },
-                { draft, dropped: Deferred.isDone(written) },
+                { draft, deferCompletion: true, dropped: Deferred.isDone(written) },
               )
               const result = yield* (request.refused ? untilWritten(attempt) : attempt).pipe(
                 request.parts > 1 || request.refused
@@ -734,7 +838,7 @@ const layer = Layer.effect(
         processor.message.finish = "error"
         processor.message.time.completed ??= Date.now()
         yield* session.updateMessage(processor.message)
-        return "stop"
+        return yield* stop
       }
       if (summarized.kind === "too-large" || summarized.kind === "too-many") {
         const error = new SessionV1.ContextOverflowError({
@@ -749,11 +853,17 @@ const layer = Layer.effect(
         processor.message.time.completed ??= Date.now()
         yield* session.updateMessage(processor.message)
         yield* events.publish(Session.Event.Error, { sessionID: input.sessionID, error })
-        return "stop"
+        return yield* stop
       }
-      if (summarized.kind === "failed") return "stop"
+      if (summarized.kind === "failed") return yield* stop
+      if (!processor.message.finish) {
+        processor.message.error = new NamedError.Unknown({ message: "The summary stream ended without a finish" }).toObject()
+        yield* session.updateMessage(processor.message)
+        return yield* stop
+      }
+      const notes: SessionV1.TextPart[] = []
       if (summarized.note)
-        yield* session.updatePart({
+        notes.push({
           id: PartID.ascending(),
           messageID: msg.id,
           sessionID: input.sessionID,
@@ -762,9 +872,13 @@ const layer = Layer.effect(
           time: { start: Date.now(), end: Date.now() },
         })
 
+      // A compaction made again writes over the note of the lost one: no row is removed, as with its mark. An empty note
+      // says nothing to the model, for when the message it was cut at is gone by now.
+      const lostNote = parent.parts.find(MessageV2.isCompactionNote)
+      if (!cut && lostNote?.type === "text") yield* session.updatePart({ ...lostNote, text: "" })
       if (cut) {
-        yield* session.updatePart({
-          id: PartID.ascending(),
+        notes.push({
+          id: lostNote?.id ?? PartID.ascending(),
           messageID: parentID,
           sessionID: input.sessionID,
           type: "text",
@@ -772,10 +886,10 @@ const layer = Layer.effect(
           metadata: { compaction_note: true },
           text: cutNote({
             at: Date.now(),
-            held: visible.slice(cutIndex),
+            held: [...older.slice(headEnd), ...queued.filter((msg) => !behind(msg) && !MessageV2.isAfter(cut.info, msg.info))],
             failed: [
-              ...messages.slice(messages.findIndex((msg) => msg.info.id === cut)),
-              ...(input.settled ?? []).filter((msg) => MessageV2.isAfter(msg.info, visible[cutIndex]?.info)),
+              ...messages.slice(messages.findIndex((msg) => msg.info.id === cut.info.id)),
+              ...(input.settled ?? []).filter((msg) => MessageV2.isAfter(msg.info, cut.info)),
             ].filter((msg) => msg.info.role === "assistant" && msg.info.summary && msg.info.error).length,
           }),
         })
@@ -791,10 +905,16 @@ const layer = Layer.effect(
           asked: continued ?? input.asked,
           claim: input.claimQueued,
           onContinuation: input.onContinuation,
+          onMoved: input.onMoved,
+          onReplayed: input.onReplayed,
+          onFinished: input.onFinished,
+          linked: input.linked,
           onCommit: () => { committed = true },
+          open,
           boundary: {
-            kind: "summarized", after: msg.id, queued, resume, replay, turn: input.turn,
+            kind: "summarized", summary: processor.message, notes, queued, resume, replay, turn: input.turn,
             tooLarge: overflow && (mostlyMedia(history) ? "media" : "tokens"), waits, tailStart,
+            answersOnly: input.answersOnly,
           },
         }).pipe(
           Effect.provideService(Database.Service, database),
@@ -804,14 +924,20 @@ const layer = Layer.effect(
           Effect.provideService(Plugin.Service, plugin),
           Effect.provideService(Provider.Service, provider),
         )
-      yield* Effect.gen(function* () {
-        yield* writeBoundary(input.owes ? "owed" : undefined).pipe(Effect.tap(() => Effect.sync(() => { committed = true })))
+      return yield* Effect.gen(function* () {
+        const outcome = yield* writeBoundary(input.owes ? "owed" : undefined).pipe(Effect.tap(() => Effect.sync(() => { committed = true })))
+        if (outcome === "superseded") return outcome
         yield* events.publish(Event.Compacted, { sessionID: input.sessionID })
+        return "continue" as const
       }).pipe(Effect.onInterrupt(() => Effect.gen(function* () {
         const abort = yield* SessionAbort.metadata
         if (!committed && abort?.cause === "cancel") yield* writeBoundary("canceled").pipe(Effect.orDie)
-      })))
-      return "continue" as const
+      })), Effect.onError((cause) =>
+        // Only an engine that went away leaves the request open. After a failure here the summary stays unfinished and
+        // the next run makes it again, whichever engine that is.
+        committed || Cause.hasInterrupts(cause)
+          ? Effect.void
+          : session.updatePart(closedPart(open))))
     })
 
     const create = Effect.fn("SessionCompaction.create")(function* (input: {
@@ -822,6 +948,7 @@ const layer = Layer.effect(
       overflow?: boolean
       cut?: MessageID
       continuationMessageID?: MessageID
+      created?: number
     }) {
       const msg = yield* session.createMessage({
         id: MessageID.ascending(),
@@ -829,7 +956,7 @@ const layer = Layer.effect(
         model: input.model,
         sessionID: input.sessionID,
         agent: input.agent,
-        time: { created: Date.now() },
+        time: { created: input.created ?? (yield* nextTime(input.sessionID)) },
       })
       yield* session.updatePart({
         id: PartID.ascending(),

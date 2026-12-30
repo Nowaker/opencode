@@ -194,7 +194,7 @@ if (isolatedScope) describe("plugin.trigger strict scope", () => {
 })
 
 if (!isolatedScope) describe("plugin.trigger", () => {
-  const scenarios = ["clean", "mixed", "legacy", "unidentified", "missing-disposer", "symlinked-legacy"] as const
+  const scenarios = ["clean", "named-callable", "mixed", "legacy", "unidentified", "missing-disposer", "symlinked-legacy"] as const
   for (const scenario of [...scenarios, "scope-authority"] as const) {
     test(`plugin-state retirement ${scenario} preserves the owner's coverage boundary`, async () => {
       const scope = scenario === "scope-authority"

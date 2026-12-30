@@ -40,6 +40,8 @@ import {
   CommandPayload,
   DiffQuery,
   ExactAbortPayload,
+  ExactRecoverPayload,
+  ExactResubmitPayload,
   ForkPayload,
   InitPayload,
   ListQuery,
@@ -70,6 +72,7 @@ import {
 import * as SessionError from "./session-errors"
 import { makePartHandlers } from "./session-parts"
 import { localExactControl } from "../middleware/workspace-routing"
+import { consumeExactResubmitOwnerRequest } from "@/owner/exact-resubmit-request"
 
 const tryParseJson = (text: string) =>
   Effect.try({
@@ -78,6 +81,8 @@ const tryParseJson = (text: string) =>
   })
 
 const decodeExactAbort = Schema.decodeUnknownOption(ExactAbortPayload, { onExcessProperty: "error" })
+const decodeExactResubmit = Schema.decodeUnknownOption(ExactResubmitPayload, { onExcessProperty: "error" })
+const decodeExactRecover = Schema.decodeUnknownOption(ExactRecoverPayload, { onExcessProperty: "error" })
 
 const preservationUnavailable = () =>
   new ServiceUnavailableError({ message: "Session cybersec preservation owner unavailable" })
@@ -454,6 +459,33 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       )
     })
 
+    const exactResubmit = Effect.fn("SessionHttpApi.exactResubmit")(function* (ctx: {
+      params: { sessionID: SessionID }
+      request: HttpServerRequest.HttpServerRequest
+    }) {
+      if (!consumeExactResubmitOwnerRequest(ctx.request.source)) return { kind: "refused", code: "unverified" } as const
+      const body = yield* ctx.request.text.pipe(Effect.mapError(() => new HttpApiError.BadRequest({})))
+      const payload = decodeExactResubmit(yield* tryParseJson(body))
+      if (Option.isNone(payload)) return yield* new HttpApiError.BadRequest({})
+      const route = yield* localExactControl
+      if (route?.sessionID !== ctx.params.sessionID) return { kind: "refused", code: "unverified" } as const
+      const { version: _version, ...input } = payload.value
+      return yield* promptSvc.resubmitParkedChild({ ...input, sessionID: ctx.params.sessionID })
+    })
+
+    const exactRecover = Effect.fn("SessionHttpApi.exactRecover")(function* (ctx: {
+      params: { sessionID: SessionID }
+      request: HttpServerRequest.HttpServerRequest
+    }) {
+      if (!consumeExactResubmitOwnerRequest(ctx.request.source)) return { kind: "refused", code: "unverified" } as const
+      const body = yield* ctx.request.text.pipe(Effect.mapError(() => new HttpApiError.BadRequest({})))
+      const payload = decodeExactRecover(yield* tryParseJson(body))
+      if (Option.isNone(payload)) return yield* new HttpApiError.BadRequest({})
+      const route = yield* localExactControl
+      if (route?.sessionID !== ctx.params.sessionID) return { kind: "refused", code: "unverified" } as const
+      return yield* promptSvc.recoverParkedChild({ sessionID: ctx.params.sessionID, fence: payload.value.fence })
+    })
+
     const init = Effect.fn("SessionHttpApi.init")(function* (ctx: {
       params: { sessionID: SessionID }
       payload: typeof InitPayload.Type
@@ -557,16 +589,19 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
         Effect.catchCause((cause) =>
           Effect.gen(function* () {
             const error = Cause.squash(cause)
-            if (error instanceof SessionArchive.Error || error instanceof SessionPrompt.AdmissionRejected) return
-            if (MachineProvenance.isExecutionError(error)) {
+            if (error instanceof SessionArchive.Error) return
+            const refused = error instanceof SessionPrompt.AdmissionRejected
+            // A refusal of the admission itself is the caller's response; one that comes after it reaches the caller only here.
+            if (refused || MachineProvenance.isExecutionError(error)) {
               if (Exit.isFailure(yield* Effect.exit(Deferred.await(admission)))) return
+              if (refused) yield* Effect.logWarning("prompt_async refused after admission", { sessionID: ctx.params.sessionID, cause })
             } else {
               yield* Effect.logError("prompt_async failed", { sessionID: ctx.params.sessionID, cause })
             }
             yield* events.publish(Session.Event.Error, {
               sessionID: ctx.params.sessionID,
               error: new NamedError.Unknown({
-                message: MachineProvenance.isExecutionError(error) || error instanceof MachineProvenance.ExecutionHomeChangedAfterAdmission
+                message: refused || MachineProvenance.isExecutionError(error) || error instanceof MachineProvenance.ExecutionHomeChangedAfterAdmission
                   ? error.message
                   : SqlErrorMessage.message(error) ?? Cause.pretty(cause),
               }).toObject(),
@@ -835,6 +870,14 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       .handle("abort", abort)
       .handle("exactAbortTarget", (ctx) => exactAbortTarget(ctx.params.sessionID))
       .handleRaw("exactAbort", exactAbort)
+      .handleRaw("exactResubmitCapability", ({ params, request }) => localExactControl.pipe(
+        Effect.map((route) => ({
+          version: 1 as const,
+          supported: consumeExactResubmitOwnerRequest(request.source) && route?.sessionID === params.sessionID,
+        })),
+      ))
+      .handleRaw("exactResubmit", exactResubmit)
+      .handleRaw("exactRecover", exactRecover)
       .handle("init", init)
       .handle("share", share)
       .handle("unshare", unshare)

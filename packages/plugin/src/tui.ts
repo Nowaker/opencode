@@ -241,9 +241,11 @@ export type TuiPromptRef = {
     readonly visible: boolean
     readonly disabled: boolean
     readonly ready: boolean
+    /** `ready` is false only because a completion popup is open, which `submit` closes without picking from it. */
+    readonly popup?: boolean
     /** Work already started can still change the prompt; a provider without it cannot be sealed. */
     readonly busy?: boolean
-    submit?(expected: { input: string; parts: number }): void
+    submit?(expected: { input: string; parts: number }, typed?: boolean): void
     presetPromptOptions?(take: () => NonNullable<Parameters<TuiComposerApi["replace"]>[0]["promptOptions"]> | undefined): void
     caret?(): TuiComposerCaret
     place?(caret: TuiComposerCaret): void
@@ -737,7 +739,86 @@ export type TuiSessionOptionRow = {
   details?: { label: string; value: string }[]
 }
 
-export type TuiSessionOptions = { sessionID: string | null; rows: TuiSessionOptionRow[] }
+export type TuiSessionModelDefaultProfile = { agent: string | null; model: string; variant: string | null }
+
+export type TuiSessionModelDefaultRow = {
+  key: "session.spawnModel"
+  stored: TuiSessionModelDefaultProfile | null
+  resolved: { profile: TuiSessionModelDefaultProfile | null; label: string; source: { kind: string; label: string } }
+  agents: readonly { id: string; label: string }[]
+  models: readonly { id: string; label: string; variants: readonly string[] }[]
+}
+
+export type TuiSessionModelDefaultWrite = {
+  sessionID: string
+  key: TuiSessionModelDefaultRow["key"]
+  ifOwnerEpoch: string
+  ifRevision: string
+  value: TuiSessionModelDefaultProfile | null
+}
+
+export type TuiSessionModelDefaultReply =
+  | { kind: "ready"; catalog: TuiSessionOptions }
+  | { kind: "conflict"; error: "stale_revision" | "owner_changed"; catalog?: TuiSessionOptions }
+
+export type TuiSubtaskTarget = { kind: "category" | "agent"; name: string }
+/** `model` is "provider/model"; a null `variant` is the model's own default. */
+export type TuiSubtaskModelPick = { model: string; variant: string | null }
+
+export type TuiSubtaskModelRow = TuiSubtaskTarget & {
+  /** What the row runs on without a pick; a null `model` is opencode's default model. */
+  setting: { model: string | null; variant: string | null }
+  pick: TuiSubtaskModelPick | null
+  /** False: this machine cannot run the pick, so the row runs on its setting; `pickReason` is a short code for why. */
+  pickUsable: boolean
+  pickReason?: string
+  /** Why no task can start on the row right now. */
+  unavailable?: string
+}
+
+export type TuiSubtaskModels = {
+  kind: "ready"
+  ownerEpoch: string
+  /** Of the saved picks and of which rows are listed: a write names the one its choice was made from. */
+  revision: string
+  rows: readonly TuiSubtaskModelRow[]
+  models: readonly { id: string; label: string; variants: readonly string[] }[]
+  /** Picks saved for names the owner does not list. */
+  otherPicks: number
+  /** Why picks do not count in this session at all. */
+  notApplied?: string
+}
+
+/** One pick for all of `targets`, or their picks dropped with null; "all" only drops, picks for unlisted names too. */
+export type TuiSubtaskModelsWrite = {
+  sessionID: string
+  key: "session.subtaskModels"
+  ifOwnerEpoch: string
+  ifRevision: string
+  targets: readonly TuiSubtaskTarget[] | "all"
+  pick: TuiSubtaskModelPick | null
+}
+
+export type TuiSessionOptions = {
+  sessionID: string | null
+  rows: TuiSessionOptionRow[]
+  extensions?: {
+    modelDefaults?: {
+      version: 1
+      state:
+        | { kind: "unsupported"; reason: string }
+        | { kind: "ready"; ownerEpoch: string; revision: string; rows: readonly TuiSessionModelDefaultRow[] }
+    }
+    subtaskModels?: {
+      version: 1
+      state: { kind: "unsupported"; reason: string } | TuiSubtaskModels
+      /** After a write: how many picks it really changed. */
+      changed?: number
+    }
+  }
+  /** Which options this machine knows to be customized, by row key; supplied by a local options source only. */
+  advanced?: { readonly customized: Readonly<Partial<Record<string, "active" | "muted">>> }
+}
 
 /** Where the prompt's advanced options modal reads its session rows. Without one, it shows the prompt's own options only. */
 export type TuiSessionOptionsSource = {
@@ -747,6 +828,11 @@ export type TuiSessionOptionsSource = {
   read: (target: { sessionID?: string; agent?: string; model?: string; variant?: string; directory?: string }) => Promise<TuiSessionOptions | undefined>
   /** Sets one editable session row and answers the new options; a refusal rejects with a message to show. */
   write?: (input: { sessionID: string; key: string; value: string }) => Promise<TuiSessionOptions | undefined>
+  readModelDefaults?: (input: { sessionID: string }) => Promise<TuiSessionOptions | undefined>
+  writeModelDefault?: (input: TuiSessionModelDefaultWrite) => Promise<TuiSessionModelDefaultReply>
+  /** The models the session picked for its subtasks, as `extensions.subtaskModels`. */
+  readSubtaskModels?: (input: { sessionID: string }) => Promise<TuiSessionOptions | undefined>
+  writeSubtaskModels?: (input: TuiSubtaskModelsWrite) => Promise<TuiSessionModelDefaultReply>
 }
 
 export type TuiSessionOptionsApi = {
@@ -798,6 +884,35 @@ export type TuiTurnErrorsApi = {
   register: (source: TuiTurnErrorSource) => () => void
 }
 
+export type TuiQuestionState = "open" | "answered" | "denied" | "dismissed" | "withdrawn"
+
+/**
+ * By request ID, then by question number, counted from 1 as the list shows it (`Q2`). A request that asked one
+ * question has only number 1. `mark` is a short text, such as an emoji, drawn in front of the question.
+ */
+export type TuiQuestionStates = Readonly<
+  Record<string, Readonly<Record<number, { readonly state: TuiQuestionState; readonly mark?: string }>>>
+>
+
+/** Says what became of the questions listed at the end of answers. Without one, the lists show as written. */
+export type TuiQuestionsSource = {
+  /**
+   * Called while the session on screen shows question lists, with the request IDs in them, and again when they change.
+   * `update` may be called any number of times: an ID or number it leaves out keeps what is shown, and one never
+   * reported stays as written. Must return at once and do no I/O itself. The returned function ends the watch; an
+   * `update` after that is ignored.
+   */
+  watch: (
+    target: { sessionID: string; ids: readonly string[] },
+    update: (states: TuiQuestionStates) => void,
+  ) => () => void
+}
+
+export type TuiQuestionsApi = {
+  /** The newest registration wins; disposing it restores the one before. */
+  register: (source: TuiQuestionsSource) => () => void
+}
+
 export type TuiActivityEvent = {
   readonly kind: "prompt-draft" | "transcript-scroll"
   readonly sessionID: string | null
@@ -830,6 +945,7 @@ export type TuiPluginApi = {
   blocks: TuiMessageBlocks
   sessionOptions: TuiSessionOptionsApi
   turnErrors: TuiTurnErrorsApi
+  questions: TuiQuestionsApi
   keys: TuiKeys
   keymap: TuiKeymap
   mode: TuiModeApi

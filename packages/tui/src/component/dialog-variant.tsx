@@ -14,7 +14,7 @@ export function DialogVariant() {
         title: "Default",
         onSelect: () => {
           dialog.clear()
-          local.model.variant.set(undefined)
+          local.model.variant.set("default")
         },
       },
       ...local.model.variant.list().map((variant) => ({
@@ -32,7 +32,7 @@ export function DialogVariant() {
     <DialogSelect<string>
       options={options()}
       title={"Select variant"}
-      current={local.model.variant.selected()}
+      current={local.model.variant.shown()?.name}
       flat={true}
     />
   )

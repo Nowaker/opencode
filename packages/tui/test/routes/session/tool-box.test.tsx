@@ -1,4 +1,4 @@
-import { expect, setDefaultTimeout, test } from "bun:test"
+import { describe, expect, setDefaultTimeout, test } from "bun:test"
 import type { Part, ToolPart } from "@opencode-ai/sdk/v2"
 import { sessionID, withApp, type Rig } from "../../fixture/apply-revert"
 import { bashExit, delivered } from "../../fixture/bash-exit"
@@ -51,6 +51,7 @@ function send(rig: Rig, part: Part) {
 /** A turn still running that holds `parts`. */
 async function turn(rig: Rig, parts: Part[], shown: string) {
   await rig.ready("second answer")
+  rig.emit({ id: "evt_busy", type: "session.status", properties: { sessionID, status: { type: "busy" } } })
   rig.emit({
     id: `evt_${messageID}`,
     type: "message.updated",
@@ -205,7 +206,7 @@ test("a running call offers to expand its cut command and shows its stopwatch be
       "",
       "  ┃",
       "  ┃  * cd /srv/project",
-      "  ┃    echo step 1",
+      "  ┃  echo step 1",
       "  ┃",
       "  ┃  Click to expand",
       "  ┃",
@@ -356,6 +357,24 @@ test("Send to background is a button, not text: a copy leaves it out and a drag 
   })
 })
 
+test("a drag from [ actions ] copies nothing, and a click on it opens the actions", async () => {
+  await withApp({ width: 80, height: 60, config: collapsed }, async (rig) => {
+    await turn(rig, [bash(0, "so far")], "so far")
+    const row = () => rows(rig).findIndex((line, index) => index > rowOf(rig, "so far") && line.includes("[ actions ]"))
+    // The hint comes a frame after the button and pushes it down.
+    await rig.until("the hint and the actions", () => rig.frame().includes("Click to expand") && row() !== -1)
+    const button = { x: rows(rig)[row()].indexOf("[ actions ]") + 3, y: row() }
+    await rig.mouse.pressDown(button.x, button.y)
+    await frame(rig)
+    await rig.mouse.moveTo(5, rowOf(rig, "so far"))
+    await frame(rig)
+    await rig.mouse.release(5, rowOf(rig, "so far"))
+    await frame(rig)
+    expect(rig.copied).toEqual([])
+    await rig.actions("so far")
+  })
+})
+
 test("only a running command registers keys and commands for Send to background", async () => {
   await withApp({ width: 60, height: 60, config: collapsed, bashBackground: owner() }, async (rig) => {
     await turn(rig, [bash(0, "done")], "done")
@@ -387,6 +406,7 @@ test("a file preview opened from a read or a search is in one box with its call"
     await turn(rig, parts, "After.")
     const closed = rows(rig).filter((row) => /Read a.txt|Grep|Loaded|match\)/.test(row))
     expect(closed.every((row) => !row.includes("┃"))).toBe(true)
+    const grep = rowOf(rig, "Grep")
     await click(rig, rowOf(rig, "Read a.txt"))
     await rig.until("the file", () => rig.frame().includes("read line"))
     expect(drawn(rig, "Read a.txt", "Click to collapse")).toEqual([
@@ -403,8 +423,9 @@ test("a file preview opened from a read or a search is in one box with its call"
       "",
     ])
     await click(rig, rowOf(rig, "Click to collapse"))
-    await rig.until("the file folded", () => !rig.frame().includes("read line"))
-    await click(rig, rowOf(rig, "Grep"))
+    // The rows below settle one frame after the fold; a click across that frame is released on another row.
+    await rig.until("the file folded", () => !rig.frame().includes("read line") && rowOf(rig, "Grep") === grep)
+    await click(rig, grep)
     await rig.until("the matches", () => rig.frame().includes("Line 1: needle"))
     const box = drawn(rig, "Grep", "Click to collapse")
     expect(box.slice(1, -1).every((row) => row.startsWith("  ┃"))).toBe(true)
@@ -578,5 +599,125 @@ test("a command of another session says so when it is asked to stop", async () =
     refused.resolve(Response.json({ _tag: "ConflictError", message: "elsewhere" }, { status: 409 }))
     await rig.until("the answer", () => rig.frame().includes(`${jobID}  belongs to another session`))
     expect(rig.frame()).not.toContain(" Stop ")
+  })
+})
+
+const script = `cat > x.py <<'EOF'\n${Array.from({ length: 30 }, (_, index) => `x${index} = "${"a".repeat(index * 5)}"`).join("\n")}\nEOF\npython3 x.py`
+const five: Config = { tool_input: { collapse: { bash: 5 } }, tool_output: { collapse: { bash: 5 } } }
+const spinner = /[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/
+/** The command's box from its first row to its hint. */
+const preview = (rig: Rig) => {
+  const from = rowOf(rig, "cat > x.py")
+  const box = rows(rig).slice(from, from + 7)
+  expect(box.at(-1)).toContain("Click to expand")
+  return box
+}
+
+describe.each([80, 200])("a long running command at %i columns", (width) => {
+  test.each(["", "so far"])("has the rows it keeps when it ends, output %j", async (output) => {
+    await withApp({ width, height: 60, config: five }, async (rig) => {
+      await turn(rig, [bash(0, output, { status: "running", metadata: { output } }, script)], "Click to expand")
+      const live = preview(rig)
+      expect(live[0]).toMatch(spinner)
+      send(rig, bash(0, "the end", {}, script))
+      await rig.until("the output of the finished call", () => rig.frame().includes("the end"))
+      expect(live.map((row) => row.replace(spinner, "$"))).toEqual(preview(rig))
+    })
+  })
+
+  test("is folded before its first output too", async () => {
+    await withApp({ width, height: 60, config: five }, async (rig) => {
+      await turn(rig, [tool(0, "bash", { command: script }, { status: "running" })], "cat > x.py")
+      await rig.until("the fold", () => rig.frame().includes("Click to expand"))
+      expect(preview(rig).slice(0, 5).at(-1)).toContain("x3 =")
+      expect(rig.frame()).not.toContain("x4 =")
+    })
+  })
+
+  test("shows the whole command, as text, while it asks for permission", async () => {
+    await withApp({ width, height: 60, config: five }, async (rig) => {
+      const call = tool(0, "bash", { command: script }, { status: "running" })
+      await turn(rig, [call], "Click to expand")
+      rig.emit({
+        id: "evt_asked",
+        type: "permission.asked",
+        properties: { id: "per_1", sessionID, permission: "bash", patterns: ["cat"], metadata: {}, always: [], tool: { messageID, callID: call.callID } },
+      })
+      await rig.until("the whole command", () => rig.frame().includes("x4 ="))
+      rig.emit({ id: "evt_answered", type: "permission.replied", properties: { sessionID, requestID: "per_1", reply: "once" } })
+      await rig.until("the fold again", () => rig.frame().includes("Click to expand") && !rig.frame().includes("x4 ="))
+    })
+  })
+
+  test("shows the whole command while its request waits behind another", async () => {
+    await withApp({ width, height: 60, config: five }, async (rig) => {
+      const first = tool(0, "bash", { command: "make first" }, { status: "running" })
+      const second = tool(1, "bash", { command: script }, { status: "running" })
+      await turn(rig, [first, second], "Click to expand")
+      const ask = (id: string, call: ToolPart) =>
+        rig.emit({
+          id: `evt_${id}`,
+          type: "permission.asked",
+          properties: { id, sessionID, permission: "bash", patterns: ["*"], metadata: {}, always: [], tool: { messageID, callID: call.callID } },
+        })
+      ask("per_1", first)
+      ask("per_2", second)
+      // The chat stays at its end, where the last rows of a whole command are.
+      await rig.until("the whole second command", () => rig.frame().includes("python3 x.py") && !rig.frame().includes("Click to expand"))
+      for (const requestID of ["per_1", "per_2"])
+        rig.emit({ id: `evt_${requestID}_reply`, type: "permission.replied", properties: { sessionID, requestID, reply: "once" } })
+      await rig.until("the fold again", () => rig.frame().includes("Click to expand") && !rig.frame().includes("python3 x.py"))
+    })
+  })
+
+  test("keeps its rows when it fails before its first output", async () => {
+    await withApp({ width, height: 60, config: five }, async (rig) => {
+      await turn(rig, [tool(0, "bash", { command: script }, { status: "running" })], "Click to expand")
+      const live = preview(rig)
+      send(rig, tool(0, "bash", { command: script }, { status: "error", error: "Tool execution aborted" }))
+      await rig.until("the error", () => rig.frame().includes("Tool execution aborted"))
+      // The hint's row has [ actions ] once the call has ended.
+      expect(preview(rig).slice(0, -1)).toEqual(live.slice(0, -1).map((row) => row.replace(spinner, "$")))
+    })
+  })
+
+  test("is one line of text again when it was refused", async () => {
+    await withApp({ width, height: 60, config: five }, async (rig) => {
+      await turn(rig, [tool(0, "bash", { command: script }, { status: "running" })], "Click to expand")
+      send(rig, tool(0, "bash", { command: script }, { status: "error", error: "The user rejected permission to use this specific tool call." }))
+      await rig.until("the whole command", () => rig.frame().includes("python3 x.py") && !rig.frame().includes("Click to expand"))
+    })
+  })
+
+  test.each([false, true])("leaves the wheel to the chat, find open: %p", async (find) => {
+    await withApp({ width, height: 30, config: five }, async (rig) => {
+      const live = (output: string) => bash(1, output, { status: "running", metadata: { output } }, script)
+      await turn(rig, [text(0, lines("para", 40).join("\n\n")), live("")], "Click to expand")
+      if (find) {
+        rig.api.keymap.dispatchCommand("session.find")
+        await rig.until("the find bar", () => rig.filterFocused())
+      }
+      const wheel = async (direction: "up" | "down", times: number) => {
+        for (let i = 0; i < times; i++) await rig.mouse.scroll(10, rowOf(rig, "x1 ="), direction)
+        await frame(rig)
+      }
+      // The find bar takes a row, so the chat is one short of its end.
+      await wheel("down", 1)
+      const at = rowOf(rig, "cat > x.py")
+      const box = preview(rig).slice(1)
+      await wheel("down", 6)
+      expect(rowOf(rig, "cat > x.py")).toBe(at)
+      expect(preview(rig).slice(1)).toEqual(box)
+      send(rig, live(lines("live", 3).join("\n")))
+      await rig.until("the output", () => rig.frame().includes("live 3"))
+      const grown = rowOf(rig, "cat > x.py")
+      await wheel("down", 3)
+      expect(rowOf(rig, "cat > x.py")).toBe(grown)
+      await wheel("up", 1)
+      expect(rowOf(rig, "cat > x.py")).toBeGreaterThan(grown)
+      expect(preview(rig).slice(1)).toEqual(box)
+      await wheel("down", 1)
+      expect(rowOf(rig, "cat > x.py")).toBe(grown)
+    })
   })
 })

@@ -12,7 +12,7 @@ index 0b2014b451c41c846533fae4d957ef4a2529335e..fbd064916e1769e32af3fffdfd273342
      set onMouse(handler: ((event: MouseEvent) => void) | undefined);
      set onMouseDown(handler: ((event: MouseEvent) => void) | undefined);
 diff --git a/chunk-bun-t2myhmwd.js b/chunk-bun-t2myhmwd.js
-index 701d70dea2174e98ab56f4d614e678e868561479..008834746a1c5982cbad08ae268fe9f7efc7f1aa 100644
+index 701d70dea2174e98ab56f4d614e678e868561479..55beab812aaef643cc1c97e9bee98852e6aa4262 100644
 --- a/chunk-bun-t2myhmwd.js
 +++ b/chunk-bun-t2myhmwd.js
 @@ -6006,8 +6006,17 @@ class Selection {
@@ -34,7 +34,7 @@ index 701d70dea2174e98ab56f4d614e678e868561479..008834746a1c5982cbad08ae268fe9f7
      const selectedRenderables = this._selectedRenderables.sort((a, b) => {
        const aY = a.y;
        const bY = b.y;
-@@ -6016,22 +6025,222 @@ class Selection {
+@@ -6016,23 +6025,223 @@ class Selection {
        }
        return a.x - b.x;
      }).filter((renderable) => !renderable.isDestroyed);
@@ -104,9 +104,9 @@ index 701d70dea2174e98ab56f4d614e678e868561479..008834746a1c5982cbad08ae268fe9f7
 +      }
 +    }
 +    return output.join(`
-+`);
-+  }
-+}
+ `);
+   }
+ }
 +// The screen rows and columns a renderable can show. A scroll box's viewport cuts nothing: what is scrolled out of it
 +// can be scrolled to, and a wheel turn during a drag selects it.
 +function shownBounds(renderable) {
@@ -157,8 +157,8 @@ index 701d70dea2174e98ab56f4d614e678e868561479..008834746a1c5982cbad08ae268fe9f7
 +    const row = selectionRow(info, start);
 +    text = text.split(`
 +`).map((line, index) => cut(line, index === 0 ? start - info.lineStartCols[row] : 0, info.lineWidthCols[row + index])).join(`
- `);
-   }
++`);
++  }
 +  const sources = info.lineSources;
 +  let hiddenLines = 0;
 +  if (first > 0 && selection.start <= from)
@@ -258,9 +258,10 @@ index 701d70dea2174e98ab56f4d614e678e868561479..008834746a1c5982cbad08ae268fe9f7
 +    end = segment.end;
 +  }
 +  return text;
- }
++}
  function convertGlobalToLocalSelection(globalSelection, localX, localY) {
    if (!globalSelection?.isActive) {
+     return null;
 @@ -9647,11 +9856,11 @@ class ExtmarksController {
          return;
        }
@@ -293,7 +294,30 @@ index 701d70dea2174e98ab56f4d614e678e868561479..008834746a1c5982cbad08ae268fe9f7
    findVirtualExtmarkContaining(offset) {
      for (const extmark of this.extmarks.values()) {
        if (extmark.virtual && offset >= extmark.start && offset < extmark.end) {
-@@ -10812,6 +11029,8 @@ class TextBuffer {
+@@ -10697,11 +10914,20 @@ class OptimizedBuffer {
+   }
+   drawTextBuffer(textBufferView, x, y) {
+     this.guard();
+-    this.lib.bufferDrawTextBufferView(this.bufferPtr, textBufferView.ptr, x, y);
++    this.clipLeftEdge(x, () => this.lib.bufferDrawTextBufferView(this.bufferPtr, textBufferView.ptr, x, y));
+   }
+   drawEditorView(editorView, x, y) {
+     this.guard();
+-    this.lib.bufferDrawEditorView(this.bufferPtr, editorView.ptr, x, y);
++    this.clipLeftEdge(x, () => this.lib.bufferDrawEditorView(this.bufferPtr, editorView.ptr, x, y));
++  }
++  // The native draw writes a glyph in column -1 to an unchecked index and never returns, unless a scissor rejects it
++  // first. Fixed natively in anomalyco/opentui#1361.
++  clipLeftEdge(x, draw) {
++    if (x >= 0)
++      return draw();
++    this.pushScissorRect(0, 0, this.width, this.height);
++    draw();
++    this.popScissorRect();
+   }
+   drawSuperSampleBuffer(x, y, pixelDataPtr, pixelDataLength, format, alignedBytesPerRow) {
+     this.guard();
+@@ -10812,6 +11038,8 @@ class TextBuffer {
    }
    setText(text) {
      this.guard();
@@ -302,7 +326,7 @@ index 701d70dea2174e98ab56f4d614e678e868561479..008834746a1c5982cbad08ae268fe9f7
      this._textBytes = this.lib.encoder.encode(text);
      if (this._memId === undefined) {
        this._memId = this.lib.textBufferRegisterMemBuffer(this.bufferPtr, this._textBytes, false);
-@@ -10846,11 +11065,23 @@ class TextBuffer {
+@@ -10846,11 +11074,23 @@ class TextBuffer {
    }
    setStyledText(text) {
      this.guard();
@@ -327,7 +351,7 @@ index 701d70dea2174e98ab56f4d614e678e868561479..008834746a1c5982cbad08ae268fe9f7
      this.guard();
      this.lib.textBufferSetDefaultFg(this.bufferPtr, fg2);
 diff --git a/chunk-bun-tkm837n2.js b/chunk-bun-tkm837n2.js
-index e5e5874f758a2e8c622ca8e9301f20c60c245546..9a80058d67155ab697e52d8793f70a004c4cdafc 100644
+index e5e5874f758a2e8c622ca8e9301f20c60c245546..f740cd66819fa5dd6a378d095a7aff3d75375687 100644
 --- a/chunk-bun-tkm837n2.js
 +++ b/chunk-bun-tkm837n2.js
 @@ -1258,7 +1258,7 @@ class Renderable extends BaseRenderable {
@@ -339,7 +363,20 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..9a80058d67155ab697e52d8793f70a00
      this.onMouseEvent(event);
      if (this.parent && !event.propagationStopped) {
        this.parent.processMouseEvent(event);
-@@ -2873,6 +2873,28 @@ class TextBufferRenderable extends Renderable {
+@@ -2807,6 +2807,12 @@ class TextBufferRenderable extends Renderable {
+     if (!event.scroll)
+       return;
+     const { direction, delta } = event.scroll;
++    // Up and down belong to the scroll box around the text, also when the text was given fewer rows than it needs.
++    if (direction === "up" || direction === "down") {
++      for (let box = this.parent;box; box = box.parent)
++        if (box.verticalScrollBar)
++          return;
++    }
+     if (direction === "up") {
+       this.scrollY -= delta;
+     } else if (direction === "down") {
+@@ -2873,6 +2879,28 @@ class TextBufferRenderable extends Renderable {
    get plainText() {
      return this.textBuffer.getPlainText();
    }
@@ -368,7 +405,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..9a80058d67155ab697e52d8793f70a00
    get textLength() {
      return this.textBuffer.length;
    }
-@@ -3072,6 +3094,8 @@ class TextBufferRenderable extends Renderable {
+@@ -3072,6 +3100,8 @@ class TextBufferRenderable extends Renderable {
      }
    }
    renderSelf(buffer) {
@@ -377,7 +414,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..9a80058d67155ab697e52d8793f70a00
      if (this.textBuffer.ptr) {
        buffer.drawTextBuffer(this.textBufferView, this._screenX, this._screenY);
      }
-@@ -3322,7 +3346,7 @@ class CodeRenderable extends TextBufferRenderable {
+@@ -3322,7 +3352,7 @@ class CodeRenderable extends TextBufferRenderable {
        this._shouldRenderTextBuffer = false;
      }
    }
@@ -386,7 +423,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..9a80058d67155ab697e52d8793f70a00
      const content = this._content;
      const filetype = this._filetype;
      const snapshotId = ++this._highlightSnapshotId;
-@@ -3353,7 +3377,7 @@ class CodeRenderable extends TextBufferRenderable {
+@@ -3353,7 +3383,7 @@ class CodeRenderable extends TextBufferRenderable {
            highlights = modified;
          }
        }
@@ -395,7 +432,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..9a80058d67155ab697e52d8793f70a00
          this.requestRender();
          return;
        }
-@@ -3377,7 +3401,7 @@ class CodeRenderable extends TextBufferRenderable {
+@@ -3377,7 +3407,7 @@ class CodeRenderable extends TextBufferRenderable {
          });
          const renderedLineSources = this._onChunks ? undefined : this.getConcealLinesSourceMap(content, highlights);
          chunks = await this.transformChunks(chunks, context);
@@ -404,7 +441,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..9a80058d67155ab697e52d8793f70a00
            this.requestRender();
            return;
          }
-@@ -3390,20 +3414,22 @@ class CodeRenderable extends TextBufferRenderable {
+@@ -3390,20 +3420,22 @@ class CodeRenderable extends TextBufferRenderable {
          this.textBuffer.setText(content);
          this.setRenderedLineSources(undefined);
        }
@@ -429,7 +466,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..9a80058d67155ab697e52d8793f70a00
        this.setRenderedLineSources(undefined);
        this._shouldRenderTextBuffer = true;
        this._isHighlighting = false;
-@@ -3504,7 +3530,21 @@ class CodeRenderable extends TextBufferRenderable {
+@@ -3504,7 +3536,21 @@ class CodeRenderable extends TextBufferRenderable {
    getLineHighlights(lineIdx) {
      return this.textBuffer.getLineHighlights(lineIdx);
    }
@@ -452,7 +489,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..9a80058d67155ab697e52d8793f70a00
      if (this._highlightsDirty) {
        if (this.isDestroyed)
          return;
-@@ -3517,9 +3557,12 @@ class CodeRenderable extends TextBufferRenderable {
+@@ -3517,9 +3563,12 @@ class CodeRenderable extends TextBufferRenderable {
        } else {
          this.ensureVisibleTextBeforeHighlight();
          this._highlightsDirty = false;
@@ -466,7 +503,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..9a80058d67155ab697e52d8793f70a00
      if (!this._shouldRenderTextBuffer)
        return;
      super.renderSelf(buffer);
-@@ -6754,6 +6797,9 @@ class ScrollbackSnapshotRenderContext extends EventEmitter5 {
+@@ -6754,6 +6803,9 @@ class ScrollbackSnapshotRenderContext extends EventEmitter5 {
      return this.currentFocusedRenderable;
    }
    requestSelectionUpdate() {}
@@ -476,7 +513,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..9a80058d67155ab697e52d8793f70a00
    focusRenderable(renderable) {
      this.currentFocusedRenderable = renderable;
    }
-@@ -6861,6 +6907,7 @@ class MouseEvent {
+@@ -6861,6 +6913,7 @@ class MouseEvent {
      this.scroll = attributes.scroll;
      this.source = attributes.source;
      this.isDragging = attributes.isDragging;
@@ -484,7 +521,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..9a80058d67155ab697e52d8793f70a00
    }
    stopPropagation() {
      this._propagationStopped = true;
-@@ -7008,6 +7055,9 @@ class CliRenderer extends EventEmitter5 {
+@@ -7008,6 +7061,9 @@ class CliRenderer extends EventEmitter5 {
    enableMouseMovement = false;
    _useMouse = true;
    autoFocus = true;
@@ -494,7 +531,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..9a80058d67155ab697e52d8793f70a00
    _screenMode = "alternate-screen";
    _footerHeight = DEFAULT_FOOTER_HEIGHT;
    _externalOutputMode = "passthrough";
-@@ -7063,6 +7113,7 @@ class CliRenderer extends EventEmitter5 {
+@@ -7063,6 +7119,7 @@ class CliRenderer extends EventEmitter5 {
    _onDestroy;
    themeModeState;
    _terminalFocusState = null;
@@ -502,7 +539,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..9a80058d67155ab697e52d8793f70a00
    sequenceHandlers = [];
    prependedInputHandlers = [];
    shouldRestoreModesOnNextFocus = false;
-@@ -7136,6 +7187,7 @@ Captured external output:
+@@ -7136,6 +7193,7 @@ Captured external output:
      super();
      this.stdin = stdin;
      this.stdout = stdout;
@@ -510,7 +547,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..9a80058d67155ab697e52d8793f70a00
      this._usesProcessStdout = stdout === process.stdout;
      this.realStdoutWrite = stdout.write;
      const lib = resolveRenderLib();
-@@ -7205,7 +7257,15 @@ Captured external output:
+@@ -7205,7 +7263,15 @@ Captured external output:
      this.rendererPtr = rendererPtr;
      this.clearOnShutdown = config.clearOnShutdown ?? true;
      this.lib.setClearOnShutdown(this.rendererPtr, this.clearOnShutdown);
@@ -527,7 +564,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..9a80058d67155ab697e52d8793f70a00
      for (const key of forwardEnvKeys) {
        const value = process.env[key];
        if (value === undefined)
-@@ -7250,6 +7310,7 @@ Captured external output:
+@@ -7250,6 +7316,7 @@ Captured external output:
      this.enableMouseMovement = config.enableMouseMovement ?? true;
      this._useMouse = config.useMouse ?? true;
      this.autoFocus = config.autoFocus ?? true;
@@ -535,7 +572,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..9a80058d67155ab697e52d8793f70a00
      this.nextRenderBuffer = this.lib.getNextBuffer(this.rendererPtr);
      this.currentRenderBuffer = this.lib.getCurrentBuffer(this.rendererPtr);
      this.postProcessFns = config.postProcessFns || [];
-@@ -7519,7 +7580,11 @@ Captured external output:
+@@ -7519,7 +7586,11 @@ Captured external output:
        return;
      }
      if (this._isRunning) {
@@ -548,7 +585,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..9a80058d67155ab697e52d8793f70a00
          this.scheduleRenderTimer();
        }
        return;
-@@ -7622,6 +7687,14 @@ Captured external output:
+@@ -7622,6 +7693,14 @@ Captured external output:
    get targetFps() {
      return this._targetFps;
    }
@@ -563,7 +600,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..9a80058d67155ab697e52d8793f70a00
    set targetFps(targetFps) {
      this._targetFps = targetFps;
      this.targetFrameTime = 1000 / this._targetFps;
-@@ -8654,6 +8727,8 @@ Captured external output:
+@@ -8654,6 +8733,8 @@ Captured external output:
        startupCursorCprActive
      });
      this.lib.setupTerminal(this.rendererPtr, this._screenMode === "alternate-screen");
@@ -572,7 +609,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..9a80058d67155ab697e52d8793f70a00
      this._capabilities = this.lib.getTerminalCapabilities(this.rendererPtr);
      if (this.debugOverlay.enabled) {
        this.lib.setDebugOverlay(this.rendererPtr, true, this.debugOverlay.corner);
-@@ -8775,16 +8850,33 @@ Captured external output:
+@@ -8775,16 +8856,33 @@ Captured external output:
      if (sequence === "\x1B[I") {
        if (this.shouldRestoreModesOnNextFocus) {
          this.lib.restoreTerminalModes(this.rendererPtr);
@@ -606,7 +643,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..9a80058d67155ab697e52d8793f70a00
        if (this._terminalFocusState !== false) {
          this._terminalFocusState = false;
          this.emit("blur" /* BLUR */);
-@@ -8926,16 +9018,49 @@ Captured external output:
+@@ -8926,16 +9024,49 @@ Captured external output:
          const event2 = new MouseEvent(scrollTarget, mouseEvent);
          scrollTarget.processMouseEvent(event2);
        }
@@ -656,7 +693,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..9a80058d67155ab697e52d8793f70a00
          this.dispatchMouseEvent(maybeRenderable, mouseEvent);
          return true;
        }
-@@ -8951,11 +9076,18 @@ Captured external output:
+@@ -8951,11 +9082,18 @@ Captured external output:
        }
        return true;
      }
@@ -677,7 +714,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..9a80058d67155ab697e52d8793f70a00
          });
          maybeRenderable.processMouseEvent(event2);
        }
-@@ -8964,6 +9096,11 @@ Captured external output:
+@@ -8964,6 +9102,11 @@ Captured external output:
      }
      if (mouseEvent.type === "down" && mouseEvent.button === 0 /* LEFT */ && this.currentSelection) {
        if (mouseEvent.modifiers.ctrl) {
@@ -689,7 +726,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..9a80058d67155ab697e52d8793f70a00
          this.currentSelection.isDragging = true;
          this.updateSelection(maybeRenderable, mouseEvent.x, mouseEvent.y);
          return true;
-@@ -9014,7 +9151,7 @@ Captured external output:
+@@ -9014,7 +9157,7 @@ Captured external output:
      }
      let event;
      if (maybeRenderable) {
@@ -698,7 +735,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..9a80058d67155ab697e52d8793f70a00
          this.setCapturedRenderable(maybeRenderable);
        } else {
          this.setCapturedRenderable(undefined);
-@@ -9027,6 +9164,9 @@ Captured external output:
+@@ -9027,6 +9170,9 @@ Captured external output:
      if (!event?.defaultPrevented && mouseEvent.type === "down" && this.currentSelection) {
        this.clearSelection();
      }
@@ -708,7 +745,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..9a80058d67155ab697e52d8793f70a00
      return true;
    }
    recheckHoverState() {
-@@ -9338,6 +9478,8 @@ Captured external output:
+@@ -9338,6 +9484,8 @@ Captured external output:
      this.stdinParser?.reset();
      this.stdin.removeListener("data", this.stdinListener);
      this.themeModeState.cancelRefresh();
@@ -717,7 +754,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..9a80058d67155ab697e52d8793f70a00
      this.lib.suspendRenderer(this.rendererPtr);
      if (this.stdin.setRawMode) {
        this.stdin.setRawMode(false);
-@@ -9364,6 +9506,8 @@ Captured external output:
+@@ -9364,6 +9512,8 @@ Captured external output:
        this.lib.resumeRenderer(this.rendererPtr);
      }
      this.suspendedNonAltSurfacePreserved = false;
@@ -726,7 +763,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..9a80058d67155ab697e52d8793f70a00
      this.flushPendingSplitOutputBeforeTransition(false, { allowSuspended: true, allowPassthrough: true });
      if (this._screenMode === "split-footer" && this._splitHeight > 0) {
        this.syncSplitFooterState();
-@@ -9425,6 +9569,8 @@ Captured external output:
+@@ -9425,6 +9575,8 @@ Captured external output:
      if (this._destroyCleanupPrepared)
        return;
      this._destroyCleanupPrepared = true;
@@ -735,7 +772,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..9a80058d67155ab697e52d8793f70a00
      if (this._usesProcessStdout) {
        process.removeListener("SIGWINCH", this.sigwinchHandler);
      }
-@@ -9650,7 +9796,7 @@ Captured external output:
+@@ -9650,7 +9802,7 @@ Captured external output:
              this.collectStatSample(overallFrameTime);
            }
            if (this._isRunning || this.immediateRerenderRequested) {
@@ -744,7 +781,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..9a80058d67155ab697e52d8793f70a00
              const delay = Math.max(1, targetFrameTime - Math.floor(overallFrameTime));
              this.immediateRerenderRequested = false;
              this.renderTimeout = this.clock.setTimeout(() => {
-@@ -9664,7 +9810,7 @@ Captured external output:
+@@ -9664,7 +9816,7 @@ Captured external output:
          } else if (nativeStatus === "blocked") {
            const overallFrameTime = performance.now() - overallStart;
            if (this._isRunning || this.immediateRerenderRequested) {
@@ -753,7 +790,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..9a80058d67155ab697e52d8793f70a00
              const delay = Math.max(1, targetFrameTime - Math.floor(overallFrameTime));
              this.immediateRerenderRequested = false;
              this.renderTimeout = this.clock.setTimeout(() => {
-@@ -9792,6 +9938,9 @@ Captured external output:
+@@ -9792,6 +9944,9 @@ Captured external output:
    startSelection(renderable, x, y) {
      if (!renderable.selectable)
        return;
@@ -763,7 +800,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..9a80058d67155ab697e52d8793f70a00
      this.clearSelection();
      this.selectionContainers.push(renderable.parent || this.root);
      this.currentSelection = new Selection(renderable, { x, y }, { x, y });
-@@ -9808,8 +9957,11 @@ Captured external output:
+@@ -9808,8 +9963,11 @@ Captured external output:
        if (this.selectionContainers.length > 0) {
          const currentContainer = this.selectionContainers[this.selectionContainers.length - 1];
          if (!currentRenderable || !this.isWithinContainer(currentRenderable, currentContainer)) {
@@ -777,7 +814,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..9a80058d67155ab697e52d8793f70a00
          } else if (currentRenderable && this.selectionContainers.length > 1) {
            let containerIndex = this.selectionContainers.indexOf(currentRenderable);
            if (containerIndex === -1) {
-@@ -9824,6 +9976,10 @@ Captured external output:
+@@ -9824,6 +9982,10 @@ Captured external output:
        this.notifySelectablesOfSelectionChange();
      }
    }
@@ -788,7 +825,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..9a80058d67155ab697e52d8793f70a00
    requestSelectionUpdate() {
      if (this.currentSelection?.isDragging) {
        const pointer = this._latestPointer;
-@@ -9832,6 +9988,17 @@ Captured external output:
+@@ -9832,6 +9994,17 @@ Captured external output:
        this.updateSelection(maybeRenderable, pointer.x, pointer.y);
      }
    }
@@ -807,7 +844,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..9a80058d67155ab697e52d8793f70a00
      let current = renderable;
      while (current) {
 diff --git a/chunk-node-51kpf0mz.js b/chunk-node-51kpf0mz.js
-index 4a2cb78c73179cc55c06dad549345a3145680120..b6e7a631614115025772cf547501d14a1b3b12fe 100644
+index 4a2cb78c73179cc55c06dad549345a3145680120..61a7033b1a88c3491b290b46a962819dc3a7cf96 100644
 --- a/chunk-node-51kpf0mz.js
 +++ b/chunk-node-51kpf0mz.js
 @@ -1257,7 +1257,7 @@ class Renderable extends BaseRenderable {
@@ -819,7 +856,20 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..b6e7a631614115025772cf547501d14a
      this.onMouseEvent(event);
      if (this.parent && !event.propagationStopped) {
        this.parent.processMouseEvent(event);
-@@ -6753,6 +6753,9 @@ class ScrollbackSnapshotRenderContext extends EventEmitter5 {
+@@ -2806,6 +2806,12 @@ class TextBufferRenderable extends Renderable {
+     if (!event.scroll)
+       return;
+     const { direction, delta } = event.scroll;
++    // Up and down belong to the scroll box around the text, also when the text was given fewer rows than it needs.
++    if (direction === "up" || direction === "down") {
++      for (let box = this.parent;box; box = box.parent)
++        if (box.verticalScrollBar)
++          return;
++    }
+     if (direction === "up") {
+       this.scrollY -= delta;
+     } else if (direction === "down") {
+@@ -6753,6 +6759,9 @@ class ScrollbackSnapshotRenderContext extends EventEmitter5 {
      return this.currentFocusedRenderable;
    }
    requestSelectionUpdate() {}
@@ -829,7 +879,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..b6e7a631614115025772cf547501d14a
    focusRenderable(renderable) {
      this.currentFocusedRenderable = renderable;
    }
-@@ -6860,6 +6863,7 @@ class MouseEvent {
+@@ -6860,6 +6869,7 @@ class MouseEvent {
      this.scroll = attributes.scroll;
      this.source = attributes.source;
      this.isDragging = attributes.isDragging;
@@ -837,7 +887,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..b6e7a631614115025772cf547501d14a
    }
    stopPropagation() {
      this._propagationStopped = true;
-@@ -7007,6 +7011,9 @@ class CliRenderer extends EventEmitter5 {
+@@ -7007,6 +7017,9 @@ class CliRenderer extends EventEmitter5 {
    enableMouseMovement = false;
    _useMouse = true;
    autoFocus = true;
@@ -847,7 +897,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..b6e7a631614115025772cf547501d14a
    _screenMode = "alternate-screen";
    _footerHeight = DEFAULT_FOOTER_HEIGHT;
    _externalOutputMode = "passthrough";
-@@ -7062,6 +7069,7 @@ class CliRenderer extends EventEmitter5 {
+@@ -7062,6 +7075,7 @@ class CliRenderer extends EventEmitter5 {
    _onDestroy;
    themeModeState;
    _terminalFocusState = null;
@@ -855,7 +905,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..b6e7a631614115025772cf547501d14a
    sequenceHandlers = [];
    prependedInputHandlers = [];
    shouldRestoreModesOnNextFocus = false;
-@@ -7135,6 +7143,7 @@ Captured external output:
+@@ -7135,6 +7149,7 @@ Captured external output:
      super();
      this.stdin = stdin;
      this.stdout = stdout;
@@ -863,7 +913,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..b6e7a631614115025772cf547501d14a
      this._usesProcessStdout = stdout === process.stdout;
      this.realStdoutWrite = stdout.write;
      const lib = resolveRenderLib();
-@@ -7204,7 +7213,15 @@ Captured external output:
+@@ -7204,7 +7219,15 @@ Captured external output:
      this.rendererPtr = rendererPtr;
      this.clearOnShutdown = config.clearOnShutdown ?? true;
      this.lib.setClearOnShutdown(this.rendererPtr, this.clearOnShutdown);
@@ -880,7 +930,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..b6e7a631614115025772cf547501d14a
      for (const key of forwardEnvKeys) {
        const value = process.env[key];
        if (value === undefined)
-@@ -7249,6 +7266,7 @@ Captured external output:
+@@ -7249,6 +7272,7 @@ Captured external output:
      this.enableMouseMovement = config.enableMouseMovement ?? true;
      this._useMouse = config.useMouse ?? true;
      this.autoFocus = config.autoFocus ?? true;
@@ -888,7 +938,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..b6e7a631614115025772cf547501d14a
      this.nextRenderBuffer = this.lib.getNextBuffer(this.rendererPtr);
      this.currentRenderBuffer = this.lib.getCurrentBuffer(this.rendererPtr);
      this.postProcessFns = config.postProcessFns || [];
-@@ -7518,7 +7536,11 @@ Captured external output:
+@@ -7518,7 +7542,11 @@ Captured external output:
        return;
      }
      if (this._isRunning) {
@@ -901,7 +951,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..b6e7a631614115025772cf547501d14a
          this.scheduleRenderTimer();
        }
        return;
-@@ -7621,6 +7643,14 @@ Captured external output:
+@@ -7621,6 +7649,14 @@ Captured external output:
    get targetFps() {
      return this._targetFps;
    }
@@ -916,7 +966,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..b6e7a631614115025772cf547501d14a
    set targetFps(targetFps) {
      this._targetFps = targetFps;
      this.targetFrameTime = 1000 / this._targetFps;
-@@ -8653,6 +8683,8 @@ Captured external output:
+@@ -8653,6 +8689,8 @@ Captured external output:
        startupCursorCprActive
      });
      this.lib.setupTerminal(this.rendererPtr, this._screenMode === "alternate-screen");
@@ -925,7 +975,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..b6e7a631614115025772cf547501d14a
      this._capabilities = this.lib.getTerminalCapabilities(this.rendererPtr);
      if (this.debugOverlay.enabled) {
        this.lib.setDebugOverlay(this.rendererPtr, true, this.debugOverlay.corner);
-@@ -8774,16 +8806,33 @@ Captured external output:
+@@ -8774,16 +8812,33 @@ Captured external output:
      if (sequence === "\x1B[I") {
        if (this.shouldRestoreModesOnNextFocus) {
          this.lib.restoreTerminalModes(this.rendererPtr);
@@ -959,7 +1009,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..b6e7a631614115025772cf547501d14a
        if (this._terminalFocusState !== false) {
          this._terminalFocusState = false;
          this.emit("blur" /* BLUR */);
-@@ -8925,16 +8974,49 @@ Captured external output:
+@@ -8925,16 +8980,49 @@ Captured external output:
          const event2 = new MouseEvent(scrollTarget, mouseEvent);
          scrollTarget.processMouseEvent(event2);
        }
@@ -1009,7 +1059,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..b6e7a631614115025772cf547501d14a
          this.dispatchMouseEvent(maybeRenderable, mouseEvent);
          return true;
        }
-@@ -8950,11 +9032,18 @@ Captured external output:
+@@ -8950,11 +9038,18 @@ Captured external output:
        }
        return true;
      }
@@ -1030,7 +1080,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..b6e7a631614115025772cf547501d14a
          });
          maybeRenderable.processMouseEvent(event2);
        }
-@@ -8963,6 +9052,11 @@ Captured external output:
+@@ -8963,6 +9058,11 @@ Captured external output:
      }
      if (mouseEvent.type === "down" && mouseEvent.button === 0 /* LEFT */ && this.currentSelection) {
        if (mouseEvent.modifiers.ctrl) {
@@ -1042,7 +1092,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..b6e7a631614115025772cf547501d14a
          this.currentSelection.isDragging = true;
          this.updateSelection(maybeRenderable, mouseEvent.x, mouseEvent.y);
          return true;
-@@ -9013,7 +9107,7 @@ Captured external output:
+@@ -9013,7 +9113,7 @@ Captured external output:
      }
      let event;
      if (maybeRenderable) {
@@ -1051,7 +1101,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..b6e7a631614115025772cf547501d14a
          this.setCapturedRenderable(maybeRenderable);
        } else {
          this.setCapturedRenderable(undefined);
-@@ -9026,6 +9120,9 @@ Captured external output:
+@@ -9026,6 +9126,9 @@ Captured external output:
      if (!event?.defaultPrevented && mouseEvent.type === "down" && this.currentSelection) {
        this.clearSelection();
      }
@@ -1061,7 +1111,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..b6e7a631614115025772cf547501d14a
      return true;
    }
    recheckHoverState() {
-@@ -9337,6 +9434,8 @@ Captured external output:
+@@ -9337,6 +9440,8 @@ Captured external output:
      this.stdinParser?.reset();
      this.stdin.removeListener("data", this.stdinListener);
      this.themeModeState.cancelRefresh();
@@ -1070,7 +1120,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..b6e7a631614115025772cf547501d14a
      this.lib.suspendRenderer(this.rendererPtr);
      if (this.stdin.setRawMode) {
        this.stdin.setRawMode(false);
-@@ -9363,6 +9462,8 @@ Captured external output:
+@@ -9363,6 +9468,8 @@ Captured external output:
        this.lib.resumeRenderer(this.rendererPtr);
      }
      this.suspendedNonAltSurfacePreserved = false;
@@ -1079,7 +1129,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..b6e7a631614115025772cf547501d14a
      this.flushPendingSplitOutputBeforeTransition(false, { allowSuspended: true, allowPassthrough: true });
      if (this._screenMode === "split-footer" && this._splitHeight > 0) {
        this.syncSplitFooterState();
-@@ -9424,6 +9525,8 @@ Captured external output:
+@@ -9424,6 +9531,8 @@ Captured external output:
      if (this._destroyCleanupPrepared)
        return;
      this._destroyCleanupPrepared = true;
@@ -1088,7 +1138,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..b6e7a631614115025772cf547501d14a
      if (this._usesProcessStdout) {
        process.removeListener("SIGWINCH", this.sigwinchHandler);
      }
-@@ -9649,7 +9752,7 @@ Captured external output:
+@@ -9649,7 +9758,7 @@ Captured external output:
              this.collectStatSample(overallFrameTime);
            }
            if (this._isRunning || this.immediateRerenderRequested) {
@@ -1097,7 +1147,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..b6e7a631614115025772cf547501d14a
              const delay = Math.max(1, targetFrameTime - Math.floor(overallFrameTime));
              this.immediateRerenderRequested = false;
              this.renderTimeout = this.clock.setTimeout(() => {
-@@ -9663,7 +9766,7 @@ Captured external output:
+@@ -9663,7 +9772,7 @@ Captured external output:
          } else if (nativeStatus === "blocked") {
            const overallFrameTime = performance.now() - overallStart;
            if (this._isRunning || this.immediateRerenderRequested) {
@@ -1106,7 +1156,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..b6e7a631614115025772cf547501d14a
              const delay = Math.max(1, targetFrameTime - Math.floor(overallFrameTime));
              this.immediateRerenderRequested = false;
              this.renderTimeout = this.clock.setTimeout(() => {
-@@ -9791,6 +9894,9 @@ Captured external output:
+@@ -9791,6 +9900,9 @@ Captured external output:
    startSelection(renderable, x, y) {
      if (!renderable.selectable)
        return;
@@ -1116,7 +1166,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..b6e7a631614115025772cf547501d14a
      this.clearSelection();
      this.selectionContainers.push(renderable.parent || this.root);
      this.currentSelection = new Selection(renderable, { x, y }, { x, y });
-@@ -9807,8 +9913,11 @@ Captured external output:
+@@ -9807,8 +9919,11 @@ Captured external output:
        if (this.selectionContainers.length > 0) {
          const currentContainer = this.selectionContainers[this.selectionContainers.length - 1];
          if (!currentRenderable || !this.isWithinContainer(currentRenderable, currentContainer)) {
@@ -1130,7 +1180,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..b6e7a631614115025772cf547501d14a
          } else if (currentRenderable && this.selectionContainers.length > 1) {
            let containerIndex = this.selectionContainers.indexOf(currentRenderable);
            if (containerIndex === -1) {
-@@ -9823,6 +9932,10 @@ Captured external output:
+@@ -9823,6 +9938,10 @@ Captured external output:
        this.notifySelectablesOfSelectionChange();
      }
    }
@@ -1141,7 +1191,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..b6e7a631614115025772cf547501d14a
    requestSelectionUpdate() {
      if (this.currentSelection?.isDragging) {
        const pointer = this._latestPointer;
-@@ -9831,6 +9944,17 @@ Captured external output:
+@@ -9831,6 +9950,17 @@ Captured external output:
        this.updateSelection(maybeRenderable, pointer.x, pointer.y);
      }
    }
@@ -1160,7 +1210,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..b6e7a631614115025772cf547501d14a
      let current = renderable;
      while (current) {
 diff --git a/chunk-node-q0cwyvm9.js b/chunk-node-q0cwyvm9.js
-index be7df0e11bc6eac9ac8aacacdf2a4686670f09e1..d04e9bb625f3fec767fb9898311bbf0d1a716807 100644
+index be7df0e11bc6eac9ac8aacacdf2a4686670f09e1..811203306b0f3c2434a677d9010642a2d270ec04 100644
 --- a/chunk-node-q0cwyvm9.js
 +++ b/chunk-node-q0cwyvm9.js
 @@ -6037,8 +6037,17 @@ class Selection {
@@ -1442,8 +1492,31 @@ index be7df0e11bc6eac9ac8aacacdf2a4686670f09e1..d04e9bb625f3fec767fb9898311bbf0d
    findVirtualExtmarkContaining(offset) {
      for (const extmark of this.extmarks.values()) {
        if (extmark.virtual && offset >= extmark.start && offset < extmark.end) {
+@@ -10676,11 +10893,20 @@ class OptimizedBuffer {
+   }
+   drawTextBuffer(textBufferView, x, y) {
+     this.guard();
+-    this.lib.bufferDrawTextBufferView(this.bufferPtr, textBufferView.ptr, x, y);
++    this.clipLeftEdge(x, () => this.lib.bufferDrawTextBufferView(this.bufferPtr, textBufferView.ptr, x, y));
+   }
+   drawEditorView(editorView, x, y) {
+     this.guard();
+-    this.lib.bufferDrawEditorView(this.bufferPtr, editorView.ptr, x, y);
++    this.clipLeftEdge(x, () => this.lib.bufferDrawEditorView(this.bufferPtr, editorView.ptr, x, y));
++  }
++  // The native draw writes a glyph in column -1 to an unchecked index and never returns, unless a scissor rejects it
++  // first. Fixed natively in anomalyco/opentui#1361.
++  clipLeftEdge(x, draw) {
++    if (x >= 0)
++      return draw();
++    this.pushScissorRect(0, 0, this.width, this.height);
++    draw();
++    this.popScissorRect();
+   }
+   drawSuperSampleBuffer(x, y, pixelDataPtr, pixelDataLength, format, alignedBytesPerRow) {
+     this.guard();
 diff --git a/index.bun.js b/index.bun.js
-index 815856bd386617571e24bda7b45da694c731cd04..fc2b1edda5740f69a7c7ff77b698e8bc8797ddbf 100644
+index 815856bd386617571e24bda7b45da694c731cd04..6aa07f086bd0469497b20304f0433d6d5256cb86 100644
 --- a/index.bun.js
 +++ b/index.bun.js
 @@ -8277,6 +8277,42 @@ class TextTableRenderable extends Renderable {
@@ -1498,6 +1571,108 @@ index 815856bd386617571e24bda7b45da694c731cd04..fc2b1edda5740f69a7c7ff77b698e8bc
      if (Array.isArray(content)) {
        return new StyledText(content);
      }
+@@ -9325,6 +9363,39 @@ class MarkdownRenderable extends Renderable {
+     content: context.content,
+     highlights: context.highlights
+   });
++  // A link whose address `linkColor` answers for is a color, not a link: its label is drawn in that color, or as plain
++  // text for null, without the address and without a link to open. Prose gets there through its highlights, tables
++  // and the first unhighlighted draw through their inline tokens (renderInlineToken).
++  _linkColor;
++  _colorLinkHighlights = (highlights, context) => {
++    if (!this._linkColor)
++      return;
++    let result = highlights;
++    for (const [start, end, group] of highlights) {
++      if (group !== "markup.link.url")
++        continue;
++      const color = this._linkColor(context.content.slice(start, end));
++      if (color === undefined)
++        continue;
++      const label = highlights.findLast((item) => item[2] === "markup.link.label" && item[1] <= start);
++      const close = context.content.indexOf(")", end);
++      if (!label || close < 0 || context.content.slice(label[1], start).trim() !== "](")
++        continue;
++      const [from, to] = label;
++      const name = `link.color.${String(color ?? "none")}`;
++      if (color !== null && !context.syntaxStyle.getStyle(name))
++        context.syntaxStyle.registerStyle(name, { fg: parseColor(color) });
++      const inside = (item) => item[0] >= from - 1 && item[1] <= close + 1;
++      const marks = (item) => item[2].startsWith("markup.link") || item[0] >= to || item[1] <= from;
++      result = result.filter((item) => !(inside(item) && marks(item)));
++      // As from the inline grammar: hidden markup of a block takes the space after it along.
++      const hidden = { isInjection: true, conceal: "" };
++      result.push([from - 1, from, "conceal", hidden], [to, close + 1, "conceal", hidden]);
++      if (color !== null)
++        result.push([from, to, name]);
++    }
++    return result === highlights ? undefined : result;
++  };
+   _contentDefaultOptions = {
+     content: "",
+     conceal: true,
+@@ -9347,6 +9418,7 @@ class MarkdownRenderable extends Renderable {
+     this._treeSitterClient = options.treeSitterClient;
+     this._tableOptions = options.tableOptions;
+     this._renderNode = options.renderNode;
++    this._linkColor = options.linkColor;
+     this._streaming = options.streaming ?? this._contentDefaultOptions.streaming;
+     this._internalBlockMode = options.internalBlockMode ?? this._contentDefaultOptions.internalBlockMode;
+     this.updateBlocks();
+@@ -9410,6 +9482,16 @@ class MarkdownRenderable extends Renderable {
+       this._styleDirty = true;
+     }
+   }
++  get linkColor() {
++    return this._linkColor;
++  }
++  set linkColor(value) {
++    if (this._linkColor !== value) {
++      this._linkColor = value;
++      this._styleDirty = true;
++      this.requestRender();
++    }
++  }
+   get streaming() {
+     return this._streaming;
+   }
+@@ -9548,6 +9630,19 @@ class MarkdownRenderable extends Renderable {
+         break;
+       case "link": {
+         const linkHref = { url: token.href };
++        const linkColor = this._linkColor?.(token.href);
++        if (linkColor !== undefined) {
++          const label = [];
++          if (!this._conceal)
++            label.push(this.createDefaultChunk("["));
++          for (const child of token.tokens) {
++            this.renderInlineTokenWithStyle(child, label, "default");
++          }
++          if (!this._conceal)
++            label.push(this.createDefaultChunk(`](${token.href})`));
++          chunks.push(...linkColor === null ? label : label.map((chunk) => ({ ...chunk, fg: parseColor(linkColor), colored: true })));
++          break;
++        }
+         if (this._conceal) {
+           for (const child of token.tokens) {
+             this.renderInlineTokenWithStyle(child, chunks, "markup.link.label", linkHref);
+@@ -9631,6 +9726,7 @@ class MarkdownRenderable extends Renderable {
+       streaming: true,
+       initialStyledText,
+       baseHighlight,
++      onHighlight: this._colorLinkHighlights,
+       onChunks,
+       treeSitterClient: this._treeSitterClient,
+       width: "100%",
+@@ -10089,7 +10185,7 @@ class MarkdownRenderable extends Renderable {
+     });
+     return baseChunks.map((chunk) => ({
+       ...chunk,
+-      fg: headingStyle.fg ?? chunk.fg,
++      fg: chunk.colored ? chunk.fg : headingStyle.fg ?? chunk.fg,
+       bg: headingStyle.bg ?? chunk.bg,
+       attributes: headingAttributes
+     }));
 diff --git a/lib/selection.d.ts b/lib/selection.d.ts
 index 9a826b6ed0802a03b899c21506ed3b0f3769c439..c49dddffdb201e77c01f7f06869cba9dc58350dd 100644
 --- a/lib/selection.d.ts
@@ -1681,3 +1856,164 @@ index 6df69c6187dde50eff907aa9975eb76bf35a562d..980c6f39f5cfd3f0cb719e7bcc477a6a
      currentFocusedRenderable: Renderable | null;
      currentFocusedEditor: EditBufferRenderable | null;
      focusRenderable: (renderable: Renderable) => void;
+diff --git a/index.node.js b/index.node.js
+index 0ddf03bf666a05f50c66bef32af65b1403ed0192..c7090120b99065874dec6ceaec3009a4556d1687 100644
+--- a/index.node.js
++++ b/index.node.js
+@@ -9324,6 +9324,39 @@ class MarkdownRenderable extends Renderable {
+     content: context.content,
+     highlights: context.highlights
+   });
++  // A link whose address `linkColor` answers for is a color, not a link: its label is drawn in that color, or as plain
++  // text for null, without the address and without a link to open. Prose gets there through its highlights, tables
++  // and the first unhighlighted draw through their inline tokens (renderInlineToken).
++  _linkColor;
++  _colorLinkHighlights = (highlights, context) => {
++    if (!this._linkColor)
++      return;
++    let result = highlights;
++    for (const [start, end, group] of highlights) {
++      if (group !== "markup.link.url")
++        continue;
++      const color = this._linkColor(context.content.slice(start, end));
++      if (color === undefined)
++        continue;
++      const label = highlights.findLast((item) => item[2] === "markup.link.label" && item[1] <= start);
++      const close = context.content.indexOf(")", end);
++      if (!label || close < 0 || context.content.slice(label[1], start).trim() !== "](")
++        continue;
++      const [from, to] = label;
++      const name = `link.color.${String(color ?? "none")}`;
++      if (color !== null && !context.syntaxStyle.getStyle(name))
++        context.syntaxStyle.registerStyle(name, { fg: parseColor(color) });
++      const inside = (item) => item[0] >= from - 1 && item[1] <= close + 1;
++      const marks = (item) => item[2].startsWith("markup.link") || item[0] >= to || item[1] <= from;
++      result = result.filter((item) => !(inside(item) && marks(item)));
++      // As from the inline grammar: hidden markup of a block takes the space after it along.
++      const hidden = { isInjection: true, conceal: "" };
++      result.push([from - 1, from, "conceal", hidden], [to, close + 1, "conceal", hidden]);
++      if (color !== null)
++        result.push([from, to, name]);
++    }
++    return result === highlights ? undefined : result;
++  };
+   _contentDefaultOptions = {
+     content: "",
+     conceal: true,
+@@ -9346,6 +9379,7 @@ class MarkdownRenderable extends Renderable {
+     this._treeSitterClient = options.treeSitterClient;
+     this._tableOptions = options.tableOptions;
+     this._renderNode = options.renderNode;
++    this._linkColor = options.linkColor;
+     this._streaming = options.streaming ?? this._contentDefaultOptions.streaming;
+     this._internalBlockMode = options.internalBlockMode ?? this._contentDefaultOptions.internalBlockMode;
+     this.updateBlocks();
+@@ -9409,6 +9443,16 @@ class MarkdownRenderable extends Renderable {
+       this._styleDirty = true;
+     }
+   }
++  get linkColor() {
++    return this._linkColor;
++  }
++  set linkColor(value) {
++    if (this._linkColor !== value) {
++      this._linkColor = value;
++      this._styleDirty = true;
++      this.requestRender();
++    }
++  }
+   get streaming() {
+     return this._streaming;
+   }
+@@ -9547,6 +9591,19 @@ class MarkdownRenderable extends Renderable {
+         break;
+       case "link": {
+         const linkHref = { url: token.href };
++        const linkColor = this._linkColor?.(token.href);
++        if (linkColor !== undefined) {
++          const label = [];
++          if (!this._conceal)
++            label.push(this.createDefaultChunk("["));
++          for (const child of token.tokens) {
++            this.renderInlineTokenWithStyle(child, label, "default");
++          }
++          if (!this._conceal)
++            label.push(this.createDefaultChunk(`](${token.href})`));
++          chunks.push(...linkColor === null ? label : label.map((chunk) => ({ ...chunk, fg: parseColor(linkColor), colored: true })));
++          break;
++        }
+         if (this._conceal) {
+           for (const child of token.tokens) {
+             this.renderInlineTokenWithStyle(child, chunks, "markup.link.label", linkHref);
+@@ -9630,6 +9687,7 @@ class MarkdownRenderable extends Renderable {
+       streaming: true,
+       initialStyledText,
+       baseHighlight,
++      onHighlight: this._colorLinkHighlights,
+       onChunks,
+       treeSitterClient: this._treeSitterClient,
+       width: "100%",
+@@ -10088,7 +10146,7 @@ class MarkdownRenderable extends Renderable {
+     });
+     return baseChunks.map((chunk) => ({
+       ...chunk,
+-      fg: headingStyle.fg ?? chunk.fg,
++      fg: chunk.colored ? chunk.fg : headingStyle.fg ?? chunk.fg,
+       bg: headingStyle.bg ?? chunk.bg,
+       attributes: headingAttributes
+     }));
+diff --git a/renderables/Markdown.d.ts b/renderables/Markdown.d.ts
+index 9300bf024dae00f9c27230b396391afef15de704..d51ed95061b8b43fb3ad3d574172ee0012069141 100644
+--- a/renderables/Markdown.d.ts
++++ b/renderables/Markdown.d.ts
+@@ -98,6 +98,11 @@ export interface MarkdownOptions extends RenderableOptions<MarkdownRenderable> {
+      * or undefined/null to use default rendering.
+      */
+     renderNode?: (token: Token, context: RenderNodeContext) => Renderable | undefined | null;
++    /**
++     * The color a link's address stands for, such as "color:red". The link's label is then drawn in that color, or as
++     * plain text for null, without its address and without being a link. Undefined leaves an ordinary link.
++     */
++    linkColor?: (address: string) => ColorInput | null | undefined;
+     /**
+      * Internal only.
+      * - "coalesced": combine ordinary markdown into larger render blocks.
+@@ -142,6 +147,7 @@ export declare class MarkdownRenderable extends Renderable {
+     private _tableOptions?;
+     private _renderNode?;
+     private _internalBlockMode;
++    private _linkColor?;
+     _parseState: ParseState | null;
+     private _streaming;
+     _blockStates: BlockState[];
+@@ -168,6 +174,8 @@ export declare class MarkdownRenderable extends Renderable {
+     set conceal(value: boolean);
+     get concealCode(): boolean;
+     set concealCode(value: boolean);
++    get linkColor(): MarkdownOptions["linkColor"];
++    set linkColor(value: MarkdownOptions["linkColor"]);
+     get streaming(): boolean;
+     set streaming(value: boolean);
+     get tableOptions(): MarkdownTableOptions | undefined;
+diff --git a/runtime-plugin.js b/runtime-plugin.js
+index c50cf3bd9ca39fbeb1b2b684dcba033ca27a70da..8024ef3a6307cb46c4a33d3b62234b8b7feb3740 100644
+--- a/runtime-plugin.js
++++ b/runtime-plugin.js
+@@ -335,7 +335,7 @@ export function createRuntimePlugin(input = {}) {
+                 installedRewriteLoaders.add(canonicalTargetPath);
+                 // Register both the resolved path spelling and its canonical realpath so Bun
+                 // can reach the loader even if it reports the same file through a different alias.
+-                build.onLoad({ filter: exactPathFilter([resolvedTargetPath, canonicalTargetPath]) }, async (args) => {
++                build.onLoad({ filter: exactPathFilter([resolvedTargetPath, canonicalTargetPath]) }, (args) => {
+                     const loadedPath = normalizeSourcePath(args.path);
+                     if (loadedPath !== canonicalTargetPath) {
+                         return undefined;
+@@ -347,7 +347,7 @@ export function createRuntimePlugin(input = {}) {
+                     if (!loader) {
+                         throw new Error(`Unable to determine runtime loader for path: ${args.path}`);
+                     }
+-                    const contents = await Bun.file(loadedPath).text();
++                    const contents = readFileSync(loadedPath, "utf8");
+                     const runtimeRewrittenContents = shouldRewriteRuntimeSpecifiers
+                         ? rewriteRuntimeSpecifiers(contents, runtimeModuleIdsBySpecifier)
+                         : contents;

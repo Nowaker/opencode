@@ -244,6 +244,25 @@ describe("session.retry.retryable", () => {
     expect(SessionRetry.retryable(error, retryProvider)).toEqual({ message: "Request failed" })
   })
 
+  test("does not retry what ChatGPT's safety filter refused, whatever numbers the event carries", () => {
+    const parse = (cause: unknown) => MessageV2.fromError(cause, { providerID: ProviderV2.ID.make("openai") })
+    // 429 and 500 also stand in the patterns for errors that are worth another try.
+    for (const sequence_number of [13, 429, 1500]) {
+      const event = {
+        type: "error",
+        sequence_number,
+        error: {
+          type: "invalid_request",
+          code: "cyber_policy",
+          message: "This content was flagged for possible cybersecurity risk.",
+          param: null,
+        },
+      }
+      for (const cause of [event, { message: JSON.stringify(event) }])
+        expect(SessionRetry.next({ attempt: 1, cause, provider: "openai", parse })).toBeUndefined()
+    }
+  })
+
   test("retries transport timeout errors", () => {
     const request = MessageV2.fromError(new ProviderError.HeaderTimeoutError(10000), { providerID })
     expect(SessionV1.APIError.isInstance(request)).toBe(true)

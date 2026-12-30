@@ -36,6 +36,8 @@ import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { buildPrompt } from "@opencode-ai/core/session/compaction"
 import type { Hooks } from "@opencode-ai/plugin"
+import path from "node:path"
+import { pathToFileURL } from "node:url"
 
 const summary = Layer.succeed(
   SessionSummary.Service,
@@ -279,7 +281,11 @@ function fake(
     retry: undefined,
     updateToolCall: Effect.fn("TestSessionProcessor.updateToolCall")(() => Effect.succeed(undefined)),
     completeToolCall: Effect.fn("TestSessionProcessor.completeToolCall")(() => Effect.void),
-    process: Effect.fn("TestSessionProcessor.process")(() => Effect.succeed(result)),
+    process: Effect.fn("TestSessionProcessor.process")((_, options) => Effect.sync(() => {
+      if (result === "continue" && !options?.draft) msg.finish = "stop"
+      msg.time.completed = Date.now()
+      return result
+    })),
     waitForSnapshots: Effect.void,
   } satisfies SessionProcessorModule.SessionProcessor.Handle
 }
@@ -457,6 +463,94 @@ function compactionContext(context: string) {
 }
 
 type Compacting = Parameters<Required<Hooks>["experimental.session.compacting"]>
+
+itCompaction.live("projects requested historical prompts on first and repeated compaction", provideTmpdirInstance((directory) => {
+  const marker = "fixture-middle-marker"
+  const text = "a".repeat(10 * 1024) + marker + "b".repeat(10 * 1024 - marker.length)
+  const stub = llm()
+  stub.push(reply("first summary"))
+  stub.push(reply("second summary"))
+  return Effect.gen(function* () {
+    const firstPlugin = path.join(directory, "first-transform.mjs")
+    const secondPlugin = path.join(directory, "second-transform.mjs")
+    const report = path.join(directory, "projection.json")
+    const calls = path.join(directory, "transform-calls.json")
+    const ids = path.join(directory, "requested.json")
+    const ssn = yield* SessionNs.Service
+    const session = yield* ssn.create({})
+    const foreign = yield* ssn.create({})
+    const old = yield* createUserMessage(session.id, text)
+    const diff = { file: "fixture.txt", before: "before", after: "after", patch: "fixture diff", additions: 1, deletions: 1 }
+    yield* ssn.updateMessage({ ...old, summary: { diffs: [diff] } })
+    const file = yield* ssn.updatePart({
+      id: PartID.ascending(), messageID: old.id, sessionID: session.id, type: "file",
+      mime: "image/png", url: "data:image/png;base64,AAAA",
+    })
+    const removed = yield* createUserMessage(session.id, "fixture removed by transform")
+    const other = yield* createUserMessage(foreign.id, marker)
+    yield* Effect.promise(async () => {
+      await Bun.write(ids, JSON.stringify([old.id, other.id, old.id, removed.id, MessageID.ascending()]))
+      await Bun.write(path.join(directory, "opencode.json"), JSON.stringify({
+        plugin: [pathToFileURL(firstPlugin).href, pathToFileURL(secondPlugin).href],
+      }))
+      await Bun.write(firstPlugin, `export default async (plugin) => {
+        const hits = []
+        return {
+          "experimental.chat.messages.transform": async (input, { messages }) => {
+            for (const { info, parts } of messages) for (const part of parts) {
+              if (info.id !== ${JSON.stringify(old.id)} || part.type !== "text") continue
+              hits.push({ input, types: parts.map((part) => part.type), patch: info.summary?.diffs?.[0]?.patch })
+              part.text = part.text.replace(${JSON.stringify(marker)}, "fixture-intermediate")
+                + " [transformed]"
+            }
+            await Bun.write(${JSON.stringify(calls)}, JSON.stringify(hits))
+          },
+          "experimental.session.compacting": async (input) => {
+            const ids = await Bun.file(${JSON.stringify(ids)}).json()
+            const project = input.transformHistoricalPrompts
+            const rows = await project?.(ids)
+            const again = await project?.(ids)
+            await Bun.write(${JSON.stringify(report)}, JSON.stringify({ capability: plugin.transformHistoricalPrompts, rows, again }))
+          },
+        }
+      }`)
+      await Bun.write(secondPlugin, `export default async () => ({
+        "experimental.chat.messages.transform": async (_, { messages }) => {
+          for (const { info, parts } of messages) for (const part of parts) {
+            if (info.id === ${JSON.stringify(removed.id)}) part.messageID = ${JSON.stringify(other.id)}
+            if (part.type === "text") part.text = part.text.replace("fixture-intermediate", "fixture-masked")
+          }
+        },
+      })`)
+    })
+    const checkProjection = (compactionID: string | undefined, partID: string | undefined) => Effect.promise(async () => {
+      const rows = [
+        { id: old.id, parts: [{ id: partID, type: "text", text: text.replace(marker, "fixture-masked") + " [transformed]" }] },
+        { id: removed.id, parts: [] },
+      ]
+      expect(await Bun.file(report).json()).toEqual({ capability: 1, rows, again: rows })
+      expect(await Bun.file(calls).json()).toEqual([
+        { input: {}, types: ["text", "file"] },
+        ...(compactionID ? [{ input: { compactionID }, types: ["text"] }] : []),
+      ])
+    })
+    yield* createCompactionMarker(session.id)
+    const first = yield* ssn.messages({ sessionID: session.id })
+    const originalPartID = first.find((msg) => msg.info.id === old.id)?.parts[0]?.id
+    yield* SessionCompaction.use.process({ parentID: first.at(-1)!.info.id, messages: first, sessionID: session.id, auto: false })
+    yield* checkProjection(undefined, originalPartID)
+    yield* createUserMessage(session.id, "latest turn")
+    yield* createCompactionMarker(session.id)
+    const second = MessageV2.filterCompacted(yield* MessageV2.stream(session.id))
+    expect(second.some((msg) => msg.info.id === old.id)).toBe(false)
+    yield* SessionCompaction.use.process({ parentID: second.at(-1)!.info.id, messages: second, sessionID: session.id, auto: false })
+    yield* checkProjection(second.at(-1)!.info.id, originalPartID)
+    const database = yield* Database.Service
+    const stored = yield* MessageV2.get({ sessionID: session.id, messageID: old.id }).pipe(Effect.provideService(Database.Service, database))
+    expect(stored.parts).toEqual([expect.objectContaining({ type: "text", text }), file])
+    expect(stored.info).toMatchObject({ summary: { diffs: [diff] } })
+  }).pipe(withCompaction({ llm: stub.llmLayer }))
+}))
 
 function compactingHook(edit: (input: Compacting[0], output: Compacting[1]) => void) {
   return Layer.mock(Plugin.Service)({
@@ -1331,6 +1425,7 @@ describe("session.compaction.process", () => {
         const note = yield* createMessageAt(session.id, 3_500, { text: "plugin note", synthetic: true })
         const compact = yield* createMessageAt(session.id, 4_000, { compaction: true })
         const after = yield* createMessageAt(session.id, 5_000, { text: "queued after compact" })
+        yield* ssn.updateMessage({ ...after, noReply: true, profileChosen: true })
 
         const result = yield* SessionCompaction.use.process({
           parentID: compact.id,
@@ -1358,6 +1453,8 @@ describe("session.compaction.process", () => {
         const continued = [expect.stringContaining("Continue if you have next steps")]
         const expected = [continued, ["queued before compact"], ["queued after compact"]]
         expect(all.slice(-3).map(texts)).toEqual(expected)
+        expect(all.slice(-2).map(({ info }) => info.role === "user" && info.noReply)).toEqual([undefined, true])
+        expect(all.slice(-2).map(({ info }) => info.role === "user" && info.profileChosen)).toEqual([undefined, true])
         expect(all.slice(-3).every((msg) => msg.info.id > summary!.info.id)).toBe(true)
         const filtered = MessageV2.filterCompacted(yield* MessageV2.stream(session.id))
         expect(filtered.slice(-3).map(texts)).toEqual(expected)
@@ -1394,6 +1491,34 @@ describe("session.compaction.process", () => {
       { git: true },
     )
   }
+
+  itCompaction.instance(
+    "continues an interrupted turn when only a pause notice is queued behind it",
+    Effect.gen(function* () {
+      const test = yield* TestInstance
+      const ssn = yield* SessionNs.Service
+      const session = yield* ssn.create({})
+      const turn = yield* createMessageAt(session.id, 1_000, { text: "working turn" })
+      yield* createInterruptedStep(session.id, turn.id, test.directory, 2_000)
+      const compact = yield* createMessageAt(session.id, 3_000, { compaction: true })
+      const notice = yield* createMessageAt(session.id, 4_000, { text: "Unpaused by the user (TUI)." })
+      for (const part of (yield* ssn.messages({ sessionID: session.id })).find(({ info }) => info.id === notice.id)?.parts ?? [])
+        if (part.type === "text") yield* ssn.updatePart({ ...part, ignored: true })
+
+      const result = yield* SessionCompaction.use.process({
+        parentID: compact.id,
+        messages: yield* ssn.messages({ sessionID: session.id }),
+        sessionID: session.id,
+        auto: true,
+        deferQueued: true,
+      })
+
+      expect(result).toBe("continue")
+      expect((yield* ssn.messages({ sessionID: session.id })).flatMap(({ parts }) =>
+        parts.filter((part) => part.type === "text" && part.metadata?.compaction_continue === true))).toHaveLength(1)
+    }).pipe(withCompaction()),
+    { git: true },
+  )
 
   itCompaction.instance(
     "resumes the interrupted turn after a manual compaction",
@@ -1481,7 +1606,7 @@ describe("session.compaction.process", () => {
       const session = yield* ssn.create({})
       yield* createUserMessage(session.id, "root")
       const replay = yield* createUserMessage(session.id, "image", origin)
-      yield* ssn.updateMessage({ ...replay, promptOptions: { autoReturn: "on" } })
+      yield* ssn.updateMessage({ ...replay, promptOptions: { autoReturn: "on" }, noReply: true, profileChosen: true })
       yield* ssn.updatePart({
         id: PartID.ascending(),
         messageID: replay.id,
@@ -1508,6 +1633,9 @@ describe("session.compaction.process", () => {
       expect(last?.info.role).toBe("user")
       expect(last?.info.role === "user" ? last.info.promptOrigin : undefined).toEqual(origin)
       expect(last?.info.role === "user" ? last.info.promptOptions : undefined).toEqual({ autoReturn: "on" })
+      // The replay has to run, so it is no note any more.
+      expect(last?.info).toHaveProperty("noReply", false)
+      expect(last?.info).not.toHaveProperty("profileChosen")
       expect(last?.parts.some((part) => part.type === "file")).toBe(false)
       expect(
         last?.parts.some((part) => part.type === "text" && part.text.includes("Attached image/png: cat.png")),
@@ -1644,6 +1772,41 @@ describe("session.compaction.process", () => {
           expect(all.some((msg) => msg.info.role === "assistant" && msg.info.summary)).toBe(false)
         }).pipe(withCompaction({ plugin: plugin(ready) }))
       }),
+    { git: true },
+  )
+
+  itCompaction.instance(
+    "prices a summary that a fast mode model answered at regular speed as the regular model",
+    () => {
+      const stub = llm()
+      stub.push(
+        Stream.make(
+          LLMEvent.textStart({ id: "txt-0" }),
+          LLMEvent.textDelta({ id: "txt-0", text: "summary" }),
+          LLMEvent.textEnd({ id: "txt-0" }),
+          LLMEvent.stepFinish({
+            index: 0,
+            reason: "stop",
+            usage: usage({ inputTokens: 1_000_000, outputTokens: 0, totalTokens: 1_000_000 }),
+            providerMetadata: { anthropic: { usage: { speed: "standard" } } },
+          }),
+          LLMEvent.finish({ reason: "stop" }),
+        ),
+      )
+      const regular = { id: ModelV2.ID.make("test-regular"), cost: { input: 4, output: 20, cache: { read: 0, write: 0 } } }
+      const fast = createModel({ context: 100_000, output: 32_000, cost: { input: 8, output: 40, cache: { read: 0, write: 0 } } })
+      return Effect.gen(function* () {
+        const ssn = yield* SessionNs.Service
+        const session = yield* ssn.create({})
+        const msg = yield* createUserMessage(session.id, "hello")
+        const msgs = yield* ssn.messages({ sessionID: session.id })
+        yield* SessionCompaction.use.process({ parentID: msg.id, messages: msgs, sessionID: session.id, auto: false })
+        const summary = (yield* ssn.messages({ sessionID: session.id })).find(
+          (item) => item.info.role === "assistant" && item.info.summary,
+        )
+        expect(summary?.info).toMatchObject({ modelID: "test-model", effectiveModelID: "test-regular", cost: 4 })
+      }).pipe(withCompaction({ llm: stub.llmLayer, provider: ProviderTest.fake({ model: { ...fast, standard: regular } }) }))
+    },
     { git: true },
   )
 
@@ -2271,6 +2434,15 @@ describe("session.compaction of a conversation larger than the model", () => {
   itCompaction.instance("is asked for in a smaller request when the model refuses it", () => {
     const stub = llm()
     const sent: string[] = []
+    const transformInputs: unknown[] = []
+    const plugin = Layer.mock(Plugin.Service)({
+      trigger: <Name extends string, Input, Output>(name: Name, input: Input, output: Output) => {
+        if (name === "experimental.chat.messages.transform") transformInputs.push(input)
+        return Effect.succeed(output)
+      },
+      list: () => Effect.succeed([]),
+      init: () => Effect.void,
+    })
     stub.push(refuse(sent, "prompt is too long: 64000 tokens > 32000 maximum"))
     stub.push(reply("the summary", (input) => sent.push(promptText(input))))
     return Effect.gen(function* () {
@@ -2284,13 +2456,14 @@ describe("session.compaction of a conversation larger than the model", () => {
 
       expect(yield* run(session.id)).toBe("continue")
       expect(sent).toHaveLength(2)
+      expect(transformInputs).toEqual([{}])
       expect(bytes(sent[1])).toBeLessThanOrEqual(bytes(sent[0]) * 0.45)
       const [stored, ...others] = yield* summaries(session.id)
       expect(others).toEqual([])
       expect(stored.info).toMatchObject({ finish: "stop", error: undefined })
       expect(texts(stored)[0]).toBe("the summary")
       expect(errors).toEqual([])
-    }).pipe(withCompaction({ llm: stub.llmLayer, provider: small() }))
+    }).pipe(withCompaction({ llm: stub.llmLayer, provider: small(), plugin }))
   })
 
   itCompaction.instance("fails after three smaller requests were refused as well", () => {

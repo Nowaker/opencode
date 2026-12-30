@@ -1097,7 +1097,7 @@ export const {
         },
         // Loads hidden messages into the gap: "above" the oldest ones, right after
         // the head; "below" the newest ones, right before the recent messages.
-        async load(sessionID: string, edge: HiddenEdge, size: number = HIDDEN_PAGE_SIZES[0]) {
+        async load(sessionID: string, edge: HiddenEdge, size: number = HIDDEN_PAGE_SIZES[0], signal?: AbortSignal) {
           const hidden = store.hidden[sessionID]
           if (!hidden || hidden.count === 0 || hidden.loading) return
           const entry = residency?.entry(sessionID)
@@ -1111,15 +1111,15 @@ export const {
             const changed = new Set<string>()
             pagingTextChanges.set(sessionID, changed)
             setStore("hidden", sessionID, "loading", edge === "all" ? { edge } : { edge, size })
-            const result = await (
+            const query =
               edge === "all"
-                ? sdk.client.session.messages({ sessionID })
+                ? { sessionID }
                 : edge === "below"
-                  ? sdk.client.session.messages({ sessionID, limit: size, before })
+                  ? { sessionID, limit: size, before }
                   : after
-                    ? sdk.client.session.messages({ sessionID, limit: size, after })
-                    : sdk.client.session.messages({ sessionID, limit: size, order: "asc" })
-            ).finally(() => {
+                    ? { sessionID, limit: size, after }
+                    : { sessionID, limit: size, order: "asc" as const }
+            const result = await sdk.client.session.messages(query, { signal, throwOnError: signal !== undefined }).finally(() => {
               if (pagingTextChanges.get(sessionID) === changed) pagingTextChanges.delete(sessionID)
               if (entry && residency && !residency.current(sessionID, entry)) return
               setStore("hidden", sessionID, "loading", undefined)

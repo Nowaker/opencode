@@ -1,4 +1,4 @@
-import { existsSync } from "fs"
+import { existsSync, mkdirSync } from "fs"
 import os from "os"
 import path from "path"
 
@@ -10,8 +10,12 @@ const insideRepository = (start: string) => {
     if (path.dirname(at) === at) return false
   }
 }
-if (process.platform !== "win32" && insideRepository(os.tmpdir()))
-  process.env["TMPDIR"] = existsSync("/var/tmp") ? "/var/tmp" : "/tmp"
+if (process.platform !== "win32" && insideRepository(os.tmpdir())) {
+  // Never /var/tmp on Linux: on some machines it is on a disk that isn't encrypted.
+  const outside = process.platform === "linux" ? path.join(os.homedir(), ".cache", "vibeterm-tmp") : "/var/tmp"
+  if (process.platform === "linux") mkdirSync(outside, { recursive: true, mode: 0o700 })
+  process.env["TMPDIR"] = existsSync(outside) && !insideRepository(outside) ? outside : "/tmp"
+}
 
 process.env.OPENCODE_DB = ":memory:"
 process.env.NPM_CONFIG_AUDIT = "false"

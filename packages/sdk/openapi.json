@@ -463,6 +463,14 @@
                     "session.unpause.archived-guard.v2": {
                       "type": "boolean",
                       "enum": [true]
+                    },
+                    "session.auto-switch.continues-after-tool-call.v1": {
+                      "type": "boolean",
+                      "enum": [true]
+                    },
+                    "session.pause.until.v1": {
+                      "type": "boolean",
+                      "enum": [true]
                     }
                   },
                   "required": ["healthy", "version", "sessionUnpauseSelection"],
@@ -2408,6 +2416,15 @@
               "pattern": "^ses"
             },
             "required": false
+          },
+          {
+            "name": "requestedBySessionID",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "pattern": "^ses"
+            },
+            "required": false
           }
         ],
         "responses": {
@@ -2438,9 +2455,19 @@
                 }
               }
             }
+          },
+          "409": {
+            "description": "ConflictError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConflictError"
+                }
+              }
+            }
           }
         },
-        "description": "Stop a running background job. An optional toolResultForSessionID scopes the stop to a running background Bash job of that session and marks a winning stop as reported by background_cancel. Returns true only when this request stopped the job.",
+        "description": "Stop a running background job. An optional toolResultForSessionID scopes the stop to a running background Bash job of that session and marks a winning stop as reported by background_cancel. For a person's stop, an optional requestedBySessionID scopes it to a running background Bash job of that session without that mark; a job of another session answers 409. Returns true only when this request stopped the job.",
         "summary": "Cancel a background job",
         "x-codeSamples": [
           {
@@ -8279,13 +8306,16 @@
             }
           },
           "400": {
-            "description": "BadRequest | InvalidRequestError",
+            "description": "BadRequest | PromptAdmissionError | InvalidRequestError",
             "content": {
               "application/json": {
                 "schema": {
                   "anyOf": [
                     {
                       "$ref": "#/components/schemas/effect_HttpApiError_BadRequest"
+                    },
+                    {
+                      "$ref": "#/components/schemas/PromptAdmissionError"
                     },
                     {
                       "$ref": "#/components/schemas/InvalidRequestError"
@@ -9149,13 +9179,16 @@
             }
           },
           "400": {
-            "description": "BadRequest | InvalidRequestError",
+            "description": "BadRequest | PromptAdmissionError | InvalidRequestError",
             "content": {
               "application/json": {
                 "schema": {
                   "anyOf": [
                     {
                       "$ref": "#/components/schemas/effect_HttpApiError_BadRequest"
+                    },
+                    {
+                      "$ref": "#/components/schemas/PromptAdmissionError"
                     },
                     {
                       "$ref": "#/components/schemas/InvalidRequestError"
@@ -9808,13 +9841,16 @@
             }
           },
           "400": {
-            "description": "BadRequest | InvalidRequestError",
+            "description": "BadRequest | PromptAdmissionError | InvalidRequestError",
             "content": {
               "application/json": {
                 "schema": {
                   "anyOf": [
                     {
                       "$ref": "#/components/schemas/effect_HttpApiError_BadRequest"
+                    },
+                    {
+                      "$ref": "#/components/schemas/PromptAdmissionError"
                     },
                     {
                       "$ref": "#/components/schemas/InvalidRequestError"
@@ -10918,6 +10954,10 @@
                   },
                   "reason": {
                     "type": "string"
+                  },
+                  "until": {
+                    "type": "integer",
+                    "minimum": 0
                   },
                   "notice": {
                     "type": "string",
@@ -19549,6 +19589,17 @@
           "promptOptions": {
             "$ref": "#/components/schemas/PromptOptions"
           },
+          "resubmittedFrom": {
+            "type": "string",
+            "pattern": "^msg"
+          },
+          "noReply": {
+            "type": "boolean"
+          },
+          "profileChosen": {
+            "type": "boolean",
+            "enum": [true]
+          },
           "time": {
             "type": "object",
             "properties": {
@@ -19701,6 +19752,9 @@
               "requester": {
                 "type": "string",
                 "enum": ["tui", "tui-revert", "api"]
+              },
+              "endsTurn": {
+                "type": "boolean"
               }
             },
             "required": ["message"],
@@ -19968,6 +20022,10 @@
             "type": "string",
             "enum": ["cancel", "reject"],
             "description": "A person ended the turn at this step, which has no error to say so: 'reject' by rejecting a permission or dismissing a question, 'cancel' by interrupting it before the next step. Absent when that is not known. Never sent to the model."
+          },
+          "effectiveModelID": {
+            "type": "string",
+            "description": "On a Claude fast mode model: the model the latest step ran as, which is not `modelID`, the one asked for, when the provider answered at regular speed. Absent when that answer did not say. `cost` sums the steps, each at its own price."
           },
           "meridianRequestIDs": {
             "type": "array",
@@ -20580,6 +20638,10 @@
             },
             "required": ["input", "output", "reasoning", "cache"],
             "additionalProperties": false
+          },
+          "effectiveModelID": {
+            "type": "string",
+            "description": "On a Claude fast mode model: the model the answer says this step ran as, fast or regular. Absent when the answer did not say; such a step is priced as regular."
           }
         },
         "required": ["id", "sessionID", "messageID", "type", "reason", "cost", "tokens"],
@@ -20993,6 +21055,10 @@
           "reason": {
             "type": "string"
           },
+          "until": {
+            "type": "integer",
+            "minimum": 0
+          },
           "stoppedAt": {
             "type": "integer",
             "minimum": 0
@@ -21026,6 +21092,10 @@
           "error": {
             "$ref": "#/components/schemas/SessionPauseRefusal"
           },
+          "recovery": {
+            "type": "string",
+            "enum": ["never-dispatched", "outcome-unknown", "source-changed"]
+          },
           "waiter": {
             "type": "object",
             "properties": {
@@ -21038,6 +21108,65 @@
               },
               "host": {
                 "type": "string"
+              },
+              "machineId": {
+                "type": "string"
+              },
+              "startedAt": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "boot": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "startTicks": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                },
+                "required": ["id", "startTicks"],
+                "additionalProperties": false
+              }
+            },
+            "required": ["owner", "pid", "host"],
+            "additionalProperties": false
+          },
+          "runner": {
+            "type": "object",
+            "properties": {
+              "owner": {
+                "type": "string"
+              },
+              "pid": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "host": {
+                "type": "string"
+              },
+              "machineId": {
+                "type": "string"
+              },
+              "startedAt": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "boot": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "startTicks": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                },
+                "required": ["id", "startTicks"],
+                "additionalProperties": false
               }
             },
             "required": ["owner", "pid", "host"],
@@ -26205,6 +26334,112 @@
             "additionalProperties": {
               "type": "object"
             }
+          },
+          "standard": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "cost": {
+                "type": "object",
+                "properties": {
+                  "input": {
+                    "type": "number"
+                  },
+                  "output": {
+                    "type": "number"
+                  },
+                  "cache": {
+                    "type": "object",
+                    "properties": {
+                      "read": {
+                        "type": "number"
+                      },
+                      "write": {
+                        "type": "number"
+                      }
+                    },
+                    "required": ["read", "write"],
+                    "additionalProperties": false
+                  },
+                  "tiers": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "input": {
+                          "type": "number"
+                        },
+                        "output": {
+                          "type": "number"
+                        },
+                        "cache": {
+                          "type": "object",
+                          "properties": {
+                            "read": {
+                              "type": "number"
+                            },
+                            "write": {
+                              "type": "number"
+                            }
+                          },
+                          "required": ["read", "write"],
+                          "additionalProperties": false
+                        },
+                        "tier": {
+                          "type": "object",
+                          "properties": {
+                            "type": {
+                              "type": "string",
+                              "enum": ["context"]
+                            },
+                            "size": {
+                              "type": "number"
+                            }
+                          },
+                          "required": ["type", "size"],
+                          "additionalProperties": false
+                        }
+                      },
+                      "required": ["input", "output", "cache", "tier"],
+                      "additionalProperties": false
+                    }
+                  },
+                  "experimentalOver200K": {
+                    "type": "object",
+                    "properties": {
+                      "input": {
+                        "type": "number"
+                      },
+                      "output": {
+                        "type": "number"
+                      },
+                      "cache": {
+                        "type": "object",
+                        "properties": {
+                          "read": {
+                            "type": "number"
+                          },
+                          "write": {
+                            "type": "number"
+                          }
+                        },
+                        "required": ["read", "write"],
+                        "additionalProperties": false
+                      }
+                    },
+                    "required": ["input", "output", "cache"],
+                    "additionalProperties": false
+                  }
+                },
+                "required": ["input", "output", "cache"],
+                "additionalProperties": false
+              }
+            },
+            "required": ["id", "cost"],
+            "additionalProperties": false,
+            "description": "On a Claude fast mode model: the regular model, whose price a step pays unless its answer says it ran fast."
           }
         },
         "required": [
@@ -28450,6 +28685,31 @@
         "required": ["version", "ownerGeneration", "admissionID", "messageID", "fence"],
         "additionalProperties": false
       },
+      "PromptAdmissionError": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "enum": ["PromptAdmissionError"]
+          },
+          "data": {
+            "type": "object",
+            "properties": {
+              "message": {
+                "type": "string"
+              },
+              "possiblyAccepted": {
+                "type": "boolean",
+                "enum": [false]
+              }
+            },
+            "required": ["message", "possiblyAccepted"],
+            "additionalProperties": false
+          }
+        },
+        "required": ["name", "data"],
+        "additionalProperties": false
+      },
       "SessionArchiveActor": {
         "type": "object",
         "properties": {
@@ -28672,31 +28932,6 @@
           }
         },
         "required": ["type", "prompt", "description", "agent"],
-        "additionalProperties": false
-      },
-      "PromptAdmissionError": {
-        "type": "object",
-        "properties": {
-          "name": {
-            "type": "string",
-            "enum": ["PromptAdmissionError"]
-          },
-          "data": {
-            "type": "object",
-            "properties": {
-              "message": {
-                "type": "string"
-              },
-              "possiblyAccepted": {
-                "type": "boolean",
-                "enum": [false]
-              }
-            },
-            "required": ["message", "possiblyAccepted"],
-            "additionalProperties": false
-          }
-        },
-        "required": ["name", "data"],
         "additionalProperties": false
       },
       "PromptNotQueuedError": {

@@ -56,7 +56,7 @@ export const PlanExitTool = Tool.define(
             id: MessageID.ascending(),
             sessionID: ctx.sessionID,
             role: "user",
-            time: { created: Date.now() },
+            time: { created: MessageV2.arrivesAfter(Math.max(...messages.map((item) => item.info.time.created))) },
             agent: "build",
             model,
           }

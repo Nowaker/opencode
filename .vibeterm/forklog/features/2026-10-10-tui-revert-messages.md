@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `revert-modes`; upstream `v1-revert-messages`
 - First local commit: `c199a85944`
-- Current local commit(s): `c199a85944`, `7c6a2b63f3` (fork default), `c813788a7f`, `9936a766c7` (optional pending Apply)
+- Current local commit(s): `c199a85944`, `7c6a2b63f3` (fork default), `c813788a7f`, `9936a766c7` (optional pending Apply), `2e87723ec7`, `5057892be9` (Enter held after undo and after a message-menu revert)
 - Upstream base when introduced: `907b3bc518` (upstream `dev`, contains `v1.18.34`)
 - Last checked against upstream: `dfb56f76c7` (upstream `v1`, contains `v1.19.0`)
 - Upstream: PR [#54436](https://github.com/anomalyco/opencode/pull/54436) (`v1-revert-messages`, `0737c14d50`), default `revert.files: true`. **Needs a v2 port later.**
@@ -71,6 +71,7 @@ the user:
 | Commit | Workday | Change | Stable seam |
 |---|---|---|---|
 | `c199a85944` | 2026-10-10 | `files` on revert; messages-only path reading one message; two Revert actions; `revert.files`; `/undo-messages`, `/undo-files` and their keybinds; optimistic revert/redo with rollback; Redo confirmation names file overwrite; docs | `SessionRevert.revert`/`revertMessages` in `packages/opencode/src/session/revert.ts`; `RevertInput.files`; `revertChoices`/`revertSession`/`unrevertSession` in `packages/tui/src/routes/session/revert.ts`; `TuiConfig.revertFiles`; `session.undo.messages`/`session.undo.files`; generated `session.revert` `files` in `packages/sdk/js/src/v2/gen` |
+| `2e87723ec7`, `5057892be9` | 2026-12-22 | Enter does not send the prompt `/undo` or **Revert messages** put back until another key is pressed or the text changes | `holdEnter` of `PromptRef.set()`, `heldText` and `enterHeld()` in `component/prompt/index.tsx`; `undo` in `routes/session/index.tsx`; the last test in `test/routes/session/apply-revert.test.tsx` |
 | `7c6a2b63f3` | 2026-10-10 | Fork default `revert.files: false` | `RevertFilesDefault` in `packages/tui/src/config/index.tsx`; `tui.mdx` |
 
 ## Verification
@@ -108,6 +109,8 @@ Session [`ses_ed759a0b4ffeCubC9xxc8hYgHY`](../sessions/2026-10-10-revert-unqueue
   rig run: `v1-revert-messages` applies on `v1.19.0`; v2 port cost L. See the [matrix](../README.md#tui-patches-on-v1-and-v2).
 
 - 2026-11-01 [`ses_e652b2871ffe8ePJ17VkrGTnma`](../sessions/2026-11-01-apply-revert.md) adds [Apply revert](./2026-11-01-apply-revert.md) without changing file selection: physical cleanup preserves the current file state, waits for optimistic staging, and retains the draft. Backend and native-renderer regressions pass; both clean-source native installations report vt-394.
+- 2026-12-22 [`ses_d68025cadffeGgP6I9MAZi391s`](../sessions/2026-12-22-home-enter-unsent.md) -
+  `2e87723ec7`, `5057892be9`: Enter right after `/undo` or **Revert messages** no longer sends the undone prompt again.
 
 ## Current maintenance notes
 

@@ -8,6 +8,24 @@ import { testEffect } from "../lib/effect"
 
 const it = testEffect(Layer.empty)
 
+it.live("keeps the original history when a summary stream ends without a finish", () =>
+  Effect.gen(function* () {
+    const out = yield* compactionStopCase({
+      sequences: [],
+      stream: Stream.make(
+        LLMEvent.textStart({ id: "text" }),
+        LLMEvent.textDelta({ id: "text", text: "accepted narrative" }),
+        LLMEvent.textEnd({ id: "text" }),
+      ),
+    })
+
+    expect(out.result).toBe("stop")
+    expect(out.summary?.info).toMatchObject({ error: { name: "UnknownError" } })
+    expect(out.filtered.some((message) => message.info.id === out.original.id)).toBe(true)
+    expect(out.seen).not.toContain(SessionCompaction.Event.Compacted.type)
+  }),
+)
+
 for (const policy of [sequences, []]) {
   for (const afterAppend of [false, true]) {
     it.live(`does not regenerate at natural text-end when a one-shot completion hook fails ${afterAppend ? "after consuming retention" : "before append"}, boundaries ${policy.length ? "enabled" : "disabled"}`, () =>
@@ -70,7 +88,8 @@ for (const policy of [sequences, []]) {
         expect(out.filtered.some((message) => message.info.id === out.original.id)).toBe(true)
         expect(out.seen).not.toContain(SessionCompaction.Event.Compacted.type)
         expect(out.seen).not.toContain("retry")
-        expect(out.messages.flatMap((message) => message.parts).some((part) => part.type === "text" && part.synthetic)).toBe(false)
+        expect(out.synthetic).toEqual([])
+        expect(out.marks).toEqual([{ compaction_closed: true }])
       }),
     )
   }

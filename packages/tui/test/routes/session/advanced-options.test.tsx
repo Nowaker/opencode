@@ -106,7 +106,7 @@ test("Escape goes back through the next turn's own menu, and ctrl+c closes every
   await inOptions(async (rig) => {
     await rig.click("Next turn", "until used")
     await opened(rig, "Next turn")
-    for (const [index, [title, value]] of [["Agent", "Session's agent"], ["Model", "test/other"], ["Variant", "Model's default"]].entries()) {
+    for (const [index, [title, value]] of [["Agent", "Session's agent"], ["Model", "test/other"], ["Variant", "Not set"]].entries()) {
       if (index > 0) await rig.press(DOWN)
       await at(rig, "Next turn", title, value)
       await rig.press(ENTER)
