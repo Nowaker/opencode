@@ -1197,18 +1197,21 @@ export const getUserText = Effect.fn("MessageV2.getUserText")(function* (input: 
   if (!row) return
   const message = info(row, false)
   if (message.role !== "user") return
-  const rows = yield* db
-    .select(partColumns)
-    .from(PartTable)
-    .where(and(
-      eq(PartTable.message_id, input.messageID),
-      eq(PartTable.session_id, input.sessionID),
-      sql`case when json_valid(${PartTable.data}) then json_extract(${PartTable.data}, '$.type') = 'text' end`,
-    ))
-    .orderBy(PartTable.id)
-    .all()
-    .pipe(Effect.orDie)
-  return { info: message, parts: rows.map((row) => partCache.read(row, "evict")) }
+  const result: Part[] = []
+  yield* readParts(
+    db
+      .select(partColumns)
+      .from(PartTable)
+      .where(and(
+        eq(PartTable.message_id, input.messageID),
+        eq(PartTable.session_id, input.sessionID),
+        sql`case when json_valid(${PartTable.data}) then json_extract(${PartTable.data}, '$.type') = 'text' end`,
+      ))
+      .orderBy(PartTable.id)
+      .all(),
+    (row, reading) => result.push(partCache.read(row, "evict", reading)),
+  )
+  return { info: message, parts: result }
 })
 
 export function ownedCompactionPart(parts: readonly Part[]) {

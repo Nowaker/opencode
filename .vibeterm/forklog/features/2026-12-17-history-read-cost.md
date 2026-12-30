@@ -50,6 +50,7 @@ Damian, relayed verbatim by coordinator [`ses_d797831efffeXjbIxgnRvQ39Nn`](https
 | `a5b7f34568` | 2026-12-19 | Part cache evicts the part read longest ago; parts of an older page (`before`/`after` anchor, or a full scan past its first page) fill free room only and never evict, so a history larger than 32 MB walked in a loop keeps hitting its first 32 MB instead of missing every row. Staleness rules unchanged | `createPartCache` `touch` and `Admission` in `session/message-part-cache.ts`; `hydrate(..., admission)` in `MessageV2.page` and `scanNewest`; `test/session/message-v2-part-cache.test.ts` |
 | `3cf06f1f4a` | 2026-12-22 | An older page evicts parts nobody has read for five minutes, so a cache full of idle sessions' parts no longer refuses every other session's older pages; a hit also needs the stored size to match; removed parts are forgotten after the removal commits | `evictIdle`, `hit`, `forgetWhere` and the `now` parameter in `createPartCache`; `forgetMessageParts`/`forgetSessionParts` in `message-v2.ts`; `removeSessions`, `removeMessage`, `removePart` in `session.ts` |
 | `9216332ed5` | 2026-12-24 | A part invalidated while a read is in progress is not cached from that read | `Reading`, `begin`/`end`, `forgetSessions` (was `forgetWhere`) in `createPartCache`; `readParts` in `message-v2.ts` |
+| branch `part-cache-carried` | 2026-12-30 | The commits from `98bc9325be` on, carried onto `9d54ab71f0`. `getUserText`, which came with `68ab7d90ce`, takes part too | `getUserText` in `message-v2.ts` |
 
 ## Verification
 

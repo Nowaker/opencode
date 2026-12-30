@@ -421,6 +421,8 @@ function answeredBefore<T extends object>(query: T, then: () => void): T {
 
 for (const [name, read] of [
   ["one message's parts", (message: SessionV1.Info) => MessageV2.parts(message.id)],
+  ["a prompt's texts", (message: SessionV1.Info) =>
+    MessageV2.getUserText({ sessionID: message.sessionID, messageID: message.id }).pipe(Effect.map((found) => found!.parts))],
   ["a page", (message: SessionV1.Info) => MessageV2.page({ sessionID: message.sessionID, limit: 1 }).pipe(Effect.map(({ items }) => items[0]!.parts))],
 ] as const)
   for (const [invalidation, forget] of [
