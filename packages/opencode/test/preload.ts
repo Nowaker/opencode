@@ -105,6 +105,8 @@ delete process.env["OPENCODE_SERVER_PASSWORD"]
 delete process.env["OPENCODE_SERVER_USERNAME"]
 delete process.env["OPENCODE_EXPERIMENTAL"]
 delete process.env["OPENCODE_ENABLE_EXPERIMENTAL_MODELS"]
+// Every Vibeterm tab sets it, and what a pause or an archive stores names it.
+delete process.env["VIBETERM_MACHINE_NAME"]
 // A run started from an opencode shell inherits that session's config; its plugins then load into every test.
 delete process.env["OPENCODE_CONFIG"]
 delete process.env["OPENCODE_CONFIG_DIR"]
