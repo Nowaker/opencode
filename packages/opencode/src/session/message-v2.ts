@@ -1643,11 +1643,17 @@ const newestTime = Effect.fnUntraced(function* (sessionID: SessionID) {
   return row?.created
 })
 
-// The user messages after the newest assistant message: prompts and notes no step has read yet. Notices are left
+// The user messages after the newest assistant message a model wrote: prompts and notes no step has read yet. Notices are left
 // out, since the model never sees them.
 export function unread(msgs: WithParts[]) {
-  const reader = msgs.findLastIndex(({ info }) => info.role === "assistant" && (!info.summary || info.finish || info.error))
-  return msgs.slice(reader + 1).filter((msg) => msg.info.role === "user" && !isNotice(msg))
+  // A record no model wrote reads nothing, and the message it belongs to asks nothing.
+  const recorded = new Set(
+    msgs.flatMap((msg) => (msg.info.role === "assistant" && isRecord(msg, msgs) ? [msg.info.id, msg.info.parentID] : [])),
+  )
+  const reader = msgs.findLastIndex(
+    ({ info }) => info.role === "assistant" && (!info.summary || info.finish || info.error) && !recorded.has(info.id),
+  )
+  return msgs.slice(reader + 1).filter((msg) => msg.info.role === "user" && !isNotice(msg) && !recorded.has(msg.info.id))
 }
 
 // Whether a step has read the message: an assistant message answers it or a newer user message, the rule the TUI's

@@ -2171,6 +2171,11 @@ export function Session(props: {
         !AutomaticInput.automaticOnly(parts)
       )
     }
+    // The server's rule (`MessageV2.unread`): the record of a command a person ran has read nothing.
+    const readsPrompts = (x: ReturnType<typeof messages>[number]) => {
+      const parts = sync.data.part[x.id] ?? []
+      return x.role === "assistant" && (parts.some((part) => part.type === "step-start") || !parts.some((part) => part.type === "tool"))
+    }
     dialog.replace(() => (
       <DialogMessage
         messageID={messageID}
@@ -2184,7 +2189,7 @@ export function Session(props: {
         }
         sendable={
           idle() &&
-          messages().findLastIndex((x) => x.role === "assistant") < messages().findIndex((x) => x.id === messageID) &&
+          messages().findLastIndex(readsPrompts) < messages().findIndex((x) => x.id === messageID) &&
           humanPrompt()
         }
         setPrompt={(promptInfo) => prompt?.set(promptInfo, { holdEnter: true })}

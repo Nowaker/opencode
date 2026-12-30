@@ -7629,6 +7629,37 @@ unix("a note asked for while a shell command has the session is answered after i
   30_000,
 )
 
+unix("a note before a shell command a person ran can be sent now, and the command alone cannot", () =>
+  Effect.gen(function* () {
+    const run = yield* withNote()
+    const shell = run.prompt.shell({ sessionID: run.sessionID, agent: "build", command: "echo from-the-shell" })
+    yield* shell
+    yield* run.llm.text("answer to the note")
+    expect(yield* run.prompt.sendNow(run.sessionID)).toEqual([run.noteID])
+    yield* run.llm.wait(2)
+    const asked = JSON.stringify((yield* run.llm.inputs)[1])
+    expect(asked).toContain("the note")
+    expect(asked).toContain("from-the-shell")
+    const answer = yield* pollWithTimeout(
+      run.sessions.messages({ sessionID: run.sessionID }).pipe(
+        Effect.map((msgs) => msgs.find((msg) => msg.parts.some((part) => part.type === "text" && part.text === "answer to the note"))),
+      ),
+      "the note was not answered",
+    )
+    expect(answer.info.role).toBe("assistant")
+
+    const status = yield* SessionStatus.Service
+    yield* pollWithTimeout(
+      status.get(run.sessionID).pipe(Effect.map(({ type }) => (type === "idle" ? true : undefined))),
+      "the turn never ended",
+    )
+    yield* shell
+    expect(sendNowReason(yield* run.prompt.sendNow(run.sessionID).pipe(Effect.exit))).toBe("empty")
+    expect(yield* run.llm.calls).toBe(2)
+  }),
+  30_000,
+)
+
 it.instance("queued notes sent now as another turn reads them get no second turn", () =>
   Effect.gen(function* () {
     const sessions = yield* Session.Service
