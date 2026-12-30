@@ -992,6 +992,9 @@ const layer: Layer.Layer<
           sessionID: part.sessionID,
           part: structuredClone(part),
           time: Date.now(),
+        }, {
+          // A read during the write may have put the old row back.
+          commit: () => DatabaseTransaction.afterCommit(Effect.sync(() => MessageV2.forgetPart(part.id))),
         })
         return part
       }).pipe(Effect.withSpan("Session.updatePart"))

@@ -383,6 +383,31 @@ for (const [name, vanish] of [
     }),
   )
 
+it.instance("Session.updatePart drops what was read of the part before its new row was committed", () =>
+  Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const events = yield* EventV2.Service
+    const database = yield* Database.Service
+    const { message, row } = yield* cachedPart()
+    const store = (data: typeof row.data) =>
+      database.db.update(PartTable).set({ data, time_updated: row.time_updated })
+        .where(eq(PartTable.id, row.id)).run().pipe(Effect.orDie)
+    // A reader gets the old row while the write is still under way; the new one has the same size and time_updated.
+    yield* events.project(SessionV1.Event.PartUpdated, (event) =>
+      Effect.gen(function* () {
+        if (event.data.part.id !== row.id) return
+        yield* store(row.data)
+        const read = yield* MessageV2.parts(message.id).pipe(Effect.provideService(Database.Service, database))
+        expect(read).toMatchObject([{ text: "before" }])
+        yield* store({ type: "text", text: "after!" })
+      }),
+    )
+
+    yield* sessions.updatePart({ id: row.id, sessionID: message.sessionID, messageID: message.id, type: "text", text: "after!" })
+    expect(yield* MessageV2.parts(message.id)).toMatchObject([{ id: row.id, text: "after!" }])
+  }),
+)
+
 test("forgets a removed message's parts, and only those, whichever way they came and went", () => {
   const { cache } = clockedCache()
   const [moved, evicted, kept] = sizedRows(3, 1024)
