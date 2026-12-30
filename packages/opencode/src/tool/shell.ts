@@ -463,7 +463,6 @@ export const ShellTool = Tool.define(
       ctx: Tool.Context,
     ) {
       const limits = yield* trunc.limits()
-      const keep = limits.maxBytes * 2
       const instance = yield* InstanceRef
       const id = Identifier.create("bash", "ascending")
       const startedAt = Date.now()
@@ -604,10 +603,10 @@ export const ShellTool = Tool.define(
               const size = Buffer.byteLength(chunk, "utf-8")
               list.push({ text: chunk, size })
               used += size
-              while (used > keep && list.length > 1) {
-                const item = list.shift()
-                if (!item) break
-                used -= item.size
+              // A piece can be larger than all that is shown, so one goes only while the rest is enough for that.
+              while (list.length > 1 && used - list[0].size >= limits.maxBytes) {
+                used -= list[0].size
+                list.shift()
                 cut = true
               }
 

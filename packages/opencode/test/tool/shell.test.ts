@@ -2,7 +2,7 @@ import { PermissionV1 } from "@opencode-ai/core/v1/permission"
 import { describe, expect } from "bun:test"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { Npm } from "@opencode-ai/core/npm"
-import { Cause, Effect, Exit, Layer } from "effect"
+import { Cause, Effect, Exit, Layer, Stream } from "effect"
 import { ChildProcessSpawner } from "effect/unstable/process"
 import type * as Scope from "effect/Scope"
 import os from "os"
@@ -1224,6 +1224,46 @@ describe("tool.shell abort", () => {
 })
 
 describe("tool.shell truncation", () => {
+  // A pipe hands on what is there: everything at once from a program that wrote fast, or hundreds of small pieces.
+  for (const { name, split } of [
+    { name: "a large piece and a short one", split: (text: string) => [text.slice(0, -5), text.slice(-5)] },
+    { name: "two pieces, the second a little less than what is shown", split: (text: string) => [text.slice(0, -45_000), text.slice(-45_000)] },
+    { name: "pieces of 4 KB", split: (text: string) => text.match(/[^]{1,4096}/g)! },
+    { name: "one line at a time", split: (text: string) => text.match(/.*\n/g)! },
+  ])
+    it.live(`shows the same end of a large output when it arrives as ${name}`, () =>
+      runIn(
+        projectRoot,
+        Effect.gen(function* () {
+          const text = Array.from({ length: 2_000 }, (_, i) => `line ${i} ${"x".repeat(70)}\n`).join("") + "done\n"
+          const spawner = yield* ChildProcessSpawner.ChildProcessSpawner
+          const shown = Effect.fnUntraced(function* (pieces: string[]) {
+            const result = yield* run({ command: "true" }).pipe(
+              Effect.provideService(
+                ChildProcessSpawner.ChildProcessSpawner,
+                ChildProcessSpawner.make((command) =>
+                  spawner.spawn(command).pipe(
+                    Effect.map((handle) =>
+                      ChildProcessSpawner.makeHandle({
+                        ...handle,
+                        all: Stream.fromIterable(pieces.map((piece) => new TextEncoder().encode(piece))),
+                      }),
+                    ),
+                  ),
+                ),
+              ),
+            )
+            mustTruncate(result)
+            return result.output.slice(result.output.indexOf("line "))
+          })
+          const whole = yield* shown([text])
+          expect(whole).toEndWith("done\n")
+          expect(whole.length).toBeGreaterThan(Truncate.MAX_BYTES * 0.95)
+          expect(yield* shown(split(text))).toBe(whole)
+        }),
+      ),
+    )
+
   it.live("truncates output exceeding line limit", () =>
     runIn(
       projectRoot,
