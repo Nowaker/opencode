@@ -38,6 +38,7 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Active features
 
+- [The model is told how a failed bash command ended](./features/2026-12-28-bash-exit-code.md)
 - [A failed step passes the model chosen in an unpause on to the prompt behind it](./features/2026-12-25-choice-after-failed-step.md)
 - [A running plugin or MCP call spins, and a queued prompt names what it waits for](./features/2026-12-25-running-tool-visible.md)
 - [The wheel over a tool call always scrolls the chat](./features/2026-12-29-wheel-scrolls-chat.md)
@@ -276,6 +277,7 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Session records
 
+- [2026-12-28 a failed bash command says how it ended](./sessions/2026-12-28-bash-exit-code.md) - `f1a3064268` ends the result of a failed command with its exit code or signal. Not installed yet.
 - [2026-12-28 a /compact at rest answers the prompt nothing has read yet](./sessions/2026-12-28-compact-keeps-unread-prompt.md) - on `compact-keeps-unread-prompt`: the prompt waits behind the summary, also after a restart before the compaction and when the summary fails, and a note keeps `noReply` in its stored message. Not landed or installed yet.
 - [2026-12-28 the model lists search model and provider together](./sessions/2026-12-28-model-list-search.md) - `5e11b4903f` makes `/models` and the Next turn model list find words in any order, highlight them and follow `model_label`. Not installed yet.
 - [2026-12-28 a command sent to the background says so in its call](./sessions/2026-12-28-background-command-in-chat.md) - `6aafa9890d` and `bde3f82010` show the command's ID, a Stop button and how it ended. Not installed yet.

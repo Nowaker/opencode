@@ -790,6 +790,7 @@ while [[ -e handoff-lease && ! -e exit-shell ]]; do sleep 0.02; done`,
           // then
           expect(result.output).toContain("before")
           expect(result.output).toContain(`moved to the background as ${started.id}`)
+          expect(result.output).not.toMatch(/Exit code:|Ended by signal/)
           expect(result.metadata).toMatchObject({ background: true, jobId: started.id, exit: null })
           expect(started.reason).toBe("timeout")
           expect(exited).toMatchObject({ id: started.id, status: "failed", exitCode: 3 })
