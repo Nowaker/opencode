@@ -162,6 +162,71 @@ it.instance(
 )
 
 it.instance(
+  "step-end patch matches the fresh patch and undo leaves later files alone",
+  withTrackedSnapshot(({ tmp, snapshot, before }) =>
+    Effect.gen(function* () {
+      const file = (name: string) => fwd(tmp.path, name)
+      yield* write(file(".gitignore"), "ignored.txt\n")
+      yield* write(file("ignored.txt"), "ignored")
+      yield* write(file("a.txt"), "edited")
+      yield* Effect.promise(() => fs.rename(file("b.txt"), file("żółta nazwa.txt")))
+      yield* write(file("added.txt"), "added")
+      yield* write(file("large.txt"), "x".repeat(1024 * 1024))
+      yield* write(file("huge.txt"), new Uint8Array(2 * 1024 * 1024 + 1))
+      const end = yield* snapshot.stepEnd(before)
+      if (!end || !end.patch) throw new Error("missing end patch")
+      const fresh = yield* snapshot.patch(before)
+      expect(fresh.files.toSorted()).toEqual(
+        [".gitignore", "a.txt", "added.txt", "b.txt", "large.txt", "żółta nazwa.txt"].map(file).toSorted(),
+      )
+
+      yield* write(file("between.txt"), "between steps")
+      const next = yield* snapshot.track()
+      if (!next) throw new Error("missing next start tree")
+      const patch = end.patch
+      expect(patch).toEqual(fresh)
+
+      yield* write(file("between.txt"), "edited in next step")
+      expect((yield* snapshot.patch(next)).files).toEqual([file("between.txt")])
+      expect((yield* snapshot.revert([patch])).kept).toEqual([])
+      expect(yield* readText(file("a.txt"))).toBe(tmp.extra.aContent)
+      expect(yield* readText(file("b.txt"))).toBe(tmp.extra.bContent)
+      expect(yield* exists(file("żółta nazwa.txt"))).toBe(false)
+      expect(yield* exists(file("added.txt"))).toBe(false)
+      expect(yield* exists(file("large.txt"))).toBe(false)
+      expect(yield* readText(file("ignored.txt"))).toBe("ignored")
+      expect(yield* exists(file("huge.txt"))).toBe(true)
+      expect(yield* readText(file("between.txt"))).toBe("edited in next step")
+    }),
+  ),
+  { git: true },
+)
+
+it.instance(
+  "step-end patch refuses ambiguous deletions when a dropped path still exists",
+  withTrackedSnapshot(({ tmp, snapshot, before }) =>
+    Effect.gen(function* () {
+      const file = fwd(tmp.path, "a.txt")
+      const exclude = fwd(tmp.path, ".git", "info", "exclude")
+      yield* write(exclude, "a.txt\n")
+      yield* snapshot.track()
+      // A newly unignored oversized file is not restaged into the index.
+      yield* write(file, new Uint8Array(2 * 1024 * 1024 + 1))
+      yield* write(exclude, "")
+      const end = yield* snapshot.stepEnd(before)
+      if (!end) throw new Error("missing end tree")
+      expect(end.patch).toBeUndefined()
+
+      yield* rm(file)
+      const deleted = yield* snapshot.stepEnd(before)
+      if (!deleted) throw new Error("missing deletion tree")
+      expect(deleted.patch?.files).toEqual([file])
+    }),
+  ),
+  { git: true },
+)
+
+it.instance(
   "revert in subdirectory",
   withTrackedSnapshot(({ tmp, snapshot, before }) =>
     Effect.gen(function* () {
@@ -1548,11 +1613,16 @@ for (const { name, files, hidden, change, gone, kept } of [
       for (const [file, content] of Object.entries({ ...files, ...hidden })) yield* write(`${tmp.path}/${file}`, content)
       yield* write(`${tmp.path}/.git/info/exclude`, Object.keys(hidden).join("\n") + "\n")
       const before = (yield* snapshot.track())!
-      yield* write(`${tmp.path}/mark`, "")
-      const since = Math.ceil((yield* Effect.promise(() => fs.lstat(`${tmp.path}/mark`))).ctimeMs)
-      yield* rm(`${tmp.path}/mark`)
-      // The next change has to fall into a later millisecond.
-      while (Date.now() <= since) yield* Effect.yieldNow
+      const fileTime = Effect.gen(function* () {
+        yield* write(`${tmp.path}/mark`, "")
+        const { ctimeMs } = yield* Effect.promise(() => fs.lstat(`${tmp.path}/mark`))
+        yield* rm(`${tmp.path}/mark`)
+        return ctimeMs
+      })
+      const since = Math.ceil(yield* fileTime)
+      // The next change has to fall into a later millisecond by the clock of the files. On Linux that one can be some
+      // milliseconds behind Date.now().
+      while (Math.floor(yield* fileTime) <= since) yield* Effect.yieldNow
       yield* write(`${tmp.path}/.git/info/exclude`, "")
       yield* Effect.promise(() => change(tmp.path))
       const patch = yield* snapshot.patch(before)
@@ -1722,6 +1792,31 @@ it.live(
   }),
 )
 
+it.live(
+  "restore in a subfolder leaves the rest of the project alone",
+  Effect.gen(function* () {
+    const tmp = yield* bootstrapScoped()
+    yield* write(`${tmp.path}/app/mine.txt`, "0")
+    yield* write(`${tmp.path}/other/theirs.txt`, "0")
+    // A session of the whole project puts both into the store's index, which one of the subfolder writes back.
+    yield* Snapshot.Service.use((snapshot) => snapshot.track()).pipe(provideInstance(tmp.path))
+    yield* Effect.gen(function* () {
+      const snapshot = yield* Snapshot.Service
+      yield* write(`${tmp.path}/app/mine.txt`, "1")
+      const before = (yield* snapshot.track())!
+      yield* write(`${tmp.path}/app/mine.txt`, "2")
+      yield* write(`${tmp.path}/other/theirs.txt`, "SOMEBODY ELSE'S")
+
+      const { kept, undo } = yield* snapshot.restore(before)
+
+      expect(yield* readText(`${tmp.path}/app/mine.txt`)).toBe("1")
+      expect(yield* readText(`${tmp.path}/other/theirs.txt`)).toBe("SOMEBODY ELSE'S")
+      expect(kept).toEqual([])
+      expect(undo).toMatchObject({ overwritten: 1 })
+    }).pipe(provideInstance(`${tmp.path}/app`))
+  }),
+)
+
 for (const [name, inTheWay] of [
   ["a file", (dir: string) => fs.writeFile(`${dir}/src`, "THE USER'S")],
   ["a link", (dir: string) => fs.symlink("elsewhere", `${dir}/src`)],
@@ -1773,11 +1868,10 @@ for (const action of ["revert", "restore"] as const)
               ? `100644 blob ${id}\ta.txt\0`
               : command[0] === "cat-file"
                 ? `${id} blob 9\n`
-                : command[0] === "diff-files"
-                  ? "a.txt\0"
-                  : ""
+                : ""
           return Effect.succeed({ code: 0, text, stdout: Buffer.from(text), stderr: "" })
         },
+        different: () => Effect.succeed({ code: 0, text: "a.txt\0", stdout: Buffer.from("a.txt\0"), stderr: "" }),
         refused: copies.refused,
         save: (files: string[], kind?: "changed" | "overwritten") =>
           Effect.promise(async () => {

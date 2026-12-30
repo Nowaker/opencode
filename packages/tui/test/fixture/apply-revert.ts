@@ -84,7 +84,7 @@ export async function withApp(
     reverted?: boolean
     mode?: "dark" | "light"
     turns?: boolean
-    /** A second primary agent, `plan`, and a second model, `other`, with variants, to choose between. */
+    /** A second primary agent, `plan`, a subagent, `explore`, and a second model, `other`, with variants, to choose between. */
     choices?: boolean
     /** Every agent is pinned to `other` at `high`, which the engine applies to a prompt that names no variant. */
     pinned?: boolean
@@ -170,9 +170,9 @@ export async function withApp(
     if (url.pathname === cybersecPath && options.cybersecPreservation) return options.cybersecPreservation()
     if (url.pathname === "/agent")
       return json(
-        ["build", ...(options.choices ? ["plan"] : [])].filter((name) => !options.gone?.includes(name)).map((name) => ({
+        ["build", ...(options.choices ? ["plan", "explore"] : [])].filter((name) => !options.gone?.includes(name)).map((name) => ({
           name,
-          mode: "primary",
+          mode: name === "explore" ? "subagent" : "primary",
           permission: [],
           options: {},
           hidden: false,

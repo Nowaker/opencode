@@ -992,7 +992,13 @@ export class Session extends HeyApiClient {
       sessionID: string
       directory?: string
       workspace?: string
-      calls?: Array<string>
+      calls?: Array<
+        | string
+        | {
+            id: string
+            run?: string
+          }
+      >
     },
     options?: Options<never, ThrowOnError>,
   ) {
@@ -4638,6 +4644,7 @@ export class Session2 extends HeyApiClient {
       parentID?: string
       title?: string
       permission?: PermissionRuleset
+      route?: string
     },
     options?: Options<never, ThrowOnError>,
   ) {
@@ -4656,6 +4663,7 @@ export class Session2 extends HeyApiClient {
             { in: "body", key: "parentID" },
             { in: "body", key: "title" },
             { in: "body", key: "permission" },
+            { in: "body", key: "route" },
           ],
         },
       ],
@@ -5305,6 +5313,7 @@ export class Session2 extends HeyApiClient {
       workspace?: string
       source?: SessionPauseSource
       reason?: string
+      until?: number
       notice?: string
     },
     options?: Options<never, ThrowOnError>,
@@ -5319,6 +5328,7 @@ export class Session2 extends HeyApiClient {
             { in: "query", key: "workspace" },
             { in: "body", key: "source" },
             { in: "body", key: "reason" },
+            { in: "body", key: "until" },
             { in: "body", key: "notice" },
           ],
         },

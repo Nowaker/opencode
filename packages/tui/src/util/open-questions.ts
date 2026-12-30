@@ -79,12 +79,9 @@ const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" })
 export function cleanQuestionMark(mark: string | undefined) {
   if (!mark) return ""
   // The zero-width joiner stays: it holds composed emoji together.
-  // The emoji selector goes behind a narrow symbol such as ↩ or ☑: under tmux OpenTUI counts the pair as one column and
-  // tmux draws two, so the next cell would erase it. Without it both count one.
   const line = stripAnsi(mark)
     .replace(/[\s\p{Cc}]+/gu, " ")
     .replace(/(?!\u200d)[\p{Cf}\p{Cs}]/gu, "")
-    .replace(/(?<=[\u0000-\uffff])\ufe0f/gu, "")
     .trim()
   let cells = 0
   let shown = ""

@@ -50,6 +50,9 @@ type Props = {
   filter?: string
 }
 
+// Vibeterm's detail on the Spawn row for the sessions a saved choice does not reach (opencode-tools `_lib/session-options`).
+const COORDINATOR_SESSIONS = "[coordinator] sessions"
+
 const rowKey = (row: AdvancedRow) =>
   row.kind === "prompt" ? `prompt.${row.key}` : row.kind === "nextTurn" ? "session.nextTurn" : row.row.key
 
@@ -137,6 +140,7 @@ export function DialogAdvancedOptions(props: Props) {
               }
             }}
             write={(value) => writeDefault({ key: selected.key, ifOwnerEpoch: state.ownerEpoch, ifRevision: state.revision, value })}
+            coordinators={row.row.details?.find((detail) => detail.label === COORDINATOR_SESSIONS)?.value}
             onBack={back}
           />
         ), undefined, back)
@@ -156,25 +160,31 @@ export function DialogAdvancedOptions(props: Props) {
         title={`${row.title} (read-only)`}
         options={[
           { title: row.row.resolved, value: "", footer: row.row.source.label },
-          ...(row.row.details ?? []).map((detail) => ({ title: detail.label, value: detail.label, footer: detail.value })),
+          ...(row.row.details ?? []).map((detail) => ({
+            title: detail.label,
+            value: detail.label,
+            // A value the label leaves no room for goes below it, whole.
+            ...(detail.label.length + detail.value.length + 2 <= detailWidth() ? { footer: detail.value } : { details: wrap(detail.value, detailWidth()) }),
+          })),
         ]}
         onSelect={back}
-        footer={
-          // This tab started before an update of the host's options, so only a restart makes the row editable.
-          outdated(row.row.key) ? (
-            <text fg={theme.warning}>Restart this tab to edit</text>
-          ) : undefined
-        }
+        footer={blocked(row.row.key) ? <text fg={theme.warning}>{blocked(row.row.key)}</text> : undefined}
       />
     ), undefined, back)
     dialog.setSize("large")
   }
 
-  /** Whether the row is read-only only because this tab is too old for its owner's answer. */
-  function outdated(key: string) {
+  // What a line of details may take, as DialogSelect draws it.
+  const detailWidth = () => Math.min(76, wide() - 12)
+
+  /** Why the row is read-only although a session's owner can offer to edit it. */
+  function blocked(key: string) {
     const extensions = props.catalog()?.extensions
     const state = key === SpawnModelKey ? extensions?.modelDefaults?.state : key === SubtaskModelKey ? extensions?.subtaskModels?.state : undefined
-    return state?.kind === "unsupported" && state.reason === "older-engine"
+    if (state?.kind !== "unsupported") return
+    // This tab started before an update of the host's options, so only a restart makes the row editable.
+    if (state.reason === "older-engine") return "Restart this tab to edit"
+    if (state.reason === "owner-unavailable") return "This session's tab isn't answering, so nothing can be changed now"
   }
 
   // A choice such as "As the settings say" is followed by what it comes to now, dimmed; that needs the wide dialog too.
@@ -234,6 +244,14 @@ export function DialogAdvancedOptions(props: Props) {
       }}
     />
   )
+}
+
+/** `text` in lines of at most `width` columns, broken between words. */
+function wrap(text: string, width: number) {
+  return text.split(" ").reduce<string[]>((lines, word) => {
+    const last = lines.at(-1)
+    return last !== undefined && last.length + word.length < width ? [...lines.slice(0, -1), `${last} ${word}`] : [...lines, word]
+  }, [])
 }
 
 // Stands in for a row's own screen until the session's owner has answered.

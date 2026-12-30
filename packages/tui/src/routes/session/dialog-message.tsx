@@ -267,7 +267,7 @@ export function DialogMessage(props: {
           onSelect: async (dialog) => {
             const { sessionID, messageID } = props
             const release = sync.session.hold(sessionID)
-            const { result, prompt } = await sdk.client.session.fork({ sessionID, messageID }).then((result) => {
+            const { result, prompt } = await sdk.client.session.fork({ sessionID, messageID, route: "tui:message-menu" }).then((result) => {
               const msg = sync.data.message[sessionID]?.find((item) => item.id === messageID)
               const prompt = msg?.role === "user" ? messagePrompt(sync.data.part[msg.id] ?? []) : undefined
               return { result, prompt }

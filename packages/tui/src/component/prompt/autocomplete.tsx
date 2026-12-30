@@ -60,6 +60,10 @@ function extractLineRange(input: string) {
 
 export type AutocompleteRef = {
   onInput: (value: string) => void
+  /** Closes the popup and leaves the text as it is. */
+  close: () => void
+  /** Takes the command an Enter on `name` was held for, if the list still means it: see `holdCommand`. */
+  take: (name: string, first: string | undefined) => boolean
   visible: false | "@" | "/"
 }
 
@@ -85,6 +89,11 @@ export function Autocomplete(props: {
   fileStyleId: number
   agentStyleId: number
   promptPartTypeId: () => number
+  /**
+   * Takes over an Enter on a name no command of the TUI has, while the server's commands are not known. `first` is the
+   * best match for it so far.
+   */
+  holdCommand: (name: string, first: string | undefined) => boolean
 }) {
   const editor = useEditorContext()
   const sdk = useSDK()
@@ -102,6 +111,8 @@ export function Autocomplete(props: {
   const [store, setStore] = createStore({
     index: 0,
     selected: 0,
+    // Whether the person moved to the selected item, as opposed to it being the best match.
+    moved: false,
     visible: false as AutocompleteRef["visible"],
     input: "keyboard" as "keyboard" | "mouse",
   })
@@ -501,20 +512,24 @@ export function Autocomplete(props: {
       return prev
     }
 
-    const fuzziedNonFiles = fuzzysort
-      .go(removeLineRange(searchValue), nonFileOptions, {
+    return [...rank(store.visible, searchValue, nonFileOptions), ...fileOptions].slice(0, 10)
+  })
+
+  function rank(mode: AutocompleteRef["visible"], searchValue: string, items: AutocompleteOption[]) {
+    return fuzzysort
+      .go(removeLineRange(searchValue), items, {
         keys: [
           (obj) => removeLineRange((obj.value ?? obj.display).trimEnd()),
           // Match description for slash commands only; for "@" it surfaced unrelated items.
-          ...(store.visible === "/" ? ["description" as const] : []),
+          ...(mode === "/" ? ["description" as const] : []),
           (obj) => obj.aliases?.join(" ") ?? "",
         ],
-        threshold: store.visible === "@" ? 0.5 : 0,
+        threshold: mode === "@" ? 0.5 : 0,
         limit: 10,
         scoreFn: (objResults) => {
           const displayResult = objResults[0]
           let score = objResults.score
-          if (displayResult && displayResult.target.startsWith(store.visible + searchValue)) {
+          if (displayResult && displayResult.target.startsWith(mode + searchValue)) {
             score *= 2
           }
           const frecencyScore = objResults.obj.path ? frecency.getFrecency(objResults.obj.path) : 0
@@ -522,13 +537,11 @@ export function Autocomplete(props: {
         },
       })
       .map((arr) => arr.obj)
-
-    return [...fuzziedNonFiles, ...fileOptions].slice(0, 10)
-  })
+  }
 
   createEffect(() => {
     filter()
-    setStore("selected", 0)
+    setStore({ selected: 0, moved: false })
   })
 
   function move(direction: -1 | 1) {
@@ -541,7 +554,7 @@ export function Autocomplete(props: {
   }
 
   function moveTo(next: number) {
-    setStore("selected", next)
+    setStore({ selected: next, moved: true })
     if (!scroll) return
     const viewportHeight = Math.min(height(), options().length)
     const scrollBottom = scroll.scrollTop + viewportHeight
@@ -552,12 +565,28 @@ export function Autocomplete(props: {
     }
   }
 
-  function select() {
-    const selected = options()[store.selected]
+  function select(selected = options()[store.selected]) {
     if (!selected) return
     hide()
     selected.onSelect?.()
   }
+
+  // Enter on a name typed in full means that command. The best match can be another one: the list follows the text a
+  // moment later, and holds only the TUI's own commands until the server's arrive.
+  function enter() {
+    const name = props.input().getTextRange(0, props.input().cursorOffset)
+    if (store.visible !== "/" || store.moved || name.length < 2) return select()
+    const command = named(name)
+    if (command) return select(command)
+    if (props.holdCommand(name, firstMatch(name)?.display.trimEnd())) return
+    select(aliased(name))
+  }
+
+  // The project can have a command with the name of one of the TUI's: the one the popup lists first is meant.
+  const named = (name: string) =>
+    rank("/", name.slice(1), commands().filter((item) => [name, `${name}:mcp`].includes(item.display.trimEnd()))).at(0)
+  const aliased = (name: string) => commands().find((item) => item.aliases?.includes(name))
+  const firstMatch = (name: string) => rank("/", name.slice(1), commands()).at(0)
 
   function expandDirectory() {
     const selected = options()[store.selected]
@@ -615,7 +644,7 @@ export function Autocomplete(props: {
         title: "Select autocomplete item",
         category: "Autocomplete",
         run() {
-          select()
+          enter()
         },
       },
       {
@@ -651,15 +680,17 @@ export function Autocomplete(props: {
 
   function hide() {
     const text = props.input().plainText
-    if (store.visible === "/" && !text.endsWith(" ") && text.startsWith("/")) {
-      const cursor = props.input().logicalCursor
-      props.input().deleteRange(0, 0, cursor.row, cursor.col)
-      // Sync the prompt store immediately since onContentChange is async
-      props.setPrompt((draft) => {
-        draft.input = props.input().plainText
-      })
-    }
+    if (store.visible === "/" && !text.endsWith(" ") && text.startsWith("/")) removeToCursor()
     setStore("visible", false)
+  }
+
+  function removeToCursor() {
+    const cursor = props.input().logicalCursor
+    props.input().deleteRange(0, 0, cursor.row, cursor.col)
+    // Sync the prompt store immediately since onContentChange is async
+    props.setPrompt((draft) => {
+      draft.input = props.input().plainText
+    })
   }
 
   onMount(() => {
@@ -674,6 +705,18 @@ export function Autocomplete(props: {
     props.ref({
       get visible() {
         return store.visible
+      },
+      close() {
+        setStore("visible", false)
+      },
+      take(name, first) {
+        const best = firstMatch(name)
+        const command = named(name) ?? aliased(name) ?? (best?.display.trimEnd() === first ? best : undefined)
+        if (!command) return false
+        props.input().cursorOffset = Bun.stringWidth(name)
+        removeToCursor()
+        command.onSelect?.()
+        return true
       },
       onInput(value) {
         if (store.visible) {

@@ -8,11 +8,13 @@ import { ServerAuth } from "@/server/auth"
 import { writeHeapSnapshot } from "node:v8"
 import { Heap } from "@/cli/heap"
 import { AppRuntime } from "@/effect/app-runtime"
-import { Effect, Option, Schema } from "effect"
+import { Context, Effect, Option, Schema } from "effect"
 import { disposeAllInstancesAndEmitGlobalDisposed } from "@/server/global-lifecycle"
 import { AutoSwitch } from "@/session/auto-switch"
 import { Session } from "@/session/session"
 import { SessionID } from "@/session/schema"
+import type { SessionPause } from "@/session/pause"
+import { SessionPrompt } from "@/session/prompt"
 import { NotFoundError } from "@/storage/storage"
 import { Workspace } from "@/control-plane/workspace"
 import { WorkspaceAdapterRuntime } from "@/control-plane/workspace-adapter-runtime"
@@ -99,6 +101,10 @@ GlobalBus.on("event", (event) => {
 
 let server: Awaited<ReturnType<typeof Server.listen>> | undefined
 let transport: "portless" | "listener" | "unconfigured" | "closed" | undefined
+
+type PauseOrigin = Awaited<Extract<SessionPrompt.HumanSubmission, { pauseAction: unknown }>["origin"]>
+// Pause actions under way whose key or click the TUI thread is still measuring.
+const measuring = new Map<string, (origin: PauseOrigin) => void>()
 
 type BashTarget = Parameters<typeof ShellHandoff.find>[0] & { readonly directory: string }
 
@@ -192,8 +198,27 @@ export const rpc = {
   bashBackgroundMove(input: BashTarget) {
     return withBashOwner(input, (control) => control.move())
   },
-  async fetch(input: { url: string; method: string; headers: Record<string, string>; body?: string }) {
+  async fetch(input: {
+    url: string
+    method: string
+    headers: Record<string, string>
+    body?: string
+    /** Set only by the TUI thread: a submission it proved a person made, or a pause action it is still measuring. */
+    humanSubmission?:
+      | { sessionID: string; messageID: string }
+      | { sessionID: string; pauseAction: SessionPause.Action; measurement: string }
+  }) {
     transport ??= "unconfigured"
+    const submission = input.humanSubmission
+    // Before any await: `pauseOrigin` for this request may be the next message.
+    const proof: SessionPrompt.HumanSubmission | undefined =
+      submission && "measurement" in submission
+        ? {
+            sessionID: submission.sessionID,
+            pauseAction: submission.pauseAction,
+            origin: new Promise((resolve) => measuring.set(submission.measurement, resolve)),
+          }
+        : submission
     const headers = { ...input.headers }
     const auth = ServerAuth.header()
     if (auth && !headers["authorization"] && !headers["Authorization"]) {
@@ -204,13 +229,21 @@ export const rpc = {
       headers,
       body: input.body,
     })
-    const response = await Server.Default().app.fetch(request)
+    const response = await Server.Default().app.fetch(
+      request,
+      proof && Context.make(SessionPrompt.HumanSubmission, proof),
+    )
     const body = await response.text()
     return {
       status: response.status,
       headers: Object.fromEntries(response.headers.entries()),
       body,
     }
+  },
+  /** What the TUI thread measured of a pause action whose request it has already sent. */
+  pauseOrigin(input: { measurement: string; origin?: PauseOrigin }) {
+    measuring.get(input.measurement)?.(input.origin)
+    measuring.delete(input.measurement)
   },
   snapshot() {
     const result = writeHeapSnapshot("server.heapsnapshot")

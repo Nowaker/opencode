@@ -6,6 +6,7 @@ import { ID } from "@opencode-ai/schema/permission-v1"
 
 export class RejectedError extends Schema.TaggedErrorClass<RejectedError>()("PermissionRejectedError", {}) {
   override get message() {
+    // OMO matches this text exactly to spot a stop by the user (its prompt-message-state.ts); change both together.
     return "The user rejected permission to use this specific tool call."
   }
 }

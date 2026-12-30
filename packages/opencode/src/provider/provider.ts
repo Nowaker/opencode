@@ -6,7 +6,7 @@ import { Config } from "@/config/config"
 import { ConfigSecrets } from "@/config/secret"
 import { ConfigVariable } from "@/config/variable"
 import { ConfigSecret } from "@opencode-ai/core/config/secret"
-import { mapValues, mergeDeep, omit, pickBy, sortBy } from "remeda"
+import { isDeepEqual, mapValues, mergeDeep, omit, pickBy, sortBy } from "remeda"
 import { NoSuchModelError, type Provider as SDK } from "ai"
 import { Npm } from "@opencode-ai/core/npm"
 import { Hash } from "@opencode-ai/core/util/hash"
@@ -1281,6 +1281,11 @@ export const Model = Schema.Struct({
   headers: Schema.Record(Schema.String, Schema.String),
   release_date: Schema.String,
   variants: optional(Schema.Record(Schema.String, Schema.Record(Schema.String, Schema.Any))),
+  standard: optional(
+    Schema.Struct({ id: Schema.String, cost: ProviderCost }).annotate({
+      description: "On a Claude fast mode model: the regular model, whose price a step pays unless its answer says it ran fast.",
+    }),
+  ),
 }).annotate({ identifier: "Model" })
 export type Model = Types.DeepMutable<Schema.Schema.Type<typeof Model>>
 
@@ -1546,6 +1551,32 @@ function fromModelsDevModel(provider: ModelsDev.Provider, model: ModelsDev.Model
   }
 }
 
+/**
+ * Give each Claude fast mode model of a provider its regular model as finally configured: id and price. A config can
+ * define both itself (Vibeterm's `anthropic-prioritized`) or change either, so the catalog's pair only stands in when
+ * the provider has no regular model, or several at different prices and none that is the plain one: the order of a
+ * config never decides a price.
+ */
+function pairFastModels(models: Info["models"]) {
+  const claude = (model: Model) => model.api.npm === "@ai-sdk/anthropic" || model.api.npm === "@ai-sdk/google-vertex/anthropic"
+  for (const [key, model] of Object.entries(models)) {
+    if (!claude(model) || model.options.speed !== "fast") {
+      delete model.standard
+      continue
+    }
+    const regular = (item: Model | undefined) =>
+      item !== undefined && claude(item) && item.api.id === model.api.id && item.options.speed !== "fast"
+    // Models pinned to a Meridian profile share an api id, so the one of the same name comes first.
+    const named = models[key.replace(/-fast$/, "")]
+    const others = Object.values(models).filter(regular)
+    const found = regular(named)
+      ? named
+      : (others.find((item) => item.id === item.api.id) ??
+        (others.every((item) => isDeepEqual(item.cost, others[0].cost)) ? others[0] : undefined))
+    if (found) model.standard = { id: found.id, cost: found.cost }
+  }
+}
+
 export function fromModelsDevProvider(provider: ModelsDev.Provider): Info {
   const models: Record<string, Model> = {}
   for (const [key, model] of Object.entries(provider.models)) {
@@ -1560,6 +1591,7 @@ export function fromModelsDevProvider(provider: ModelsDev.Provider): Info {
         cost: opts.cost ? mergeDeep(base.cost, cost(opts.cost)) : base.cost,
         options: modeOptions(base, opts.provider?.body),
         headers: opts.provider?.headers ?? base.headers,
+        ...(opts.provider?.body?.speed === "fast" && { standard: { id: base.id, cost: base.cost } }),
       }
     }
   }
@@ -1838,6 +1870,7 @@ const layer = Layer.effect(
               family: model.family ?? existingModel?.family ?? "",
               release_date: model.release_date ?? existingModel?.release_date ?? "",
               variants: {},
+              ...(existingModel?.standard && { standard: existingModel.standard }),
             }
             // Configured reasoning options replace the catalog variants; configured variants still apply on top.
             const variants =
@@ -1995,6 +2028,7 @@ const layer = Layer.effect(
 
           const configProvider = cfg.provider?.[providerID]
           const gateway = gatewayBehaviour(provider)
+          pairFastModels(provider.models)
 
           for (const [modelID, model] of Object.entries(provider.models)) {
             model.api.id = model.api.id ?? model.id ?? modelID

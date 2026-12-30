@@ -105,6 +105,9 @@ export const RunningCall = Schema.Struct({
     description: "It moved by itself during the turn a person then stopped, so its end starts no turn",
   }),
   childSessionID: Schema.optional(Schema.String).annotate({ description: "The session of a background subagent" }),
+  run: Schema.optional(Schema.String).annotate({
+    description: "Names the current run of a background subagent. It is another one once the subagent has been continued",
+  }),
 }).annotate({ identifier: "BackgroundCall" })
 export const StoppedCall = Schema.Struct({
   ...RunningCall.fields,
@@ -112,11 +115,16 @@ export const StoppedCall = Schema.Struct({
     description:
       "True for a command whose process is gone, for a call that had ended by itself and for a subagent whose turn is over. Otherwise it was only told to stop: a command or a subagent had not ended after 10 seconds, and another tool can ignore it",
   }),
+  continued: Schema.optional(Schema.Boolean).annotate({
+    description: "The stop named an earlier run of this subagent, so nothing was stopped",
+  }),
 }).annotate({ identifier: "BackgroundCallStopped" })
 export const StopLeftPayload = Schema.Struct({
-  calls: Schema.optional(Schema.Array(Schema.String)).annotate({
+  calls: Schema.optional(
+    Schema.Array(Schema.Union([Schema.String, Schema.Struct({ id: Schema.String, run: Schema.optional(Schema.String) })])),
+  ).annotate({
     description:
-      "Stop exactly these, by ID, also what somebody put in the background on purpose. A stop that comes late then cannot end the calls of a later turn",
+      "Stop exactly these, by ID, also what somebody put in the background on purpose. A stop that comes late then cannot end the calls of a later turn. A continued subagent keeps its ID, so send its `run` along: a later run is not stopped",
   }),
 })
 

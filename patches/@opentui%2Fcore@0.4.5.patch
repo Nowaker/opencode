@@ -1995,3 +1995,25 @@ index 9300bf024dae00f9c27230b396391afef15de704..d51ed95061b8b43fb3ad3d574172ee00
      get streaming(): boolean;
      set streaming(value: boolean);
      get tableOptions(): MarkdownTableOptions | undefined;
+diff --git a/runtime-plugin.js b/runtime-plugin.js
+index c50cf3bd9ca39fbeb1b2b684dcba033ca27a70da..8024ef3a6307cb46c4a33d3b62234b8b7feb3740 100644
+--- a/runtime-plugin.js
++++ b/runtime-plugin.js
+@@ -335,7 +335,7 @@ export function createRuntimePlugin(input = {}) {
+                 installedRewriteLoaders.add(canonicalTargetPath);
+                 // Register both the resolved path spelling and its canonical realpath so Bun
+                 // can reach the loader even if it reports the same file through a different alias.
+-                build.onLoad({ filter: exactPathFilter([resolvedTargetPath, canonicalTargetPath]) }, async (args) => {
++                build.onLoad({ filter: exactPathFilter([resolvedTargetPath, canonicalTargetPath]) }, (args) => {
+                     const loadedPath = normalizeSourcePath(args.path);
+                     if (loadedPath !== canonicalTargetPath) {
+                         return undefined;
+@@ -347,7 +347,7 @@ export function createRuntimePlugin(input = {}) {
+                     if (!loader) {
+                         throw new Error(`Unable to determine runtime loader for path: ${args.path}`);
+                     }
+-                    const contents = await Bun.file(loadedPath).text();
++                    const contents = readFileSync(loadedPath, "utf8");
+                     const runtimeRewrittenContents = shouldRewriteRuntimeSpecifiers
+                         ? rewriteRuntimeSpecifiers(contents, runtimeModuleIdsBySpecifier)
+                         : contents;

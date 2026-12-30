@@ -79,6 +79,10 @@ separate work, not landed. Reviewed before landing; `database-acquisition.test.t
 hit Bun's 5 s test limit once on a cold start at load about 100 and passed
 otherwise.
 
+## 2026-12-26: read, write and corruption errors keep their code
+
+The code list held no extended code of `SQLITE_IOERR` or `SQLITE_CORRUPT`, so a failed read (266, 522) or a broken index (779) was reported as `UnknownError` without a code. Branch `sqlite-io-error-codes` (`ses_d63b75b4fffe55RYk6tGVpL6ds`, found by `ses_d4d28078fffe`) adds all 39, with the numbers from `sqlite3.h`; the 36 that sqlite.org's `rescode.html` lists agree. None of them is retried.
+
 ## Limits and maintenance
 
 - 60 seconds is elapsed admission budget, not a hard request timeout.

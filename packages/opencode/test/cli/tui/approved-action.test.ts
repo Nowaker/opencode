@@ -25,14 +25,14 @@ const launch = Effect.fnUntraced(function* (input: {
   const directory = input.directory
   const probe = path.join(directory, input.mode)
   const llmOrigin = new URL(input.llmURL).origin
-  // The TUI takes a project argument; debug config uses its actual cwd and needs the preload explicitly.
+  // The TUI takes a project argument; debug skill, which starts plugins without a session owner, uses its actual cwd and needs the preload explicitly.
   const args = input.mode === "owner"
     ? ["./src/boot.ts", directory, "--model", testModelID, "--prompt", "Open the approved action fixture"]
     : [
         `--preload=${fileURLToPath(import.meta.resolve("@opentui/solid/preload"))}`,
         path.join(opencode, "src/boot.ts"),
         "debug",
-        "config",
+        "skill",
       ]
   const decoder = new TextDecoder()
   let output = ""
@@ -173,7 +173,7 @@ if (process.platform !== "win32") {
       yield* Effect.scoped(Effect.gen(function* () {
         const unsupported = yield* launch({ directory, llmURL: llm.url, mode: "unsupported" })
         expect(yield* unsupported.publication("plugin")).toBe("absent")
-        expect(yield* awaitWithTimeout(unsupported.exited, "debug config did not exit", "30 seconds")).toBe(0)
+        expect(yield* awaitWithTimeout(unsupported.exited, "debug skill did not exit", "30 seconds")).toBe(0)
       }))
       expect(yield* llm.calls).toBe(0)
 

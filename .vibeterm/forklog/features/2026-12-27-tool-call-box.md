@@ -4,9 +4,9 @@
 
 - Status: active
 - Integration branch: `dev-nowaker`
-- Development branch(es): `copy-modes`
+- Development branch(es): `copy-modes`, `actions-drag`
 - First local commit: `7fd44e7a1c`
-- Current local commit(s): `7fd44e7a1c`, `032188c326`, `09d5980f39`, `b00d2c0645`, `3bc2b916a9`
+- Current local commit(s): `7fd44e7a1c`, `032188c326`, `09d5980f39`, `b00d2c0645`, `3bc2b916a9`, `8967546a77`
 - Upstream base when introduced: `f5019b302d` (upstream `v1`)
 - Last checked against upstream: not checked
 - Upstream: none
@@ -53,6 +53,7 @@ Damian, 2026-12-27, relayed verbatim by coordinator [`ses_d63d4bd4cffe1wuhnRs1Hs
 | `032188c326` | 2026-12-27 | a test's screen has room for four boxes | `in-text-time-tool.test.tsx` |
 | `09d5980f39` | 2026-12-27 | **Send to background** in the last row | `useBashBackground`, `BashBackgroundButton` in `bash-background-action.tsx`; `ToolBoxControls` |
 | `b00d2c0645` | 2026-12-28 | after review: a drag from a plugin tool's line survives its output, the button is no text and exists only for a running command | `frame` of `InlineToolRow`; `background` in `Shell`; `kept` in `ToolBoxProvider`; `toolFooterShows` |
+| `8967546a77` | 2026-12-29 | a drag that begins on **[ actions ]** copies nothing, like one from **Send to background** | `ActionsButton` in `routes/session/index.tsx` |
 
 ## Verification
 
@@ -62,11 +63,11 @@ See the [session record](../sessions/2026-12-27-copy-modes-tool-box.md).
 
 - 2026-12-27 [`ses_d463a755effeU7X1RHV7y8gnde`](../sessions/2026-12-27-copy-modes-tool-box.md) - introduced. Evidence: the commits above; `test/routes/session/tool-box.test.tsx`.
 - 2026-12-28 same session - corrected after an outside review. Evidence: `b00d2c0645`; after a second one: `3bc2b916a9`.
+- 2026-12-29 [`ses_d463a755effeU7X1RHV7y8gnde`](../sessions/2026-12-29-actions-drag.md) - the same fix for the drag from **[ actions ]**. Evidence: `8967546a77`.
 
 ## Follow-ups
 
 - **[ actions ]** of an edit takes back the message, not that one edit. Older than this box.
-- A drag that begins on **[ actions ]** still selects what it passes, unlike one from **Send to background**. Older than this box.
 
 ## Current maintenance notes
 

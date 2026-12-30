@@ -10,6 +10,7 @@ import { Session } from "@/session/session"
 import { SessionSummary } from "@/session/summary"
 
 import { SessionRevert } from "../../src/session/revert"
+import { ParkedChildResubmission } from "../../src/session/parked-child-resubmission"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { Global } from "@opencode-ai/core/global"
 import { Hash } from "@opencode-ai/core/util/hash"
@@ -91,6 +92,52 @@ const text = Effect.fn("test.text")(function* (sessionID: SessionID, messageID: 
     text: content,
   })
 })
+
+const receipt = (messageID: MessageID, sourceID: MessageID, admittedAt: number): ParkedChildResubmission.Receipt => ({
+  operationID: `op-${messageID}`, fingerprint: messageID, messageID, retryUserID: sourceID, sourceID,
+  selection: { agent: "default", model: { providerID: ProviderV2.ID.make("openai"), modelID: ModelV2.ID.make("gpt-4") } },
+  sourceDigest: "digest", constraintsDigest: "constraints", waiterID: "waiter", state: "settled", admittedAt,
+  fence: { machineId: "revert-fixture", authority: { kind: "execution", epoch: 0 }, deadlineMs: 1 },
+})
+
+it.instance("applying a source revert removes a linked input and its replies even when their recorded time predates the source", () =>
+  Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const revert = yield* SessionRevert.Service
+    const session = yield* sessions.create({ title: "Linked history" })
+    const keep = yield* userAt(session.id, "msg_aaa", 1)
+    const source = yield* userAt(session.id, "msg_bbb", 3)
+    const link = yield* sessions.createMessage({ ...source, id: MessageID.make("msg_ccc"), time: { created: 2 }, resubmittedFrom: source.id })
+    const reply = yield* assistant(session.id, link.id, session.directory)
+    yield* sessions.updateMessage({ ...reply, time: { created: 2 } })
+    yield* ParkedChildResubmission.write(sessions, yield* sessions.get(session.id), [receipt(link.id, source.id, 2)])
+
+    yield* revert.revert({ sessionID: session.id, messageID: source.id, files: false })
+    yield* revert.apply({ sessionID: session.id })
+
+    expect((yield* sessions.messages({ sessionID: session.id })).map(({ info }) => info.id)).toEqual([keep.id])
+    expect(ParkedChildResubmission.receipts(yield* sessions.get(session.id))).toEqual([])
+  }),
+)
+
+it.instance("applying a revert drops the resubmission receipts of the messages it removed", () =>
+  Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const revert = yield* SessionRevert.Service
+    const session = yield* sessions.create({ title: "Linked receipts" })
+    const keep = yield* userAt(session.id, "msg_aaa", 1)
+    const kept = yield* sessions.createMessage({ ...keep, id: MessageID.make("msg_aab"), time: { created: 2 }, resubmittedFrom: keep.id })
+    const source = yield* userAt(session.id, "msg_bbb", 3)
+    const link = yield* sessions.createMessage({ ...source, id: MessageID.make("msg_ccc"), time: { created: 4 }, resubmittedFrom: source.id })
+    yield* ParkedChildResubmission.write(sessions, yield* sessions.get(session.id),
+      [receipt(kept.id, keep.id, 2), receipt(link.id, source.id, 4)])
+
+    yield* revert.revert({ sessionID: session.id, messageID: source.id, files: false })
+    yield* revert.apply({ sessionID: session.id })
+
+    expect(ParkedChildResubmission.receipts(yield* sessions.get(session.id))?.map(({ messageID }) => messageID)).toEqual([kept.id])
+  }),
+)
 
 const tool = Effect.fn("test.tool")(function* (
   sessionID: SessionID,
@@ -1879,6 +1926,77 @@ describe("revert + compact workflow", () => {
       ),
     )
 
+  const storeOf = (dir: string) =>
+    Effect.promise(async () => {
+      const root = path.join(Global.Path.data, "snapshot")
+      const stores = (await fs.readdir(root)).map((project) => path.join(root, project, Hash.fast(dir)))
+      return stores.find((store) => existsSync(store))!
+    })
+  /** Filters for *.nb, as from the user's own git configuration, which the snapshot store reads too. */
+  const notebookFilter = Effect.fnUntraced(function* (dir: string, clean: string, smudge: string) {
+    yield* write(path.join(dir, ".gitattributes"), "*.nb filter=notebook\n")
+    yield* (yield* Snapshot.Service).track()
+    const store = yield* storeOf(dir)
+    yield* Effect.promise(async () => {
+      await $`git --git-dir ${store} config filter.notebook.clean ${clean}`.quiet()
+      await $`git --git-dir ${store} config filter.notebook.smudge ${smudge}`.quiet()
+    })
+  })
+
+  it.live(
+    "a redo saves an edit that git's filters leave out of a file",
+    provideTmpdirInstance(
+      (dir) =>
+        Effect.gen(function* () {
+          const session = yield* Session.Service
+          const revert = yield* SessionRevert.Service
+          const file = path.join(dir, "a.nb")
+          yield* notebookFilter(dir, "sed /^out:/d", "cat")
+          yield* write(file, "code 1\n")
+          const sid = (yield* session.create({})).id
+          const one = yield* prompt(sid, dir)
+          yield* fileStep(one.a, file, { next: "code 2\n" })
+          yield* revert.revert({ sessionID: sid, messageID: one.u.id })
+          const [first] = yield* undosOf(sid)
+          yield* write(file, "code 1\nout: THE USER'S\n")
+
+          yield* revert.unrevert({ sessionID: sid })
+
+          expect(yield* read(file)).toBe("code 2\n")
+          const undo = (yield* undosOf(sid)).find((item) => item.id !== first!.id)
+          expect(undo?.files.map((item) => [item.path, item.kind])).toEqual([["a.nb", "overwritten"]])
+          yield* recoverAll(undo!)
+          expect(yield* read(path.join(dir, "a.recovered.nb"))).toBe("code 1\nout: THE USER'S\n")
+        }),
+      { git: true },
+    ),
+  )
+
+  it.live(
+    "a redo takes no file for edited that git's filters wrote differently than it is stored",
+    provideTmpdirInstance(
+      (dir) =>
+        Effect.gen(function* () {
+          const session = yield* Session.Service
+          const revert = yield* SessionRevert.Service
+          const file = path.join(dir, "a.nb")
+          yield* notebookFilter(dir, "tr A-Z a-z", "tr a-z A-Z")
+          yield* write(file, "ONE\n")
+          const sid = (yield* session.create({})).id
+          const one = yield* prompt(sid, dir)
+          yield* fileStep(one.a, file, { next: "TWO\n" })
+          yield* revert.revert({ sessionID: sid, messageID: one.u.id })
+          expect(yield* read(file)).toBe("ONE\n")
+
+          yield* revert.unrevert({ sessionID: sid })
+
+          expect(yield* read(file)).toBe("TWO\n")
+          expect(yield* undosOf(sid)).toHaveLength(1)
+        }),
+      { git: true },
+    ),
+  )
+
   it.live(
     "a redo keeps edits that cannot be saved and tells",
     provideTmpdirInstance(
@@ -1919,8 +2037,186 @@ describe("revert + compact workflow", () => {
 
           expect(yield* read(at("main.ts"))).toBe("THE USER'S")
           expect(yield* read(at("new.ts"))).toBe("NEW")
+          const note = "The redo is not finished, so the undo stays open. Redo again to bring back the rest."
           expect(errors).toEqual([
-            "Redo kept 1 file as is because a copy to bring it back later could not be made: main.ts",
+            `Redo kept 1 file as is because a copy to bring it back later could not be made: main.ts\n${note}`,
+          ])
+          expect((yield* session.get(sid)).revert?.messageID).toBe(one.u.id)
+
+          yield* revert.unrevert({ sessionID: sid })
+          expect(yield* read(at("main.ts"))).toBe("1")
+          expect((yield* session.get(sid)).revert).toBeUndefined()
+          expect(errors).toHaveLength(1)
+        }),
+      { git: true },
+    ),
+  )
+
+  it.live(
+    "a redo that git refuses says so, and the undo stays open until one works",
+    provideTmpdirInstance(
+      (dir) =>
+        Effect.gen(function* () {
+          const session = yield* Session.Service
+          const revert = yield* SessionRevert.Service
+          const events = yield* EventV2Bridge.Service
+          const errors: string[] = []
+          const off = yield* events.listen((evt) => {
+            if (evt.type === Session.Event.Error.type)
+              errors.push((evt.data as { error: { data: { message: string } } }).error.data.message)
+            return Effect.void
+          })
+          yield* Effect.addFinalizer(() => off)
+          const file = path.join(dir, "main.ts")
+          yield* write(file, "0")
+          const sid = (yield* session.create({})).id
+          const one = yield* prompt(sid, dir)
+          yield* fileStep(one.a, file, { next: "1" })
+          yield* revert.revert({ sessionID: sid, messageID: one.u.id })
+          const lock = path.join(yield* storeOf(dir), "index.lock")
+          yield* write(lock, "")
+          const updated: unknown[] = []
+          const offUpdated = yield* events.listen((evt) => {
+            if (evt.type === Session.Event.Updated.type) updated.push(evt.data)
+            return Effect.void
+          })
+
+          const refused = yield* revert.unrevert({ sessionID: sid }).pipe(
+            Effect.ensuring(Effect.promise(() => fs.rm(lock))),
+          )
+          yield* offUpdated
+
+          expect(refused.revert?.messageID).toBe(one.u.id)
+          expect(errors).toEqual(["The redo is not finished, so the undo stays open. Redo again to bring back the rest."])
+          // A client that already shows the undo as gone puts it back.
+          expect(updated).toHaveLength(1)
+          expect(yield* read(file)).toBe("0")
+
+          expect((yield* revert.unrevert({ sessionID: sid })).revert).toBeUndefined()
+          expect(yield* read(file)).toBe("1")
+          expect(errors).toHaveLength(1)
+        }),
+      { git: true },
+    ),
+  )
+
+  const readOnlyFolders = process.platform === "win32" || process.getuid?.() === 0 ? it.live.skip : it.live
+  readOnlyFolders(
+    "a redo that cannot write one file brings back the others, names it, and the next one finishes",
+    provideTmpdirInstance(
+      (dir) =>
+        Effect.gen(function* () {
+          const session = yield* Session.Service
+          const revert = yield* SessionRevert.Service
+          const events = yield* EventV2Bridge.Service
+          const errors: string[] = []
+          const off = yield* events.listen((evt) => {
+            if (evt.type === Session.Event.Error.type)
+              errors.push((evt.data as { error: { data: { message: string } } }).error.data.message)
+            return Effect.void
+          })
+          yield* Effect.addFinalizer(() => off)
+          const at = (name: string) => path.join(dir, name)
+          yield* Effect.promise(() => fs.mkdir(at("locked")))
+          yield* write(at("locked/old.ts"), "OLD")
+          yield* write(at("main.ts"), "0")
+          const sid = (yield* session.create({})).id
+          const one = yield* prompt(sid, dir)
+          yield* fileStep(one.a, at("main.ts"), { next: "1", also: () => fs.writeFile(at("locked/new.ts"), "NEW") })
+          yield* revert.revert({ sessionID: sid, messageID: one.u.id })
+          yield* Effect.promise(() => fs.chmod(at("locked"), 0o555))
+
+          const partial = yield* revert.unrevert({ sessionID: sid }).pipe(
+            Effect.ensuring(Effect.promise(() => fs.chmod(at("locked"), 0o755))),
+          )
+
+          expect(partial.revert?.messageID).toBe(one.u.id)
+          expect(yield* read(at("main.ts"))).toBe("1")
+          const note = "The redo is not finished, so the undo stays open. Redo again to bring back the rest."
+          expect(errors).toEqual([`Redo kept 1 file as is because the change failed: locked/new.ts\n${note}`])
+
+          expect((yield* revert.unrevert({ sessionID: sid })).revert).toBeUndefined()
+          expect(yield* read(at("locked/new.ts"))).toBe("NEW")
+          expect(errors).toHaveLength(1)
+        }),
+      { git: true },
+    ),
+  )
+
+  it.live(
+    "a redo whose snapshot is gone says so and brings back the messages",
+    provideTmpdirInstance(
+      (dir) =>
+        Effect.gen(function* () {
+          const session = yield* Session.Service
+          const revert = yield* SessionRevert.Service
+          const events = yield* EventV2Bridge.Service
+          const errors: string[] = []
+          const off = yield* events.listen((evt) => {
+            if (evt.type === Session.Event.Error.type)
+              errors.push((evt.data as { error: { data: { message: string } } }).error.data.message)
+            return Effect.void
+          })
+          yield* Effect.addFinalizer(() => off)
+          const file = path.join(dir, "main.ts")
+          yield* write(file, "0")
+          const sid = (yield* session.create({})).id
+          const one = yield* prompt(sid, dir)
+          yield* fileStep(one.a, file, { next: "1" })
+          yield* revert.revert({ sessionID: sid, messageID: one.u.id })
+          const store = yield* storeOf(dir)
+          // As after 7 days: no index, tree or commit names the snapshot.
+          yield* Effect.promise(async () => {
+            await fs.rm(path.join(store, "index"))
+            await $`git --git-dir ${store} gc --quiet --prune=now`.quiet()
+          })
+
+          expect((yield* revert.unrevert({ sessionID: sid })).revert).toBeUndefined()
+
+          expect(errors).toEqual([
+            "The files were not brought back, because the snapshot from before the undo is gone. Only the messages came back.",
+          ])
+          expect(yield* read(file)).toBe("0")
+        }),
+      { git: true },
+    ),
+  )
+
+  it.live(
+    "a redo keeps a file whose earlier content is gone and brings back the others",
+    provideTmpdirInstance(
+      (dir) =>
+        Effect.gen(function* () {
+          const session = yield* Session.Service
+          const revert = yield* SessionRevert.Service
+          const events = yield* EventV2Bridge.Service
+          const errors: string[] = []
+          const off = yield* events.listen((evt) => {
+            if (evt.type === Session.Event.Error.type)
+              errors.push((evt.data as { error: { data: { message: string } } }).error.data.message)
+            return Effect.void
+          })
+          yield* Effect.addFinalizer(() => off)
+          const at = (name: string) => path.join(dir, name)
+          yield* write(at("main.ts"), "0")
+          yield* write(at("other.ts"), "0")
+          const sid = (yield* session.create({})).id
+          const one = yield* prompt(sid, dir)
+          yield* fileStep(one.a, at("main.ts"), { next: "1", also: () => fs.writeFile(at("other.ts"), "2") })
+          yield* revert.revert({ sessionID: sid, messageID: one.u.id })
+          const store = yield* storeOf(dir)
+          yield* Effect.promise(async () => {
+            const { snapshot } = (await Effect.runPromise(session.get(sid))).revert!
+            const id = (await $`git --git-dir ${store} rev-parse ${`${snapshot}:main.ts`}`.quiet().text()).trim()
+            await fs.rm(path.join(store, "objects", id.slice(0, 2), id.slice(2)))
+          })
+
+          expect((yield* revert.unrevert({ sessionID: sid })).revert).toBeUndefined()
+
+          expect(yield* read(at("main.ts"))).toBe("0")
+          expect(yield* read(at("other.ts"))).toBe("2")
+          expect(errors).toEqual([
+            "Redo kept 1 file as is because the snapshot store no longer has the earlier version: main.ts",
           ])
         }),
       { git: true },

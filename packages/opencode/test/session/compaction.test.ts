@@ -1425,6 +1425,7 @@ describe("session.compaction.process", () => {
         const note = yield* createMessageAt(session.id, 3_500, { text: "plugin note", synthetic: true })
         const compact = yield* createMessageAt(session.id, 4_000, { compaction: true })
         const after = yield* createMessageAt(session.id, 5_000, { text: "queued after compact" })
+        yield* ssn.updateMessage({ ...after, noReply: true, profileChosen: true })
 
         const result = yield* SessionCompaction.use.process({
           parentID: compact.id,
@@ -1452,6 +1453,8 @@ describe("session.compaction.process", () => {
         const continued = [expect.stringContaining("Continue if you have next steps")]
         const expected = [continued, ["queued before compact"], ["queued after compact"]]
         expect(all.slice(-3).map(texts)).toEqual(expected)
+        expect(all.slice(-2).map(({ info }) => info.role === "user" && info.noReply)).toEqual([undefined, true])
+        expect(all.slice(-2).map(({ info }) => info.role === "user" && info.profileChosen)).toEqual([undefined, true])
         expect(all.slice(-3).every((msg) => msg.info.id > summary!.info.id)).toBe(true)
         const filtered = MessageV2.filterCompacted(yield* MessageV2.stream(session.id))
         expect(filtered.slice(-3).map(texts)).toEqual(expected)
@@ -1488,6 +1491,34 @@ describe("session.compaction.process", () => {
       { git: true },
     )
   }
+
+  itCompaction.instance(
+    "continues an interrupted turn when only a pause notice is queued behind it",
+    Effect.gen(function* () {
+      const test = yield* TestInstance
+      const ssn = yield* SessionNs.Service
+      const session = yield* ssn.create({})
+      const turn = yield* createMessageAt(session.id, 1_000, { text: "working turn" })
+      yield* createInterruptedStep(session.id, turn.id, test.directory, 2_000)
+      const compact = yield* createMessageAt(session.id, 3_000, { compaction: true })
+      const notice = yield* createMessageAt(session.id, 4_000, { text: "Unpaused by the user (TUI)." })
+      for (const part of (yield* ssn.messages({ sessionID: session.id })).find(({ info }) => info.id === notice.id)?.parts ?? [])
+        if (part.type === "text") yield* ssn.updatePart({ ...part, ignored: true })
+
+      const result = yield* SessionCompaction.use.process({
+        parentID: compact.id,
+        messages: yield* ssn.messages({ sessionID: session.id }),
+        sessionID: session.id,
+        auto: true,
+        deferQueued: true,
+      })
+
+      expect(result).toBe("continue")
+      expect((yield* ssn.messages({ sessionID: session.id })).flatMap(({ parts }) =>
+        parts.filter((part) => part.type === "text" && part.metadata?.compaction_continue === true))).toHaveLength(1)
+    }).pipe(withCompaction()),
+    { git: true },
+  )
 
   itCompaction.instance(
     "resumes the interrupted turn after a manual compaction",
@@ -1575,7 +1606,7 @@ describe("session.compaction.process", () => {
       const session = yield* ssn.create({})
       yield* createUserMessage(session.id, "root")
       const replay = yield* createUserMessage(session.id, "image", origin)
-      yield* ssn.updateMessage({ ...replay, promptOptions: { autoReturn: "on" } })
+      yield* ssn.updateMessage({ ...replay, promptOptions: { autoReturn: "on" }, noReply: true, profileChosen: true })
       yield* ssn.updatePart({
         id: PartID.ascending(),
         messageID: replay.id,
@@ -1602,6 +1633,9 @@ describe("session.compaction.process", () => {
       expect(last?.info.role).toBe("user")
       expect(last?.info.role === "user" ? last.info.promptOrigin : undefined).toEqual(origin)
       expect(last?.info.role === "user" ? last.info.promptOptions : undefined).toEqual({ autoReturn: "on" })
+      // The replay has to run, so it is no note any more.
+      expect(last?.info).toHaveProperty("noReply", false)
+      expect(last?.info).not.toHaveProperty("profileChosen")
       expect(last?.parts.some((part) => part.type === "file")).toBe(false)
       expect(
         last?.parts.some((part) => part.type === "text" && part.text.includes("Attached image/png: cat.png")),
@@ -1738,6 +1772,41 @@ describe("session.compaction.process", () => {
           expect(all.some((msg) => msg.info.role === "assistant" && msg.info.summary)).toBe(false)
         }).pipe(withCompaction({ plugin: plugin(ready) }))
       }),
+    { git: true },
+  )
+
+  itCompaction.instance(
+    "prices a summary that a fast mode model answered at regular speed as the regular model",
+    () => {
+      const stub = llm()
+      stub.push(
+        Stream.make(
+          LLMEvent.textStart({ id: "txt-0" }),
+          LLMEvent.textDelta({ id: "txt-0", text: "summary" }),
+          LLMEvent.textEnd({ id: "txt-0" }),
+          LLMEvent.stepFinish({
+            index: 0,
+            reason: "stop",
+            usage: usage({ inputTokens: 1_000_000, outputTokens: 0, totalTokens: 1_000_000 }),
+            providerMetadata: { anthropic: { usage: { speed: "standard" } } },
+          }),
+          LLMEvent.finish({ reason: "stop" }),
+        ),
+      )
+      const regular = { id: ModelV2.ID.make("test-regular"), cost: { input: 4, output: 20, cache: { read: 0, write: 0 } } }
+      const fast = createModel({ context: 100_000, output: 32_000, cost: { input: 8, output: 40, cache: { read: 0, write: 0 } } })
+      return Effect.gen(function* () {
+        const ssn = yield* SessionNs.Service
+        const session = yield* ssn.create({})
+        const msg = yield* createUserMessage(session.id, "hello")
+        const msgs = yield* ssn.messages({ sessionID: session.id })
+        yield* SessionCompaction.use.process({ parentID: msg.id, messages: msgs, sessionID: session.id, auto: false })
+        const summary = (yield* ssn.messages({ sessionID: session.id })).find(
+          (item) => item.info.role === "assistant" && item.info.summary,
+        )
+        expect(summary?.info).toMatchObject({ modelID: "test-model", effectiveModelID: "test-regular", cost: 4 })
+      }).pipe(withCompaction({ llm: stub.llmLayer, provider: ProviderTest.fake({ model: { ...fast, standard: regular } }) }))
+    },
     { git: true },
   )
 

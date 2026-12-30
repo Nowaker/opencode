@@ -47,8 +47,8 @@ describe.skipIf(process.platform === "win32")("tool.shell drain", () => {
   // The command prints a line and then waits for `go`. `broken` replaces what the tool sees of its process.
   const pastItsLimit = (
     broken: (handle: ChildProcessHandle, ended: Effect.Effect<unknown>) => Partial<ChildProcessHandle>,
-    /** What the command prints before it ends, if it does. */
-    exits: { code: number; prints?: string } | undefined,
+    /** What the command prints before it ends, if it does. Without a code SIGKILL ends it. */
+    exits: { code: number | null; prints?: string; until?: Effect.Effect<unknown> } | undefined,
     services: { truncate?: Partial<Truncate.Interface> } = {},
   ) =>
     Effect.gen(function* () {
@@ -79,7 +79,7 @@ describe.skipIf(process.platform === "win32")("tool.shell drain", () => {
       yield* plugins.init()
       const call = yield* tool
         .execute(
-          { command: `printf 'first line\\n'; read -r release <release.fifo; ${exits?.prints ?? ":"}; exit ${exits?.code}`, timeout: 30_000 },
+          { command: `printf 'first line\\n'; read -r release <release.fifo; ${exits?.prints ?? ":"}; ${exits?.code === null ? "kill -KILL $$" : `exit ${exits?.code}`}`, timeout: 30_000 },
           {
             sessionID: SessionID.make("ses_test"),
             messageID: MessageID.make("msg_test"),
@@ -98,7 +98,10 @@ describe.skipIf(process.platform === "win32")("tool.shell drain", () => {
       yield* Effect.addFinalizer(() => handle.kill({ killSignal: "SIGKILL" }).pipe(Effect.ignore))
       if (exits) {
         yield* Effect.promise(() => gate.write("go\n"))
-        expect(yield* awaitWithTimeout(handle.exitCode, "Bash did not exit")).toBe(ExitCode(exits.code))
+        const ended = yield* awaitWithTimeout(Effect.exit(handle.exitCode), "Bash did not exit")
+        expect(Exit.isSuccess(ended) ? ended.value : null).toBe(exits.code === null ? null : ExitCode(exits.code))
+        expect(CrossSpawnSpawner.exitSignal(handle)).toBe(exits.code === null ? "SIGKILL" : null)
+        if (exits.until) yield* awaitWithTimeout(exits.until, "Bash did not get as far as the test needs")
       }
       const exit = yield* awaitWithTimeout(
         Effect.raceFirst(Fiber.join(call), clock.adjust("1 second").pipe(Effect.forever)),
@@ -114,9 +117,13 @@ describe.skipIf(process.platform === "win32")("tool.shell drain", () => {
       }
     })
 
-  for (const code of [0, 3])
+  for (const { code, how } of [
+    { code: 0, how: "with exit code 0" },
+    { code: 3, how: "with exit code 3" },
+    { code: null, how: "by a signal" },
+  ])
     it.instance(
-      `a call whose command ended with ${code} but whose output never does reports the lost output at its limit`,
+      `a call whose command ended ${how} but whose output never does reports the lost output at its limit`,
       () =>
         Effect.gen(function* () {
           const { result, job } = yield* pastItsLimit(
@@ -125,12 +132,37 @@ describe.skipIf(process.platform === "win32")("tool.shell drain", () => {
           )
           expect(result?.metadata).toMatchObject({ exit: code, truncated: true, timedOut: true })
           expect(result?.output).toContain("first line")
-          expect(result?.output).toContain(`ended with exit code ${code}, but the rest of its output did not arrive`)
+          expect(result?.output).toContain(`ended ${how}, but the rest of its output did not arrive`)
           expect(result?.output).not.toMatch(/again|retry|larger timeout/)
           expect(job?.status).toBe("cancelled")
         }),
       { config: { shell: "/bin/bash" } },
     )
+
+  it.instance(
+    "a command that a signal ended keeps the output that is read only after its end",
+    () =>
+      Effect.gen(function* () {
+        const held = yield* Deferred.make<void>()
+        const { result, job } = yield* pastItsLimit(
+          (handle) => ({
+            // The virtual clock stands still until the command has ended, and so does the reader with the last line.
+            all: handle.all.pipe(
+              Stream.tap((chunk) =>
+                new TextDecoder().decode(chunk).includes("last line")
+                  ? Deferred.succeed(held, undefined).pipe(Effect.andThen(Effect.sleep("500 millis")))
+                  : Effect.void,
+              ),
+            ),
+          }),
+          { code: null, prints: "echo last line", until: Deferred.await(held) },
+        )
+        expect(result?.output).toBe("first line\nlast line\n\n\n<shell_metadata>\nEnded by signal SIGKILL\n</shell_metadata>")
+        expect(result?.metadata).toMatchObject({ exit: null, output: "first line\nlast line\n" })
+        expect(job?.status).toBe("completed")
+      }),
+    { config: { shell: "/bin/bash" } },
+  )
 
   it.instance(
     "a call whose long output cannot be saved ends at its limit with the end of that output",

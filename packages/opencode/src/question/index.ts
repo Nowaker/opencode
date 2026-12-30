@@ -30,6 +30,7 @@ export const Event = QuestionV1.Event
 
 export class RejectedError extends Schema.TaggedErrorClass<RejectedError>()("QuestionRejectedError", {}) {
   override get message() {
+    // OMO matches this text exactly to spot a stop by the user (its prompt-message-state.ts); change both together.
     return "The user dismissed this question"
   }
 }

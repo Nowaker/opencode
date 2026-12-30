@@ -14,6 +14,7 @@ import { filesystem } from "./effect/app-node-platform"
 import { LayerNode } from "./effect/layer-node"
 import { makeRuntime } from "./effect/runtime"
 import { NpmConfig } from "./npm-config"
+import { NpmSignals } from "./npm-signals"
 
 export class InstallFailedError extends Schema.TaggedErrorClass<InstallFailedError>()("NpmInstallFailedError", {
   add: Schema.Array(Schema.String).pipe(Schema.optional),
@@ -105,12 +106,14 @@ const layer = Layer.effect(
         })
         return yield* Effect.tryPromise({
           try: () =>
-            arborist.reify({
-              ...npmOptions,
-              add,
-              save: true,
-              saveType: "prod",
-            }),
+            NpmSignals.passOn(() =>
+              arborist.reify({
+                ...npmOptions,
+                add,
+                save: true,
+                saveType: "prod",
+              }),
+            ),
           catch: (cause) =>
             new InstallFailedError({
               cause,

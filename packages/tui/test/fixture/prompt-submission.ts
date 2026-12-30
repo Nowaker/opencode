@@ -131,6 +131,10 @@ export async function whileRunning(
     commands?: () => Response | Promise<Response>
     /** Receives the body of each server command the TUI runs. */
     onCommand?: (body: string) => void
+    /** Runs when the TUI shuts its plugins down. */
+    onDispose?: (api: TuiPluginApi) => void
+    /** Told, before the server answers the prompts still open, whether the exit waits for them. */
+    onExit?: (waits: boolean) => void
   },
   body: (rig: Rig) => Promise<void>,
 ) {
@@ -144,6 +148,7 @@ export async function whileRunning(
   const lookups: string[] = []
   const streams: URL[] = []
   const posts = queue<HeldPrompt>()
+  const unanswered: ((response: Response) => void)[] = []
   const reads = queue<HeldRead>()
   const loads = queue<Held>()
   const attaches = queue<URL>()
@@ -185,6 +190,7 @@ export async function whileRunning(
       const sent: Sent = await request.clone().json()
       prompts.push(sent)
       const post = withhold(url)
+      unanswered.push(post.answer)
       posts.put({ ...post.held, sent })
       return post.response
     }
@@ -228,6 +234,7 @@ export async function whileRunning(
     live.stream.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`))
   }
   const started = Promise.withResolvers<TuiPluginApi>()
+  const plugins: { api?: TuiPluginApi } = {}
   const { run } = await import("../../src/app")
   const show = async (passes = 8): Promise<string> => {
     await setup.renderOnce()
@@ -267,9 +274,12 @@ export async function whileRunning(
           async start(input) {
             for (let turns = options.slowPlugins ? 100 : 0; turns > 0; turns--) await turn()
             input.runtime.setupSlots(input.api)
+            plugins.api = input.api
             started.resolve(input.api)
           },
-          async dispose() {},
+          async dispose() {
+            if (plugins.api) options.onDispose?.(plugins.api)
+          },
         },
       }).pipe(
         Effect.provide(
@@ -354,6 +364,15 @@ export async function whileRunning(
     } finally {
       timers.release()
       api.keymap.dispatchCommand("app.exit")
+      if (options.onExit) {
+        const exit = { done: false }
+        void task.finally(() => (exit.done = true)).catch(() => {})
+        // Nothing but an answer or the held timer ends the wait, so more turns never make it look finished.
+        for (let turns = 100; turns > 0; turns--) await turn()
+        options.onExit(!exit.done)
+      }
+      // The app gives a prompt still being sent time to be stored, on a timer held here. The server ends that wait.
+      unanswered.forEach((answer) => answer(new Response(null, { status: 503 })))
       await task
     }
   } finally {
@@ -388,7 +407,7 @@ function withhold(url: URL) {
       await turn()
     },
   }
-  return { response: response.promise, held }
+  return { response: response.promise, answer: response.resolve, held }
 }
 
 // Hands withheld requests to the test in arrival order, whether the test asks before or after one arrives.

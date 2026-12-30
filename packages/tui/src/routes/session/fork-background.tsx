@@ -65,6 +65,7 @@ export function useBackgroundFork() {
       .fork({
         sessionID,
         id,
+        route: `tui:fork-in-background:${point}`,
         unsettled: point === "last-message" ? "exclude" : "settle",
         ...(point === "last-prompt" && { messageID: prompt!.id }),
       })
