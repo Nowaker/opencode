@@ -9,7 +9,18 @@ import { SessionID } from "./session-id"
 export const Wake = Schema.Literals(["turn", "queue"])
 export type Wake = typeof Wake.Type
 
-/** A bash command now running in the background, or one an earlier opencode started that this one follows from here on. */
+/** What runs in the background: a bash command, or with `tool` another tool's call that took too long to wait for. */
+const work = {
+  /** The tool, when it is not bash. `command` then says what it was asked. */
+  tool: optional(Schema.String),
+  /** When it began, in milliseconds since the epoch. */
+  startedAt: optional(NonNegativeInt),
+}
+
+/**
+ * Work now running in the background, or a bash command an earlier opencode started that this one follows from here on.
+ * `outputPath` is empty when its output is only known at its end.
+ */
 export const Started = define({
   type: "shell.background.started",
   schema: {
@@ -18,12 +29,13 @@ export const Started = define({
     callID: Schema.String,
     id: Schema.String,
     command: Schema.String,
+    ...work,
     outputPath: Schema.String,
-    reason: Schema.Literals(["requested", "timeout", "user"]),
+    /** `time`: it ran for `tool_background.after`. `stopped`: a person ended the turn while it was changing something. */
+    reason: Schema.Literals(["requested", "timeout", "user", "message", "time", "stopped"]),
     /** The longest it may run, counted from its start, or null for no limit. */
     timeoutMs: Schema.NullOr(NonNegativeInt),
     cancelToolReceipt: optional(Schema.Literal(1)),
-    startedAt: optional(NonNegativeInt),
     wake: optional(Wake),
   },
 })
@@ -54,8 +66,8 @@ export const Lines = define({
 })
 
 /**
- * A background bash command ended. `output` is the tail of what it printed; the whole output is in `outputPath`. "lost":
- * it no longer runs and nothing can say how it ended. An exit whose opencode died right after publishing it is published
+ * Background work ended. `output` is the tail of what it put out; the whole output is in `outputPath`, if it has one.
+ * "lost": a command no longer runs and nothing can say how it ended. An exit whose opencode died right after publishing it is published
  * again by the next one, under the same `id`.
  */
 export const Exited = define({
@@ -64,7 +76,11 @@ export const Exited = define({
     sessionID: SessionID,
     id: Schema.String,
     command: Schema.String,
-    status: Schema.Literals(["completed", "failed", "timeout", "cancelled", "lost"]),
+    ...work,
+    /** `unknown`: nothing waited for its end, so it may have done its work. */
+    status: Schema.Literals(["completed", "failed", "timeout", "cancelled", "lost", "unknown"]),
+    /** The turn was stopped while it ran, so its end must not start another one. */
+    turnStopped: optional(Schema.Boolean),
     reportedBy: optional(Schema.Literal("background_cancel")),
     exitCode: optional(Schema.Int),
     durationMs: NonNegativeInt,
@@ -73,6 +89,8 @@ export const Exited = define({
     wake: optional(Wake),
     outputPath: Schema.String,
     output: Schema.String,
+    /** `output` is not all of it. */
+    outputCut: optional(Schema.Boolean),
     finalLines: optional(Schema.Struct(lineBatch)),
   },
 })

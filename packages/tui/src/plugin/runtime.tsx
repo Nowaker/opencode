@@ -1,10 +1,12 @@
 import type {
   TuiMessageBlock,
   TuiPluginApi,
+  TuiQuestionsSource,
   TuiSessionOptionsSource,
   TuiPluginInstallOptions,
   TuiPluginInstallResult,
   TuiPluginStatus,
+  TuiTurnErrorSource,
 } from "@opencode-ai/plugin/tui"
 import type { TuiConfig } from "../config"
 import { createContext, createSignal, useContext, type JSX, type ParentProps } from "solid-js"
@@ -17,6 +19,8 @@ export function createPluginRuntime() {
   const slots = createSlots()
   const [blocks, setBlocks] = createSignal<ReadonlyArray<TuiMessageBlock>>([])
   const [optionSources, setOptionSources] = createSignal<ReadonlyArray<TuiSessionOptionsSource>>([])
+  const [errorSources, setErrorSources] = createSignal<ReadonlyArray<TuiTurnErrorSource>>([])
+  const [questionSources, setQuestionSources] = createSignal<ReadonlyArray<TuiQuestionsSource>>([])
 
   return {
     Slot: slots.Slot,
@@ -35,6 +39,18 @@ export function createPluginRuntime() {
       setOptionSources((list) => [...list, entry])
       return () => setOptionSources((list) => list.filter((item) => item !== entry))
     },
+    turnErrors: () => errorSources().at(-1),
+    registerTurnErrors(source: TuiTurnErrorSource) {
+      const entry = { ...source }
+      setErrorSources((list) => [...list, entry])
+      return () => setErrorSources((list) => list.filter((item) => item !== entry))
+    },
+    questions: () => questionSources().at(-1),
+    registerQuestions(source: TuiQuestionsSource) {
+      const entry = { ...source }
+      setQuestionSources((list) => [...list, entry])
+      return () => setQuestionSources((list) => list.filter((item) => item !== entry))
+    },
     update(input: { commands?: PluginRuntimeCommands; status?: ReadonlyArray<TuiPluginStatus> }) {
       if (input.commands) setCommands(input.commands)
       if (input.status) setStatus(input.status)
@@ -44,6 +60,8 @@ export function createPluginRuntime() {
       setStatus([])
       setBlocks([])
       setOptionSources([])
+      setErrorSources([])
+      setQuestionSources([])
       slots.clear()
     },
     setupSlots(api: TuiPluginApi, sidebar?: TuiConfig.Sidebar): HostSlots {

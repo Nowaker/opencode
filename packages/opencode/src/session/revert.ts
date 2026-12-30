@@ -17,6 +17,9 @@ import { MessageV2 } from "./message-v2"
 import { SessionID, MessageID, PartID } from "./schema"
 import { SessionRunState } from "./run-state"
 import { SessionSummary } from "./summary"
+import { BackgroundJob } from "@/background/job"
+import { ToolBackground } from "@/tool/background"
+import { ToolTimeout } from "@/tool/timeout"
 import { skippedSnapshot } from "./snapshot-gap"
 import { InstanceState } from "@/effect/instance-state"
 import { NamedError } from "@opencode-ai/core/util/error"
@@ -37,14 +40,15 @@ export const RevertInput = Schema.Struct({
 })
 export type RevertInput = Schema.Schema.Type<typeof RevertInput>
 
-export class NoUndoSnapshot extends Schema.TaggedErrorClass<NoUndoSnapshot>()("NoUndoSnapshot", {
+/** The files stay as they are. The message says why. */
+export class UndoRefused extends Schema.TaggedErrorClass<UndoRefused>()("UndoRefused", {
   message: Schema.String,
 }) {}
 
 export interface Interface {
   readonly revert: (
     input: RevertInput,
-  ) => Effect.Effect<Session.Info, Session.BusyError | NoUndoSnapshot | MessageHistoryState.Error>
+  ) => Effect.Effect<Session.Info, Session.BusyError | UndoRefused | MessageHistoryState.Error>
   readonly unrevert: (input: { sessionID: SessionID }) => Effect.Effect<Session.Info, Session.BusyError | MessageHistoryState.Error>
   readonly apply: (input: { sessionID: SessionID }) => Effect.Effect<Session.Info, Session.BusyError | MessageHistoryState.Error>
   readonly cleanup: (session: Session.Info) => Effect.Effect<void, MessageHistoryState.Error>
@@ -62,6 +66,7 @@ const layer = Layer.effect(
     const summary = yield* SessionSummary.Service
     const state = yield* SessionRunState.Service
     const database = yield* Database.Service
+    const jobs = yield* BackgroundJob.Service
 
     const withWritableHistory = <A, E, R>(sessionID: SessionID, work: Effect.Effect<A, E, R>) =>
       OwnerQuiescence.activity(Effect.gen(function* () {
@@ -87,6 +92,15 @@ const layer = Layer.effect(
         : rev
       yield* sessions.setRevert({ sessionID: session.id, revert: kept, summary: session.summary })
       return yield* sessions.get(session.id).pipe(Effect.orDie)
+    })
+
+    const refuse = Effect.fnUntraced(function* (sessionID: SessionID, reason: string, background?: string) {
+      const message = [reason, background].filter(Boolean).join("\n")
+      yield* events.publish(Session.Event.Error, {
+        sessionID,
+        error: new NamedError.Unknown({ message }).toObject(),
+      })
+      return yield* new UndoRefused({ message })
     })
 
     const revert = Effect.fn("SessionRevert.revert")(function* (input: RevertInput) {
@@ -172,25 +186,35 @@ const layer = Layer.effect(
       if (!rev) return session
       if (input.files === false) return yield* revertMessages(session, rev)
       if (crossesGap) {
-        const message = "No undo snapshot exists for a step in this revert. Use Revert messages to keep file changes."
-        yield* events.publish(Session.Event.Error, {
-          sessionID: input.sessionID,
-          error: new NamedError.Unknown({ message }).toObject(),
-        })
-        return yield* new NoUndoSnapshot({ message })
+        return yield* refuse(
+          input.sessionID,
+          "No undo snapshot exists for a step in this revert. Use Revert messages to keep file changes.",
+        )
       }
 
+      // Before the files are read: a command that goes on would write over what this puts back.
+      const calls = jobsIn(all, rev)
+      const changing = ToolBackground.changing(input.sessionID, calls)
+      if (changing.length)
+        return yield* refuse(
+          input.sessionID,
+          `No file was changed, because this still runs in the background and may change files: ${named(changing)}. Undo again once it has ended, or use Revert messages to keep file changes.`,
+        )
+      const background = yield* ToolBackground.stopUndone(jobs, input.sessionID, calls)
+      if (background.stuck.length)
+        return yield* refuse(
+          input.sessionID,
+          `No file was changed, because this command did not stop within ${ToolTimeout.format(background.wait)} and could write over them: ${named(background.stuck)}. Undo again once it has ended, or use Revert messages to keep file changes.`,
+          backgroundNotice(background),
+        )
       rev.snapshot = session.revert?.snapshot ?? (yield* snap.track(input.sessionID))
       // Empty means it failed, undefined that snapshots are off. Without it nothing could bring the current files back.
-      if (rev.snapshot === "" && patches.length) {
-        const message =
-          "No undo snapshot could be taken of the current files, so no file was changed. Use Revert messages to keep file changes."
-        yield* events.publish(Session.Event.Error, {
-          sessionID: input.sessionID,
-          error: new NamedError.Unknown({ message }).toObject(),
-        })
-        return yield* new NoUndoSnapshot({ message })
-      }
+      if (rev.snapshot === "" && patches.length)
+        return yield* refuse(
+          input.sessionID,
+          "No undo snapshot could be taken of the current files, so no file was changed. Use Revert messages to keep file changes.",
+          backgroundNotice(background),
+        )
       const last: Step | undefined = steps.at(-1)
       if (outside) starts.push({ hash: last?.end ?? last?.start ?? "", step: 0 })
       const result = yield* snap.revert(
@@ -204,7 +228,7 @@ const layer = Layer.effect(
             }
           : undefined,
       )
-      yield* report(input.sessionID, "Undo", result)
+      yield* report(input.sessionID, "Undo", result, backgroundNotice(background))
       if (rev.snapshot) rev.diff = yield* snap.diff(rev.snapshot)
       const index = all.findIndex((msg) => msg.info.id === rev.messageID)
       const range = index < 0 ? [] : all.slice(index)
@@ -228,8 +252,13 @@ const layer = Layer.effect(
       return yield* sessions.get(input.sessionID).pipe(Effect.orDie)
     })
 
-    const report = Effect.fnUntraced(function* (sessionID: SessionID, action: "Undo" | "Redo", result: Snapshot.Undone) {
-      const notice = result.undo && takenAway(action, result.undo)
+    const report = Effect.fnUntraced(function* (
+      sessionID: SessionID,
+      action: "Undo" | "Redo",
+      result: Snapshot.Undone,
+      background?: string,
+    ) {
+      const notice = [result.undo && takenAway(action, result.undo), background].filter(Boolean).join("\n")
       if (!result.kept.length) {
         if (notice) yield* events.publish(TuiEvent.ToastShow, { message: notice, variant: "info", duration: 10_000 })
         return
@@ -323,7 +352,7 @@ const layer = Layer.effect(
     })
 
     return Service.of({
-      revert: (input) => withWritableHistory(input.sessionID, revert(input)),
+      revert: (input) => withWritableHistory(input.sessionID, Effect.scoped(revert(input))),
       unrevert: (input) => withWritableHistory(input.sessionID, unrevert(input)),
       apply: (input) => withWritableHistory(input.sessionID, apply(input)),
       cleanup: (session) => withWritableHistory(session.id, cleanup(session)),
@@ -333,6 +362,36 @@ const layer = Layer.effect(
 
 const patchesIn = (messages: SessionV1.WithParts[]): Snapshot.Patch[] =>
   messages.flatMap((msg) => msg.parts.filter((part) => part.type === "patch"))
+
+/** The jobs of the calls a revert to `rev` takes back. */
+function jobsIn(messages: SessionV1.WithParts[], rev: NonNullable<Session.Info["revert"]>): Set<string> {
+  const index = messages.findIndex((msg) => msg.info.id === rev.messageID)
+  const parts = index < 0 ? [] : messages.slice(index).flatMap((msg) => msg.parts)
+  return new Set(
+    parts.slice(Math.max(0, parts.findIndex((part) => part.id === rev.partID))).flatMap((part) => {
+      const id: unknown = part.type === "tool" && part.state.status !== "pending" ? part.state.metadata?.jobId : undefined
+      return typeof id === "string" ? [id] : []
+    }),
+  )
+}
+
+type Named = Pick<ToolBackground.Running, "tool" | "command">
+
+const named = (calls: readonly Named[]) =>
+  calls
+    .slice(0, 3)
+    .map(({ tool, command }) => {
+      const text = tool === "bash" ? command : `${tool} ${command}`
+      return text.length > 60 ? `${text.slice(0, 59)}…` : text
+    })
+    .join(", ") + (calls.length > 3 ? ` and ${calls.length - 3} more` : "")
+
+function backgroundNotice(background: { readonly stopped: readonly Named[]; readonly left: readonly Named[] }) {
+  return [
+    ...(background.stopped.length ? [`Undo stopped in the background: ${named(background.stopped)}`] : []),
+    ...(background.left.length ? [`Still running in the background: ${named(background.left)}`] : []),
+  ].join("\n")
+}
 
 const count = (files: number) => (files === 1 ? "1 file" : `${files} files`)
 
@@ -357,6 +416,7 @@ export const node = LayerNode.make({
     EventV2Bridge.node,
     SessionSummary.node,
     SessionRunState.node,
+    BackgroundJob.node,
   ],
 })
 

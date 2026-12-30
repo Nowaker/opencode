@@ -45,7 +45,7 @@ import type { SystemError } from "bun"
 import type { Provider } from "@/provider/provider"
 import { Effect, Option, Schema } from "effect"
 import { SqlErrorMessage } from "./sql-error"
-import type { SessionAbort } from "./abort"
+import { SessionAbort } from "./abort"
 import { createPartCache, type Admission } from "./message-part-cache"
 
 /** Error shape thrown by Bun's fetch() when gzip/br decompression fails mid-stream */
@@ -189,6 +189,7 @@ function buildUserInfo(row: typeof MessageTable.$inferSelect): Info {
     vibeterm: d.vibeterm,
     promptOrigin,
     ...(d.promptOptions === undefined ? {} : { promptOptions: d.promptOptions }),
+    ...(typeof d.noReply === "boolean" && { noReply: d.noReply }),
     time: d.time,
     format: d.format,
     summary: d.summary,
@@ -547,11 +548,30 @@ export const NEVER_RUN_COMMAND = "Never run: an older OpenCode dropped this comm
 export const MAYBE_RUN_COMMAND = "An older OpenCode started this command and lost track of it. It may have run: check before sending it again."
 export const NEVER_RUN_COMPACTION = "Not run: an older OpenCode dropped this compaction."
 
+function stillRunning(metadata: Record<string, any> | undefined) {
+  if (metadata?.background !== true || typeof metadata.jobId !== "string") return
+  // A subagent's job is named after its session, and ends with the turn that is stopped.
+  if (!/^(bash|job)_/.test(metadata.jobId)) return
+  const output = typeof metadata.outputPath === "string" ? ` Output is being written to: ${metadata.outputPath}` : ""
+  return `Tool execution aborted, but its work is still running in the background as ${metadata.jobId}: do not start it again. You will be notified when it ends.${output}`
+}
+
+/**
+ * What the model reads of a call the end of its step cut off. Work that had already moved to the background goes on
+ * without the call, unless the whole engine is going away.
+ */
+export const interruptedCall = Effect.fnUntraced(function* (part: SessionV1.ToolPart | undefined) {
+  const run = yield* SessionAbort.Current
+  if (!part || part.state.status === "pending" || run?.metadata?.cause === "dispose")
+    return INTERRUPTED_CALL
+  return stillRunning(part.state.metadata) ?? INTERRUPTED_CALL
+})
+
 /** What an interrupted call had put out so far, which alone would look like its whole result. */
 export function interruptedOutput(state: SessionV1.ToolStateError) {
   const output: unknown = state.metadata?.interrupted === true ? state.metadata.output : undefined
   if (typeof output !== "string") return
-  return state.error === INTERRUPTED_CALL ? `${output}\n\n${INTERRUPTED_CALL}` : output
+  return [INTERRUPTED_CALL, stillRunning(state.metadata)].includes(state.error) ? `${output}\n\n${state.error}` : output
 }
 
 /** Whether the step ended before the model had finished it. */
@@ -1135,6 +1155,31 @@ export const get = Effect.fn("MessageV2.get")(function* (input: { sessionID: Ses
   }
 })
 
+export const getUserText = Effect.fn("MessageV2.getUserText")(function* (input: { sessionID: SessionID; messageID: MessageID }) {
+  const { db } = yield* Database.Service
+  const row = yield* db
+    .select(projectedMessageColumns)
+    .from(MessageTable)
+    .where(and(eq(MessageTable.id, input.messageID), eq(MessageTable.session_id, input.sessionID)))
+    .get()
+    .pipe(Effect.orDie)
+  if (!row) return
+  const message = info(row, false)
+  if (message.role !== "user") return
+  const rows = yield* db
+    .select(partColumns)
+    .from(PartTable)
+    .where(and(
+      eq(PartTable.message_id, input.messageID),
+      eq(PartTable.session_id, input.sessionID),
+      sql`case when json_valid(${PartTable.data}) then json_extract(${PartTable.data}, '$.type') = 'text' end`,
+    ))
+    .orderBy(PartTable.id)
+    .all()
+    .pipe(Effect.orDie)
+  return { info: message, parts: rows.map((row) => partCache.read(row, "evict")) }
+})
+
 export function ownedCompactionPart(parts: readonly Part[]) {
   return parts.find((part): part is CompactionPart =>
     part.type === "compaction" && part.continuation_message_id !== undefined,
@@ -1153,15 +1198,11 @@ export function isCompactionNote(part: Part) {
   return part.type === "text" && part.metadata?.compaction_note === true
 }
 
-/** Drops every compaction that failed, its request with its attempt: neither says anything about the conversation. */
+/** Drops unpublished and failed compactions from model history, not from the pending task scan. */
 export function withoutFailedCompactions(msgs: WithParts[]) {
-  const failed = new Set(
-    msgs.flatMap((msg) =>
-      msg.info.role === "assistant" && msg.info.summary && msg.info.error ? [msg.info.id, msg.info.parentID] : [],
-    ),
-  )
-  for (const msg of msgs)
-    if (msg.info.role === "assistant" && msg.info.summary && !msg.info.error) failed.delete(msg.info.parentID)
+  const attempts = msgs.flatMap(({ info }) => info.role === "assistant" && info.summary ? [info] : [])
+  const failed = new Set(attempts.flatMap((info) => info.error || !info.finish ? [info.id, info.parentID] : []))
+  for (const info of attempts) if (info.finish && !info.error) failed.delete(info.parentID)
   return failed.size === 0 ? msgs : msgs.filter((msg) => !failed.has(msg.info.id))
 }
 
@@ -1478,7 +1519,7 @@ function ranSubtask({ info, parts }: WithParts, msgs: readonly WithParts[], find
 // The user messages after the newest assistant message: prompts and notes no step has read yet. Notices are left
 // out, since the model never sees them.
 export function unread(msgs: WithParts[]) {
-  const reader = msgs.findLastIndex((msg) => msg.info.role === "assistant")
+  const reader = msgs.findLastIndex(({ info }) => info.role === "assistant" && (!info.summary || info.finish || info.error))
   return msgs.slice(reader + 1).filter((msg) => msg.info.role === "user" && !isNotice(msg))
 }
 
@@ -1494,6 +1535,7 @@ export function answered(msgs: WithParts[], messageID: string) {
   const byID = new Map(msgs.map((msg) => [msg.info.id, msg.info]))
   return msgs.some(({ info }) => {
     if (info.role !== "assistant") return false
+    if (info.summary && !info.finish && !info.error) return false
     const reads = (!info.summary && byID.get(info.parentID)) || info
     return reads.id === target.id || isAfter(reads, target)
   })

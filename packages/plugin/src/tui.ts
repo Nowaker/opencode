@@ -732,23 +732,183 @@ export type TuiSessionOptionRow = {
   /** Differs from what the session gets without anyone choosing. */
   changed: boolean
   editable: boolean
-  choices?: { value: string; label: string }[]
+  /** `detail` says what a choice comes to that has no value of its own, such as `inherit`; shown dimmed behind the label. */
+  choices?: { value: string; label: string; detail?: string }[]
   details?: { label: string; value: string }[]
 }
 
-export type TuiSessionOptions = { sessionID: string | null; rows: TuiSessionOptionRow[] }
+export type TuiSessionModelDefaultProfile = { agent: string | null; model: string; variant: string | null }
+
+export type TuiSessionModelDefaultRow = {
+  key: "session.spawnModel"
+  stored: TuiSessionModelDefaultProfile | null
+  resolved: { profile: TuiSessionModelDefaultProfile | null; label: string; source: { kind: string; label: string } }
+  agents: readonly { id: string; label: string }[]
+  models: readonly { id: string; label: string; variants: readonly string[] }[]
+}
+
+export type TuiSessionModelDefaultWrite = {
+  sessionID: string
+  key: TuiSessionModelDefaultRow["key"]
+  ifOwnerEpoch: string
+  ifRevision: string
+  value: TuiSessionModelDefaultProfile | null
+}
+
+export type TuiSessionModelDefaultReply =
+  | { kind: "ready"; catalog: TuiSessionOptions }
+  | { kind: "conflict"; error: "stale_revision" | "owner_changed"; catalog?: TuiSessionOptions }
+
+export type TuiSubtaskTarget = { kind: "category" | "agent"; name: string }
+/** `model` is "provider/model"; a null `variant` is the model's own default. */
+export type TuiSubtaskModelPick = { model: string; variant: string | null }
+
+export type TuiSubtaskModelRow = TuiSubtaskTarget & {
+  /** What the row runs on without a pick; a null `model` is opencode's default model. */
+  setting: { model: string | null; variant: string | null }
+  pick: TuiSubtaskModelPick | null
+  /** False: this machine cannot run the pick, so the row runs on its setting; `pickReason` is a short code for why. */
+  pickUsable: boolean
+  pickReason?: string
+  /** Why no task can start on the row right now. */
+  unavailable?: string
+}
+
+export type TuiSubtaskModels = {
+  kind: "ready"
+  ownerEpoch: string
+  /** Of the saved picks and of which rows are listed: a write names the one its choice was made from. */
+  revision: string
+  rows: readonly TuiSubtaskModelRow[]
+  models: readonly { id: string; label: string; variants: readonly string[] }[]
+  /** Picks saved for names the owner does not list. */
+  otherPicks: number
+  /** Why picks do not count in this session at all. */
+  notApplied?: string
+}
+
+/** One pick for all of `targets`, or their picks dropped with null; "all" only drops, picks for unlisted names too. */
+export type TuiSubtaskModelsWrite = {
+  sessionID: string
+  key: "session.subtaskModels"
+  ifOwnerEpoch: string
+  ifRevision: string
+  targets: readonly TuiSubtaskTarget[] | "all"
+  pick: TuiSubtaskModelPick | null
+}
+
+export type TuiSessionOptions = {
+  sessionID: string | null
+  rows: TuiSessionOptionRow[]
+  extensions?: {
+    modelDefaults?: {
+      version: 1
+      state:
+        | { kind: "unsupported"; reason: string }
+        | { kind: "ready"; ownerEpoch: string; revision: string; rows: readonly TuiSessionModelDefaultRow[] }
+    }
+    subtaskModels?: {
+      version: 1
+      state: { kind: "unsupported"; reason: string } | TuiSubtaskModels
+      /** After a write: how many picks it really changed. */
+      changed?: number
+    }
+  }
+  /** Which options this machine knows to be customized, by row key; supplied by a local options source only. */
+  advanced?: { readonly customized: Readonly<Partial<Record<string, "active" | "muted">>> }
+}
 
 /** Where the prompt's advanced options modal reads its session rows. Without one, it shows the prompt's own options only. */
 export type TuiSessionOptionsSource = {
+  /** Older sources reject a home target's directory. Send it only after they opt in. */
+  supportsHomeDirectory?: true
   /** A home prompt has no `sessionID` and names the agent and model it will start on. Undefined: nothing to show. */
-  read: (target: { sessionID?: string; agent?: string; model?: string; variant?: string }) => Promise<TuiSessionOptions | undefined>
+  read: (target: { sessionID?: string; agent?: string; model?: string; variant?: string; directory?: string }) => Promise<TuiSessionOptions | undefined>
   /** Sets one editable session row and answers the new options; a refusal rejects with a message to show. */
   write?: (input: { sessionID: string; key: string; value: string }) => Promise<TuiSessionOptions | undefined>
+  readModelDefaults?: (input: { sessionID: string }) => Promise<TuiSessionOptions | undefined>
+  writeModelDefault?: (input: TuiSessionModelDefaultWrite) => Promise<TuiSessionModelDefaultReply>
+  /** The models the session picked for its subtasks, as `extensions.subtaskModels`. */
+  readSubtaskModels?: (input: { sessionID: string }) => Promise<TuiSessionOptions | undefined>
+  writeSubtaskModels?: (input: TuiSubtaskModelsWrite) => Promise<TuiSessionModelDefaultReply>
 }
 
 export type TuiSessionOptionsApi = {
   /** The newest registration wins; disposing it restores the one before. */
   register: (source: TuiSessionOptionsSource) => () => void
+}
+
+/** A failed turn, or an error opencode reports without a message. */
+export type TuiTurnErrorInput = {
+  sessionID?: string
+  messageID?: string
+  providerID?: string
+  modelID?: string
+  /** The error as stored: its `name`, and `data` with the message and whatever else came with it. */
+  error: { name: string; data?: unknown }
+  /** The session's newest turn, with nothing after it. The card is described again when that ends. */
+  newest: boolean
+  /** Aborts when the card leaves the screen or is described again; a later answer is ignored after that. */
+  signal: AbortSignal
+}
+
+export type TuiTurnErrorAction = { id: string; label: string }
+
+export type TuiTurnErrorCard = {
+  /** What went wrong, on one line. */
+  title: string
+  /** What happens next. */
+  next?: string
+  /** The provider's request ID, copied on a click once the details are open. */
+  requestID?: string
+  /** The complete error, shown as written. Called once, when the user first opens, copies or searches it. */
+  details: () => string
+  /** Shown before "details"; a click hands the ID to `act`. */
+  actions?: TuiTurnErrorAction[]
+}
+
+/** Words for the card of a failed turn. Without a source, opencode shows the error's own first sentence. */
+export type TuiTurnErrorSource = {
+  /**
+   * Called once per card and again when its input, the stored error included, changes, never on a repaint. It answers synchronously; `change`
+   * replaces the answer later, until `input.signal` aborts.
+   */
+  describe: (input: TuiTurnErrorInput, change: (card: TuiTurnErrorCard) => void) => TuiTurnErrorCard
+  act?: (input: { sessionID: string; messageID: string; actionID: string }) => void
+}
+
+export type TuiTurnErrorsApi = {
+  /** The newest registration wins; disposing it restores the one before. */
+  register: (source: TuiTurnErrorSource) => () => void
+}
+
+export type TuiQuestionState = "open" | "answered" | "denied" | "dismissed" | "withdrawn"
+
+/**
+ * By request ID, then by question number, counted from 1 as the list shows it (`Q2`). A request that asked one
+ * question has only number 1. `mark` is a short text, such as an emoji, drawn in front of the question.
+ */
+export type TuiQuestionStates = Readonly<
+  Record<string, Readonly<Record<number, { readonly state: TuiQuestionState; readonly mark?: string }>>>
+>
+
+/** Says what became of the questions listed at the end of answers. Without one, the lists show as written. */
+export type TuiQuestionsSource = {
+  /**
+   * Called while the session on screen shows question lists, with the request IDs in them, and again when they change.
+   * `update` may be called any number of times: an ID or number it leaves out keeps what is shown, and one never
+   * reported stays as written. Must return at once and do no I/O itself. The returned function ends the watch; an
+   * `update` after that is ignored.
+   */
+  watch: (
+    target: { sessionID: string; ids: readonly string[] },
+    update: (states: TuiQuestionStates) => void,
+  ) => () => void
+}
+
+export type TuiQuestionsApi = {
+  /** The newest registration wins; disposing it restores the one before. */
+  register: (source: TuiQuestionsSource) => () => void
 }
 
 export type TuiActivityEvent = {
@@ -782,6 +942,8 @@ export type TuiPluginApi = {
   click: TuiClick
   blocks: TuiMessageBlocks
   sessionOptions: TuiSessionOptionsApi
+  turnErrors: TuiTurnErrorsApi
+  questions: TuiQuestionsApi
   keys: TuiKeys
   keymap: TuiKeymap
   mode: TuiModeApi

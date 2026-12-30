@@ -1,26 +1,33 @@
 import { Account } from "@/account/account"
 import { Agent } from "@/agent/agent"
 import { BackgroundJob } from "@/background/job"
+import { ToolBackground } from "@/tool/background"
 import { Config } from "@/config/config"
 import { InstanceState } from "@/effect/instance-state"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { MCP } from "@/mcp"
 import { Project } from "@/project/project"
+import { BackgroundTask } from "@/session/background-task"
+import { SessionPrompt } from "@/session/prompt"
 import { Session } from "@/session/session"
+import { SessionStatus } from "@/session/status"
 import type { SessionID } from "@/session/schema"
 import { ToolJsonSchema } from "@/tool/json-schema"
 import { ToolRegistry } from "@/tool/registry"
 import { ShellJobRecord } from "@/tool/shell/job-record"
 import { ShellID } from "@/tool/shell/id"
 import { Worktree } from "@/worktree"
+import { Database } from "@opencode-ai/core/database/database"
 import { Effect, Option } from "effect"
 import * as HttpServerResponse from "effect/unstable/http/HttpServerResponse"
 import { HttpApiBuilder, HttpApiError } from "effect/unstable/httpapi"
 import { InstanceHttpApi } from "../api"
+import { ConflictError } from "../errors"
 import {
   BackgroundCancelQuery,
   ConsoleSwitchPayload,
   SessionListQuery,
+  StopLeftPayload,
   ToolListQuery,
   WorktreeApiError,
 } from "../groups/experimental"
@@ -43,6 +50,8 @@ export const experimentalHandlers = HttpApiBuilder.group(InstanceHttpApi, "exper
     const sessions = yield* Session.Service
     const background = yield* BackgroundJob.Service
     const flags = yield* RuntimeFlags.Service
+    const subagents = { sessions, status: yield* SessionStatus.Service, db: (yield* Database.Service).db }
+    const { cancel } = yield* SessionPrompt.Service
 
     const capabilities = Effect.fn("ExperimentalHttpApi.capabilities")(function* () {
       return { backgroundSubagents: flags.experimentalBackgroundSubagents }
@@ -183,21 +192,53 @@ export const experimentalHandlers = HttpApiBuilder.group(InstanceHttpApi, "exper
       params: { jobID: string }
       query: typeof BackgroundCancelQuery.Type
     }) {
-      const sessionID = ctx.query.toolResultForSessionID
+      const { toolResultForSessionID, requestedBySessionID } = ctx.query
+      const sessionID = toolResultForSessionID ?? requestedBySessionID
+      const backgroundCall = (job: BackgroundJob.Info) =>
+        (job.type === ShellID.ToolID || job.type === ToolBackground.JOB_TYPE) && job.metadata?.background === true
+      if (toolResultForSessionID === undefined && requestedBySessionID !== undefined) {
+        // A fork copies the call with the ID of its command or background work, which stays with the session that ran it.
+        const job = yield* background.get(ctx.params.jobID)
+        if (job?.status === "running" && backgroundCall(job) && job.metadata?.parentSessionId !== requestedBySessionID)
+          return yield* new ConflictError({ message: "The call belongs to another session" })
+      }
       const stopped = yield* background.cancel(
         ctx.params.jobID,
         sessionID === undefined
           ? undefined
           : {
-              source: "background_cancel",
-              matches: (job) =>
-                job.type === ShellID.ToolID && job.metadata?.background === true && job.metadata.parentSessionId === sessionID,
+              ...(toolResultForSessionID === undefined ? {} : { source: "background_cancel" }),
+              matches: (job) => backgroundCall(job) && job.metadata?.parentSessionId === sessionID,
             },
       )
       if (stopped?.type !== ShellID.ToolID) return stopped !== undefined
       // A command that could not be ended yet, or had ended by itself, is reported to its session when it is over.
       const info = yield* ShellJobRecord.find(stopped.id)
       return info === undefined || info.ended?.status === "cancelled"
+    })
+
+    const sessionRunning = Effect.fn("ExperimentalHttpApi.sessionRunning")(function* (ctx: {
+      params: { sessionID: SessionID }
+    }) {
+      return [
+        ...(yield* ToolBackground.running(background, ctx.params.sessionID)),
+        ...(yield* BackgroundTask.running(subagents, ctx.params.sessionID)),
+      ]
+    })
+
+    const sessionStopLeft = Effect.fn("ExperimentalHttpApi.sessionStopLeft")(function* (ctx: {
+      params: { sessionID: SessionID }
+      payload: typeof StopLeftPayload.Type | void
+    }) {
+      const calls = ctx.payload?.calls && new Set(ctx.payload.calls)
+      const stopped = yield* Effect.all(
+        [
+          ToolBackground.stopLeft(background, ctx.params.sessionID, calls),
+          calls ? BackgroundTask.stop({ ...subagents, cancel }, ctx.params.sessionID, calls) : Effect.succeed([]),
+        ],
+        { concurrency: "unbounded" },
+      )
+      return stopped.flat()
     })
 
     const resource = Effect.fn("ExperimentalHttpApi.resource")(function* () {
@@ -217,6 +258,8 @@ export const experimentalHandlers = HttpApiBuilder.group(InstanceHttpApi, "exper
       .handle("worktreeReset", worktreeReset)
       .handle("session", session)
       .handle("sessionBackground", sessionBackground)
+      .handle("sessionRunning", sessionRunning)
+      .handle("sessionStopLeft", sessionStopLeft)
       .handle("backgroundCancel", backgroundCancel)
       .handle("resource", resource)
   }),

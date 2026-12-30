@@ -16,8 +16,13 @@ export interface Call {
   readonly hold: <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>
 }
 
+/** A call that was told to stop and is no longer waited for, so nothing knows what it did. */
+export class Ended extends Error {
+  override readonly name: string = "ToolCallEnded"
+}
+
 /** The call was ended at its limit. */
-export class ExceededError extends Error {
+export class ExceededError extends Ended {
   override readonly name = "ToolTimeoutExceededError"
 
   constructor(limitMs: number, limit: Limit) {
@@ -75,7 +80,8 @@ export function resolve(input: {
  * limit elapses is ended the way an abort ends it: its signal aborts, its fiber
  * is interrupted, and the returned promise rejects with the limit and its
  * source without waiting for the tool to notice. An abort of `parent` is
- * forwarded to the call's signal and otherwise left to the tool, as before.
+ * forwarded to the call's signal and otherwise left to the tool, as before,
+ * unless its reason is `Ended`: that ends the call as its limit does.
  */
 export function run<A, E>(
   limit: Limit,
@@ -83,13 +89,25 @@ export function run<A, E>(
   fork: (call: Call) => Fiber.Fiber<A, E>,
 ): Promise<A> {
   const controller = new AbortController()
-  const forward = () => controller.abort(parent?.reason)
+  const expired = Promise.withResolvers<never>()
+  const running = { fiber: undefined as Fiber.Fiber<A, E> | undefined }
+  const end = (error: Error) => {
+    controller.abort(error)
+    if (running.fiber) Effect.runFork(Fiber.interrupt(running.fiber))
+    expired.reject(error)
+  }
+  const forward = () => {
+    const reason: unknown = parent?.reason
+    if (reason instanceof Ended) return end(reason)
+    controller.abort(reason)
+  }
   if (parent?.aborted) forward()
   parent?.addEventListener("abort", forward, { once: true })
   const join = (fiber: Fiber.Fiber<A, E>) => Effect.runPromise(Fiber.join(fiber))
   const limitMs = limit.ms
   if (limitMs === false) {
-    return join(fork({ signal: controller.signal, hold: (effect) => effect })).finally(() =>
+    running.fiber = fork({ signal: controller.signal, hold: (effect) => effect })
+    return Promise.race([join(running.fiber), expired.promise]).finally(() =>
       parent?.removeEventListener("abort", forward),
     )
   }
@@ -99,16 +117,11 @@ export function run<A, E>(
     started: Date.now(),
     holds: 0,
     timer: undefined as ReturnType<typeof setTimeout> | undefined,
-    fiber: undefined as Fiber.Fiber<A, E> | undefined,
   }
-  const expired = Promise.withResolvers<never>()
   const arm = () => {
     state.started = Date.now()
     state.timer = setTimeout(() => {
-      const error = new ExceededError(limitMs, limit)
-      controller.abort(error)
-      if (state.fiber) Effect.runFork(Fiber.interrupt(state.fiber))
-      expired.reject(error)
+      end(new ExceededError(limitMs, limit))
     }, state.remaining)
   }
   const pause = () => {
@@ -123,7 +136,7 @@ export function run<A, E>(
   }
   // Armed before forking: the fiber may reach `hold` synchronously, and pausing must find the timer.
   arm()
-  state.fiber = fork({
+  running.fiber = fork({
     signal: controller.signal,
     hold: (effect) =>
       Effect.acquireUseRelease(
@@ -133,7 +146,7 @@ export function run<A, E>(
       ),
   })
 
-  return Promise.race([join(state.fiber), expired.promise]).finally(() => {
+  return Promise.race([join(running.fiber), expired.promise]).finally(() => {
     clearTimeout(state.timer)
     parent?.removeEventListener("abort", forward)
   })

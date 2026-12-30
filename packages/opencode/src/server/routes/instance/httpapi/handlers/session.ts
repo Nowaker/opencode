@@ -25,6 +25,8 @@ import { SessionArchive } from "@/session/archive"
 import { MachineProvenance } from "@/session/machine-provenance"
 import { SessionSummary } from "@/session/summary"
 import { Todo } from "@/session/todo"
+import { SessionRuntime } from "@/session/runtime"
+import { Busy } from "@/busy"
 import { MessageID, SessionID } from "@/session/schema"
 import { NamedError } from "@opencode-ai/core/util/error"
 import { Cause, Deferred, Effect, Exit, Option, Schema, Scope } from "effect"
@@ -80,11 +82,17 @@ const decodeExactAbort = Schema.decodeUnknownOption(ExactAbortPayload, { onExces
 const preservationUnavailable = () =>
   new ServiceUnavailableError({ message: "Session cybersec preservation owner unavailable" })
 
+// MessageV2 gives every message and part all of its keys, absent ones as undefined, to keep object shapes few. The
+// success schema would encode those as null, which no client's types allow.
+function withoutAbsent<T extends object>(value: T): T {
+  return Object.fromEntries(Object.entries(value).filter(([, field]) => field !== undefined)) as T
+}
+
 function projectHistory(message: SessionV1.WithParts): SessionV1.WithParts {
-  if (message.info.role !== "user") return message
-  const promptOrigin = MessageV2.storedPromptOrigin(message.info)
-  if (!promptOrigin && message.info.promptOrigin === undefined) return message
-  return { ...message, info: { ...message.info, promptOrigin } }
+  const info = message.info.role === "user"
+    ? { ...message.info, promptOrigin: MessageV2.storedPromptOrigin(message.info) }
+    : message.info
+  return { info: withoutAbsent(info), parts: message.parts.map(withoutAbsent) }
 }
 
 export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", (handlers) =>
@@ -162,6 +170,12 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
     const todo = Effect.fn("SessionHttpApi.todo")(function* (ctx: { params: { sessionID: SessionID } }) {
       yield* requireSession(ctx.params.sessionID)
       return yield* todoSvc.get(ctx.params.sessionID)
+    })
+
+    const runtime = Effect.fn("SessionHttpApi.runtime")(function* (ctx: { params: { sessionID: SessionID } }) {
+      yield* requireSession(ctx.params.sessionID)
+      const since = Busy.since(ctx.params.sessionID, "session.turn")
+      return yield* SessionRuntime.read(ctx.params.sessionID, since === undefined ? undefined : { since, now: Date.now() })
     })
 
     const diff = Effect.fn("SessionHttpApi.diff")(function* (ctx: {
@@ -609,7 +623,7 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       yield* requireSession(ctx.params.sessionID)
       return yield* revertSvc.revert({ sessionID: ctx.params.sessionID, ...ctx.payload }).pipe(
         SessionError.mapBusy,
-        Effect.catchTag("NoUndoSnapshot", () => Effect.fail(new HttpApiError.BadRequest({}))),
+        Effect.catchTag("UndoRefused", () => Effect.fail(new HttpApiError.BadRequest({}))),
         SessionError.mapProtectedHistory,
       )
     })
@@ -810,6 +824,7 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       )
       .handle("children", children)
       .handle("todo", todo)
+      .handle("runtime", runtime)
       .handle("diff", diff)
       .handle("messages", messages)
       .handle("message", message)

@@ -146,6 +146,8 @@ const layer = Layer.effect(
             // Plugins are untyped at runtime; anything but a positive number or `false` declares nothing.
             timeout:
               def.timeout === false || (typeof def.timeout === "number" && def.timeout > 0) ? def.timeout : undefined,
+            readOnly: def.readOnly === true,
+            background: def.background === false ? false : undefined,
             execute: (args, toolCtx) =>
               Effect.gen(function* () {
                 // Built-in tools decode through their Schema in Tool.wrap; plugin tools must get the same
@@ -157,11 +159,13 @@ const layer = Layer.effect(
                   )
                 const input = parsed ? parsed.data : args
                 const bridge = yield* EffectBridge.make()
+                const callID = toolCtx.callID
                 let acceptingMetadata = true
                 let updates = Promise.resolve()
                 const pluginCtx: PluginToolContext = {
                   ...toolCtx,
                   ask: (req) => bridge.promise(toolCtx.ask(req)),
+                  waitForPerson: (work) => bridge.promise((toolCtx.hold ?? ((effect) => effect))(Effect.promise(work))),
                   // The SDK callback returns void. Run the effects in call order
                   // without making the plugin wait for each persistence round trip.
                   metadata: (update) => {
@@ -176,6 +180,26 @@ const layer = Layer.effect(
                   },
                   directory: ctx.directory,
                   worktree: ctx.worktree,
+                  ...(def.taskModelDefault === 2 && callID !== undefined && ({
+                    taskModelDefault: {
+                      version: 2,
+                      resolve: (target) =>
+                        bridge.promise(
+                          plugin.trigger<"experimental.task.modelPick.resolve">(
+                            "experimental.task.modelPick.resolve",
+                            {
+                              version: 2,
+                              sessionID: toolCtx.sessionID,
+                              messageID: toolCtx.messageID,
+                              callID,
+                              agent: toolCtx.agent,
+                              target,
+                            },
+                            {},
+                          ),
+                        ).then((output) => output.pick),
+                    },
+                  } satisfies Pick<PluginToolContext, "taskModelDefault">)),
                 }
                 const execute = async () => {
                   try {
@@ -282,6 +306,13 @@ const layer = Layer.effect(
           tool.plan,
         ])
           def.readOnly = true
+
+        // The model goes on from what these return: an answer, its own list, a file as it now is.
+        for (const def of [tool.invalid, tool.question, tool.todo, tool.plan, tool.edit, tool.write, tool.patch])
+          def.background = false
+        // A plugin's own version of one of them is the same to the model.
+        for (const def of custom)
+          def.background ??= Object.values(tool).find((builtin) => builtin.id === def.id)?.background
 
         return {
           custom,
@@ -397,6 +428,7 @@ const layer = Layer.effect(
             timeout: tool.timeout,
             callTimeout: tool.callTimeout,
             readOnly: tool.readOnly,
+            background: tool.background,
           }
         }),
         { concurrency: "unbounded" },

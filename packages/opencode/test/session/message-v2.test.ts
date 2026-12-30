@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { createXai } from "@ai-sdk/xai"
+import { Effect } from "effect"
 import { APICallError, generateText, type ModelMessage } from "ai"
 import { owedContinuation } from "../../src/session/compaction-continuation"
 import { MessageV2 } from "../../src/session/message-v2"
@@ -1906,6 +1907,27 @@ describe("session.message-v2.toModelMessage", () => {
   })
 })
 
+describe("session.message-v2.interruptedCall", () => {
+  const cutOff = (tool: string, jobId: string) => {
+    const part = {
+      id: "prt_cut",
+      sessionID: "ses_cut",
+      messageID: "msg_cut",
+      type: "tool",
+      callID: "call_cut",
+      tool,
+      state: { status: "running", input: {}, metadata: { background: true, jobId }, time: { start: 0 } },
+    } as unknown as SessionV1.ToolPart
+    return Effect.runSync(MessageV2.interruptedCall(part))
+  }
+
+  test("a moved command or call goes on, while a promoted subagent has ended with the turn", () => {
+    expect(cutOff("bash", "bash_1")).toContain("still running in the background as bash_1")
+    expect(cutOff("task", "job_1")).toContain("still running in the background as job_1")
+    expect(cutOff("task", "ses_child")).toBe(MessageV2.INTERRUPTED_CALL)
+  })
+})
+
 describe("session.message-v2.boundImages", () => {
   const image = (mib: number, filename: string): ModelMessage => ({
     role: "user",
@@ -2719,17 +2741,19 @@ describe("session.message-v2.answered", () => {
     expect(MessageV2.answered([at(userInfo("msg_other"), 1)], "msg_gone")).toBe(true)
   })
 
-  test("a summary answers every prompt stored before it, though its parent is the older compaction marker", () => {
-    const summary = { ...assistantInfo("msg_summary", "msg_marker"), summary: true } as SessionV1.Assistant
-    const history = [
-      at(userInfo("msg_marker"), 1),
-      at(userInfo("msg_summarized"), 2),
-      at(summary, 3),
-      at(userInfo("msg_after"), 4),
-    ]
-    expect(MessageV2.answered(history, "msg_summarized")).toBe(true)
-    expect(MessageV2.answered(history, "msg_after")).toBe(false)
-  })
+  for (const finish of ["stop", undefined]) {
+    test(`a ${finish ? "published" : "unfinished"} summary ${finish ? "answers" : "does not answer"} a prompt before it`, () => {
+      const summary = { ...assistantInfo("msg_summary", "msg_marker"), summary: true, finish }
+      const history = [
+        at(userInfo("msg_marker"), 1),
+        at(userInfo("msg_summarized"), 2),
+        at(summary, 3),
+        at(userInfo("msg_after"), 4),
+      ]
+      expect(MessageV2.answered(history, "msg_summarized")).toBe(finish !== undefined)
+      expect(MessageV2.answered(history, "msg_after")).toBe(false)
+    })
+  }
 
   test("a reply whose parent is outside the history answers everything older than itself", () => {
     const history = [at(userInfo("msg_prompt"), 1), at(assistantInfo("msg_reply", "msg_compacted"), 2)]

@@ -56,6 +56,55 @@ export function messageSegments(text: string, rules: readonly MessageBlockRule[]
   return segments
 }
 
+// A line that reads as a YAML mapping: a name, a colon, and a value or nothing before a nested level. A name has at
+// most four words, none of them ending a sentence, and no markdown in it, so most prose with a colon is not one.
+const YAML_KEY = /^\s*(?=[^:]*[\p{L}_])(?:[\p{L}\p{N}_"'$@/.][\p{L}\p{N}_"'$@/.-]*(?<!\.)(?: (?=\S)|(?=:))){1,4}:(?: +\S.*| *)$/u
+const YAML_LIST_KEY = /^\s*- +(?=\S)/
+
+// A stretch of YAML: its characters, its first line and how many lines it has.
+type YamlRange = Range & { line: number; lines: number }
+
+// Where unmarked text is YAML: at least two `key: value` lines, with the nested and list lines among and after them. A
+// plain markdown list of `- name: text` items is not; one whose items go on with indented keys is. Fenced code is left
+// to its own language.
+export function yamlRanges(text: string): YamlRange[] {
+  const found: YamlRange[] = []
+  let fence: string | undefined
+  let run: (YamlRange & { keys: number }) | undefined
+  const close = () => {
+    if (run && run.keys >= 2) found.push({ start: run.start, end: run.end, line: run.line, lines: run.lines })
+    run = undefined
+  }
+  for (const [index, range] of lineRanges(text).entries()) {
+    const line = text.slice(range.start, range.end)
+    const marker = /^\s*(`{3,}|~{3,})/.exec(line)?.[1]
+    if (fence !== undefined || marker) {
+      close()
+      if (fence === undefined) fence = marker
+      else if (marker?.startsWith(fence) && line.trim() === marker) fence = undefined
+      continue
+    }
+    if (YAML_KEY.test(line)) {
+      if (run?.keys === 0 && !/^\s/.test(line)) run = undefined
+      run ??= { start: range.start, end: range.end, line: index, lines: 0, keys: 0 }
+      run.end = range.end
+      run.lines++
+      run.keys++
+      continue
+    }
+    if (run && /^\s*- |^\s+\S/.test(line)) {
+      run.end = range.end
+      run.lines++
+      continue
+    }
+    close()
+    if (YAML_LIST_KEY.test(line) && YAML_KEY.test(line.replace(YAML_LIST_KEY, "")))
+      run = { start: range.start, end: range.end, line: index, lines: 1, keys: 0 }
+  }
+  close()
+  return found
+}
+
 // `key: value` lines colored the way a tool's input block is: the key, its colon, and the value by
 // type. The characters are the body's own, newlines included, so the block reads and wraps as it
 // was written. Lines that are not `key: value` are a list item's value or plain string.

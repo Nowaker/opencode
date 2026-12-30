@@ -1,5 +1,10 @@
 import { expect, test } from "bun:test"
-import { shownOpenQuestions, splitOpenQuestions } from "../../src/util/open-questions"
+import { cleanQuestionMark, shownOpenQuestions, splitOpenQuestions } from "../../src/util/open-questions"
+
+const split = (text: string) => {
+  const found = splitOpenQuestions(text)
+  return { body: found.body, questions: found.questions?.map((line) => line.lead + line.text).join("\n") }
+}
 
 const block = [
   "<!-- vibeterm-questions:begin -->",
@@ -13,14 +18,14 @@ const block = [
 const list = "1. qst_a Which port\n2. qst_b\n   Q1 Scope\n   Q3 Name\n3. qst_c Shown here (ses_other)"
 
 test("a block that ends the answer becomes a numbered list", () => {
-  expect(splitOpenQuestions(`Done.\n\n${block}\n`)).toEqual({ body: "Done.", questions: list })
+  expect(split(`Done.\n\n${block}\n`)).toEqual({ body: "Done.", questions: list })
   expect(shownOpenQuestions(`Done.\n\n${block}`)).toBe(`Done.\n\nQuestions:\n${list}`)
   expect(shownOpenQuestions(block)).toBe(`Questions:\n${list}`)
 })
 
 test("numbers line up once there are ten", () => {
   const many = Array.from({ length: 10 }, (_, index) => `- qst_${index} T`).join("\n")
-  const shown = splitOpenQuestions(
+  const shown = split(
     `<!-- vibeterm-questions:begin -->\n${many}\n<!-- vibeterm-questions:end -->`,
   ).questions
   expect(shown?.split("\n")[0]).toBe(" 1. qst_0 T")
@@ -45,21 +50,42 @@ test("anything else stays as written", () => {
 
 test("a request someone else asked can still have several questions", () => {
   const text = block.replace("- qst_b\n", "- qst_b (subagent: ses_child)\n")
-  expect(splitOpenQuestions(text).questions).toContain("2. qst_b (subagent: ses_child)\n   Q1 Scope")
+  expect(split(text).questions).toContain("2. qst_b (subagent: ses_child)\n   Q1 Scope")
 })
 
 test("a title that ends with the begin marker does not hide the list", () => {
   const marked = block
     .replace("Which port", "Drop <!-- vibeterm-questions:begin -->")
     .replace(/\n- qst_b[^]*(?=\n<!-- vibeterm-questions:end)/, "")
-  expect(splitOpenQuestions(`Done.\n\n${marked}`)).toEqual({
+  expect(split(`Done.\n\n${marked}`)).toEqual({
     body: "Done.",
     questions: "1. qst_a Drop <!-- vibeterm-questions:begin -->",
   })
 })
 
 test("only the last block is the list, whatever block comes before it", () => {
-  expect(splitOpenQuestions(`${block}\n\n${block}`)).toEqual({ body: block, questions: list })
+  expect(split(`${block}\n\n${block}`)).toEqual({ body: block, questions: list })
   const quoted = `Earlier I listed:\n${block}\nand now:`
-  expect(splitOpenQuestions(`${quoted}\n\n${block}`)).toEqual({ body: quoted, questions: list })
+  expect(split(`${quoted}\n\n${block}`)).toEqual({ body: quoted, questions: list })
+})
+
+test("each line says which question of which request it is", () => {
+  const several = block.replace("- qst_b\n", "- qst_b (subagent: ses_child)\n")
+  expect(splitOpenQuestions(several).questions?.map((line) => [line.lead, line.request, line.number])).toEqual([
+    ["1. ", "qst_a", 1],
+    ["2. ", "qst_b", undefined],
+    ["   ", "qst_b", 1],
+    ["   ", "qst_b", 3],
+    ["3. ", "qst_c", 1],
+  ])
+  const untitled = splitOpenQuestions("<!-- vibeterm-questions:begin -->\n- qst_a\n<!-- vibeterm-questions:end -->")
+  expect(untitled.questions).toEqual([{ lead: "1. ", text: "qst_a", request: "qst_a", number: 1 }])
+})
+
+test("a mark is one short line of plain text, and nothing without one", () => {
+  expect(["✅", "↩️", "🗑️", "☑️", "❓ ✏️"].map(cleanQuestionMark)).toEqual(["✅", "↩", "🗑️", "☑", "❓ ✏"])
+  expect(cleanQuestionMark("\x1b[31m✅\x1b[0m\n\u202eno\x07")).toBe("✅ no")
+  expect(cleanQuestionMark("✅".repeat(20))).toBe("✅✅✅")
+  expect(cleanQuestionMark("12345🗑️")).toBe("12345")
+  expect([undefined, "", " \n "].map(cleanQuestionMark)).toEqual(["", "", ""])
 })

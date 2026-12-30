@@ -11,6 +11,7 @@ export type FindPrepareOptions = {
   readonly syntax: SyntaxStyle
   readonly subtleSyntax: SyntaxStyle
   readonly conceal: boolean
+  readonly linkColor?: MarkdownRenderable["linkColor"]
   readonly format?: DateTimeFormat
   readonly signal?: AbortSignal
   /** Maximum UTF-16 units of either input or retained display text per body. */
@@ -51,6 +52,7 @@ export async function prepareFindBody(source: FindBodySource, options: FindPrepa
           ...common,
           syntaxStyle: options.syntax,
           internalBlockMode: "top-level",
+          linkColor: options.linkColor,
           tableOptions: { style: "grid" },
         })
       : new CodeRenderable(options.renderer, {

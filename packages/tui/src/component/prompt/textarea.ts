@@ -1,6 +1,9 @@
-import { TextareaRenderable, type Selection } from "@opentui/core"
+import { TextareaRenderable, type MouseEvent, type OptimizedBuffer, type Selection } from "@opentui/core"
 import { extend } from "@opentui/solid"
 import { markdownBackspace, markdownIndent, markdownIndentApplies, markdownNewline } from "../../util/markdown-continuation"
+
+// OpenTUI's default `scrollMargin`: the share of the view its native caret keeps from the edges.
+const SCROLL_MARGIN = 0.2
 
 export class PromptTextareaRenderable extends TextareaRenderable {
   private selectionAnchor = 0
@@ -13,15 +16,136 @@ export class PromptTextareaRenderable extends TextareaRenderable {
   // Where the caret stood right after the prompt put a list marker in. Backspace there takes the
   // whole marker; a marker typed by hand keeps the ordinary one-character backspace.
   private freshMarker: number | undefined
+  // The caret while the wheel shows another part of the text (`handleScroll`): its offset, its wrapped row, and where
+  // the native caret stands in for it.
+  private parked: { offset: number; row: number; standIn: number } | undefined
 
   constructor(...args: ConstructorParameters<typeof TextareaRenderable>) {
     super(...args)
     this.editBuffer.on("content-changed", () => {
       this.contentRevision++
     })
+    this.editBuffer.on("cursor-changed", () => {
+      if (this.parked && super.cursorOffset !== this.parked.standIn) this.release()
+    })
+  }
+
+  // The wheel moves the view and leaves the caret where it is. OpenTUI 0.4.5 puts the view back on the native caret
+  // before every frame, and its own wheel handler takes the caret along by whole lines, so it cannot scroll inside one
+  // long paragraph. Here the native caret moves by wrapped rows to stay inside the new view, hidden, as a stand-in,
+  // while the real one is parked: readers of the caret get the parked one, and the next key, paste, edit or resize puts
+  // it back, and the view with it, before anything acts on it. A press that places a caret (`updatePromptSelection`)
+  // drops the parked one; any other press leaves it. With a selection the view does not follow the caret, so it just
+  // moves.
+  protected override handleScroll(event: MouseEvent) {
+    const direction = event.scroll?.direction
+    if (direction !== "up" && direction !== "down") return super.handleScroll(event)
+    const view = this.editorView.getViewport()
+    const bottom = Math.max(0, this.editorView.getTotalVirtualLineCount() - view.height)
+    const top = Math.max(0, Math.min(bottom, view.offsetY + (direction === "up" ? -1 : 1) * event.scroll!.delta))
+    if (top === view.offsetY) return
+    const show = () => {
+      this.editorView.setViewport(view.offsetX, top, view.width, view.height, false)
+      this.requestRender()
+    }
+    if (this.hasSelection()) return show()
+
+    // The native caret keeps its margin from the view's edges, except at the ends of the text; a view of one or two rows has none.
+    const margin = Math.min(Math.max(1, Math.floor(view.height * SCROLL_MARGIN)), Math.floor((view.height - 1) / 2))
+    const first = top === 0 ? 0 : top + margin
+    const last = top + view.height - 1 - (top === bottom ? 0 : margin)
+    const row = view.offsetY + this.editorView.getVisualCursor().visualRow
+    const caret = this.parked ?? { offset: super.cursorOffset, row }
+    if (caret.row >= first && caret.row <= last) {
+      this.release()
+      super.cursorOffset = caret.offset
+      return show()
+    }
+    this.release()
+    const standInRow = Math.max(first, Math.min(last, row))
+    for (let at = row; at > standInRow; at--) this.editorView.moveUpVisual()
+    for (let at = row; at < standInRow; at++) this.editorView.moveDownVisual()
+    this.parked = { offset: caret.offset, row: caret.row, standIn: super.cursorOffset }
+    this._ctx.keyInput.prependListener("keypress", this.unpark)
+    this._ctx.keyInput.prependListener("paste", this.unpark)
+    show()
+  }
+
+  private readonly unpark = () => {
+    if (!this.parked) return
+    const offset = this.parked.offset
+    this.release()
+    super.cursorOffset = offset
+  }
+
+  private release() {
+    if (!this.parked) return
+    this.parked = undefined
+    this._ctx.keyInput.off("keypress", this.unpark)
+    this._ctx.keyInput.off("paste", this.unpark)
+    this.requestRender()
+  }
+
+  protected override renderCursor(buffer: OptimizedBuffer) {
+    if (!this.parked && !this.leftBehind()) return super.renderCursor(buffer)
+    if (this.focused) this._ctx.setCursorPosition(0, 0, false)
+  }
+
+  // With a selection the view does not follow the caret, and OpenTUI would draw it below the box, or on the first row
+  // for a caret above it: the native row stops at 0 there.
+  private leftBehind() {
+    if (!this.hasSelection()) return false
+    const { visualRow, offset } = this.editorView.getVisualCursor()
+    if (visualRow > 0) return visualRow >= this.height
+    return offset < this.editorView.getLineInfo().lineStartCols[0]
+  }
+
+  protected override onResize(width: number, height: number) {
+    this.unpark()
+    super.onResize(width, height)
+  }
+
+  override get cursorOffset() {
+    return this.parked?.offset ?? super.cursorOffset
+  }
+
+  override set cursorOffset(offset: number) {
+    this.release()
+    super.cursorOffset = offset
+  }
+
+  override get logicalCursor() {
+    this.unpark()
+    return super.logicalCursor
+  }
+
+  override insertText(text: string) {
+    this.unpark()
+    super.insertText(text)
+  }
+
+  override deleteRange(startLine: number, startCol: number, endLine: number, endCol: number) {
+    this.unpark()
+    super.deleteRange(startLine, startCol, endLine, endCol)
+  }
+
+  override replaceText(text: string) {
+    this.release()
+    super.replaceText(text)
+  }
+
+  override clear() {
+    this.release()
+    super.clear()
+  }
+
+  override destroy() {
+    this.release()
+    super.destroy()
   }
 
   override setText(text: string) {
+    this.release()
     this.contentRevision++
     super.setText(text)
   }
@@ -87,6 +211,9 @@ export class PromptTextareaRenderable extends TextareaRenderable {
 
   private updatePromptSelection(selection: Selection | null) {
     if (!selection) this.editorView.resetSelection()
+    if (selection?.isActive && !this.selecting && !this.holds(selection.anchor)) return this.selectFromOutside(selection)
+    // Every pointer press that places the caret arrives here as a selection, and places it even where the stand-in was.
+    if (selection?.isActive) this.release()
     if (!this.selecting || !selection) return super.onSelectionChanged(selection)
 
     // Keep renderer ownership for copy/dismiss, but use caret boundaries instead of mouse cells.
@@ -107,6 +234,22 @@ export class PromptTextareaRenderable extends TextareaRenderable {
     )
     this.requestRender()
     return this.hasSelection()
+  }
+
+  private holds(point: { x: number; y: number }) {
+    return point.x >= this.x && point.x < this.x + this.width && point.y >= this.y && point.y < this.y + this.height
+  }
+
+  // A drag that began elsewhere, such as in the chat, selects text here too. OpenTUI takes the caret along with it, as
+  // it does for a drag that a press in here began.
+  private selectFromOutside(selection: Selection) {
+    const caret = super.cursorOffset
+    const parked = this.parked
+    this.parked = undefined
+    const selected = super.onSelectionChanged(selection)
+    super.cursorOffset = caret
+    this.parked = parked
+    return selected
   }
 
   // A newline continues a Markdown list or closes a code fence (`util/markdown-continuation`). The edit goes

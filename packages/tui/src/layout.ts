@@ -30,9 +30,11 @@ export const Prompt = {
   paddingTop: 1,
   metaPaddingTop: 1,
   metaGap: 1,
-  // The advanced options summary under the agent/model row, when prompt.options_summary shows it.
-  optionsRows: 1,
+  // The least space between the agent/model line's model and Advanced at its right end.
+  advancedGap: 2,
   statusGap: 2,
+  // What the state at the start of the row under the prompt needs: the spinner with "esc interrupt", or a badge.
+  stateMinWidth: 17,
   defaultMaxWidth: 75,
   autoWidthRatio: 0.7,
   minMaxHeight: 6,
@@ -45,6 +47,9 @@ export const Session = {
   paddingBottom: 1,
   gap: 1,
   logPaddingTop: 1,
+  // The transcript keeps these rows, where there is room, above a prompt of any height, tui.json's prompt.max_height
+  // included. One row to type in comes first.
+  transcriptMinRows: 4,
   wideWidth: 120,
 } as const
 
@@ -110,6 +115,8 @@ export const StartupNotice = {
   elsewhere: "Typed for another session, not submitted",
   unknown: "Not run: no such command here",
   unavailable: "Agent/model you chose is not available here",
+  reading: "Reading commands…",
+  unread: "Commands aren't loaded yet, press Enter again",
   sessionLoading: "Loading session…",
   gap: 1,
 } as const
@@ -146,27 +153,22 @@ export function homePromptMaxWidth(configured: Size | "auto" | undefined, termin
   return size(configured, terminalWidth - 2 * Home.paddingX) ?? Prompt.defaultMaxWidth
 }
 
-// Rows the prompt adds around its text: the padding above it, the padding, agent/model row and
-// options summary (`optionsRows`, 0 or 1) below it, the frame's bottom edge and the status row, which
-// can wrap to `statusRows`.
-export function promptChromeRows(statusRows: number, optionsRows: number) {
-  return Prompt.paddingTop + Prompt.metaPaddingTop + 2 + optionsRows + statusRows
-}
-
-// The rows the advanced options summary takes: none while it is hidden.
-export function optionsSummaryRows(shown: boolean) {
-  return shown ? Prompt.optionsRows : 0
+// Rows the prompt adds around its text: the padding above it, the padding and agent/model row
+// below it, the frame's bottom edge and the status row, which can wrap to `statusRows`.
+export function promptChromeRows(statusRows: number) {
+  return Prompt.paddingTop + Prompt.metaPaddingTop + 2 + statusRows
 }
 
 // The text area starts `min` rows tall and grows with its text up to `max`, then scrolls. `space`
 // is the rows it has on screen: neither bound exceeds it, so the prompt never grows past the
 // screen, and a percentage is of it. Where the space is not known yet, a percentage is of the
-// terminal height and only the configured rows bound the text area.
-export function promptRows(input: { min?: Size; max?: Size; terminalHeight: number; space?: number }) {
+// terminal height and only the configured rows bound the text area. `keep` rows of the space stay
+// with the transcript, down to one row to type in.
+export function promptRows(input: { min?: Size; max?: Size; terminalHeight: number; space?: number; keep?: number }) {
   const space = input.space === undefined ? undefined : Math.max(1, input.space)
   const fallback = Math.max(Prompt.minMaxHeight, Math.floor(input.terminalHeight * Prompt.maxHeightRatio))
   const configured = size(input.max, space ?? input.terminalHeight) ?? fallback
-  const max = Math.max(1, Math.min(configured, space ?? configured))
+  const max = Math.max(1, Math.min(configured, space === undefined ? configured : space - (input.keep ?? 0)))
   return { min: Math.min(max, Math.max(1, size(input.min, space ?? input.terminalHeight) ?? 1)), max }
 }
 
@@ -178,14 +180,20 @@ export function homePromptSpace(input: { height: number; logo: number; notice: n
 }
 
 // The logo gives way on a terminal too short for it and a prompt with one row to type in.
-export function homeLogoFits(input: { height: number; logo: number; notice: number; optionsRows: number }) {
-  return homePromptSpace(input) - promptChromeRows(1, input.optionsRows) >= 1
+export function homeLogoFits(input: { height: number; logo: number; notice: number }) {
+  return homePromptSpace(input) - promptChromeRows(1) >= 1
 }
 
 // Rows the session prompt may take, chrome included: the transcript column less its bottom
 // padding and the gap above the prompt. The transcript gives its rows up.
 export function sessionPromptSpace(columnHeight: number, railRows: number = Session.gap) {
   return columnHeight - Session.paddingBottom - railRows
+}
+
+// Rows from the top of an empty session prompt to the bottom of the screen, with the row above the prompt.
+export function sessionPromptMinRows(input: { min?: Size; max?: Size; height: number }) {
+  const text = promptRows({ ...input, terminalHeight: input.height, space: sessionPromptSpace(input.height) }).min
+  return text + promptChromeRows(1) + Session.paddingBottom + Session.gap
 }
 
 // The rows of the home column from the top: the spacer, the gap above the logo, the gap below it

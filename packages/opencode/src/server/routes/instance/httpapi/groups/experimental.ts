@@ -7,6 +7,7 @@ import { Worktree } from "@/worktree"
 import { NonNegativeInt } from "@opencode-ai/core/schema"
 import { Schema } from "effect"
 import { HttpApi, HttpApiEndpoint, HttpApiError, HttpApiGroup, HttpApiSchema, OpenApi } from "effect/unstable/httpapi"
+import { ConflictError } from "../errors"
 import { Authorization } from "../middleware/authorization"
 import { InstanceContextMiddleware } from "../middleware/instance-context"
 import {
@@ -63,6 +64,7 @@ export const ToolListQuery = Schema.Struct({
 export const BackgroundCancelQuery = Schema.Struct({
   ...WorkspaceRoutingQueryFields,
   toolResultForSessionID: Schema.optionalKey(SessionID),
+  requestedBySessionID: Schema.optionalKey(SessionID),
 })
 
 const WorktreeList = Schema.Array(Schema.String)
@@ -92,6 +94,32 @@ export const SessionListQuery = Schema.Struct({
   archived: Schema.optional(QueryBoolean),
 })
 
+export const RunningCall = Schema.Struct({
+  id: Schema.String.annotate({
+    description:
+      "The job, which `experimental.background.cancel` takes. For a subagent (`tool` is `task`), the ID its launch gave the model",
+  }),
+  tool: Schema.String,
+  command: Schema.String.annotate({ description: "The command, what another tool was asked, or the title of a subagent, on one line" }),
+  leftByStop: Schema.Boolean.annotate({
+    description: "It moved by itself during the turn a person then stopped, so its end starts no turn",
+  }),
+  childSessionID: Schema.optional(Schema.String).annotate({ description: "The session of a background subagent" }),
+}).annotate({ identifier: "BackgroundCall" })
+export const StoppedCall = Schema.Struct({
+  ...RunningCall.fields,
+  ended: Schema.Boolean.annotate({
+    description:
+      "True for a command whose process is gone, for a call that had ended by itself and for a subagent whose turn is over. Otherwise it was only told to stop: a command or a subagent had not ended after 10 seconds, and another tool can ignore it",
+  }),
+}).annotate({ identifier: "BackgroundCallStopped" })
+export const StopLeftPayload = Schema.Struct({
+  calls: Schema.optional(Schema.Array(Schema.String)).annotate({
+    description:
+      "Stop exactly these, by ID, also what somebody put in the background on purpose. A stop that comes late then cannot end the calls of a later turn",
+  }),
+})
+
 export const ExperimentalPaths = {
   capabilities: "/experimental/capabilities",
   console: "/experimental/console",
@@ -103,6 +131,8 @@ export const ExperimentalPaths = {
   worktreeReset: "/experimental/worktree/reset",
   session: "/experimental/session",
   sessionBackground: "/experimental/session/:sessionID/background",
+  sessionRunning: "/experimental/session/:sessionID/background/running",
+  sessionStopLeft: "/experimental/session/:sessionID/background/stop",
   backgroundCancel: "/experimental/background/:jobID/cancel",
   resource: "/experimental/resource",
 } as const
@@ -251,17 +281,44 @@ export const ExperimentalApi = HttpApi.make("experimental")
               "Detach any synchronous subagents currently blocking the session and continue them in the background.",
           }),
         ),
+        HttpApiEndpoint.get("sessionRunning", ExperimentalPaths.sessionRunning, {
+          params: { sessionID: SessionID },
+          query: WorkspaceRoutingQuery,
+          success: described(Schema.Array(RunningCall), "What the session runs in the background"),
+          error: HttpApiError.BadRequest,
+        }).annotateMerge(
+          OpenApi.annotations({
+            identifier: "experimental.session.running",
+            summary: "List background work",
+            description:
+              "The bash commands and other tool calls a session runs in the background, oldest first, then the subagents that work for it in the background. Of several subagents a plugin started with one call it finds only the one that call names, and none that went on in a new session after a failed model. Ask after an abort what still runs.",
+          }),
+        ),
+        HttpApiEndpoint.post("sessionStopLeft", ExperimentalPaths.sessionStopLeft, {
+          params: { sessionID: SessionID },
+          query: WorkspaceRoutingQuery,
+          payload: [HttpApiSchema.NoContent, StopLeftPayload],
+          success: described(Schema.Array(StoppedCall), "Every call it told to stop, and whether it has ended for certain"),
+          error: HttpApiError.BadRequest,
+        }).annotateMerge(
+          OpenApi.annotations({
+            identifier: "experimental.session.stopLeft",
+            summary: "Stop what a stopped turn left running",
+            description:
+              "Stop the calls that moved to the background by themselves during the turn a person then stopped (`leftByStop`). Work somebody put in the background on purpose goes on, and once another turn has begun nothing is stopped. With `calls`, stop exactly those instead, whoever put them in the background; a subagent stops together with those it launched.",
+          }),
+        ),
         HttpApiEndpoint.post("backgroundCancel", ExperimentalPaths.backgroundCancel, {
           params: { jobID: Schema.String },
           query: BackgroundCancelQuery,
           success: described(Schema.Boolean, "Whether a running job was stopped"),
-          error: HttpApiError.BadRequest,
+          error: [HttpApiError.BadRequest, ConflictError],
         }).annotateMerge(
           OpenApi.annotations({
             identifier: "experimental.background.cancel",
             summary: "Cancel a background job",
             description:
-              "Stop a running background job. An optional toolResultForSessionID scopes the stop to a running background Bash job of that session and marks a winning stop as reported by background_cancel. Returns true only when this request stopped the job.",
+              "Stop a running background job. An optional toolResultForSessionID scopes the stop to a running background Bash job of that session and marks a winning stop as reported by background_cancel. For a person's stop, an optional requestedBySessionID scopes it to a running background Bash job of that session without that mark; a job of another session answers 409. Returns true only when this request stopped the job.",
           }),
         ),
         HttpApiEndpoint.get("resource", ExperimentalPaths.resource, {

@@ -793,7 +793,7 @@ describe("revert + compact workflow", () => {
 
             expect(yield* read(file)).toBe("edited while revert is armed")
             expect((yield* session.get(sid)).revert).toEqual(safe.revert)
-            expect(error).toBeInstanceOf(SessionRevert.NoUndoSnapshot)
+            expect(error).toBeInstanceOf(SessionRevert.UndoRefused)
             expect(error.message).toMatch(/^No undo snapshot exists\b/)
             expect(errors).toEqual([error.message])
           }),
@@ -983,7 +983,7 @@ describe("revert + compact workflow", () => {
 
           const error = yield* Effect.flip(revert.revert({ sessionID: sid, messageID: u.id }))
 
-          expect(error).toBeInstanceOf(SessionRevert.NoUndoSnapshot)
+          expect(error).toBeInstanceOf(SessionRevert.UndoRefused)
           expect(yield* read(file)).toBe("a1")
           expect((yield* session.get(sid)).revert).toBeUndefined()
         }),

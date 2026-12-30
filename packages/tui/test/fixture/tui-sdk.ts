@@ -81,6 +81,7 @@ export function createFetch(override?: FetchHandler, events?: ReturnType<typeof 
       ].includes(url.pathname)
     )
       return json([])
+    if (/^\/experimental\/session\/[^/]+\/background$/.test(url.pathname)) return json([])
     if (["/config", "/experimental/resource", "/mcp", "/provider/auth", "/session/status"].includes(url.pathname))
       return json({})
     if (url.pathname === "/config/providers") return json({ providers: {}, default: {} })

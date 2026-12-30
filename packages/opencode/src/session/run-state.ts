@@ -17,7 +17,9 @@ import { SessionStatus } from "./status"
 import { OwnerQuiescence } from "@/owner/quiescence"
 import { observeDisposal } from "@/effect/instance-registry"
 import { SessionAbort } from "./abort"
+import { ToolBackground } from "@/tool/background"
 import { AutoSwitch } from "./auto-switch"
+import { LeftSelection } from "./left-selection"
 import type { MachineProvenance } from "./machine-provenance"
 import { type ExactOwnerFence, claimExactOwner } from "./exact-owner-fence"
 
@@ -112,6 +114,7 @@ const layer = Layer.effect(
           if (current && (current.runner !== next || current.runner.busy)) return
           data.runners.delete(sessionID)
           AutoSwitch.noteIdle(sessionID)
+          LeftSelection.rest(sessionID)
           yield* status.set(sessionID, { type: "idle" })
         }),
         onBusy: status.set(sessionID, { type: "busy" }),
@@ -297,7 +300,8 @@ const cancelBackgroundJobs = Effect.fn("SessionRunState.cancelBackgroundJobs")(f
     if (cancelled.has(job.id)) return false
     // A cancelled turn stops a foreground bash command through the call's abort signal; a background one keeps
     // running, like a dev server, until it exits, reaches its limit, is cancelled on its own or its session is removed.
-    if (job.type === ShellID.ToolID) return false
+    // So does another tool's call that moved there.
+    if (job.type === ShellID.ToolID || job.type === ToolBackground.JOB_TYPE) return false
     if (pending.has(job.id)) return true
     if (typeof job.metadata?.sessionId === "string" && pending.has(job.metadata.sessionId)) return true
     return typeof job.metadata?.parentSessionId === "string" && pending.has(job.metadata.parentSessionId)

@@ -98,6 +98,7 @@ The tests are in `packages/tui/test/routes/session/`: `transcript-visibility`, `
 
 ## Timeline
 
+- 2026-12-27 [`ses_d463a755effeU7X1RHV7y8gnde`](../sessions/2026-12-27-copy-modes-tool-box.md) - `7fd44e7a1c`: the label of a hidden call or output stands inside the [tool call box](./2026-12-27-tool-call-box.md).
 - 2026-12-19 [`ses_d6db07eecffe9VLlO6YshCb4kd`](https://portal.vibeterm.mini.ts.nowaker.net/session/ses_d6db07eecffe9VLlO6YshCb4kd) - introduced, landed by the coordinator as `46bbca8503`, installed on mini. The work ran from 01:13 to 03:56 on 2026-12-20.
 
 ## Current maintenance notes

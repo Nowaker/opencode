@@ -151,7 +151,18 @@ export function settle<T extends { data?: unknown; error?: unknown }>(call: Prom
 // How a route names its agent; undefined leaves the agent out.
 type AgentTitle = (agent: string) => string | undefined
 
-export function describeAutoSwitch(state: AutoSwitchState, agentTitle: AgentTitle = Locale.titlecase): AutoSwitchView {
+// Whether the session left a side that was only running low, as its stored episode says. The status does not
+// carry it: other clients refuse a status with a field they do not know.
+export function movedEarly(metadata: Record<string, unknown> | undefined) {
+  const vibeterm = metadata?.vibeterm
+  return isRecord(vibeterm) && isRecord(vibeterm.autoSwitchEpisode) && vibeterm.autoSwitchEpisode.early === true
+}
+
+export function describeAutoSwitch(
+  state: AutoSwitchState,
+  agentTitle: AgentTitle = Locale.titlecase,
+  early = false,
+): AutoSwitchView {
   const status = state.status
   const saving = state.pending !== undefined
   const notice = state.notice ? { kind: state.notice.kind, text: state.notice.text } : undefined
@@ -164,7 +175,7 @@ export function describeAutoSwitch(state: AutoSwitchState, agentTitle: AgentTitl
       saving,
       notice,
     }
-  const active = activeRoute(state, agentTitle)
+  const active = activeRoute(state, agentTitle, early)
   return {
     text: `Auto-switch: ${status.enabled ? "On" : "Off"}`,
     on: status.enabled,
@@ -191,6 +202,7 @@ export function createAutoSwitch(input: {
   sessionID: Accessor<string | undefined>
   request: (sessionID: string, mutation?: AutoSwitchMutation) => Promise<AutoSwitchReply>
   agentTitle?: AgentTitle
+  early?: Accessor<boolean>
   every?: (run: () => void, ms: number) => () => void
 }) {
   const [state, setState] = createStore<AutoSwitchState>({ phase: "loading" })
@@ -317,7 +329,7 @@ export function createAutoSwitch(input: {
     }))
   }
 
-  const view = createMemo(() => describeAutoSwitch(state, input.agentTitle))
+  const view = createMemo(() => describeAutoSwitch(state, input.agentTitle, input.early?.()))
   const every =
     input.every ??
     ((run: () => void, ms: number) => {
@@ -422,7 +434,7 @@ function autoReturnToggle(state: AutoSwitchState): Toggle | undefined {
   }
 }
 
-function activeRoute(state: AutoSwitchState, agentTitle: AgentTitle): AutoSwitchView["active"] {
+function activeRoute(state: AutoSwitchState, agentTitle: AgentTitle, early: boolean): AutoSwitchView["active"] {
   const status = state.status
   if (!status?.preferred) return
   const automatic = autoReturn(status)
@@ -436,6 +448,7 @@ function activeRoute(state: AutoSwitchState, agentTitle: AgentTitle): AutoSwitch
     back || status.returnPending || automatic?.returnState === "returning" || state.pending?.kind === "return"
   const preferred = routeLabel(status.preferred, current, agentTitle)
   const label = (route: AutoSwitchRoute) => departure(route, status.preferred!, agentTitle)
+  const side = status.preferred.providerID === "openai" ? "GPT" : "Claude"
   return {
     using: alternate ? label(current) : undefined,
     preferred,
@@ -443,9 +456,9 @@ function activeRoute(state: AutoSwitchState, agentTitle: AgentTitle): AutoSwitch
     ...(automatic?.next && automatic.returnState !== "preferred" && {
       planned: label(automatic.next),
     }),
-    context: automatic?.returnState === "returning" ? "returning: Claude has allowance"
+    context: automatic?.returnState === "returning" ? `returning: ${side} has allowance`
       : automatic?.returnState === "return-off" ? `preferred: ${preferred} (return off)`
-      : automatic?.returnState === "alternate" ? `auto-switched from ${preferred} (Claude spent)`
+      : automatic?.returnState === "alternate" ? `auto-switched from ${preferred} (${side} ${early ? "low" : "spent"})`
       : undefined,
     returning,
     canReturn: alternate && !returning && blockedReason(state) === undefined,

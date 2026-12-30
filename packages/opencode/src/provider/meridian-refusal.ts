@@ -1,14 +1,14 @@
 import { APICallError } from "ai"
 import { Option, Schema } from "effect"
 
-const reasons = ["quota_exhausted", "reserve_held"] as const
-const claudeReason = Schema.Literals([...reasons, "managed_pool_blocked"])
+// The first two say that no account has capacity, the last one only that the pool's routing keeps every account out.
+const reason = Schema.Literals(["quota_exhausted", "reserve_held", "managed_pool_blocked"])
 const fields = {
   version: Schema.Literal(1),
   phase: Schema.Literal("before_inference"),
   sent: Schema.Literal(false),
   model: Schema.String,
-  reason: Schema.Literals(reasons),
+  reason,
 }
 const errorFields = {
   type: Schema.Literal("rate_limit_error"),
@@ -19,7 +19,7 @@ const errorFields = {
 const claude = Schema.fromJsonString(
   Schema.Struct({
     type: Schema.Literal("error"),
-    error: Schema.Struct({ ...errorFields, route_refusal: Schema.Struct({ ...fields, provider: Schema.Literal("claude"), reason: claudeReason }) }),
+    error: Schema.Struct({ ...errorFields, route_refusal: Schema.Struct({ ...fields, provider: Schema.Literal("claude") }) }),
   }),
 )
 const chatgpt = Schema.fromJsonString(
@@ -35,7 +35,7 @@ export const header = "x-meridian-route-refusal"
 type Route =
   | { readonly type: "claude"; readonly wireModel: string; readonly variant?: string }
   | { readonly type: "chatgpt"; readonly wireModel: string; readonly variant: string }
-export type Proof = Route & { readonly requestID: string; readonly reason: typeof claudeReason.Type }
+export type Proof = Route & { readonly requestID: string; readonly reason: typeof reason.Type }
 
 class AttestedError extends APICallError {
   constructor(readonly proof: Proof, response: Response, details: { readonly body: string; readonly message: string }) {

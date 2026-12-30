@@ -6,6 +6,7 @@ import {
   createAutoSwitch,
   describeAutoSwitch,
   interpretAutoSwitch,
+  movedEarly,
   type AutoSwitchMutation,
   type AutoSwitchReply,
   type AutoSwitchStatus,
@@ -118,6 +119,23 @@ describe("automatic return", () => {
       }).active,
     ).toMatchObject({ using: "sol xhigh", next: undefined, planned: "sol xhigh",
       context: "preferred: claude-opus-5-5 high (return off)", returning: false, canReturn: true })
+  })
+})
+
+describe("why a session left its own side", () => {
+  const alternate = { phase: "ready" as const, status: status({ ...automatic, effective: sol, returnState: "alternate", next: sol }) }
+
+  test("says low, not spent, for a session that moved early", () => {
+    const early = movedEarly({ vibeterm: { autoSwitchEpisode: { early: true } } })
+    expect(describeAutoSwitch(alternate, undefined, early).active?.context).toBe("auto-switched from claude-opus-5-5 high (Claude low)")
+    expect(describeAutoSwitch(alternate, undefined, movedEarly({ vibeterm: { autoSwitchEpisode: {} } })).active?.context)
+      .toBe("auto-switched from claude-opus-5-5 high (Claude spent)")
+    expect(movedEarly(undefined)).toBe(false)
+  })
+
+  test("names GPT for a session whose own side is GPT", () => {
+    const reverse = status({ ...automatic, preferred: sol, effective: opus, returnState: "alternate", next: opus })
+    expect(describeAutoSwitch({ phase: "ready", status: reverse }).active?.context).toContain("(GPT spent)")
   })
 })
 
@@ -317,6 +335,19 @@ describe("createAutoSwitch", () => {
       saving: false,
       notice: { kind: "stale", text: "Not saved: changed elsewhere" },
     })
+    test.dispose()
+  })
+
+  test("a preference another writer turned on can be set back to inherit after a refresh", async () => {
+    const test = rig()
+    test.calls[0]!.resolve({ type: "status", status: status({ preference: "inherit", reason: "default-on" }) })
+    await flush()
+    expect(test.control.useDefault()).toBe("Auto-switch already follows the default")
+    test.control.refresh()
+    test.calls[1]!.resolve({ type: "status", status: status({ preference: "on", reason: "session-on", revision: 4 }) })
+    await flush()
+    expect(test.control.useDefault()).toBeUndefined()
+    expect(test.calls[2]!.mutation).toMatchObject({ preference: "inherit", revision: 4 })
     test.dispose()
   })
 

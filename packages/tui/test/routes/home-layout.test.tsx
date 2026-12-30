@@ -5,10 +5,39 @@ import { InstantEditor } from "../../src/instant/editor"
 import { InstantFrame } from "../../src/instant/frame"
 import type { InstantConfig } from "../../src/instant/config"
 import type { Info } from "../../src/config"
+import { TuiLayout } from "../../src/layout"
 import { withPrompt } from "../fixture/prompt-app"
+import type { BuiltinTuiPlugin } from "../../src/feature-plugins/builtins"
 import { directory } from "../fixture/tui-sdk"
 
-type Options = { width: number; height: number; config?: Info; lines?: number; kv?: Record<string, unknown> }
+type Options = {
+  width: number
+  height: number
+  config?: Info
+  lines?: number
+  kv?: Record<string, unknown>
+  plugins?: BuiltinTuiPlugin[]
+}
+
+// As Oh My OpenAgent does for a session: the screen's own prompt gives way to one the plugin draws.
+const ownPrompt: BuiltinTuiPlugin = {
+  id: "internal:own-prompt",
+  tui: async (api) => {
+    api.slots.register({
+      slots: {
+        home_prompt: (_context, value) => api.ui.Prompt({ ref: value.ref }),
+        session_prompt: (_context, value) =>
+          api.ui.Prompt({
+            sessionID: value.session_id,
+            visible: value.visible,
+            disabled: value.disabled,
+            onSubmit: value.on_submit,
+            ref: value.ref,
+          }),
+      },
+    })
+  },
+}
 
 // Where the screen put the logo, the prompt and the footer, read off the rendered frame.
 function measure(frame: string) {
@@ -19,9 +48,10 @@ function measure(frame: string) {
     rows,
     logo: logo === -1 ? undefined : logo - 1,
     prompt: bars[0],
-    // The bar runs down the padding, the text, the padding, the agent/model row and, when shown, the
-    // advanced options summary.
-    textRows: bars.length - 3 - (rows.some((row) => row.includes("▸ Advanced")) ? 1 : 0),
+    // The bar runs down the padding, the text, the padding and the agent/model row.
+    textRows: bars.length - 3,
+    // The agent/model row inside the prompt's frame, up to its right padding.
+    line: rows[bars.at(-1) ?? 0]?.trimStart().slice(1).trim(),
     // The frame's bottom edge spans the prompt's width.
     width: (() => {
       const edge = rows.find((row) => row.includes("╹▀")) ?? ""
@@ -46,7 +76,7 @@ async function home(options: Options, screen: "home" | "session" = "home") {
       height: options.height,
       config: options.config,
       kv: options.kv,
-      plugins: [HomeTips, HomeFooter],
+      plugins: [HomeTips, HomeFooter, ...(options.plugins ?? [])],
     },
   )
   if (!result) throw new Error("the TUI did not render")
@@ -99,6 +129,17 @@ describe("home screen layout", () => {
     expect(screen.status).toBe(screen.footer - 2)
     expect(screen.textRows).toBe(16)
   }, 30_000)
+
+  test("a prompt a plugin draws gets the same rows as the screen's own", async () => {
+    for (const height of [16, 24, 50])
+      for (const max_height of [999, "50%", undefined])
+        for (const screen of ["home", "session"] as const) {
+          const options = { width: 100, height, lines: 80, config: { prompt: { max_height } } }
+          const own = await home(options, screen)
+          const plugin = await home({ ...options, plugins: [ownPrompt] }, screen)
+          expect([screen, height, max_height, plugin.prompt, plugin.textRows]).toEqual([screen, height, max_height, own.prompt, own.textRows])
+        }
+  }, 120_000)
 
   test("a small terminal keeps the prompt on screen at its default height", async () => {
     const screen = await home({ width: 60, height: 16, lines: 20 })
@@ -219,13 +260,41 @@ describe("home screen layout", () => {
     expect(empty.textRows).toBe(4)
   }, 60_000)
 
-  test("prompt.options_summary always gives the summary a row of its own, the TUI and the instant screen alike", async () => {
+  test("Advanced shares the agent/model line, at its right end, and takes no row of its own", async () => {
     const tall = (summary: "always" | "changed") =>
       home({ width: 100, height: 30, lines: 40, config: { prompt: { max_height: 999, options_summary: summary } } })
     const shown = await tall("always")
-    expect(shown.rows.some((row) => row.includes("▸ Advanced options (ctrl+o)"))).toBe(true)
-    expect(shown.textRows).toBe((await tall("changed")).textRows - 1)
+    const plain = await tall("changed")
+    expect(shown.line).toMatch(/^.*Build · Model Test {2,}≡ Advanced ctrl\+o$/)
+    // The prompt is 75 wide: the bar, then 2 cells of padding on each side of the line.
+    expect(Bun.stringWidth(shown.line!)).toBe(75 - 1 - 2 * 2)
+    expect(plain.line).not.toContain("≡")
+    expect(shown.textRows).toBe(plain.textRows)
   }, 30_000)
+
+  test("in a narrow terminal Advanced gives way to the model, as on the instant screen", async () => {
+    const seen: string[] = []
+    for (const width of [100, 48, 44, 40, 34, 31, 30, 28, 26, 24]) {
+      const options: Options = { width, height: 24, config: { prompt: { options_summary: "always" }, home: { tips: false } } }
+      const screen = await home(options)
+      const input = instantInput(options)
+      const grid = InstantFrame.render({
+        ...input,
+        entry: {
+          ...input.entry!,
+          agent: { name: "build", label: "Build", color: "#ffffff" },
+          model: { providerID: "test", modelID: "model", label: "Model", provider: "Test" },
+        },
+      }).grid
+      const painted = measure(grid.map((row) => row.map((cell) => cell.ch).join("")).join("\n"))
+      expect({ width, line: screen.line }).toEqual({ width, line: painted.line })
+      // Narrower still, the line is cut at its end rather than squeezed into its parts.
+      const room = width - 2 * 2 - 1 - 2 * 2
+      if (room < 18) expect(screen.line).toBe("Build · Model Test".slice(0, room).trim())
+      else seen.push(screen.line!.split("Build · Model Test")[1].trim())
+    }
+    expect(new Set(seen)).toEqual(new Set(["≡ Advanced ctrl+o", "≡ ctrl+o", "≡", ""]))
+  }, 60_000)
 
   const cases: Options[] = [
     { width: 100, height: 30, config: { home: { tips: false } } },
@@ -265,16 +334,21 @@ describe("home screen layout", () => {
 })
 
 describe("session prompt layout", () => {
-  test("a prompt taller than the screen stays on it", async () => {
-    const screen = await home({ width: 100, height: 24, lines: 40, config: { prompt: { max_height: 999 } } }, "session")
-    const last = screen.rows.findLastIndex((row) => row.includes("interrupt"))
-    expect(last).toBe(24 - 2)
-    expect(screen.prompt).toBe(1)
-  }, 30_000)
+  test("a prompt taller than the screen stays on it and leaves the transcript its rows", async () => {
+    for (const max_height of [999, "100%", undefined])
+      for (const height of [40, 24, 14]) {
+        const screen = await home({ width: 100, height, lines: 60, config: { prompt: { max_height } } }, "session")
+        const last = screen.rows.findLastIndex((row) => row.includes("interrupt"))
+        expect(last).toBe(height - 2)
+        // The gap above the prompt, then at least four rows of transcript.
+        expect(screen.prompt).toBeGreaterThanOrEqual(1 + TuiLayout.Session.transcriptMinRows)
+      }
+  }, 60_000)
 
   test("the instant session screen sizes the prompt the same way", async () => {
     for (const options of [
       { width: 100, height: 24, lines: 40, config: { prompt: { max_height: 999 } } },
+      { width: 100, height: 14, lines: 40, config: {} },
       { width: 100, height: 24, lines: 2, config: { prompt: { min_height: "30%", max_height: "50%" } } },
     ] satisfies Options[]) {
       const screen = await home(options, "session")
@@ -288,6 +362,54 @@ describe("session prompt layout", () => {
       })
     }
   }, 60_000)
+
+  test("Advanced shares the session's line with its archived label", async () => {
+    let line = ""
+    await withPrompt(
+      async (rig) => {
+        line = measure(await rig.settle()).line!
+      },
+      {
+        width: 100,
+        height: 24,
+        config: { prompt: { options_summary: "always" } },
+        session: { time: { created: 1, updated: 1, archived: 2 } },
+      },
+    )
+    expect(line).toMatch(/Build · Model Test {2,}archived {2}≡ Advanced ctrl\+o$/)
+  }, 30_000)
+
+  test("a plugin's content on the right of the line stays, beside Advanced", async () => {
+    const plugin: BuiltinTuiPlugin = {
+      id: "test:right",
+      tui: async (api) => {
+        api.slots.register({ slots: { session_prompt_right: () => <text>plugin</text> } })
+      },
+    }
+    let line = ""
+    await withPrompt(
+      async (rig) => {
+        line = measure(await rig.settle()).line!
+      },
+      { width: 100, height: 24, plugins: [plugin], config: { prompt: { options_summary: "always" } } },
+    )
+    expect(line).toMatch(/Build · Model Test {2,}plugin {2}≡ Advanced ctrl\+o$/)
+  }, 30_000)
+
+  test("a click on Advanced opens the options, and one on the empty part of the line does not", async () => {
+    await withPrompt(
+      async (rig) => {
+        const rows = (await rig.settle()).split("\n")
+        const y = rows.findIndex((row) => row.includes("≡ Advanced"))
+        const x = rows[y].indexOf("≡ Advanced")
+        await rig.click(x - 4, y)
+        expect(await rig.settle()).not.toContain("This prompt")
+        await rig.click(x + 3, y)
+        expect(await rig.settle()).toContain("This prompt")
+      },
+      { width: 100, height: 30, config: { prompt: { options_summary: "always" } } },
+    )
+  }, 30_000)
 
   test("min_height and a percentage max_height size the session prompt", async () => {
     const start = await home({ width: 100, height: 24, config: { prompt: { min_height: 4 } } }, "session")

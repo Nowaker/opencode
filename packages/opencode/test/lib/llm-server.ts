@@ -484,6 +484,13 @@ export class Reply {
     return this
   }
 
+  /** Sends what was added so far before `wait` holds the rest. */
+  flush() {
+    this.#head = [...this.#head, ...this.#tail]
+    this.#tail = []
+    return this
+  }
+
   wait(value: PromiseLike<unknown>) {
     this.#wait = value
     return this

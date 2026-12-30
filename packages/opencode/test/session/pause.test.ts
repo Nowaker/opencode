@@ -42,6 +42,7 @@ import { LiveEvents } from "../../src/session/live-events"
 import { SessionPrompt } from "../../src/session/prompt"
 import { SessionPause } from "../../src/session/pause"
 import { SessionAbort } from "../../src/session/abort"
+import { LeftSelection } from "../../src/session/left-selection"
 import { SessionRevert } from "../../src/session/revert"
 import { SessionRunState } from "../../src/session/run-state"
 import { MessageID, PartID, SessionID } from "../../src/session/schema"
@@ -1340,8 +1341,238 @@ const waitForOpeningSnapshot = (sessions: Session.Interface, sessionID: SessionI
     "30 seconds",
   )
 
+/** A first step held at the model and a pause that waits for it; `ends` lets the step end, with that error. */
+const pausedFailingStep = Effect.fn("test.pausedFailingStep")(function* () {
+  const ctx = yield* setup()
+  const sessionID = ctx.chat.id
+  const gate = yield* Deferred.make<void>()
+  yield* ctx.llm.push(httpError(400, { error: { message: "refused" } }, Effect.runPromise(Deferred.await(gate))))
+  const active = text(sessionID, "active question")
+  const turn = yield* ctx.prompt.prompt(active).pipe(Effect.forkChild)
+  yield* awaitWithTimeout(ctx.llm.wait(1), "the first step never reached the model", "60 seconds")
+  const { pause } = yield* ctx.prompt.pause({ sessionID })
+  expect(pause.state).toBe("pending")
+  const unpause = (guarded: boolean) =>
+    ctx.prompt.unpause({
+      sessionID,
+      ...(guarded && { expectedPauseAt: pause.at, expectedPauseSource: pause.source }),
+      selection: { agent: "plan", model: other },
+    })
+  const wait = Effect.gen(function* () {
+    const waiting = text(sessionID, "waiting question")
+    yield* awaitWithTimeout(ctx.prompt.prompt(waiting), "the waiting prompt was not held by the pause", "60 seconds")
+    return waiting
+  })
+  const ends = (error: "APIError" | "MessageAbortedError") => Deferred.succeed(gate, undefined).pipe(
+    Effect.andThen(settledWithin(ctx, sessionID, Fiber.await(turn), "the failed turn never ended")),
+    Effect.andThen(ctx.sessions.messages({ sessionID })),
+    Effect.map((messages) => {
+      const step = messages.find(({ info }) => info.role === "assistant" && info.parentID === active.messageID)?.info
+      expect(step?.role === "assistant" && step.error?.name).toBe(error)
+    }),
+  )
+  const later = Effect.gen(function* () {
+    yield* ctx.llm.text("answered the later prompt")
+    const input = text(sessionID, "later question")
+    yield* settledWithin(ctx, sessionID, ctx.prompt.prompt(input), "the later prompt was never answered")
+    yield* idle(sessionID)
+    return input
+  })
+  // What each prompt of the session runs on, by the profile stored with it.
+  const profiles = ctx.sessions.messages({ sessionID }).pipe(Effect.map((messages) =>
+    messages.flatMap((message) => message.info.role === "user" && !MessageV2.isNotice(message)
+      ? [[message.info.id, message.info.agent, message.info.model.modelID]] : [])))
+  return { ...ctx, sessionID, gate, active, turn, unpause, wait, ends, fail: ends("APIError"), later, profiles }
+})
+
 for (const guarded of [false, true]) {
   const action = guarded ? "guarded unpause" : "unpause"
+  it.instance(
+    `${action} during a step that fails gives its selection to the prompt that waits, and to no later one`,
+    () =>
+      Effect.gen(function* () {
+        const ctx = yield* pausedFailingStep()
+        const waiting = yield* ctx.wait
+        yield* ctx.llm.text("answered the waiting prompt")
+        yield* ctx.unpause(guarded)
+        yield* ctx.fail
+        yield* settledWithin(ctx, ctx.sessionID, ctx.llm.wait(2), "the waiting prompt was never answered")
+        yield* idle(ctx.sessionID)
+        const later = yield* ctx.later
+
+        const history = yield* ctx.sessions.messages({ sessionID: ctx.sessionID })
+        expect(
+          history.flatMap(({ info }) => (info.role === "assistant" ? [[info.parentID, info.agent, info.modelID]] : [])),
+        ).toEqual([
+          [ctx.active.messageID, "build", ref.modelID],
+          [waiting.messageID, "plan", other.modelID],
+          [later.messageID, "build", ref.modelID],
+        ])
+      }),
+    { git: true },
+    120_000,
+  )
+
+  it.instance(
+    `a newer ${action} decides for the prompt that waits, also while the run after the failed step has begun`,
+    () =>
+      Effect.gen(function* () {
+        const ctx = yield* pausedFailingStep()
+        const { sessionID } = ctx
+        const waiting = yield* ctx.wait
+        yield* ctx.unpause(guarded)
+        const { pause } = yield* ctx.prompt.pause({ sessionID })
+        expect(pause.state).toBe("pending")
+        // The failed run marks the pause as it ends. The next read of the pause is the one the run after it makes.
+        const events = yield* EventV2Bridge.Service
+        const gate = { reached: yield* Deferred.make<void>(), release: yield* Deferred.make<void>() }
+        let armed = false
+        const off = yield* events.listen((event) => {
+          if (armed || event.type !== SessionStatus.Event.Status.type) return Effect.void
+          const { status } = event.data as { status: SessionStatus.Info }
+          if (status.paused?.state !== "paused") return Effect.void
+          armed = true
+          pauseReadGate.current = gate
+          return Effect.void
+        })
+        yield* Effect.gen(function* () {
+          yield* ctx.llm.text("answered the waiting prompt")
+          yield* Deferred.succeed(ctx.gate, undefined)
+          yield* awaitWithTimeout(Deferred.await(gate.reached), "no run followed the failed one", "60 seconds")
+          yield* ctx.prompt.unpause({
+            sessionID,
+            ...(guarded && { expectedPauseAt: pause.at, expectedPauseSource: pause.source }),
+            selection: { agent: "build", model: other },
+          })
+          yield* Deferred.succeed(gate.release, undefined)
+          yield* settledWithin(ctx, sessionID, ctx.llm.wait(2), "the waiting prompt was never answered")
+          yield* idle(sessionID)
+        }).pipe(Effect.ensuring(Effect.gen(function* () {
+          pauseReadGate.current = undefined
+          yield* off
+          yield* Deferred.succeed(gate.release, undefined)
+        })))
+
+        expect(yield* ctx.profiles).toEqual([
+          [ctx.active.messageID, "build", ref.modelID],
+          [waiting.messageID, "build", other.modelID],
+        ])
+      }),
+    { git: true },
+    120_000,
+  )
+
+  it.instance(
+    `${action} gives its selection to the prompt that waits when the step fails before the unpause is done`,
+    () =>
+      Effect.gen(function* () {
+        const ctx = yield* pausedFailingStep()
+        const { sessionID } = ctx
+        const waiting = yield* ctx.wait
+        const releasing = yield* Deferred.make<void>()
+        const go = yield* Deferred.make<void>()
+        yield* ctx.llm.text("answered the waiting prompt")
+        const unpaused = yield* ctx.unpause(guarded).pipe(
+          Effect.provideService(ChatMessageFixture, (parts) =>
+            isUnpauseNotice(parts)
+              ? Deferred.succeed(releasing, undefined).pipe(Effect.andThen(Deferred.await(go)))
+              : Effect.void,
+          ),
+          Effect.forkScoped,
+        )
+        yield* Effect.addFinalizer(() => Deferred.succeed(go, undefined))
+        yield* awaitWithTimeout(Deferred.await(releasing), "the unpause never wrote its notice", "15 seconds")
+        yield* ctx.fail
+        yield* idle(sessionID)
+        expect(yield* ctx.llm.calls).toBe(1)
+        yield* Deferred.succeed(go, undefined)
+        yield* awaitWithTimeout(Fiber.join(unpaused), "the unpause never returned", "15 seconds")
+        yield* settledWithin(ctx, sessionID, ctx.llm.wait(2), "the waiting prompt was never answered")
+        yield* idle(sessionID)
+
+        expect(yield* ctx.profiles).toEqual([
+          [ctx.active.messageID, "build", ref.modelID],
+          [waiting.messageID, "plan", other.modelID],
+        ])
+      }),
+    { git: true },
+    120_000,
+  )
+
+  it.instance(
+    `${action} with a selection whose run is refused does not keep later selections alive`,
+    () =>
+      Effect.gen(function* () {
+        const ctx = yield* setup()
+        const sessionID = ctx.chat.id
+        const { pause } = yield* ctx.prompt.pause({ sessionID })
+        const waiting = text(sessionID, "waiting question")
+        yield* ctx.prompt.prompt(waiting)
+        const refused = yield* Effect.acquireRelease(
+          Effect.sync(() => spyOn(OwnerQuiescence, "fork").mockImplementation(() =>
+            Effect.die(new OwnerQuiescence.Sealed({ generation: 0 })))),
+          (spy) => Effect.sync(() => spy.mockRestore()),
+        )
+        const selection = { agent: "plan", model: other }
+        const exit = yield* ctx.prompt.unpause({
+          sessionID,
+          ...(guarded && { expectedPauseAt: pause.at, expectedPauseSource: pause.source }),
+          selection,
+        }).pipe(Effect.exit)
+        expect(refused).toHaveBeenCalledTimes(1)
+        expect(Exit.isFailure(exit)).toBe(true)
+
+        LeftSelection.leave(sessionID, { selection, inputs: new Set([waiting.messageID]) })
+        LeftSelection.rest(sessionID)
+        expect(LeftSelection.get(sessionID)).toBeUndefined()
+      }),
+    { git: true },
+    60_000,
+  )
+
+  it.instance(
+    `a Stop after a ${action} with a selection ends the selection too`,
+    () =>
+      Effect.gen(function* () {
+        const ctx = yield* pausedFailingStep()
+        const waiting = yield* ctx.wait
+        yield* ctx.unpause(guarded)
+        yield* ctx.prompt.cancel(ctx.sessionID, { requester: "tui", endsTurn: true })
+        yield* ctx.ends("MessageAbortedError")
+        yield* idle(ctx.sessionID)
+        // A second answer in case the waiting prompt gets a turn of its own.
+        yield* ctx.llm.text("answered another prompt")
+        const later = yield* ctx.later
+
+        expect(yield* ctx.profiles).toEqual(
+          [ctx.active, waiting, later].map(({ messageID }) => [messageID, "build", ref.modelID]),
+        )
+      }),
+    { git: true },
+    120_000,
+  )
+
+  for (const withdraw of [false, true]) {
+    it.instance(
+      `${action} during a step that fails leaves no selection behind when ${withdraw ? "the prompt that waited is withdrawn" : "no prompt waits"}`,
+      () =>
+        Effect.gen(function* () {
+          const ctx = yield* pausedFailingStep()
+          const waiting = withdraw ? yield* ctx.wait : undefined
+          yield* ctx.unpause(guarded)
+          if (waiting) yield* ctx.prompt.unqueue({ sessionID: ctx.sessionID, messageID: waiting.messageID })
+          yield* ctx.fail
+          yield* idle(ctx.sessionID)
+          const later = yield* ctx.later
+
+          expect(yield* ctx.profiles).toEqual([ctx.active, later].map(({ messageID }) => [messageID, "build", ref.modelID]))
+          expect(yield* ctx.sessions.get(ctx.sessionID)).toMatchObject({ agent: "build", model: { id: ref.modelID } })
+        }),
+      { git: true },
+      120_000,
+    )
+  }
+
   it.instance(
     `${action} during a pending step applies its selection to the continuation, not the later turn-end prompt`,
     () =>

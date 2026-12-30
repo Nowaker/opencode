@@ -1,15 +1,32 @@
+diff --git a/Renderable.d.ts b/Renderable.d.ts
+index 0b2014b451c41c846533fae4d957ef4a2529335e..fbd064916e1769e32af3fffdfd273342f0c13ca6 100644
+--- a/Renderable.d.ts
++++ b/Renderable.d.ts
+@@ -284,6 +284,8 @@ export declare abstract class Renderable extends BaseRenderable {
+     destroyRecursively(): void;
+     protected destroySelf(): void;
+     processMouseEvent(event: MouseEvent): void;
++    /** Takes a ctrl press that would extend the selection, for a gesture of its own; answers whether it did. */
++    onSelectionPress?: (event: MouseEvent) => boolean;
+     protected onMouseEvent(event: MouseEvent): void;
+     set onMouse(handler: ((event: MouseEvent) => void) | undefined);
+     set onMouseDown(handler: ((event: MouseEvent) => void) | undefined);
 diff --git a/chunk-bun-t2myhmwd.js b/chunk-bun-t2myhmwd.js
-index 701d70dea2174e98ab56f4d614e678e868561479..e32e737fcbec0b12b2433302046ef956f562aa67 100644
+index 701d70dea2174e98ab56f4d614e678e868561479..55beab812aaef643cc1c97e9bee98852e6aa4262 100644
 --- a/chunk-bun-t2myhmwd.js
 +++ b/chunk-bun-t2myhmwd.js
-@@ -6007,7 +6007,14 @@ class Selection {
+@@ -6006,8 +6006,17 @@ class Selection {
+   get touchedRenderables() {
      return this._touchedRenderables;
    }
-   getSelectedText() {
+-  getSelectedText() {
++  getSelectedText(options) {
 +    // Blank rows between blocks and the columns between same-row renderables are kept
 +    // the way the screen shows them, each line on the row it is drawn on (Nowaker/opentui f1f3f3e7, 777747af,
-+    // c7f03e6d).
++    // c7f03e6d). Of a renderable `clips` names, what it or a box around it cuts off is left out and `edit` may put
++    // other text in place of what it shows; lines that have no row of their own follow its last one.
      const selectedTextsByLine = new Map;
++    const linesAfterRow = new Map;
 +    const coveredRows = new Set;
 +    const bounds = this.bounds;
 +    const anchor = this.anchor;
@@ -17,20 +34,46 @@ index 701d70dea2174e98ab56f4d614e678e868561479..e32e737fcbec0b12b2433302046ef956
      const selectedRenderables = this._selectedRenderables.sort((a, b) => {
        const aY = a.y;
        const bY = b.y;
-@@ -6020,19 +6027,69 @@ class Selection {
-       const text = renderable.getSelectedText();
+@@ -6016,23 +6025,223 @@ class Selection {
+       }
+       return a.x - b.x;
+     }).filter((renderable) => !renderable.isDestroyed);
++    const clipped = new Map;
++    const selected = new Map;
+     for (const renderable of selectedRenderables) {
+-      const text = renderable.getSelectedText();
++      if (options?.clips?.(renderable) !== true)
++        continue;
++      const clip = shownBounds(renderable);
++      const shown = shownSelection(renderable, clip);
++      clipped.set(renderable, clip);
++      if (shown)
++        selected.set(renderable, shown);
++    }
++    for (const renderable of selectedRenderables) {
++      const clips = clipped.has(renderable);
++      const clip = clipped.get(renderable) ?? { top: renderable.y, bottom: renderable.y + renderable.height };
++      const shown = selected.get(renderable);
++      const edited = shown && options.edit?.(renderable, shown, selected);
++      const text = clips ? edited ?? shown?.text : renderable.getSelectedText();
        if (!text)
          continue;
-+      const top = Math.max(renderable.y, bounds.y);
-+      const bottom = Math.min(renderable.y + renderable.height, bounds.y + bounds.height) - 1;
++      const top = Math.max(clip.top, bounds.y);
++      const bottom = Math.min(clip.bottom, bounds.y + bounds.height) - 1;
 +      for (let y = top;y <= bottom; y += 1)
 +        coveredRows.add(y);
        const lines = text.split(`
  `);
-+      const drawn = drawnSelectionLines(renderable, top, bottom, lines.length);
++      const drawn = edited === undefined ? drawnSelectionLines(renderable, top, bottom, lines.length) : undefined;
        for (let index = 0;index < lines.length; index += 1) {
 -        const y = renderable.y + index;
 +        const y = drawn?.[index].y ?? top + index;
++        if (y > bottom && edited !== undefined) {
++          const after = linesAfterRow.get(bottom) ?? [];
++          (after[y - bottom - 1] ??= []).push({ x: renderable.x, end: renderable.x + stringWidth2(lines[index]), text: lines[index] });
++          linesAfterRow.set(bottom, after);
++          continue;
++        }
 +        const x = index === 0 && y === start.y ? Math.max(renderable.x, start.x) : renderable.x;
 +        const end = drawn ? renderable.x + drawn[index].width : Math.min(renderable.x + renderable.width, x + stringWidth2(lines[index]));
          const line = selectedTextsByLine.get(y) ?? [];
@@ -50,6 +93,8 @@ index 701d70dea2174e98ab56f4d614e678e868561479..e32e737fcbec0b12b2433302046ef956
 +      const line = selectedTextsByLine.get(y);
 +      if (line) {
 +        output.push(joinSelectionRow(line));
++        for (const after of linesAfterRow.get(y) ?? [])
++          output.push(joinSelectionRow(after));
 +        gap = false;
 +        continue;
 +      }
@@ -62,6 +107,133 @@ index 701d70dea2174e98ab56f4d614e678e868561479..e32e737fcbec0b12b2433302046ef956
  `);
    }
  }
++// The screen rows and columns a renderable can show. A scroll box's viewport cuts nothing: what is scrolled out of it
++// can be scrolled to, and a wheel turn during a drag selects it.
++function shownBounds(renderable) {
++  const shown = { left: renderable.x, top: renderable.y, right: renderable.x + renderable.width, bottom: renderable.y + renderable.height };
++  for (let box = renderable.parent;box; box = box.parent) {
++    if (box.parent?.parent?.viewport === box)
++      break;
++    if (box.overflow === "visible" || box.overflow === undefined)
++      continue;
++    shown.left = Math.max(shown.left, box.x);
++    shown.top = Math.max(shown.top, box.y);
++    shown.right = Math.min(shown.right, box.x + box.width);
++    shown.bottom = Math.min(shown.bottom, box.y + box.height);
++  }
++  return shown;
++}
++// What the screen shows of a renderable's selection: its text, whether it takes in everything shown, how many lines it
++// passes that are cut off in whole or in part, and the whole text. It reads the selected text and rows only; `whole` and
++// `full` read more, and only when asked.
++function shownSelection(renderable, clip) {
++  if (clip.right <= clip.left || clip.bottom <= clip.top)
++    return;
++  const view = renderable.textBufferView;
++  const selection = view && renderable.getSelection();
++  if (!selection) {
++    const text2 = renderable.getSelectedText();
++    return { text: text2, whole: false, hiddenLines: 0, full: () => text2 };
++  }
++  const info = view.lineInfo;
++  const count = info.lineStartCols.length;
++  const first = Math.min(count - 1, Math.max(0, renderable.scrollY + clip.top - renderable.y));
++  const last = Math.min(count, renderable.scrollY + clip.bottom - renderable.y) - 1;
++  if (last < first)
++    return;
++  const rowEnd = (row) => info.lineStartCols[row] + info.lineWidthCols[row];
++  const left = renderable.wrapMode === "none" ? renderable.scrollX + clip.left - renderable.x : 0;
++  const right = renderable.wrapMode === "none" ? renderable.scrollX + clip.right - renderable.x : Infinity;
++  const from = info.lineStartCols[first];
++  const to = rowEnd(last);
++  const start = Math.max(selection.start, from);
++  const end = Math.min(selection.end, to);
++  const inside = end > start;
++  const tabWidth = renderable.textBuffer.getTabWidth();
++  const cut = (line, offset, width) => cutSelectionLine(line, offset, left, right, renderable.truncate, tabWidth, width);
++  let text = inside ? selectedRange(renderable, selection, start, end) : "";
++  const wide = left > 0 || info.lineWidthColsMax > right;
++  if (wide && inside) {
++    const row = selectionRow(info, start);
++    text = text.split(`
++`).map((line, index) => cut(line, index === 0 ? start - info.lineStartCols[row] : 0, info.lineWidthCols[row + index])).join(`
++`);
++  }
++  const sources = info.lineSources;
++  let hiddenLines = 0;
++  if (first > 0 && selection.start <= from)
++    hiddenLines += sources[first - 1] - sources[0] + 1;
++  if (last < count - 1 && selection.end >= to)
++    hiddenLines += sources[count - 1] - sources[last + 1] + 1;
++  if (wide) {
++    const end2 = Math.min(last, selectionRow(info, selection.end));
++    for (let row = Math.max(first, selectionRow(info, selection.start));row <= end2; row += 1) {
++      if (info.lineStartCols[row] < selection.end && rowEnd(row) > selection.start && (left > 0 || info.lineWidthCols[row] > right))
++        hiddenLines += 1;
++    }
++  }
++  const blank = (a, b) => a >= b || !selectedRange(renderable, selection, a, b).trim();
++  let whole;
++  return {
++    text,
++    get whole() {
++      return whole ??= inside && blank(from, start) && blank(end, to);
++    },
++    hiddenLines,
++    full: () => selectedRange(renderable, selection, 0, rowEnd(count - 1))
++  };
++}
++// The drawn row an offset is on.
++function selectionRow(info, offset) {
++  let low = 0;
++  let high = info.lineStartCols.length - 1;
++  while (low < high) {
++    const middle = Math.ceil((low + high) / 2);
++    if (info.lineStartCols[middle] <= offset)
++      low = middle;
++    else
++      high = middle - 1;
++  }
++  return low;
++}
++// The text between two offsets of a renderable, read through its own `getSelectedText` so a renderable that gives back
++// other text than it draws does so here too.
++function selectedRange(renderable, selection, start, end) {
++  if (start === selection.start && end === selection.end)
++    return renderable.getSelectedText();
++  const view = renderable.textBufferView;
++  view.setSelection(start, end, renderable.selectionBg, renderable.selectionFg);
++  const text = renderable.getSelectedText();
++  if (!renderable.refreshLocalSelection())
++    view.setSelection(selection.start, selection.end, renderable.selectionBg, renderable.selectionFg);
++  return text;
++}
++// The part of a line drawn between two columns. `offset` is the column the text starts at, `width` the line's own
++// width. A truncated line shows its start, three dots and its end; the dots are part of a selection that crosses them.
++function cutSelectionLine(line, offset, left, right, truncated, tabWidth, width) {
++  let at = offset;
++  const columns = (from, to) => {
++    let text = "";
++    at = offset;
++    for (const { segment } of selectionGraphemes.segment(line)) {
++      const next = at + (segment === "\t" ? tabWidth : stringWidth2(segment));
++      if (at >= from && next <= to)
++        text += segment;
++      at = next;
++    }
++    return text;
++  };
++  if (!truncated || width <= right)
++    return columns(left, right);
++  const room = right - 3;
++  if (room <= 0)
++    return "...".slice(0, right);
++  const head = Math.floor(room / 2);
++  const tail = width - (room - head);
++  const start = columns(0, head);
++  return start + (offset < tail && at > head ? "..." : "") + columns(tail, width);
++}
++var selectionGraphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 +function drawnSelectionLines(renderable, top, bottom, count) {
 +  const info = renderable.lineInfo;
 +  if (!info || bottom < top)
@@ -90,7 +262,7 @@ index 701d70dea2174e98ab56f4d614e678e868561479..e32e737fcbec0b12b2433302046ef956
  function convertGlobalToLocalSelection(globalSelection, localX, localY) {
    if (!globalSelection?.isActive) {
      return null;
-@@ -9647,11 +9704,11 @@ class ExtmarksController {
+@@ -9647,11 +9856,11 @@ class ExtmarksController {
          return;
        }
        this.saveSnapshot();
@@ -107,7 +279,7 @@ index 701d70dea2174e98ab56f4d614e678e868561479..e32e737fcbec0b12b2433302046ef956
      };
      this.editBuffer.deleteLine = () => {
        if (this.destroyed) {
-@@ -9781,6 +9838,14 @@ class ExtmarksController {
+@@ -9781,6 +9990,14 @@ class ExtmarksController {
        this.metadata.delete(id);
      }
    }
@@ -122,7 +294,30 @@ index 701d70dea2174e98ab56f4d614e678e868561479..e32e737fcbec0b12b2433302046ef956
    findVirtualExtmarkContaining(offset) {
      for (const extmark of this.extmarks.values()) {
        if (extmark.virtual && offset >= extmark.start && offset < extmark.end) {
-@@ -10812,6 +10877,8 @@ class TextBuffer {
+@@ -10697,11 +10914,20 @@ class OptimizedBuffer {
+   }
+   drawTextBuffer(textBufferView, x, y) {
+     this.guard();
+-    this.lib.bufferDrawTextBufferView(this.bufferPtr, textBufferView.ptr, x, y);
++    this.clipLeftEdge(x, () => this.lib.bufferDrawTextBufferView(this.bufferPtr, textBufferView.ptr, x, y));
+   }
+   drawEditorView(editorView, x, y) {
+     this.guard();
+-    this.lib.bufferDrawEditorView(this.bufferPtr, editorView.ptr, x, y);
++    this.clipLeftEdge(x, () => this.lib.bufferDrawEditorView(this.bufferPtr, editorView.ptr, x, y));
++  }
++  // The native draw writes a glyph in column -1 to an unchecked index and never returns, unless a scissor rejects it
++  // first. Fixed natively in anomalyco/opentui#1361.
++  clipLeftEdge(x, draw) {
++    if (x >= 0)
++      return draw();
++    this.pushScissorRect(0, 0, this.width, this.height);
++    draw();
++    this.popScissorRect();
+   }
+   drawSuperSampleBuffer(x, y, pixelDataPtr, pixelDataLength, format, alignedBytesPerRow) {
+     this.guard();
+@@ -10812,6 +11038,8 @@ class TextBuffer {
    }
    setText(text) {
      this.guard();
@@ -131,7 +326,8 @@ index 701d70dea2174e98ab56f4d614e678e868561479..e32e737fcbec0b12b2433302046ef956
      this._textBytes = this.lib.encoder.encode(text);
      if (this._memId === undefined) {
        this._memId = this.lib.textBufferRegisterMemBuffer(this.bufferPtr, this._textBytes, false);
-@@ -10847,8 +10914,20 @@ class TextBuffer {
+@@ -10846,11 +11074,23 @@ class TextBuffer {
+   }
    setStyledText(text) {
      this.guard();
 +    this.baseChunks = text.chunks;
@@ -152,8 +348,10 @@ index 701d70dea2174e98ab56f4d614e678e868561479..e32e737fcbec0b12b2433302046ef956
 +    this.decorated = !!chunks;
 +  }
    setDefaultFg(fg2) {
+     this.guard();
+     this.lib.textBufferSetDefaultFg(this.bufferPtr, fg2);
 diff --git a/chunk-bun-tkm837n2.js b/chunk-bun-tkm837n2.js
-index e5e5874f758a2e8c622ca8e9301f20c60c245546..d0bd2a46283bf16c0ad2838b14f471b53fab7b19 100644
+index e5e5874f758a2e8c622ca8e9301f20c60c245546..f740cd66819fa5dd6a378d095a7aff3d75375687 100644
 --- a/chunk-bun-tkm837n2.js
 +++ b/chunk-bun-tkm837n2.js
 @@ -1258,7 +1258,7 @@ class Renderable extends BaseRenderable {
@@ -165,8 +363,20 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..d0bd2a46283bf16c0ad2838b14f471b5
      this.onMouseEvent(event);
      if (this.parent && !event.propagationStopped) {
        this.parent.processMouseEvent(event);
-@@ -2872,6 +2872,28 @@ class TextBufferRenderable extends Renderable {
-   }
+@@ -2807,6 +2807,12 @@ class TextBufferRenderable extends Renderable {
+     if (!event.scroll)
+       return;
+     const { direction, delta } = event.scroll;
++    // Up and down belong to the scroll box around the text, also when the text was given fewer rows than it needs.
++    if (direction === "up" || direction === "down") {
++      for (let box = this.parent;box; box = box.parent)
++        if (box.verticalScrollBar)
++          return;
++    }
+     if (direction === "up") {
+       this.scrollY -= delta;
+     } else if (direction === "down") {
+@@ -2873,6 +2879,28 @@ class TextBufferRenderable extends Renderable {
    get plainText() {
      return this.textBuffer.getPlainText();
    }
@@ -194,7 +404,9 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..d0bd2a46283bf16c0ad2838b14f471b5
 +  }
    get textLength() {
      return this.textBuffer.length;
-@@ -3073,5 +3095,7 @@ class TextBufferRenderable extends Renderable {
+   }
+@@ -3072,6 +3100,8 @@ class TextBufferRenderable extends Renderable {
+     }
    }
    renderSelf(buffer) {
 +    if (this.decorationTransform)
@@ -202,7 +414,8 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..d0bd2a46283bf16c0ad2838b14f471b5
      if (this.textBuffer.ptr) {
        buffer.drawTextBuffer(this.textBufferView, this._screenX, this._screenY);
      }
-@@ -3323,6 +3347,6 @@ class CodeRenderable extends TextBufferRenderable {
+@@ -3322,7 +3352,7 @@ class CodeRenderable extends TextBufferRenderable {
+       this._shouldRenderTextBuffer = false;
      }
    }
 -  async startHighlight() {
@@ -210,7 +423,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..d0bd2a46283bf16c0ad2838b14f471b5
      const content = this._content;
      const filetype = this._filetype;
      const snapshotId = ++this._highlightSnapshotId;
-@@ -3351,7 +3375,7 @@ class CodeRenderable extends TextBufferRenderable {
+@@ -3353,7 +3383,7 @@ class CodeRenderable extends TextBufferRenderable {
            highlights = modified;
          }
        }
@@ -219,7 +432,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..d0bd2a46283bf16c0ad2838b14f471b5
          this.requestRender();
          return;
        }
-@@ -3379,7 +3403,7 @@ class CodeRenderable extends TextBufferRenderable {
+@@ -3377,7 +3407,7 @@ class CodeRenderable extends TextBufferRenderable {
          });
          const renderedLineSources = this._onChunks ? undefined : this.getConcealLinesSourceMap(content, highlights);
          chunks = await this.transformChunks(chunks, context);
@@ -228,7 +441,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..d0bd2a46283bf16c0ad2838b14f471b5
            this.requestRender();
            return;
          }
-@@ -3390,6 +3414,7 @@ class CodeRenderable extends TextBufferRenderable {
+@@ -3390,20 +3420,22 @@ class CodeRenderable extends TextBufferRenderable {
          this.textBuffer.setText(content);
          this.setRenderedLineSources(undefined);
        }
@@ -236,7 +449,8 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..d0bd2a46283bf16c0ad2838b14f471b5
        this._shouldRenderTextBuffer = true;
        this._isHighlighting = false;
        this._highlightsDirty = false;
-@@ -3398,12 +3423,13 @@ class CodeRenderable extends TextBufferRenderable {
+       this.updateTextInfo();
+       this.requestRender();
      } catch (error) {
 -      if (snapshotId !== this._highlightSnapshotId) {
 +      if (snapshotId !== this._highlightSnapshotId || this._highlightsDirty) {
@@ -252,7 +466,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..d0bd2a46283bf16c0ad2838b14f471b5
        this.setRenderedLineSources(undefined);
        this._shouldRenderTextBuffer = true;
        this._isHighlighting = false;
-@@ -3504,7 +3530,21 @@ class CodeRenderable extends TextBufferRenderable {
+@@ -3504,7 +3536,21 @@ class CodeRenderable extends TextBufferRenderable {
    getLineHighlights(lineIdx) {
      return this.textBuffer.getLineHighlights(lineIdx);
    }
@@ -275,7 +489,9 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..d0bd2a46283bf16c0ad2838b14f471b5
      if (this._highlightsDirty) {
        if (this.isDestroyed)
          return;
-@@ -3519,8 +3559,11 @@ class CodeRenderable extends TextBufferRenderable {
+@@ -3517,9 +3563,12 @@ class CodeRenderable extends TextBufferRenderable {
+       } else {
+         this.ensureVisibleTextBeforeHighlight();
          this._highlightsDirty = false;
 -        this._highlightingPromise = this.startHighlight();
 +        this._highlightingPromise = this.startHighlight(quiet);
@@ -287,8 +503,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..d0bd2a46283bf16c0ad2838b14f471b5
      if (!this._shouldRenderTextBuffer)
        return;
      super.renderSelf(buffer);
-   }
-@@ -6754,6 +6794,9 @@ class ScrollbackSnapshotRenderContext extends EventEmitter5 {
+@@ -6754,6 +6803,9 @@ class ScrollbackSnapshotRenderContext extends EventEmitter5 {
      return this.currentFocusedRenderable;
    }
    requestSelectionUpdate() {}
@@ -298,7 +513,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..d0bd2a46283bf16c0ad2838b14f471b5
    focusRenderable(renderable) {
      this.currentFocusedRenderable = renderable;
    }
-@@ -6861,6 +6864,7 @@ class MouseEvent {
+@@ -6861,6 +6913,7 @@ class MouseEvent {
      this.scroll = attributes.scroll;
      this.source = attributes.source;
      this.isDragging = attributes.isDragging;
@@ -306,7 +521,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..d0bd2a46283bf16c0ad2838b14f471b5
    }
    stopPropagation() {
      this._propagationStopped = true;
-@@ -7008,6 +7012,9 @@ class CliRenderer extends EventEmitter5 {
+@@ -7008,6 +7061,9 @@ class CliRenderer extends EventEmitter5 {
    enableMouseMovement = false;
    _useMouse = true;
    autoFocus = true;
@@ -316,7 +531,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..d0bd2a46283bf16c0ad2838b14f471b5
    _screenMode = "alternate-screen";
    _footerHeight = DEFAULT_FOOTER_HEIGHT;
    _externalOutputMode = "passthrough";
-@@ -7063,6 +7070,7 @@ class CliRenderer extends EventEmitter5 {
+@@ -7063,6 +7119,7 @@ class CliRenderer extends EventEmitter5 {
    _onDestroy;
    themeModeState;
    _terminalFocusState = null;
@@ -324,7 +539,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..d0bd2a46283bf16c0ad2838b14f471b5
    sequenceHandlers = [];
    prependedInputHandlers = [];
    shouldRestoreModesOnNextFocus = false;
-@@ -7136,6 +7144,7 @@ Captured external output:
+@@ -7136,6 +7193,7 @@ Captured external output:
      super();
      this.stdin = stdin;
      this.stdout = stdout;
@@ -332,7 +547,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..d0bd2a46283bf16c0ad2838b14f471b5
      this._usesProcessStdout = stdout === process.stdout;
      this.realStdoutWrite = stdout.write;
      const lib = resolveRenderLib();
-@@ -7205,7 +7214,15 @@ Captured external output:
+@@ -7205,7 +7263,15 @@ Captured external output:
      this.rendererPtr = rendererPtr;
      this.clearOnShutdown = config.clearOnShutdown ?? true;
      this.lib.setClearOnShutdown(this.rendererPtr, this.clearOnShutdown);
@@ -349,7 +564,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..d0bd2a46283bf16c0ad2838b14f471b5
      for (const key of forwardEnvKeys) {
        const value = process.env[key];
        if (value === undefined)
-@@ -7250,6 +7267,7 @@ Captured external output:
+@@ -7250,6 +7316,7 @@ Captured external output:
      this.enableMouseMovement = config.enableMouseMovement ?? true;
      this._useMouse = config.useMouse ?? true;
      this.autoFocus = config.autoFocus ?? true;
@@ -357,7 +572,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..d0bd2a46283bf16c0ad2838b14f471b5
      this.nextRenderBuffer = this.lib.getNextBuffer(this.rendererPtr);
      this.currentRenderBuffer = this.lib.getCurrentBuffer(this.rendererPtr);
      this.postProcessFns = config.postProcessFns || [];
-@@ -7519,7 +7537,11 @@ Captured external output:
+@@ -7519,7 +7586,11 @@ Captured external output:
        return;
      }
      if (this._isRunning) {
@@ -370,7 +585,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..d0bd2a46283bf16c0ad2838b14f471b5
          this.scheduleRenderTimer();
        }
        return;
-@@ -7622,6 +7644,14 @@ Captured external output:
+@@ -7622,6 +7693,14 @@ Captured external output:
    get targetFps() {
      return this._targetFps;
    }
@@ -385,7 +600,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..d0bd2a46283bf16c0ad2838b14f471b5
    set targetFps(targetFps) {
      this._targetFps = targetFps;
      this.targetFrameTime = 1000 / this._targetFps;
-@@ -8654,6 +8684,8 @@ Captured external output:
+@@ -8654,6 +8733,8 @@ Captured external output:
        startupCursorCprActive
      });
      this.lib.setupTerminal(this.rendererPtr, this._screenMode === "alternate-screen");
@@ -394,7 +609,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..d0bd2a46283bf16c0ad2838b14f471b5
      this._capabilities = this.lib.getTerminalCapabilities(this.rendererPtr);
      if (this.debugOverlay.enabled) {
        this.lib.setDebugOverlay(this.rendererPtr, true, this.debugOverlay.corner);
-@@ -8775,16 +8807,33 @@ Captured external output:
+@@ -8775,16 +8856,33 @@ Captured external output:
      if (sequence === "\x1B[I") {
        if (this.shouldRestoreModesOnNextFocus) {
          this.lib.restoreTerminalModes(this.rendererPtr);
@@ -428,7 +643,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..d0bd2a46283bf16c0ad2838b14f471b5
        if (this._terminalFocusState !== false) {
          this._terminalFocusState = false;
          this.emit("blur" /* BLUR */);
-@@ -8926,16 +8975,49 @@ Captured external output:
+@@ -8926,16 +9024,49 @@ Captured external output:
          const event2 = new MouseEvent(scrollTarget, mouseEvent);
          scrollTarget.processMouseEvent(event2);
        }
@@ -478,7 +693,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..d0bd2a46283bf16c0ad2838b14f471b5
          this.dispatchMouseEvent(maybeRenderable, mouseEvent);
          return true;
        }
-@@ -8951,11 +9033,18 @@ Captured external output:
+@@ -8951,11 +9082,18 @@ Captured external output:
        }
        return true;
      }
@@ -499,7 +714,19 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..d0bd2a46283bf16c0ad2838b14f471b5
          });
          maybeRenderable.processMouseEvent(event2);
        }
-@@ -9014,7 +9103,7 @@ Captured external output:
+@@ -8964,6 +9102,11 @@ Captured external output:
+     }
+     if (mouseEvent.type === "down" && mouseEvent.button === 0 /* LEFT */ && this.currentSelection) {
+       if (mouseEvent.modifiers.ctrl) {
++        // Extends the selection, unless what is under the press registered a ctrl gesture of its own and takes it.
++        for (let target = maybeRenderable; target; target = target.parent) {
++          if (target.onSelectionPress?.(new MouseEvent(target, mouseEvent)))
++            return true;
++        }
+         this.currentSelection.isDragging = true;
+         this.updateSelection(maybeRenderable, mouseEvent.x, mouseEvent.y);
+         return true;
+@@ -9014,7 +9157,7 @@ Captured external output:
      }
      let event;
      if (maybeRenderable) {
@@ -508,7 +735,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..d0bd2a46283bf16c0ad2838b14f471b5
          this.setCapturedRenderable(maybeRenderable);
        } else {
          this.setCapturedRenderable(undefined);
-@@ -9027,6 +9116,9 @@ Captured external output:
+@@ -9027,6 +9170,9 @@ Captured external output:
      if (!event?.defaultPrevented && mouseEvent.type === "down" && this.currentSelection) {
        this.clearSelection();
      }
@@ -518,7 +745,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..d0bd2a46283bf16c0ad2838b14f471b5
      return true;
    }
    recheckHoverState() {
-@@ -9338,6 +9430,8 @@ Captured external output:
+@@ -9338,6 +9484,8 @@ Captured external output:
      this.stdinParser?.reset();
      this.stdin.removeListener("data", this.stdinListener);
      this.themeModeState.cancelRefresh();
@@ -527,7 +754,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..d0bd2a46283bf16c0ad2838b14f471b5
      this.lib.suspendRenderer(this.rendererPtr);
      if (this.stdin.setRawMode) {
        this.stdin.setRawMode(false);
-@@ -9364,6 +9458,8 @@ Captured external output:
+@@ -9364,6 +9512,8 @@ Captured external output:
        this.lib.resumeRenderer(this.rendererPtr);
      }
      this.suspendedNonAltSurfacePreserved = false;
@@ -536,7 +763,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..d0bd2a46283bf16c0ad2838b14f471b5
      this.flushPendingSplitOutputBeforeTransition(false, { allowSuspended: true, allowPassthrough: true });
      if (this._screenMode === "split-footer" && this._splitHeight > 0) {
        this.syncSplitFooterState();
-@@ -9425,6 +9521,8 @@ Captured external output:
+@@ -9425,6 +9575,8 @@ Captured external output:
      if (this._destroyCleanupPrepared)
        return;
      this._destroyCleanupPrepared = true;
@@ -545,7 +772,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..d0bd2a46283bf16c0ad2838b14f471b5
      if (this._usesProcessStdout) {
        process.removeListener("SIGWINCH", this.sigwinchHandler);
      }
-@@ -9650,7 +9748,7 @@ Captured external output:
+@@ -9650,7 +9802,7 @@ Captured external output:
              this.collectStatSample(overallFrameTime);
            }
            if (this._isRunning || this.immediateRerenderRequested) {
@@ -554,7 +781,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..d0bd2a46283bf16c0ad2838b14f471b5
              const delay = Math.max(1, targetFrameTime - Math.floor(overallFrameTime));
              this.immediateRerenderRequested = false;
              this.renderTimeout = this.clock.setTimeout(() => {
-@@ -9664,7 +9762,7 @@ Captured external output:
+@@ -9664,7 +9816,7 @@ Captured external output:
          } else if (nativeStatus === "blocked") {
            const overallFrameTime = performance.now() - overallStart;
            if (this._isRunning || this.immediateRerenderRequested) {
@@ -563,7 +790,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..d0bd2a46283bf16c0ad2838b14f471b5
              const delay = Math.max(1, targetFrameTime - Math.floor(overallFrameTime));
              this.immediateRerenderRequested = false;
              this.renderTimeout = this.clock.setTimeout(() => {
-@@ -9792,6 +9890,9 @@ Captured external output:
+@@ -9792,6 +9944,9 @@ Captured external output:
    startSelection(renderable, x, y) {
      if (!renderable.selectable)
        return;
@@ -573,7 +800,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..d0bd2a46283bf16c0ad2838b14f471b5
      this.clearSelection();
      this.selectionContainers.push(renderable.parent || this.root);
      this.currentSelection = new Selection(renderable, { x, y }, { x, y });
-@@ -9808,8 +9909,11 @@ Captured external output:
+@@ -9808,8 +9963,11 @@ Captured external output:
        if (this.selectionContainers.length > 0) {
          const currentContainer = this.selectionContainers[this.selectionContainers.length - 1];
          if (!currentRenderable || !this.isWithinContainer(currentRenderable, currentContainer)) {
@@ -587,7 +814,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..d0bd2a46283bf16c0ad2838b14f471b5
          } else if (currentRenderable && this.selectionContainers.length > 1) {
            let containerIndex = this.selectionContainers.indexOf(currentRenderable);
            if (containerIndex === -1) {
-@@ -9824,6 +9928,10 @@ Captured external output:
+@@ -9824,6 +9982,10 @@ Captured external output:
        this.notifySelectablesOfSelectionChange();
      }
    }
@@ -598,7 +825,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..d0bd2a46283bf16c0ad2838b14f471b5
    requestSelectionUpdate() {
      if (this.currentSelection?.isDragging) {
        const pointer = this._latestPointer;
-@@ -9832,6 +9940,17 @@ Captured external output:
+@@ -9832,6 +9994,17 @@ Captured external output:
        this.updateSelection(maybeRenderable, pointer.x, pointer.y);
      }
    }
@@ -617,7 +844,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..d0bd2a46283bf16c0ad2838b14f471b5
      let current = renderable;
      while (current) {
 diff --git a/chunk-node-51kpf0mz.js b/chunk-node-51kpf0mz.js
-index 4a2cb78c73179cc55c06dad549345a3145680120..96662a171e47e2ec3250e761335e54be4c81740e 100644
+index 4a2cb78c73179cc55c06dad549345a3145680120..61a7033b1a88c3491b290b46a962819dc3a7cf96 100644
 --- a/chunk-node-51kpf0mz.js
 +++ b/chunk-node-51kpf0mz.js
 @@ -1257,7 +1257,7 @@ class Renderable extends BaseRenderable {
@@ -629,7 +856,20 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..96662a171e47e2ec3250e761335e54be
      this.onMouseEvent(event);
      if (this.parent && !event.propagationStopped) {
        this.parent.processMouseEvent(event);
-@@ -6753,6 +6753,9 @@ class ScrollbackSnapshotRenderContext extends EventEmitter5 {
+@@ -2806,6 +2806,12 @@ class TextBufferRenderable extends Renderable {
+     if (!event.scroll)
+       return;
+     const { direction, delta } = event.scroll;
++    // Up and down belong to the scroll box around the text, also when the text was given fewer rows than it needs.
++    if (direction === "up" || direction === "down") {
++      for (let box = this.parent;box; box = box.parent)
++        if (box.verticalScrollBar)
++          return;
++    }
+     if (direction === "up") {
+       this.scrollY -= delta;
+     } else if (direction === "down") {
+@@ -6753,6 +6759,9 @@ class ScrollbackSnapshotRenderContext extends EventEmitter5 {
      return this.currentFocusedRenderable;
    }
    requestSelectionUpdate() {}
@@ -639,7 +879,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..96662a171e47e2ec3250e761335e54be
    focusRenderable(renderable) {
      this.currentFocusedRenderable = renderable;
    }
-@@ -6860,6 +6863,7 @@ class MouseEvent {
+@@ -6860,6 +6869,7 @@ class MouseEvent {
      this.scroll = attributes.scroll;
      this.source = attributes.source;
      this.isDragging = attributes.isDragging;
@@ -647,7 +887,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..96662a171e47e2ec3250e761335e54be
    }
    stopPropagation() {
      this._propagationStopped = true;
-@@ -7007,6 +7011,9 @@ class CliRenderer extends EventEmitter5 {
+@@ -7007,6 +7017,9 @@ class CliRenderer extends EventEmitter5 {
    enableMouseMovement = false;
    _useMouse = true;
    autoFocus = true;
@@ -657,7 +897,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..96662a171e47e2ec3250e761335e54be
    _screenMode = "alternate-screen";
    _footerHeight = DEFAULT_FOOTER_HEIGHT;
    _externalOutputMode = "passthrough";
-@@ -7062,6 +7069,7 @@ class CliRenderer extends EventEmitter5 {
+@@ -7062,6 +7075,7 @@ class CliRenderer extends EventEmitter5 {
    _onDestroy;
    themeModeState;
    _terminalFocusState = null;
@@ -665,7 +905,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..96662a171e47e2ec3250e761335e54be
    sequenceHandlers = [];
    prependedInputHandlers = [];
    shouldRestoreModesOnNextFocus = false;
-@@ -7135,6 +7143,7 @@ Captured external output:
+@@ -7135,6 +7149,7 @@ Captured external output:
      super();
      this.stdin = stdin;
      this.stdout = stdout;
@@ -673,7 +913,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..96662a171e47e2ec3250e761335e54be
      this._usesProcessStdout = stdout === process.stdout;
      this.realStdoutWrite = stdout.write;
      const lib = resolveRenderLib();
-@@ -7204,7 +7213,15 @@ Captured external output:
+@@ -7204,7 +7219,15 @@ Captured external output:
      this.rendererPtr = rendererPtr;
      this.clearOnShutdown = config.clearOnShutdown ?? true;
      this.lib.setClearOnShutdown(this.rendererPtr, this.clearOnShutdown);
@@ -690,7 +930,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..96662a171e47e2ec3250e761335e54be
      for (const key of forwardEnvKeys) {
        const value = process.env[key];
        if (value === undefined)
-@@ -7249,6 +7266,7 @@ Captured external output:
+@@ -7249,6 +7272,7 @@ Captured external output:
      this.enableMouseMovement = config.enableMouseMovement ?? true;
      this._useMouse = config.useMouse ?? true;
      this.autoFocus = config.autoFocus ?? true;
@@ -698,7 +938,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..96662a171e47e2ec3250e761335e54be
      this.nextRenderBuffer = this.lib.getNextBuffer(this.rendererPtr);
      this.currentRenderBuffer = this.lib.getCurrentBuffer(this.rendererPtr);
      this.postProcessFns = config.postProcessFns || [];
-@@ -7518,7 +7536,11 @@ Captured external output:
+@@ -7518,7 +7542,11 @@ Captured external output:
        return;
      }
      if (this._isRunning) {
@@ -711,7 +951,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..96662a171e47e2ec3250e761335e54be
          this.scheduleRenderTimer();
        }
        return;
-@@ -7621,6 +7643,14 @@ Captured external output:
+@@ -7621,6 +7649,14 @@ Captured external output:
    get targetFps() {
      return this._targetFps;
    }
@@ -726,7 +966,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..96662a171e47e2ec3250e761335e54be
    set targetFps(targetFps) {
      this._targetFps = targetFps;
      this.targetFrameTime = 1000 / this._targetFps;
-@@ -8653,6 +8683,8 @@ Captured external output:
+@@ -8653,6 +8689,8 @@ Captured external output:
        startupCursorCprActive
      });
      this.lib.setupTerminal(this.rendererPtr, this._screenMode === "alternate-screen");
@@ -735,7 +975,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..96662a171e47e2ec3250e761335e54be
      this._capabilities = this.lib.getTerminalCapabilities(this.rendererPtr);
      if (this.debugOverlay.enabled) {
        this.lib.setDebugOverlay(this.rendererPtr, true, this.debugOverlay.corner);
-@@ -8774,16 +8806,33 @@ Captured external output:
+@@ -8774,16 +8812,33 @@ Captured external output:
      if (sequence === "\x1B[I") {
        if (this.shouldRestoreModesOnNextFocus) {
          this.lib.restoreTerminalModes(this.rendererPtr);
@@ -769,7 +1009,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..96662a171e47e2ec3250e761335e54be
        if (this._terminalFocusState !== false) {
          this._terminalFocusState = false;
          this.emit("blur" /* BLUR */);
-@@ -8925,16 +8974,49 @@ Captured external output:
+@@ -8925,16 +8980,49 @@ Captured external output:
          const event2 = new MouseEvent(scrollTarget, mouseEvent);
          scrollTarget.processMouseEvent(event2);
        }
@@ -819,7 +1059,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..96662a171e47e2ec3250e761335e54be
          this.dispatchMouseEvent(maybeRenderable, mouseEvent);
          return true;
        }
-@@ -8950,11 +9032,18 @@ Captured external output:
+@@ -8950,11 +9038,18 @@ Captured external output:
        }
        return true;
      }
@@ -840,7 +1080,19 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..96662a171e47e2ec3250e761335e54be
          });
          maybeRenderable.processMouseEvent(event2);
        }
-@@ -9013,7 +9102,7 @@ Captured external output:
+@@ -8963,6 +9058,11 @@ Captured external output:
+     }
+     if (mouseEvent.type === "down" && mouseEvent.button === 0 /* LEFT */ && this.currentSelection) {
+       if (mouseEvent.modifiers.ctrl) {
++        // Extends the selection, unless what is under the press registered a ctrl gesture of its own and takes it.
++        for (let target = maybeRenderable; target; target = target.parent) {
++          if (target.onSelectionPress?.(new MouseEvent(target, mouseEvent)))
++            return true;
++        }
+         this.currentSelection.isDragging = true;
+         this.updateSelection(maybeRenderable, mouseEvent.x, mouseEvent.y);
+         return true;
+@@ -9013,7 +9113,7 @@ Captured external output:
      }
      let event;
      if (maybeRenderable) {
@@ -849,7 +1101,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..96662a171e47e2ec3250e761335e54be
          this.setCapturedRenderable(maybeRenderable);
        } else {
          this.setCapturedRenderable(undefined);
-@@ -9026,6 +9115,9 @@ Captured external output:
+@@ -9026,6 +9126,9 @@ Captured external output:
      if (!event?.defaultPrevented && mouseEvent.type === "down" && this.currentSelection) {
        this.clearSelection();
      }
@@ -859,7 +1111,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..96662a171e47e2ec3250e761335e54be
      return true;
    }
    recheckHoverState() {
-@@ -9337,6 +9429,8 @@ Captured external output:
+@@ -9337,6 +9440,8 @@ Captured external output:
      this.stdinParser?.reset();
      this.stdin.removeListener("data", this.stdinListener);
      this.themeModeState.cancelRefresh();
@@ -868,7 +1120,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..96662a171e47e2ec3250e761335e54be
      this.lib.suspendRenderer(this.rendererPtr);
      if (this.stdin.setRawMode) {
        this.stdin.setRawMode(false);
-@@ -9363,6 +9457,8 @@ Captured external output:
+@@ -9363,6 +9468,8 @@ Captured external output:
        this.lib.resumeRenderer(this.rendererPtr);
      }
      this.suspendedNonAltSurfacePreserved = false;
@@ -877,7 +1129,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..96662a171e47e2ec3250e761335e54be
      this.flushPendingSplitOutputBeforeTransition(false, { allowSuspended: true, allowPassthrough: true });
      if (this._screenMode === "split-footer" && this._splitHeight > 0) {
        this.syncSplitFooterState();
-@@ -9424,6 +9520,8 @@ Captured external output:
+@@ -9424,6 +9531,8 @@ Captured external output:
      if (this._destroyCleanupPrepared)
        return;
      this._destroyCleanupPrepared = true;
@@ -886,7 +1138,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..96662a171e47e2ec3250e761335e54be
      if (this._usesProcessStdout) {
        process.removeListener("SIGWINCH", this.sigwinchHandler);
      }
-@@ -9649,7 +9747,7 @@ Captured external output:
+@@ -9649,7 +9758,7 @@ Captured external output:
              this.collectStatSample(overallFrameTime);
            }
            if (this._isRunning || this.immediateRerenderRequested) {
@@ -895,7 +1147,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..96662a171e47e2ec3250e761335e54be
              const delay = Math.max(1, targetFrameTime - Math.floor(overallFrameTime));
              this.immediateRerenderRequested = false;
              this.renderTimeout = this.clock.setTimeout(() => {
-@@ -9663,7 +9761,7 @@ Captured external output:
+@@ -9663,7 +9772,7 @@ Captured external output:
          } else if (nativeStatus === "blocked") {
            const overallFrameTime = performance.now() - overallStart;
            if (this._isRunning || this.immediateRerenderRequested) {
@@ -904,7 +1156,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..96662a171e47e2ec3250e761335e54be
              const delay = Math.max(1, targetFrameTime - Math.floor(overallFrameTime));
              this.immediateRerenderRequested = false;
              this.renderTimeout = this.clock.setTimeout(() => {
-@@ -9791,6 +9889,9 @@ Captured external output:
+@@ -9791,6 +9900,9 @@ Captured external output:
    startSelection(renderable, x, y) {
      if (!renderable.selectable)
        return;
@@ -914,7 +1166,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..96662a171e47e2ec3250e761335e54be
      this.clearSelection();
      this.selectionContainers.push(renderable.parent || this.root);
      this.currentSelection = new Selection(renderable, { x, y }, { x, y });
-@@ -9807,8 +9908,11 @@ Captured external output:
+@@ -9807,8 +9919,11 @@ Captured external output:
        if (this.selectionContainers.length > 0) {
          const currentContainer = this.selectionContainers[this.selectionContainers.length - 1];
          if (!currentRenderable || !this.isWithinContainer(currentRenderable, currentContainer)) {
@@ -928,7 +1180,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..96662a171e47e2ec3250e761335e54be
          } else if (currentRenderable && this.selectionContainers.length > 1) {
            let containerIndex = this.selectionContainers.indexOf(currentRenderable);
            if (containerIndex === -1) {
-@@ -9823,6 +9927,10 @@ Captured external output:
+@@ -9823,6 +9938,10 @@ Captured external output:
        this.notifySelectablesOfSelectionChange();
      }
    }
@@ -939,7 +1191,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..96662a171e47e2ec3250e761335e54be
    requestSelectionUpdate() {
      if (this.currentSelection?.isDragging) {
        const pointer = this._latestPointer;
-@@ -9831,6 +9939,17 @@ Captured external output:
+@@ -9831,6 +9950,17 @@ Captured external output:
        this.updateSelection(maybeRenderable, pointer.x, pointer.y);
      }
    }
@@ -958,17 +1210,21 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..96662a171e47e2ec3250e761335e54be
      let current = renderable;
      while (current) {
 diff --git a/chunk-node-q0cwyvm9.js b/chunk-node-q0cwyvm9.js
-index be7df0e11bc6eac9ac8aacacdf2a4686670f09e1..53fa7d616531c14e444f823a8ca821eab31542f1 100644
+index be7df0e11bc6eac9ac8aacacdf2a4686670f09e1..811203306b0f3c2434a677d9010642a2d270ec04 100644
 --- a/chunk-node-q0cwyvm9.js
 +++ b/chunk-node-q0cwyvm9.js
-@@ -6038,7 +6038,14 @@ class Selection {
+@@ -6037,8 +6037,17 @@ class Selection {
+   get touchedRenderables() {
      return this._touchedRenderables;
    }
-   getSelectedText() {
+-  getSelectedText() {
++  getSelectedText(options) {
 +    // Blank rows between blocks and the columns between same-row renderables are kept
 +    // the way the screen shows them, each line on the row it is drawn on (Nowaker/opentui f1f3f3e7, 777747af,
-+    // c7f03e6d).
++    // c7f03e6d). Of a renderable `clips` names, what it or a box around it cuts off is left out and `edit` may put
++    // other text in place of what it shows; lines that have no row of their own follow its last one.
      const selectedTextsByLine = new Map;
++    const linesAfterRow = new Map;
 +    const coveredRows = new Set;
 +    const bounds = this.bounds;
 +    const anchor = this.anchor;
@@ -976,20 +1232,46 @@ index be7df0e11bc6eac9ac8aacacdf2a4686670f09e1..53fa7d616531c14e444f823a8ca821ea
      const selectedRenderables = this._selectedRenderables.sort((a, b) => {
        const aY = a.y;
        const bY = b.y;
-@@ -6051,19 +6058,69 @@ class Selection {
-       const text = renderable.getSelectedText();
+@@ -6047,23 +6056,223 @@ class Selection {
+       }
+       return a.x - b.x;
+     }).filter((renderable) => !renderable.isDestroyed);
++    const clipped = new Map;
++    const selected = new Map;
+     for (const renderable of selectedRenderables) {
+-      const text = renderable.getSelectedText();
++      if (options?.clips?.(renderable) !== true)
++        continue;
++      const clip = shownBounds(renderable);
++      const shown = shownSelection(renderable, clip);
++      clipped.set(renderable, clip);
++      if (shown)
++        selected.set(renderable, shown);
++    }
++    for (const renderable of selectedRenderables) {
++      const clips = clipped.has(renderable);
++      const clip = clipped.get(renderable) ?? { top: renderable.y, bottom: renderable.y + renderable.height };
++      const shown = selected.get(renderable);
++      const edited = shown && options.edit?.(renderable, shown, selected);
++      const text = clips ? edited ?? shown?.text : renderable.getSelectedText();
        if (!text)
          continue;
-+      const top = Math.max(renderable.y, bounds.y);
-+      const bottom = Math.min(renderable.y + renderable.height, bounds.y + bounds.height) - 1;
++      const top = Math.max(clip.top, bounds.y);
++      const bottom = Math.min(clip.bottom, bounds.y + bounds.height) - 1;
 +      for (let y = top;y <= bottom; y += 1)
 +        coveredRows.add(y);
        const lines = text.split(`
  `);
-+      const drawn = drawnSelectionLines(renderable, top, bottom, lines.length);
++      const drawn = edited === undefined ? drawnSelectionLines(renderable, top, bottom, lines.length) : undefined;
        for (let index = 0;index < lines.length; index += 1) {
 -        const y = renderable.y + index;
 +        const y = drawn?.[index].y ?? top + index;
++        if (y > bottom && edited !== undefined) {
++          const after = linesAfterRow.get(bottom) ?? [];
++          (after[y - bottom - 1] ??= []).push({ x: renderable.x, end: renderable.x + stringWidth2(lines[index]), text: lines[index] });
++          linesAfterRow.set(bottom, after);
++          continue;
++        }
 +        const x = index === 0 && y === start.y ? Math.max(renderable.x, start.x) : renderable.x;
 +        const end = drawn ? renderable.x + drawn[index].width : Math.min(renderable.x + renderable.width, x + stringWidth2(lines[index]));
          const line = selectedTextsByLine.get(y) ?? [];
@@ -1009,6 +1291,8 @@ index be7df0e11bc6eac9ac8aacacdf2a4686670f09e1..53fa7d616531c14e444f823a8ca821ea
 +      const line = selectedTextsByLine.get(y);
 +      if (line) {
 +        output.push(joinSelectionRow(line));
++        for (const after of linesAfterRow.get(y) ?? [])
++          output.push(joinSelectionRow(after));
 +        gap = false;
 +        continue;
 +      }
@@ -1021,6 +1305,133 @@ index be7df0e11bc6eac9ac8aacacdf2a4686670f09e1..53fa7d616531c14e444f823a8ca821ea
  `);
    }
  }
++// The screen rows and columns a renderable can show. A scroll box's viewport cuts nothing: what is scrolled out of it
++// can be scrolled to, and a wheel turn during a drag selects it.
++function shownBounds(renderable) {
++  const shown = { left: renderable.x, top: renderable.y, right: renderable.x + renderable.width, bottom: renderable.y + renderable.height };
++  for (let box = renderable.parent;box; box = box.parent) {
++    if (box.parent?.parent?.viewport === box)
++      break;
++    if (box.overflow === "visible" || box.overflow === undefined)
++      continue;
++    shown.left = Math.max(shown.left, box.x);
++    shown.top = Math.max(shown.top, box.y);
++    shown.right = Math.min(shown.right, box.x + box.width);
++    shown.bottom = Math.min(shown.bottom, box.y + box.height);
++  }
++  return shown;
++}
++// What the screen shows of a renderable's selection: its text, whether it takes in everything shown, how many lines it
++// passes that are cut off in whole or in part, and the whole text. It reads the selected text and rows only; `whole` and
++// `full` read more, and only when asked.
++function shownSelection(renderable, clip) {
++  if (clip.right <= clip.left || clip.bottom <= clip.top)
++    return;
++  const view = renderable.textBufferView;
++  const selection = view && renderable.getSelection();
++  if (!selection) {
++    const text2 = renderable.getSelectedText();
++    return { text: text2, whole: false, hiddenLines: 0, full: () => text2 };
++  }
++  const info = view.lineInfo;
++  const count = info.lineStartCols.length;
++  const first = Math.min(count - 1, Math.max(0, renderable.scrollY + clip.top - renderable.y));
++  const last = Math.min(count, renderable.scrollY + clip.bottom - renderable.y) - 1;
++  if (last < first)
++    return;
++  const rowEnd = (row) => info.lineStartCols[row] + info.lineWidthCols[row];
++  const left = renderable.wrapMode === "none" ? renderable.scrollX + clip.left - renderable.x : 0;
++  const right = renderable.wrapMode === "none" ? renderable.scrollX + clip.right - renderable.x : Infinity;
++  const from = info.lineStartCols[first];
++  const to = rowEnd(last);
++  const start = Math.max(selection.start, from);
++  const end = Math.min(selection.end, to);
++  const inside = end > start;
++  const tabWidth = renderable.textBuffer.getTabWidth();
++  const cut = (line, offset, width) => cutSelectionLine(line, offset, left, right, renderable.truncate, tabWidth, width);
++  let text = inside ? selectedRange(renderable, selection, start, end) : "";
++  const wide = left > 0 || info.lineWidthColsMax > right;
++  if (wide && inside) {
++    const row = selectionRow(info, start);
++    text = text.split(`
++`).map((line, index) => cut(line, index === 0 ? start - info.lineStartCols[row] : 0, info.lineWidthCols[row + index])).join(`
++`);
++  }
++  const sources = info.lineSources;
++  let hiddenLines = 0;
++  if (first > 0 && selection.start <= from)
++    hiddenLines += sources[first - 1] - sources[0] + 1;
++  if (last < count - 1 && selection.end >= to)
++    hiddenLines += sources[count - 1] - sources[last + 1] + 1;
++  if (wide) {
++    const end2 = Math.min(last, selectionRow(info, selection.end));
++    for (let row = Math.max(first, selectionRow(info, selection.start));row <= end2; row += 1) {
++      if (info.lineStartCols[row] < selection.end && rowEnd(row) > selection.start && (left > 0 || info.lineWidthCols[row] > right))
++        hiddenLines += 1;
++    }
++  }
++  const blank = (a, b) => a >= b || !selectedRange(renderable, selection, a, b).trim();
++  let whole;
++  return {
++    text,
++    get whole() {
++      return whole ??= inside && blank(from, start) && blank(end, to);
++    },
++    hiddenLines,
++    full: () => selectedRange(renderable, selection, 0, rowEnd(count - 1))
++  };
++}
++// The drawn row an offset is on.
++function selectionRow(info, offset) {
++  let low = 0;
++  let high = info.lineStartCols.length - 1;
++  while (low < high) {
++    const middle = Math.ceil((low + high) / 2);
++    if (info.lineStartCols[middle] <= offset)
++      low = middle;
++    else
++      high = middle - 1;
++  }
++  return low;
++}
++// The text between two offsets of a renderable, read through its own `getSelectedText` so a renderable that gives back
++// other text than it draws does so here too.
++function selectedRange(renderable, selection, start, end) {
++  if (start === selection.start && end === selection.end)
++    return renderable.getSelectedText();
++  const view = renderable.textBufferView;
++  view.setSelection(start, end, renderable.selectionBg, renderable.selectionFg);
++  const text = renderable.getSelectedText();
++  if (!renderable.refreshLocalSelection())
++    view.setSelection(selection.start, selection.end, renderable.selectionBg, renderable.selectionFg);
++  return text;
++}
++// The part of a line drawn between two columns. `offset` is the column the text starts at, `width` the line's own
++// width. A truncated line shows its start, three dots and its end; the dots are part of a selection that crosses them.
++function cutSelectionLine(line, offset, left, right, truncated, tabWidth, width) {
++  let at = offset;
++  const columns = (from, to) => {
++    let text = "";
++    at = offset;
++    for (const { segment } of selectionGraphemes.segment(line)) {
++      const next = at + (segment === "\t" ? tabWidth : stringWidth2(segment));
++      if (at >= from && next <= to)
++        text += segment;
++      at = next;
++    }
++    return text;
++  };
++  if (!truncated || width <= right)
++    return columns(left, right);
++  const room = right - 3;
++  if (room <= 0)
++    return "...".slice(0, right);
++  const head = Math.floor(room / 2);
++  const tail = width - (room - head);
++  const start = columns(0, head);
++  return start + (offset < tail && at > head ? "..." : "") + columns(tail, width);
++}
++var selectionGraphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 +function drawnSelectionLines(renderable, top, bottom, count) {
 +  const info = renderable.lineInfo;
 +  if (!info || bottom < top)
@@ -1049,7 +1460,7 @@ index be7df0e11bc6eac9ac8aacacdf2a4686670f09e1..53fa7d616531c14e444f823a8ca821ea
  function convertGlobalToLocalSelection(globalSelection, localX, localY) {
    if (!globalSelection?.isActive) {
      return null;
-@@ -9626,11 +9683,11 @@ class ExtmarksController {
+@@ -9626,11 +9835,11 @@ class ExtmarksController {
          return;
        }
        this.saveSnapshot();
@@ -1066,7 +1477,7 @@ index be7df0e11bc6eac9ac8aacacdf2a4686670f09e1..53fa7d616531c14e444f823a8ca821ea
      };
      this.editBuffer.deleteLine = () => {
        if (this.destroyed) {
-@@ -9760,6 +9817,14 @@ class ExtmarksController {
+@@ -9760,6 +9969,14 @@ class ExtmarksController {
        this.metadata.delete(id);
      }
    }
@@ -1081,7 +1492,31 @@ index be7df0e11bc6eac9ac8aacacdf2a4686670f09e1..53fa7d616531c14e444f823a8ca821ea
    findVirtualExtmarkContaining(offset) {
      for (const extmark of this.extmarks.values()) {
        if (extmark.virtual && offset >= extmark.start && offset < extmark.end) {
+@@ -10676,11 +10893,20 @@ class OptimizedBuffer {
+   }
+   drawTextBuffer(textBufferView, x, y) {
+     this.guard();
+-    this.lib.bufferDrawTextBufferView(this.bufferPtr, textBufferView.ptr, x, y);
++    this.clipLeftEdge(x, () => this.lib.bufferDrawTextBufferView(this.bufferPtr, textBufferView.ptr, x, y));
+   }
+   drawEditorView(editorView, x, y) {
+     this.guard();
+-    this.lib.bufferDrawEditorView(this.bufferPtr, editorView.ptr, x, y);
++    this.clipLeftEdge(x, () => this.lib.bufferDrawEditorView(this.bufferPtr, editorView.ptr, x, y));
++  }
++  // The native draw writes a glyph in column -1 to an unchecked index and never returns, unless a scissor rejects it
++  // first. Fixed natively in anomalyco/opentui#1361.
++  clipLeftEdge(x, draw) {
++    if (x >= 0)
++      return draw();
++    this.pushScissorRect(0, 0, this.width, this.height);
++    draw();
++    this.popScissorRect();
+   }
+   drawSuperSampleBuffer(x, y, pixelDataPtr, pixelDataLength, format, alignedBytesPerRow) {
+     this.guard();
 diff --git a/index.bun.js b/index.bun.js
+index 815856bd386617571e24bda7b45da694c731cd04..6aa07f086bd0469497b20304f0433d6d5256cb86 100644
 --- a/index.bun.js
 +++ b/index.bun.js
 @@ -8277,6 +8277,42 @@ class TextTableRenderable extends Renderable {
@@ -1127,19 +1562,170 @@ diff --git a/index.bun.js b/index.bun.js
    }
    get wrapMode() {
      return this._wrapMode;
-@@ -8621,6 +8657,8 @@ class TextTableRenderable extends Renderable {
+@@ -8619,6 +8655,8 @@ class TextTableRenderable extends Renderable {
+     return { textBuffer, textBufferView, syntaxStyle };
+   }
    toStyledText(content) {
 +    if (isStyledText(content))
 +      return content;
      if (Array.isArray(content)) {
        return new StyledText(content);
      }
-     if (content === null || content === undefined) {
-       return stringToStyledText("");
+@@ -9325,6 +9363,39 @@ class MarkdownRenderable extends Renderable {
+     content: context.content,
+     highlights: context.highlights
+   });
++  // A link whose address `linkColor` answers for is a color, not a link: its label is drawn in that color, or as plain
++  // text for null, without the address and without a link to open. Prose gets there through its highlights, tables
++  // and the first unhighlighted draw through their inline tokens (renderInlineToken).
++  _linkColor;
++  _colorLinkHighlights = (highlights, context) => {
++    if (!this._linkColor)
++      return;
++    let result = highlights;
++    for (const [start, end, group] of highlights) {
++      if (group !== "markup.link.url")
++        continue;
++      const color = this._linkColor(context.content.slice(start, end));
++      if (color === undefined)
++        continue;
++      const label = highlights.findLast((item) => item[2] === "markup.link.label" && item[1] <= start);
++      const close = context.content.indexOf(")", end);
++      if (!label || close < 0 || context.content.slice(label[1], start).trim() !== "](")
++        continue;
++      const [from, to] = label;
++      const name = `link.color.${String(color ?? "none")}`;
++      if (color !== null && !context.syntaxStyle.getStyle(name))
++        context.syntaxStyle.registerStyle(name, { fg: parseColor(color) });
++      const inside = (item) => item[0] >= from - 1 && item[1] <= close + 1;
++      const marks = (item) => item[2].startsWith("markup.link") || item[0] >= to || item[1] <= from;
++      result = result.filter((item) => !(inside(item) && marks(item)));
++      // As from the inline grammar: hidden markup of a block takes the space after it along.
++      const hidden = { isInjection: true, conceal: "" };
++      result.push([from - 1, from, "conceal", hidden], [to, close + 1, "conceal", hidden]);
++      if (color !== null)
++        result.push([from, to, name]);
++    }
++    return result === highlights ? undefined : result;
++  };
+   _contentDefaultOptions = {
+     content: "",
+     conceal: true,
+@@ -9347,6 +9418,7 @@ class MarkdownRenderable extends Renderable {
+     this._treeSitterClient = options.treeSitterClient;
+     this._tableOptions = options.tableOptions;
+     this._renderNode = options.renderNode;
++    this._linkColor = options.linkColor;
+     this._streaming = options.streaming ?? this._contentDefaultOptions.streaming;
+     this._internalBlockMode = options.internalBlockMode ?? this._contentDefaultOptions.internalBlockMode;
+     this.updateBlocks();
+@@ -9410,6 +9482,16 @@ class MarkdownRenderable extends Renderable {
+       this._styleDirty = true;
+     }
+   }
++  get linkColor() {
++    return this._linkColor;
++  }
++  set linkColor(value) {
++    if (this._linkColor !== value) {
++      this._linkColor = value;
++      this._styleDirty = true;
++      this.requestRender();
++    }
++  }
+   get streaming() {
+     return this._streaming;
+   }
+@@ -9548,6 +9630,19 @@ class MarkdownRenderable extends Renderable {
+         break;
+       case "link": {
+         const linkHref = { url: token.href };
++        const linkColor = this._linkColor?.(token.href);
++        if (linkColor !== undefined) {
++          const label = [];
++          if (!this._conceal)
++            label.push(this.createDefaultChunk("["));
++          for (const child of token.tokens) {
++            this.renderInlineTokenWithStyle(child, label, "default");
++          }
++          if (!this._conceal)
++            label.push(this.createDefaultChunk(`](${token.href})`));
++          chunks.push(...linkColor === null ? label : label.map((chunk) => ({ ...chunk, fg: parseColor(linkColor), colored: true })));
++          break;
++        }
+         if (this._conceal) {
+           for (const child of token.tokens) {
+             this.renderInlineTokenWithStyle(child, chunks, "markup.link.label", linkHref);
+@@ -9631,6 +9726,7 @@ class MarkdownRenderable extends Renderable {
+       streaming: true,
+       initialStyledText,
+       baseHighlight,
++      onHighlight: this._colorLinkHighlights,
+       onChunks,
+       treeSitterClient: this._treeSitterClient,
+       width: "100%",
+@@ -10089,7 +10185,7 @@ class MarkdownRenderable extends Renderable {
+     });
+     return baseChunks.map((chunk) => ({
+       ...chunk,
+-      fg: headingStyle.fg ?? chunk.fg,
++      fg: chunk.colored ? chunk.fg : headingStyle.fg ?? chunk.fg,
+       bg: headingStyle.bg ?? chunk.bg,
+       attributes: headingAttributes
+     }));
+diff --git a/lib/selection.d.ts b/lib/selection.d.ts
+index 9a826b6ed0802a03b899c21506ed3b0f3769c439..c49dddffdb201e77c01f7f06869cba9dc58350dd 100644
+--- a/lib/selection.d.ts
++++ b/lib/selection.d.ts
+@@ -39,7 +39,27 @@ export declare class Selection {
+     get selectedRenderables(): Renderable[];
+     updateTouchedRenderables(touchedRenderables: Renderable[]): void;
+     get touchedRenderables(): Renderable[];
+-    getSelectedText(): string;
++    /** The selected text, each line on the row it is drawn on. */
++    getSelectedText(options?: SelectionTextOptions): string;
++}
++/** What the screen shows of one renderable's selection. */
++export interface ShownSelection {
++    text: string;
++    /** Whether the selection takes in everything the renderable shows. Reads all of that when asked. */
++    readonly whole: boolean;
++    /** Lines the selection passes that are cut off, in whole or in part. */
++    hiddenLines: number;
++    /** All of the renderable's text, cut off or not. */
++    full: () => string;
++}
++export interface SelectionTextOptions {
++    /** Whether a renderable's text is copied the way it is cut off on the screen, instead of whole. */
++    clips: (renderable: Renderable) => boolean;
++    /**
++     * Sees what the screen shows of each renderable `clips` names, from the top down, and may return other text to put in
++     * its place, or an empty string to leave it out. `selected` holds the same of every one of them.
++     */
++    edit?: (renderable: Renderable, shown: ShownSelection, selected: ReadonlyMap<Renderable, ShownSelection>) => string | undefined;
+ }
+ export interface LocalSelectionBounds {
+     anchorX: number;
+diff --git a/renderables/TextBufferRenderable.d.ts b/renderables/TextBufferRenderable.d.ts
+index b5f0f5695c43bab918750af04de205d7d1737673..afc45755f030ea556a2d799441117e8aca57b030 100644
+--- a/renderables/TextBufferRenderable.d.ts
++++ b/renderables/TextBufferRenderable.d.ts
+@@ -66,6 +66,9 @@ export declare abstract class TextBufferRenderable extends Renderable implements
+     get maxScrollX(): number;
+     protected updateViewportOffset(): void;
+     get plainText(): string;
++    get decorationBase(): readonly import("../text-buffer.js").TextChunk[] | undefined;
++    prepareDecorationBase(): Promise<readonly import("../text-buffer.js").TextChunk[] | undefined>;
++    setTextDecoration(transform?: (base: readonly import("../text-buffer.js").TextChunk[]) => import("../text-buffer.js").TextChunk[] | undefined): void;
+     get textLength(): number;
+     get fg(): RGBA;
+     set fg(value: RGBA | string | undefined);
 diff --git a/renderables/TextTable.d.ts b/renderables/TextTable.d.ts
+index 17017911d7774b53df75d65344a2d2fecb499e47..012294a962f1bca3bfef1d1b48132b36a74f2548 100644
 --- a/renderables/TextTable.d.ts
 +++ b/renderables/TextTable.d.ts
-@@ -5,7 +5,15 @@
+@@ -4,8 +4,16 @@ import { type BorderStyle } from "../lib/border.js";
+ import { type Selection } from "../lib/selection.js";
  import { RGBA, type ColorInput } from "../lib/RGBA.js";
  import { type TextChunk } from "../text-buffer.js";
 -import type { RenderContext } from "../types.js";
@@ -1174,21 +1760,8 @@ diff --git a/renderables/TextTable.d.ts b/renderables/TextTable.d.ts
      get wrapMode(): "none" | "char" | "word";
      set wrapMode(value: "none" | "char" | "word");
      get columnWidthMode(): TextTableColumnWidthMode;
-diff --git a/renderables/TextBufferRenderable.d.ts b/renderables/TextBufferRenderable.d.ts
---- a/renderables/TextBufferRenderable.d.ts
-+++ b/renderables/TextBufferRenderable.d.ts
-@@ -66,6 +66,9 @@ export declare abstract class TextBufferRenderable extends Renderable implements LineInfoProvider {
-     get maxScrollX(): number;
-     protected updateViewportOffset(): void;
-     get plainText(): string;
-+    get decorationBase(): readonly import("../text-buffer.js").TextChunk[] | undefined;
-+    prepareDecorationBase(): Promise<readonly import("../text-buffer.js").TextChunk[] | undefined>;
-+    setTextDecoration(transform?: (base: readonly import("../text-buffer.js").TextChunk[]) => import("../text-buffer.js").TextChunk[] | undefined): void;
-     get textLength(): number;
-     get fg(): RGBA;
-     set fg(value: RGBA | string | undefined);
 diff --git a/renderer.d.ts b/renderer.d.ts
-index 56a8dc98d3697f8fa9748c18bf761301b0002267..0672d49074e4d6ae59b90c6f762e6aef6f3d8606 100644
+index 56a8dc98d3697f8fa9748c18bf761301b0002267..321853ca95a2fa3b4fb1ce836caf90404ec413bb 100644
 --- a/renderer.d.ts
 +++ b/renderer.d.ts
 @@ -25,6 +25,7 @@ export interface CliRendererConfig {
@@ -1242,6 +1815,15 @@ index 56a8dc98d3697f8fa9748c18bf761301b0002267..0672d49074e4d6ae59b90c6f762e6aef
      private sequenceHandlers;
      private prependedInputHandlers;
      private shouldRestoreModesOnNextFocus;
+@@ -372,7 +381,7 @@ export declare class CliRenderer extends EventEmitter implements RenderContext {
+     private getElapsedMs;
+     focusRenderable(renderable: Renderable): void;
+     blurRenderable(renderable: Renderable): void;
+-    private setCapturedRenderable;
++    setCapturedRenderable(renderable: Renderable | undefined): void;
+     addToHitGrid(x: number, y: number, width: number, height: number, id: number): void;
+     pushHitGridScissorRect(x: number, y: number, width: number, height: number): void;
+     popHitGridScissorRect(): void;
 @@ -402,6 +411,8 @@ export declare class CliRenderer extends EventEmitter implements RenderContext {
      get terminalHeight(): number;
      get useThread(): boolean;
@@ -1274,3 +1856,142 @@ index 6df69c6187dde50eff907aa9975eb76bf35a562d..980c6f39f5cfd3f0cb719e7bcc477a6a
      currentFocusedRenderable: Renderable | null;
      currentFocusedEditor: EditBufferRenderable | null;
      focusRenderable: (renderable: Renderable) => void;
+diff --git a/index.node.js b/index.node.js
+index 0ddf03bf666a05f50c66bef32af65b1403ed0192..c7090120b99065874dec6ceaec3009a4556d1687 100644
+--- a/index.node.js
++++ b/index.node.js
+@@ -9324,6 +9324,39 @@ class MarkdownRenderable extends Renderable {
+     content: context.content,
+     highlights: context.highlights
+   });
++  // A link whose address `linkColor` answers for is a color, not a link: its label is drawn in that color, or as plain
++  // text for null, without the address and without a link to open. Prose gets there through its highlights, tables
++  // and the first unhighlighted draw through their inline tokens (renderInlineToken).
++  _linkColor;
++  _colorLinkHighlights = (highlights, context) => {
++    if (!this._linkColor)
++      return;
++    let result = highlights;
++    for (const [start, end, group] of highlights) {
++      if (group !== "markup.link.url")
++        continue;
++      const color = this._linkColor(context.content.slice(start, end));
++      if (color === undefined)
++        continue;
++      const label = highlights.findLast((item) => item[2] === "markup.link.label" && item[1] <= start);
++      const close = context.content.indexOf(")", end);
++      if (!label || close < 0 || context.content.slice(label[1], start).trim() !== "](")
++        continue;
++      const [from, to] = label;
++      const name = `link.color.${String(color ?? "none")}`;
++      if (color !== null && !context.syntaxStyle.getStyle(name))
++        context.syntaxStyle.registerStyle(name, { fg: parseColor(color) });
++      const inside = (item) => item[0] >= from - 1 && item[1] <= close + 1;
++      const marks = (item) => item[2].startsWith("markup.link") || item[0] >= to || item[1] <= from;
++      result = result.filter((item) => !(inside(item) && marks(item)));
++      // As from the inline grammar: hidden markup of a block takes the space after it along.
++      const hidden = { isInjection: true, conceal: "" };
++      result.push([from - 1, from, "conceal", hidden], [to, close + 1, "conceal", hidden]);
++      if (color !== null)
++        result.push([from, to, name]);
++    }
++    return result === highlights ? undefined : result;
++  };
+   _contentDefaultOptions = {
+     content: "",
+     conceal: true,
+@@ -9346,6 +9379,7 @@ class MarkdownRenderable extends Renderable {
+     this._treeSitterClient = options.treeSitterClient;
+     this._tableOptions = options.tableOptions;
+     this._renderNode = options.renderNode;
++    this._linkColor = options.linkColor;
+     this._streaming = options.streaming ?? this._contentDefaultOptions.streaming;
+     this._internalBlockMode = options.internalBlockMode ?? this._contentDefaultOptions.internalBlockMode;
+     this.updateBlocks();
+@@ -9409,6 +9443,16 @@ class MarkdownRenderable extends Renderable {
+       this._styleDirty = true;
+     }
+   }
++  get linkColor() {
++    return this._linkColor;
++  }
++  set linkColor(value) {
++    if (this._linkColor !== value) {
++      this._linkColor = value;
++      this._styleDirty = true;
++      this.requestRender();
++    }
++  }
+   get streaming() {
+     return this._streaming;
+   }
+@@ -9547,6 +9591,19 @@ class MarkdownRenderable extends Renderable {
+         break;
+       case "link": {
+         const linkHref = { url: token.href };
++        const linkColor = this._linkColor?.(token.href);
++        if (linkColor !== undefined) {
++          const label = [];
++          if (!this._conceal)
++            label.push(this.createDefaultChunk("["));
++          for (const child of token.tokens) {
++            this.renderInlineTokenWithStyle(child, label, "default");
++          }
++          if (!this._conceal)
++            label.push(this.createDefaultChunk(`](${token.href})`));
++          chunks.push(...linkColor === null ? label : label.map((chunk) => ({ ...chunk, fg: parseColor(linkColor), colored: true })));
++          break;
++        }
+         if (this._conceal) {
+           for (const child of token.tokens) {
+             this.renderInlineTokenWithStyle(child, chunks, "markup.link.label", linkHref);
+@@ -9630,6 +9687,7 @@ class MarkdownRenderable extends Renderable {
+       streaming: true,
+       initialStyledText,
+       baseHighlight,
++      onHighlight: this._colorLinkHighlights,
+       onChunks,
+       treeSitterClient: this._treeSitterClient,
+       width: "100%",
+@@ -10088,7 +10146,7 @@ class MarkdownRenderable extends Renderable {
+     });
+     return baseChunks.map((chunk) => ({
+       ...chunk,
+-      fg: headingStyle.fg ?? chunk.fg,
++      fg: chunk.colored ? chunk.fg : headingStyle.fg ?? chunk.fg,
+       bg: headingStyle.bg ?? chunk.bg,
+       attributes: headingAttributes
+     }));
+diff --git a/renderables/Markdown.d.ts b/renderables/Markdown.d.ts
+index 9300bf024dae00f9c27230b396391afef15de704..d51ed95061b8b43fb3ad3d574172ee0012069141 100644
+--- a/renderables/Markdown.d.ts
++++ b/renderables/Markdown.d.ts
+@@ -98,6 +98,11 @@ export interface MarkdownOptions extends RenderableOptions<MarkdownRenderable> {
+      * or undefined/null to use default rendering.
+      */
+     renderNode?: (token: Token, context: RenderNodeContext) => Renderable | undefined | null;
++    /**
++     * The color a link's address stands for, such as "color:red". The link's label is then drawn in that color, or as
++     * plain text for null, without its address and without being a link. Undefined leaves an ordinary link.
++     */
++    linkColor?: (address: string) => ColorInput | null | undefined;
+     /**
+      * Internal only.
+      * - "coalesced": combine ordinary markdown into larger render blocks.
+@@ -142,6 +147,7 @@ export declare class MarkdownRenderable extends Renderable {
+     private _tableOptions?;
+     private _renderNode?;
+     private _internalBlockMode;
++    private _linkColor?;
+     _parseState: ParseState | null;
+     private _streaming;
+     _blockStates: BlockState[];
+@@ -168,6 +174,8 @@ export declare class MarkdownRenderable extends Renderable {
+     set conceal(value: boolean);
+     get concealCode(): boolean;
+     set concealCode(value: boolean);
++    get linkColor(): MarkdownOptions["linkColor"];
++    set linkColor(value: MarkdownOptions["linkColor"]);
+     get streaming(): boolean;
+     set streaming(value: boolean);
+     get tableOptions(): MarkdownTableOptions | undefined;

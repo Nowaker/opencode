@@ -37,6 +37,7 @@ export const DIR_ENV = "OPENCODE_SHELL_JOB_DIR"
 const Ended = Schema.Struct({
   status: ShellBackgroundEvent.Exited.data.fields.status,
   reportedBy: Schema.optional(Schema.Literal("background_cancel")),
+  turnStopped: Schema.optional(Schema.Boolean),
   exitCode: Schema.optional(Schema.Int),
   durationMs: Schema.Number,
   endedAt: Schema.Number,
@@ -56,7 +57,7 @@ const Info = Schema.Struct({
   stopReason: Schema.optional(Schema.Literals(["cancelled", "timeout"])),
   startedAt: Schema.Number,
   timeoutMs: Schema.NullOr(Schema.Number),
-  reason: Schema.optional(Schema.Literals(["requested", "timeout", "user"])),
+  reason: Schema.optional(ShellBackgroundEvent.Started.data.fields.reason),
   wake: Schema.optional(ShellBackgroundEvent.Wake),
   outputPath: Schema.String,
   notify: Schema.Array(Schema.String),

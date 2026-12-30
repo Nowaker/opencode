@@ -294,6 +294,7 @@ export type UserMessage = {
   role: "user"
   promptOrigin?: PromptOrigin
   promptOptions?: PromptOptions
+  noReply?: boolean
   time: {
     created: number
   }
@@ -1776,11 +1777,12 @@ export type GlobalEvent = {
           callID: string
           id: string
           command: string
+          tool?: string
+          startedAt?: number
           outputPath: string
-          reason: "requested" | "timeout" | "user"
+          reason: "requested" | "timeout" | "user" | "message" | "time" | "stopped"
           timeoutMs: number
           cancelToolReceipt?: 1
-          startedAt?: number
           wake?: "turn" | "queue"
         }
       }
@@ -1811,7 +1813,10 @@ export type GlobalEvent = {
           sessionID: string
           id: string
           command: string
-          status: "completed" | "failed" | "timeout" | "cancelled" | "lost"
+          tool?: string
+          startedAt?: number
+          status: "completed" | "failed" | "timeout" | "cancelled" | "lost" | "unknown"
+          turnStopped?: boolean
           reportedBy?: "background_cancel"
           exitCode?: number
           durationMs: number
@@ -1819,6 +1824,7 @@ export type GlobalEvent = {
           wake?: "turn" | "queue"
           outputPath: string
           output: string
+          outputCut?: boolean
           finalLines?: {
             sequence: number
             lines: Array<string>
@@ -2293,6 +2299,31 @@ export type Config = {
     on_timeout?: "background" | "kill"
     keep_on_restart?: boolean
   }
+  tool_background?: {
+    /**
+     * How long a call must have run before a waiting message moves it, in milliseconds, or false for never (default: 10000). A message that arrives sooner moves the call when it reaches that age, unless it has ended.
+     */
+    after_message?: number | false
+    /**
+     * How long a call may hold up the turn when no message waits, in milliseconds, or false for as long as it takes (default: 60000).
+     */
+    after?: number | false
+    timeout?: number
+    on_message?: {
+      prompt?: boolean
+      wake_now?: boolean
+      wake_later?: boolean
+      wake_never?: boolean
+    }
+    tools?: {
+      [key: string]:
+        | false
+        | {
+            after_message?: number | false
+            after?: number | false
+          }
+    }
+  }
   compaction?: {
     auto?: boolean
     prune?: boolean
@@ -2568,6 +2599,44 @@ export type GlobalSession = {
   project: ProjectSummary | null
 }
 
+export type BackgroundCall = {
+  /**
+   * The job, which `experimental.background.cancel` takes. For a subagent (`tool` is `task`), the ID its launch gave the model
+   */
+  id: string
+  tool: string
+  /**
+   * The command, what another tool was asked, or the title of a subagent, on one line
+   */
+  command: string
+  /**
+   * It moved by itself during the turn a person then stopped, so its end starts no turn
+   */
+  leftByStop: boolean
+  childSessionID?: string
+}
+
+export type BackgroundCallStopped = {
+  /**
+   * The job, which `experimental.background.cancel` takes. For a subagent (`tool` is `task`), the ID its launch gave the model
+   */
+  id: string
+  tool: string
+  /**
+   * The command, what another tool was asked, or the title of a subagent, on one line
+   */
+  command: string
+  /**
+   * It moved by itself during the turn a person then stopped, so its end starts no turn
+   */
+  leftByStop: boolean
+  childSessionID?: string
+  /**
+   * True for a command whose process is gone, for a call that had ended by itself and for a subagent whose turn is over. Otherwise it was only told to stop: a command or a subagent had not ended after 10 seconds, and another tool can ignore it
+   */
+  ended: boolean
+}
+
 export type McpResource = {
   name: string
   uri: string
@@ -2633,6 +2702,13 @@ export type Path = {
 export type VcsInfo = {
   branch?: string
   default_branch?: string
+}
+
+export type VcsBranchPage = {
+  branch?: string
+  remote?: string
+  url?: string
+  alias?: string
 }
 
 export type VcsFileStatus = {
@@ -3083,6 +3159,13 @@ export type ServiceUnavailableError = {
   service?: string
 }
 
+export type SessionRuntime = {
+  /**
+   * Milliseconds the session has spent working, over every turn
+   */
+  ms: number
+}
+
 export type ExecutionHomeElsewhereError = {
   code: "execution-home-elsewhere"
   sessionId: string
@@ -3147,6 +3230,14 @@ export type ExactAbortPayload = {
           jobId: string
         }
     deadlineMs: number
+  }
+}
+
+export type PromptAdmissionError = {
+  name: "PromptAdmissionError"
+  data: {
+    message: string
+    possiblyAccepted: false
   }
 }
 
@@ -3223,14 +3314,6 @@ export type SubtaskPartInput = {
     modelID: string
   }
   command?: string
-}
-
-export type PromptAdmissionError = {
-  name: "PromptAdmissionError"
-  data: {
-    message: string
-    possiblyAccepted: false
-  }
 }
 
 export type PromptNotQueuedError = {
@@ -6838,11 +6921,12 @@ export type ShellBackgroundStarted = {
     callID: string
     id: string
     command: string
+    tool?: string
+    startedAt?: number
     outputPath: string
-    reason: "requested" | "timeout" | "user"
+    reason: "requested" | "timeout" | "user" | "message" | "time" | "stopped"
     timeoutMs: number
     cancelToolReceipt?: 1
-    startedAt?: number
     wake?: "turn" | "queue"
   }
 }
@@ -6903,7 +6987,10 @@ export type ShellBackgroundExited = {
     sessionID: string
     id: string
     command: string
-    status: "completed" | "failed" | "timeout" | "cancelled" | "lost"
+    tool?: string
+    startedAt?: number
+    status: "completed" | "failed" | "timeout" | "cancelled" | "lost" | "unknown"
+    turnStopped?: boolean
     reportedBy?: "background_cancel"
     exitCode?: number
     durationMs: number
@@ -6911,6 +6998,7 @@ export type ShellBackgroundExited = {
     wake?: "turn" | "queue"
     outputPath: string
     output: string
+    outputCut?: boolean
     finalLines?: {
       sequence: number
       lines: Array<string>
@@ -7896,11 +7984,12 @@ export type EventShellBackgroundStarted = {
     callID: string
     id: string
     command: string
+    tool?: string
+    startedAt?: number
     outputPath: string
-    reason: "requested" | "timeout" | "user"
+    reason: "requested" | "timeout" | "user" | "message" | "time" | "stopped"
     timeoutMs: number
     cancelToolReceipt?: 1
-    startedAt?: number
     wake?: "turn" | "queue"
   }
 }
@@ -7934,7 +8023,10 @@ export type EventShellBackgroundExited = {
     sessionID: string
     id: string
     command: string
-    status: "completed" | "failed" | "timeout" | "cancelled" | "lost"
+    tool?: string
+    startedAt?: number
+    status: "completed" | "failed" | "timeout" | "cancelled" | "lost" | "unknown"
+    turnStopped?: boolean
     reportedBy?: "background_cancel"
     exitCode?: number
     durationMs: number
@@ -7942,6 +8034,7 @@ export type EventShellBackgroundExited = {
     wake?: "turn" | "queue"
     outputPath: string
     output: string
+    outputCut?: boolean
     finalLines?: {
       sequence: number
       lines: Array<string>
@@ -8255,6 +8348,7 @@ export type GlobalHealthResponses = {
     mcpTools?: 1
     "inbox.admission.unpaused-guard.v1"?: true
     "session.unpause.archived-guard.v2"?: true
+    "session.auto-switch.continues-after-tool-call.v1"?: true
   }
 }
 
@@ -8944,6 +9038,71 @@ export type ExperimentalSessionBackgroundResponses = {
 export type ExperimentalSessionBackgroundResponse =
   ExperimentalSessionBackgroundResponses[keyof ExperimentalSessionBackgroundResponses]
 
+export type ExperimentalSessionRunningData = {
+  body?: never
+  path: {
+    sessionID: string
+  }
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/experimental/session/{sessionID}/background/running"
+}
+
+export type ExperimentalSessionRunningErrors = {
+  /**
+   * BadRequest | InvalidRequestError
+   */
+  400: EffectHttpApiErrorBadRequest | InvalidRequestError
+}
+
+export type ExperimentalSessionRunningError = ExperimentalSessionRunningErrors[keyof ExperimentalSessionRunningErrors]
+
+export type ExperimentalSessionRunningResponses = {
+  /**
+   * What the session runs in the background
+   */
+  200: Array<BackgroundCall>
+}
+
+export type ExperimentalSessionRunningResponse =
+  ExperimentalSessionRunningResponses[keyof ExperimentalSessionRunningResponses]
+
+export type ExperimentalSessionStopLeftData = {
+  body?: {
+    calls?: Array<string>
+  }
+  path: {
+    sessionID: string
+  }
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/experimental/session/{sessionID}/background/stop"
+}
+
+export type ExperimentalSessionStopLeftErrors = {
+  /**
+   * BadRequest | InvalidRequestError
+   */
+  400: EffectHttpApiErrorBadRequest | InvalidRequestError
+}
+
+export type ExperimentalSessionStopLeftError =
+  ExperimentalSessionStopLeftErrors[keyof ExperimentalSessionStopLeftErrors]
+
+export type ExperimentalSessionStopLeftResponses = {
+  /**
+   * Every call it told to stop, and whether it has ended for certain
+   */
+  200: Array<BackgroundCallStopped>
+}
+
+export type ExperimentalSessionStopLeftResponse =
+  ExperimentalSessionStopLeftResponses[keyof ExperimentalSessionStopLeftResponses]
+
 export type ExperimentalBackgroundCancelData = {
   body?: never
   path: {
@@ -8953,6 +9112,7 @@ export type ExperimentalBackgroundCancelData = {
     directory?: string
     workspace?: string
     toolResultForSessionID?: string
+    requestedBySessionID?: string
   }
   url: "/experimental/background/{jobID}/cancel"
 }
@@ -8962,6 +9122,10 @@ export type ExperimentalBackgroundCancelErrors = {
    * BadRequest | InvalidRequestError
    */
   400: EffectHttpApiErrorBadRequest | InvalidRequestError
+  /**
+   * ConflictError
+   */
+  409: ConflictError
 }
 
 export type ExperimentalBackgroundCancelError =
@@ -9283,6 +9447,34 @@ export type VcsGetResponses = {
 }
 
 export type VcsGetResponse = VcsGetResponses[keyof VcsGetResponses]
+
+export type VcsBranchPageData = {
+  body?: never
+  path?: never
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/vcs/branch-page"
+}
+
+export type VcsBranchPageErrors = {
+  /**
+   * Bad request
+   */
+  400: BadRequestError
+}
+
+export type VcsBranchPageError = VcsBranchPageErrors[keyof VcsBranchPageErrors]
+
+export type VcsBranchPageResponses = {
+  /**
+   * VCS branch page
+   */
+  200: VcsBranchPage
+}
+
+export type VcsBranchPageResponse = VcsBranchPageResponses[keyof VcsBranchPageResponses]
 
 export type VcsStatusData = {
   body?: never
@@ -11259,6 +11451,40 @@ export type SessionTodoResponses = {
 
 export type SessionTodoResponse = SessionTodoResponses[keyof SessionTodoResponses]
 
+export type SessionRuntimeData = {
+  body?: never
+  path: {
+    sessionID: string
+  }
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/session/{sessionID}/runtime"
+}
+
+export type SessionRuntimeErrors = {
+  /**
+   * BadRequest | InvalidRequestError
+   */
+  400: EffectHttpApiErrorBadRequest | InvalidRequestError
+  /**
+   * NotFoundError
+   */
+  404: NotFoundError
+}
+
+export type SessionRuntimeError = SessionRuntimeErrors[keyof SessionRuntimeErrors]
+
+export type SessionRuntimeResponses = {
+  /**
+   * Session runtime
+   */
+  200: SessionRuntime
+}
+
+export type SessionRuntimeResponse = SessionRuntimeResponses[keyof SessionRuntimeResponses]
+
 export type SessionDiffData = {
   body?: never
   path: {
@@ -11364,9 +11590,9 @@ export type SessionPromptData = {
 
 export type SessionPromptErrors = {
   /**
-   * BadRequest | InvalidRequestError
+   * BadRequest | PromptAdmissionError | InvalidRequestError
    */
-  400: EffectHttpApiErrorBadRequest | InvalidRequestError
+  400: EffectHttpApiErrorBadRequest | PromptAdmissionError | InvalidRequestError
   /**
    * NotFoundError
    */
@@ -11672,9 +11898,9 @@ export type SessionInitData = {
 
 export type SessionInitErrors = {
   /**
-   * BadRequest | InvalidRequestError
+   * BadRequest | PromptAdmissionError | InvalidRequestError
    */
-  400: EffectHttpApiErrorBadRequest | InvalidRequestError
+  400: EffectHttpApiErrorBadRequest | PromptAdmissionError | InvalidRequestError
   /**
    * NotFoundError
    */
@@ -11931,9 +12157,9 @@ export type SessionCommandData = {
 
 export type SessionCommandErrors = {
   /**
-   * BadRequest | InvalidRequestError
+   * BadRequest | PromptAdmissionError | InvalidRequestError
    */
-  400: EffectHttpApiErrorBadRequest | InvalidRequestError
+  400: EffectHttpApiErrorBadRequest | PromptAdmissionError | InvalidRequestError
   /**
    * NotFoundError
    */

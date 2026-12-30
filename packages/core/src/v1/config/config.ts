@@ -180,7 +180,63 @@ export const Info = Schema.Struct({
       }),
     }),
   ).annotate({
-    description: "Bash commands that run in the background, started with run_in_background or moved there at their timeout.",
+    description:
+      "Bash commands that run in the background, started with run_in_background, or moved there at their timeout or by tool_background.",
+  }),
+  tool_background: Schema.optional(
+    Schema.Struct({
+      after_message: Schema.optional(Schema.Union([NonNegativeInt, Schema.Literal(false)])).annotate({
+        description:
+          "How long a call must have run before a waiting message moves it, in milliseconds, or false for never (default: 10000). A message that arrives sooner moves the call when it reaches that age, unless it has ended.",
+      }),
+      after: Schema.optional(Schema.Union([NonNegativeInt, Schema.Literal(false)])).annotate({
+        description:
+          "How long a call may hold up the turn when no message waits, in milliseconds, or false for as long as it takes (default: 60000).",
+      }),
+      timeout: Schema.optional(PositiveInt).annotate({
+        description:
+          "Longest a moved call without a time limit of its own may run, in milliseconds counted from its start (default: 7200000, 2 hours). It is then told to stop and reported with an unknown outcome.",
+      }),
+      on_message: Schema.optional(
+        Schema.Struct({
+          prompt: Schema.optional(Schema.Boolean).annotate({
+            description: "A prompt from a person: typed, sent over the API, or delivered for them by Vibeterm (default: true).",
+          }),
+          wake_now: Schema.optional(Schema.Boolean).annotate({
+            description:
+              "A message from another session, a schedule, a subagent's result or a notice that starts a turn on an idle session, such as a Vibeterm delivery with wake=now (default: true).",
+          }),
+          wake_later: Schema.optional(Schema.Boolean).annotate({
+            description: "A Vibeterm delivery with wake=later (default: false).",
+          }),
+          wake_never: Schema.optional(Schema.Boolean).annotate({
+            description:
+              "A message that never starts a turn: a Vibeterm delivery with wake=never, or any other noReply note (default: false).",
+          }),
+        }),
+      ).annotate({
+        description:
+          "Which messages move running calls. Each early read costs one more model request. Nothing moves for a message the running turn would not read next (queued_prompts 'turn_end', a prompt queued_prompts_match keeps waiting, or a paused session), or for a notice about background work.",
+      }),
+      tools: Schema.optional(
+        Schema.Record(
+          Schema.String,
+          Schema.Union([
+            Schema.Literal(false),
+            Schema.Struct({
+              after_message: Schema.optional(Schema.Union([NonNegativeInt, Schema.Literal(false)])),
+              after: Schema.optional(Schema.Union([NonNegativeInt, Schema.Literal(false)])),
+            }),
+          ]),
+        ),
+      ).annotate({
+        description:
+          "Times for single tools, by tool ID (built-in, plugin or MCP, e.g. 'bash' or 'myserver_search'). A time left out is the general one; false means calls of that tool never move by themselves; stopping the turn still lets one finish.",
+      }),
+    }),
+  ).annotate({
+    description:
+      "Moves tool calls that take long to the background: the model reads that the call still runs and goes on, and shell.background.exited reports how it ended. Off unless set, because something has to deliver that event to the session; {} turns it on with the defaults. Calls that wait for a person, file edits and tools that declare it never move by themselves, nor do a subagent's calls.",
   }),
   compaction: Schema.optional(
     Schema.Struct({

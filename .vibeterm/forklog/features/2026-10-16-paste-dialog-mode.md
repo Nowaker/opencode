@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `paste-modal-mode` (fork); `paste-dialog-mode` (upstream PR head `5753e93597`, stacked on `paste-edit-dialog`)
 - First local commit: `070fe4290b`
-- Current local commit(s): `070fe4290b`, `4d3f094277` (toggles undo themselves, right arrow), `85a5c7edb2` (remove indents, join into one line)
+- Current local commit(s): `070fe4290b`, `4d3f094277` (toggles undo themselves, right arrow), `85a5c7edb2` (remove indents, join into one line), `0369f5aad2` (a key for every option), `0624e7e1d7` (typed characters, one pane on a narrow terminal)
 - Upstream base when introduced: `dfb56f76c7` (upstream `v1`, contains `v1.19.0`)
 - Last checked against upstream: `dfb56f76c7` (upstream `v1`, contains `v1.19.0`)
 - Upstream: PR [#56268](https://github.com/anomalyco/opencode/pull/56268) against `v1`, stacked on #54463. **Needs a v2 port later.**
@@ -40,7 +40,7 @@ Relayed by coordinator `ses_ef8235798ffejGr4sa22eXmVNv`, quoting the user:
 
 - `prompt.paste_mode`: `"direct"` (default, unchanged) or `"dialog"`, where every text paste (ctrl+v or the terminal's paste) opens `DialogPasteOptions` first.
 - Options on the left, remembered in kv.json `paste_options`; the result on the right in the prompt's editor and `PromptFrame`, live and editable.
-- Space toggles, enter pastes, esc cancels, tab/shift+tab switch options and editor.
+- Every option has a key, shown on its row, and a line explains the keys and the backticks (since `0369f5aad2`; before it space toggled the selected row). Enter pastes, esc cancels, tab/shift+tab switch options and editor.
 - Undo right after a dialog paste takes it back and reopens the dialog from history; a placeholder click reopens it with the same options.
 
 ## Non-goals
@@ -64,6 +64,8 @@ Relayed by coordinator `ses_ef8235798ffejGr4sa22eXmVNv`, quoting the user:
 | `070fe4290b` | 2026-10-16 | `prompt.paste_mode` and the paste dialog | `PasteOptionList`, `applyPasteOptions`, `cleanPaste`, `wrapPaste`, `unwrapPaste`, `PasteOptionsKVKey` in `packages/tui/src/prompt/paste-options.ts`; `DialogPasteOptions` in `component/dialog-paste-options.tsx`; `openPasteDialog`, `placePaste`, `pasteOrigins`, `lastPaste`, the `input.undo` command and the `paste_mode` branches of `pasteInputText` and `openPaste` in `component/prompt/index.tsx`; `split()` in `prompt/undo.ts`; `Prompt.paste_mode` in `config/index.tsx`; `test/prompt/paste-options.test.ts`, `test/component/prompt-paste-dialog.test.tsx`; tui.mdx "Paste dialog" |
 | `4d3f094277` | 2026-10-16 | options undo themselves until a real edit (OpenTUI reports textarea changes a microtask late); right from the options into the editor, tab back | `adoptEdit` comparing `textarea.plainText` with `text()` and the `right` binding in `dialog-paste-options.tsx`; reversibility and focus tests in `prompt-paste-dialog.test.tsx` |
 | `85a5c7edb2` | 2026-10-18 | remove indents and join into one line; normalize indents greyed under remove indents, collapse blank lines greyed under join; options list scrolls | `unindent`, `join`, `joinLines`, `pasteOptionDisabled(key, body, options)` in `prompt/paste-options.ts`; the options `scrollbox` and `listHeight` in `dialog-paste-options.tsx`; seeded random walks in `test/prompt/paste-options.test.ts` |
+| `0369f5aad2` | 2026-12-28 | a key for every option, no selected row, up and down scroll, the hint row as wide as the dialog | `hint` and `keys` of `PasteOptionList` and `backtickOption` in `prompt/paste-options.ts`; `press`, `backtick`, `scroll` and `explained` in `dialog-paste-options.tsx` |
+| `0624e7e1d7` | 2026-12-28 | keys match the character typed; a run of backticks ends with the focus, a reported repeat does not count; one pane where the editor would have fewer than 16 columns; a short screen gives up empty rows first | the event match resolver, `both`, `room` and `outcome` in `dialog-paste-options.tsx` |
 
 ## Verification
 
@@ -84,3 +86,4 @@ Relayed by coordinator `ses_ef8235798ffejGr4sa22eXmVNv`, quoting the user:
 - 2026-10-18 [`ses_ed7634c31ffeH84yR0S99Ty8Nd`](../sessions/2026-10-18-paste-dialog-oneline.md) -
   remove indents and join into one line (user request); `85a5c7edb2`, installed as vt-360 on
   desktop and m4max. Evidence: that session's verification.
+- 2026-12-28 [`ses_d447e4b30ffeFTfT1bGTN6ZwN7`](../sessions/2026-12-28-paste-dialog-keys.md) - a key for every option (user request); `0369f5aad2`, and `0624e7e1d7` after the review, not installed yet. The upstream PR branch does not have it.

@@ -15,6 +15,7 @@ import { EventV2Bridge } from "@/event-v2-bridge"
 import { OwnerQuiescence } from "@/owner/quiescence"
 import { Session } from "@/session/session"
 import { SessionID } from "@/session/schema"
+import { ToolBackground } from "../background"
 import { ShellBackgroundOutput } from "./background-output"
 import { FOREGROUND_TERM_GRACE_MS } from "./foreground"
 import { ShellID } from "./id"
@@ -176,7 +177,7 @@ const layer = Layer.effect(
           if (record.pendingStop()) return ShellJobRecord.stopLater(record)
           const current = record.read()
           const result = record.result()
-          if (!current) return
+          if (!current) return void ToolBackground.noteEnded(info.id)
           if (!result) {
             // It runs on without this process, which ends or lost sight of it. Only its shell can say that it is gone.
             record.update({ owner: null })
@@ -190,13 +191,15 @@ const layer = Layer.effect(
           follows.delete(info.id)
           const end = ShellJobRecord.ending(current, result)
           const job = yield* background.get(info.id)
+          const takenBack = ToolBackground.takenBack(info.id)
+          const turnStopped = ToolBackground.noteEnded(info.id)
+          const told = end.status === "cancelled" && ((yield* takenBack) || job?.cancelReportedBy === "background_cancel")
           record.update({
             state: "ended",
             ended: {
               ...end,
-              ...(end.status === "cancelled" && job?.cancelReportedBy === "background_cancel"
-                ? { reportedBy: "background_cancel" as const }
-                : {}),
+              ...(told ? { reportedBy: "background_cancel" as const } : {}),
+              ...(turnStopped && { turnStopped: true }),
               durationMs: result.endedAt - info.startedAt,
               endedAt: result.endedAt,
             },

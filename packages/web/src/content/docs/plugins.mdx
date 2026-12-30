@@ -328,6 +328,7 @@ The `tool` helper creates a custom tool that opencode can call. It takes a Zod s
 - `args`: Zod schema for the tool's arguments
 - `execute`: Function that runs when the tool is called
 - `timeout`: Optional default time limit for a call, in milliseconds, or `false` for none. See [time limit](/docs/custom-tools#time-limit).
+- `background`, `readOnly`: Optional. How a call that takes long is treated. See [long calls](/docs/custom-tools#long-calls).
 
 Your custom tools will be available to opencode alongside built-in tools.
 
@@ -380,6 +381,26 @@ export const BashHost: Plugin = async () => ({
 
 Leave `parameters` unchanged when you extend `jsonSchema`: a changed `parameters` with an unchanged `jsonSchema` makes opencode derive the schema from the new parameters instead.
 
+### Models picked for subtasks
+
+A session can have its own models for its subtasks: one per category, and one per agent that is called by name. These parts let one plugin store the picks and another plugin's tools use them. All of them are optional; an engine without them loads the same plugins and runs tasks as before.
+
+- **`experimental.task.modelPick.resolve`** (hook) supplies a pick. It gets `{ version: 2, sessionID, messageID, callID, agent, target: { kind, name } }`, where `kind` is `category` or `agent`, and sets `output.pick` to `{ model, variant }`. `model` is `provider/model`. A null `variant` means the model's default, not a variant the agent is pinned to: the tool passes `variant: "default"` with the prompt, because a prompt without one gets its agent's. Leave `output.pick` unset when nothing is picked. Throw when the picks could not be read, so the tool can say so.
+- **`taskModelDefault: 2`** (tool definition) opts a plugin's tool in. Its calls then get `context.taskModelDefault`, whose `resolve({ kind, name })` runs the hook and returns the pick, `undefined` when there is none, or rejects with the hook's error. The tool decides when to ask and whether the pick can be used. Set it on every tool that starts subtasks.
+- **`taskModelRows({ sessionID })`** (on the `task` tool's definition) lists what can be picked for, as `{ rows, notApplied? }`. Each row is `{ kind, name, model, variant, unavailable? }` with the target's own setting, whatever is picked; `unavailable` says why no task can start on it now. `notApplied` says why picks do not count in this session. It must not start or change anything.
+- **`taskModelDefaults`** (plugin input) is for the plugin that offers the picks. `await input.taskModelDefaults?.supported(directory)` is true only once plugins have loaded, for this instance's directory, when the `task` tool in use opted in and lists its rows, and a plugin supplies the hook. Offer the setting only then. `rows({ directory, sessionID })` returns that tool's list, or `undefined` where picks are not supported.
+
+```ts title=".opencode/plugins/subtask-models.ts"
+import type { Plugin } from "@opencode-ai/plugin"
+
+export const SubtaskModels: Plugin = async () => ({
+  "experimental.task.modelPick.resolve": async (input, output) => {
+    if (input.target.kind !== "category" || input.target.name !== "quick") return
+    output.pick = { model: "anthropic/claude-haiku-5-5", variant: null }
+  },
+})
+```
+
 ### Tool deferral
 
 Keep a tool's schema out of each request until the model looks it up with the provider's tool search:
@@ -399,6 +420,34 @@ export const DeferTools: Plugin = async () => ({
 The `tool.deferral` hook runs once per tool for every request, built-in, plugin and MCP tools alike, with `toolID`, `providerID`, `modelID` and the provider's `npm` package. A tool with `output.deferred = true` is sent with `defer_loading: true`. With `@ai-sdk/openai` opencode also adds the Responses `tool_search` tool. With `@ai-sdk/anthropic` the endpoint must supply the search, as a proxy that adds its own does; the Anthropic API rejects deferred tools without one, so defer only for providers that support it. Other providers ignore the flag.
 
 For `@ai-sdk/openai` and `@ai-sdk/anthropic`, every callable tool marked deferred for that SDK remains visible in a compact name-and-description catalog on each request. Agent permissions, session permissions and the user's disabled tools are applied before catalog construction. The catalog uses the provider's active tool set, excluding internal repair handlers. Each description uses its first paragraph, normalized to one line and limited to 240 characters; all remaining names are included. The catalog contains metadata only and directs the model to `tool_search` for the calling schema. It is appended after plugin system and parameter transforms, through system messages or OpenAI OAuth instructions. Tools exposed directly retain their full schemas and do not appear in this catalog. No catalog is added when no tool is deferred for the active SDK.
+
+### Refuse a prompt
+
+A `chat.message` hook runs before the prompt is stored. To refuse that one prompt, throw an error with its own property `promptRefusal: true` and a `message` written for the person who sent it:
+
+```ts title=".opencode/plugins/refuse.ts"
+import type { Plugin } from "@opencode-ai/plugin"
+import { writeFile } from "node:fs/promises"
+
+export const Refuse: Plugin = async ({ directory }) => ({
+  "chat.message": async (input) => {
+    const failed = await writeFile(`${directory}/.claim-${input.sessionID}`, String(Date.now())).then(
+      () => undefined,
+      (error: NodeJS.ErrnoException) => error,
+    )
+    if (failed)
+      throw Object.assign(new Error(`prompt not sent: ${failed.code} writing continuation claim`), {
+        promptRefusal: true,
+      })
+  },
+})
+```
+
+The prompt is not stored and no turn starts. `POST /session/:id/prompt_async`, `POST /session/:id/message`, `POST /session/:id/command` and `POST /session/:id/init` answer `400` with `{ "name": "PromptAdmissionError", "data": { "message": "<your message>", "possiblyAccepted": false } }`, and no `session.error` event is published. The TUI puts the prompt, attachments included, back in the composer and keeps the message in the transcript. The next prompt goes through the hook again.
+
+A refusal prevents only that: the prompt is not stored, and no turn starts. It undoes nothing that ran before it. For a slash command, the shell parts of its template have run by then, and so have the `chat.message` hooks of plugins loaded earlier.
+
+Any other error a `chat.message` hook throws also keeps the prompt from being stored, but it is reported as an unexpected server error.
 
 ### Compaction hooks
 
@@ -459,6 +508,7 @@ The hook also receives what it needs to rewrite the prior summary before the mod
 - `input.model`: the model that writes the summary, as `{ providerID, modelID, limit: { context, input?, output } }`.
 - `input.conversationModel`: the model the conversation continues on after compaction, in the same shape. It is absent when that model cannot be resolved.
 - `input.retainedMessages`: the messages kept verbatim after the summary if compaction succeeds, in the order the conversation continues with them. That is the retained tail of recent turns, a message replayed after an overflow, then prompts queued during the compaction. Each entry has the original message `id`, its `role`, and its `text` in the format of the `<conversation>` block. User messages also carry `rawText`, their own text parts joined by blank lines. Nothing is retained when compaction fails.
+- `await input.transformHistoricalPrompts?.(messageIDs)`: available in the Vibeterm v1 engine, advertised as `PluginInput.transformHistoricalPrompts === 1`. Call it inside the compacting hook with the IDs of the stored user prompts you need. The engine applies the normal message transforms in registration order, reusing the transformed summary head for any overlap. Requested prompts outside the head run in a separate user-only pass with text parts only and no summary diff bodies. Only this extra pass gets `input.compactionID`, the compaction request message ID, so hooks can distinguish it from the normal head pass. The callback returns `{ id, parts }` in the order requested, once per ID; only same-session user messages qualify, and `parts` contains only original-ID text parts as left by the transforms, with `synthetic` and `ignored` flags where present. An empty `parts` array is authoritative; an omitted ID was unavailable. The projection does not change stored history. v2 does not expose this capability.
 
 `output.previousSummary` starts as `input.previousSummary`, and the default prompt anchors to whatever the hook leaves there. Set it to a shorter projection to change what the summarizer sees, or to `undefined` to drop the prior summary block. The stored summary message is not changed, and `output.previousSummary` is ignored when `output.prompt` is set.
 
