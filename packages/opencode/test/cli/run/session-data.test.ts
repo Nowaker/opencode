@@ -111,6 +111,21 @@ function tool(input: { id: string; messageID: string; tool: string; state: Recor
 }
 
 describe("run session data", () => {
+  test("reports the agent a turn's step ran on, not a compaction summary's or a subtask command's", () => {
+    const step = (messageID: string) => ({
+      type: "message.part.updated",
+      properties: { part: { id: `${messageID}-step`, messageID, sessionID: "session-1", type: "step-start" } },
+    })
+    let data = createSessionData()
+    data = reduce(data, assistant("msg-1", { agent: "Sisyphus - ultraworker" })).data
+    expect(reduce(data, step("msg-1")).footer?.patch?.agent).toBe("Sisyphus - ultraworker")
+    data = reduce(data, assistant("msg-2", { agent: "compaction", summary: true })).data
+    expect(reduce(data, step("msg-2")).footer?.patch?.agent).toBeUndefined()
+    // A subtask command writes a message with a tool call and no step.
+    const subtask = reduce(data, assistant("msg-3", { agent: "explore" }))
+    expect(subtask.footer?.patch?.agent).toBeUndefined()
+  })
+
   test("buffers delayed assistant text until the role is known", () => {
     let data = createSessionData()
     data = reduce(data, delta("msg-1", "txt-1", "hello")).data

@@ -235,3 +235,17 @@ test.each([
     expect(rig.struck()).toEqual([footer.split(" → ")[0]])
   })
 })
+
+test.each([
+  { name: "full", footer: "Build · second/model → Build · test/model" },
+  { name: "none", footer: "second/model → test/model" },
+] as const)("a prompt that ran on the same model of another provider names both providers: $footer", async ({ name, footer }) => {
+  const providers = [{ id: "second", name: "Second", models: [{ id: "model", name: "Model", release_date: "2023-01-01" }] }]
+  await withApp({ width: 140, providers, config: { ...config, agent_display: { notices: { name } } } }, async (rig) => {
+    await rig.ready("second answer")
+    prompt(rig, "msg_0010", 0, "start work", { ...asked, model: { ...asked.model, providerID: "second" } })
+    step(rig, "msg_0011", "msg_0010", 3, "step one", "stop")
+    await rig.until("the footer", () => rig.frame().includes(" → "))
+    expect(rig.frame()).toContain(`  ${footer} · 2023-11-16`)
+  })
+})

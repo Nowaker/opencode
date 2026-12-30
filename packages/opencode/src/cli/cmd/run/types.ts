@@ -85,6 +85,8 @@ export type FooterState = {
   status: string
   queue: number
   model: string
+  // The agent the running turn runs on; unset until its first step.
+  agent?: string
   duration: string
   usage: string
   first: boolean

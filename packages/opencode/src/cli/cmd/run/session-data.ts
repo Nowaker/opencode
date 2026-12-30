@@ -56,6 +56,7 @@ type SessionCommit = StreamCommit
 // - tools:  tool parts we've emitted a "start" for but not yet completed
 // - call:   tool call inputs, keyed by msg:call, for enriching permission views
 // - role:   message ID → "assistant" | "user", learned from message.updated
+// - agent:  assistant message ID → the agent it runs on; compaction summaries are left out
 // - msg:    part ID → message ID
 // - part:   part ID → "assistant" | "reasoning" (text parts only)
 // - text:   part ID → full accumulated text so far
@@ -79,6 +80,7 @@ export type SessionData = {
   permissions: PermissionRequest[]
   questions: QuestionRequest[]
   role: Map<string, MessageRole>
+  agent: Map<string, string>
   msg: Map<string, string>
   part: Map<string, PartKind>
   text: Map<string, string>
@@ -117,6 +119,7 @@ export function createSessionData(
     permissions: [],
     questions: [],
     role: new Map(),
+    agent: new Map(),
     msg: new Map(),
     part: new Map(),
     text: new Map(),
@@ -854,6 +857,9 @@ export function reduceSessionData(input: SessionDataInput): SessionDataOutput {
         usage,
       }
     }
+    if (info.agent && !info.summary) {
+      data.agent.set(info.id, info.agent)
+    }
 
     if (typeof info.id === "string" && info.error && !isAbort(info.error) && !data.ids.has(msgErr(info.id))) {
       data.ids.add(msgErr(info.id))
@@ -919,6 +925,12 @@ export function reduceSessionData(input: SessionDataInput): SessionDataOutput {
     const part = event.properties.part
     if (part.sessionID !== input.sessionID) {
       return out(data, commits)
+    }
+
+    // A step is the turn's own agent at work; the message a subtask command writes has none.
+    if (part.type === "step-start") {
+      const agent = data.agent.get(part.messageID)
+      return out(data, commits, patch(agent ? { agent } : undefined))
     }
 
     if (part.type === "tool") {

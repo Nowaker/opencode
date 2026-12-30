@@ -13,6 +13,10 @@ export type NextTurnProfile = {
   readonly variant?: string
 }
 
+/** A used override, with what the owner's record adds: the input that used it and the agent that input asked for. */
+export type AppliedNextTurn = { readonly profile: NextTurnProfile; readonly inputID?: string; readonly requested?: string }
+type AppliedInput = { sessionID: string; messageID: string; parts: readonly Part[] }
+
 /** The owner's report for one session; `ownerEpoch` and `revision` are what a write must name to replace it. */
 export type NextTurnState = {
   readonly sessionID: string
@@ -39,7 +43,7 @@ export type NextTurnSource = {
    * The profile a turn used, when this message is the owner's own authenticated record of using it for this
    * session. The source verifies that against its canonical receipt; a text marker or any ignored message is not one.
    */
-  readonly applied: (input: { sessionID: string; messageID: string; parts: readonly Part[] }) => NextTurnProfile | undefined
+  readonly applied: (input: AppliedInput) => AppliedNextTurn | undefined
 }
 
 export function createNextTurn(source: NextTurnSource) {
@@ -93,7 +97,7 @@ export function createNextTurn(source: NextTurnSource) {
       if (state.sessionID !== sessionID || apply(state, { write: replaces }) === "ask") refresh(sessionID)
       return state
     },
-    applied: (input: { sessionID: string; messageID: string; parts: readonly Part[] }) => source.applied(input),
+    applied: (input: AppliedInput) => source.applied(input),
   }
 }
 
@@ -169,7 +173,8 @@ export function engineNextTurn(input: {
         const receipt = part.type === "text" && part.ignored
           ? Option.getOrUndefined(decodeReceipt(part.metadata?.vibetermNextTurn))
           : undefined
-        return receipt && receipt.sessionID === message.sessionID && part.messageID === message.messageID ? [receipt.profile] : []
+        if (!receipt || receipt.sessionID !== message.sessionID || part.messageID !== message.messageID) return []
+        return [{ profile: receipt.profile, inputID: receipt.inputID, requested: receipt.requested }]
       })[0],
   }
 }
@@ -193,6 +198,8 @@ function fromEngine(state: EngineState): NextTurnState {
 const EngineReceipt = Schema.Struct({
   version: Schema.Literal(1),
   sessionID: Schema.String,
+  inputID: Schema.String,
+  requested: Schema.optionalKey(Schema.String),
   profile: Schema.Struct({
     agent: Schema.optionalKey(Schema.String),
     model: Schema.optionalKey(Schema.Struct({ providerID: Schema.String, modelID: Schema.String })),
@@ -219,6 +226,21 @@ export function profileParts(profile: NextTurnProfile, agentTitle: (name: string
 export function profileLabel(profile: NextTurnProfile, agentTitle: (name: string) => string) {
   const parts = profileParts(profile, agentTitle)
   return [parts.agent, parts.model].filter(Boolean).join(" · ")
+}
+
+/**
+ * The agent a used override ran on: that of the step that read its input, as in the prompt's footer. Until one has, it
+ * is the receipt's own agent, picked when the prompt was stored; auto-switch or an unpause can still change it. A
+ * subtask is answered by its subagent, which says nothing about the override.
+ */
+export function ranAgent(
+  applied: AppliedNextTurn,
+  receipt: { readonly agent: string },
+  input: { readonly step?: { readonly agent: string }; readonly parts: readonly Part[] },
+) {
+  if (applied.inputID === undefined) return
+  if (input.parts.some((part) => part.type === "subtask")) return receipt.agent
+  return (input.step ?? receipt).agent
 }
 
 /** The modal row's value: `Session's choice`, or the override and that it lasts until a turn uses it. */

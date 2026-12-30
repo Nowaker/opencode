@@ -10,6 +10,7 @@ import {
   profileLabel,
   type NextTurnSource,
   type NextTurnState,
+  ranAgent,
 } from "../../src/component/prompt/next-turn"
 import { advancedRows } from "../../src/component/prompt/prompt-options"
 
@@ -166,12 +167,24 @@ describe("next-turn override", () => {
         metadata: { vibetermNextTurn: receipt }, ...patch }) as const
     const applied = (parts: Parameters<typeof source.applied>[0]["parts"], sessionID = "ses_1", messageID = "msg_notice") =>
       source.applied({ sessionID, messageID, parts })
-    expect(applied([part()])).toEqual(profile)
+    expect(applied([part()])).toEqual({ profile, inputID: "msg_input" })
+    const requested = { ...receipt, requested: "plan" }
+    expect(applied([part({ metadata: { vibetermNextTurn: requested } })])).toEqual({ profile, inputID: "msg_input", requested: "plan" })
     expect(applied([part()], "ses_2")).toBeUndefined()
     expect(applied([part()], "ses_1", "msg_other")).toBeUndefined()
     expect(applied([part({ ignored: false })])).toBeUndefined()
     expect(applied([part({ metadata: { vibetermNextTurn: { ...receipt, version: 2 } } })])).toBeUndefined()
     expect(applied([part({ metadata: {} })])).toBeUndefined()
+  })
+
+  test("the agent a used override ran on is that of the step that read its input, else the receipt's", () => {
+    const applied = { profile: { agent: "Hephaestus" }, inputID: "msg_input" }
+    const receipt = { agent: "Sisyphus" }
+    expect(ranAgent(applied, receipt, { parts: [] })).toBe("Sisyphus")
+    expect(ranAgent(applied, receipt, { step: { agent: "Hephaestus" }, parts: [] })).toBe("Hephaestus")
+    const subtask = { id: "prt_1", sessionID: "ses_1", messageID: "msg_input", type: "subtask", prompt: "", description: "", agent: "explore" } as const
+    expect(ranAgent(applied, receipt, { step: { agent: "explore" }, parts: [subtask] })).toBe("Sisyphus")
+    expect(ranAgent({ profile: {} }, receipt, { step: { agent: "Hephaestus" }, parts: [] })).toBeUndefined()
   })
 
   test("names the agent, then the model and variant, and says it lasts until used", () => {
