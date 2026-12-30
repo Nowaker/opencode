@@ -1550,6 +1550,7 @@ const layer = Layer.effect(
         Effect.gen(function* () {
           const markReady = ready.open.pipe(Effect.asVoid)
           const prepare = Effect.gen(function* () {
+            yield* FileWork.over(input.sessionID)
             const ctx = yield* InstanceState.context
             const agent = yield* agents.get(input.agent)
             if (!agent) {
@@ -5176,6 +5177,7 @@ const layer = Layer.effect(
           return copy ? wasRead(copy)
             : run.withdrawn.has(id) || ((run.seen.has(id) || run.summarizing.has(id)) && !behind.has(id))
         }
+        yield* FileWork.over(sessionID)
         const session = yield* sessions.requireExecutionHome(sessionID)
         // A turn can begin without a prompt of its own, such as one that only reads stored notes.
         if (session.revert)

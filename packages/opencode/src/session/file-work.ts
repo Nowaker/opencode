@@ -26,11 +26,17 @@ function stateOf(sessionID: SessionID): State {
 export const running = (sessionID: SessionID) =>
   [...(sessions.get(sessionID)?.running ?? [])].map(({ name }) => `/${name}`)
 
-/** For an undo or a redo, until its scope closes: another one waits, and so does a command that has not begun its work. */
+/**
+ * For an undo or a redo, until its scope closes: another one waits, and so does a run or a command that has not begun its
+ * work.
+ */
 export const hold = (sessionID: SessionID) => {
   const { files } = stateOf(sessionID)
   return Effect.acquireRelease(files.take(1), () => files.release(1)).pipe(Effect.asVoid)
 }
+
+/** For a run that is about to read the session: an undo or a redo at work is over and stored by then. */
+export const over = (sessionID: SessionID) => sessions.get(sessionID)?.files.withPermit(Effect.void) ?? Effect.void
 
 /**
  * Runs what a command does itself. `first` ends an open undo, also one that was still at work when the command came. The
