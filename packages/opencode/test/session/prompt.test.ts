@@ -5456,6 +5456,37 @@ it.instance("the next prompt does not try a compaction again that failed before 
   30_000,
 )
 
+it.instance("a compaction that failed counts for the model it ran on, not for the one it was requested on", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig(twoModelCfg)
+    const compaction = yield* SessionCompaction.Service
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const { id: sessionID } = yield* sessions.create({ title: "Pinned", permission: allowAll })
+    const ask = (text: string, model: typeof ref) => prompt.prompt(typedInput(sessionID, text, { model }))
+    const attempts = sessions.messages({ sessionID }).pipe(Effect.map((all) =>
+      all.flatMap(({ info }) => (info.role === "assistant" && info.summary ? [[info.modelID, !!info.error]] : []))))
+    // 90,000 is the limit. From 89,000 on, a failed one is tried again at 94,500.
+    yield* llm.text("the first answer", { usage: { input: 89_000, output: 10 } })
+    yield* ask("the work", ref)
+    yield* compaction.create({ sessionID, agent: "build", model: ref, auto: true })
+    yield* llm.error(413, tooLarge)
+    yield* llm.text("the second answer", { usage: { input: 91_000, output: 10 } })
+    yield* ask("on another model", other)
+    expect(yield* attempts).toEqual([[other.modelID, true]])
+
+    yield* llm.text("the third answer", { usage: { input: 91_500, output: 10 } })
+    yield* ask("there again", other)
+    expect(yield* attempts).toEqual([[other.modelID, true]])
+
+    yield* llm.text("the summary")
+    yield* llm.text("the fourth answer")
+    yield* ask("back on the first one", ref)
+    expect(yield* attempts).toEqual([[other.modelID, true], [ref.modelID, false]])
+  }),
+  30_000,
+)
+
 it.instance("the next prompt tries a compaction again that failed for another reason than its size", () =>
   Effect.gen(function* () {
     const { llm, ask, messages } = yield* startLargeTurn()

@@ -668,11 +668,10 @@ function failedCompaction(stored: SessionV1.WithParts[]) {
       info.role === "assistant" && info.summary && info.finish && (!info.error || lasts(info.error)) ? [info] : [])
     .toSorted(compareMessageTime)
     .at(-1)
-  const request = attempt?.error && userOf(stored, attempt)
-  if (!request) return
+  if (!attempt?.error) return
   const messages = MessageV2.withoutFailedCompactions(stored).filter(({ info }) => compareMessageTime(info, attempt) < 0)
   const counted = lastCountedStep(messages)
-  return counted && !counted.summary ? { messages, counted, model: request.model } : undefined
+  return counted && !counted.summary ? { messages, counted, model: { providerID: attempt.providerID, modelID: attempt.modelID } } : undefined
 }
 
 /**
@@ -5625,7 +5624,10 @@ const layer = Layer.effect(
             if (!readFailure) {
               readFailure = true
               const failed = compactAgain ? undefined : failedCompaction(unwithdrawn)
-              if (failed && sameRoute(failed.model, { providerID: model.providerID, modelID: model.id }))
+              // By the model that would write the summary now. The request's own can be an older one: an automatic
+              // compaction runs on what the session has switched to since.
+              const writer = (yield* agents.get("compaction")).model ?? { providerID: model.providerID, modelID: model.id }
+              if (failed && sameRoute(failed.model, writer))
                 compactAgain = yield* againAfter(failed.messages, failed.counted, model)
             }
             overflowDecision =
