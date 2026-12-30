@@ -13,6 +13,8 @@ export type Wake = typeof Wake.Type
 const work = {
   /** The tool, when it is not bash. `command` then says what it was asked. */
   tool: optional(Schema.String),
+  /** What names the call to a person, such as its description or an address. Absent for bash: its command does. */
+  title: optional(Schema.String),
   /** When it began, in milliseconds since the epoch. */
   startedAt: optional(NonNegativeInt),
 }

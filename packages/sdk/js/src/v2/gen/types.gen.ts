@@ -1810,6 +1810,7 @@ export type GlobalEvent = {
           id: string
           command: string
           tool?: string
+          title?: string
           startedAt?: number
           outputPath: string
           reason: "requested" | "timeout" | "user" | "message" | "time" | "stopped"
@@ -1846,6 +1847,7 @@ export type GlobalEvent = {
           id: string
           command: string
           tool?: string
+          title?: string
           startedAt?: number
           status: "completed" | "failed" | "timeout" | "cancelled" | "lost" | "unknown"
           turnStopped?: boolean
@@ -7025,6 +7027,7 @@ export type ShellBackgroundStarted = {
     id: string
     command: string
     tool?: string
+    title?: string
     startedAt?: number
     outputPath: string
     reason: "requested" | "timeout" | "user" | "message" | "time" | "stopped"
@@ -7091,6 +7094,7 @@ export type ShellBackgroundExited = {
     id: string
     command: string
     tool?: string
+    title?: string
     startedAt?: number
     status: "completed" | "failed" | "timeout" | "cancelled" | "lost" | "unknown"
     turnStopped?: boolean
@@ -8105,6 +8109,7 @@ export type EventShellBackgroundStarted = {
     id: string
     command: string
     tool?: string
+    title?: string
     startedAt?: number
     outputPath: string
     reason: "requested" | "timeout" | "user" | "message" | "time" | "stopped"
@@ -8144,6 +8149,7 @@ export type EventShellBackgroundExited = {
     id: string
     command: string
     tool?: string
+    title?: string
     startedAt?: number
     status: "completed" | "failed" | "timeout" | "cancelled" | "lost" | "unknown"
     turnStopped?: boolean

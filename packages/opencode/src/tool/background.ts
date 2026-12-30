@@ -563,7 +563,7 @@ const moveCall = Effect.fn("ToolBackground.move")(function* <A extends Output>(
   const id = Identifier.ascending("job")
   const instance = yield* InstanceRef
   const timeout = input.timeout ?? TIMEOUT_MS
-  const subject = { sessionID: call.sessionID, id, tool: call.tool, command: summary(call.args), startedAt }
+  const subject = { sessionID: call.sessionID, id, tool: call.tool, command: summary(call.args), title: titleOf(call.args), startedAt }
   const announced = Deferred.makeUnsafe<void>()
   let published = false
 
@@ -629,7 +629,7 @@ const moveCall = Effect.fn("ToolBackground.move")(function* <A extends Output>(
         callID: call.callID,
         tool: call.tool,
         command: subject.command,
-        title: titleOf(call.args),
+        title: subject.title,
         startedAt,
       },
       canReportCancellation: Effect.sync(() => !Deferred.isDoneUnsafe(outcome)),

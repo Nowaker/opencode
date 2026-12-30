@@ -24959,6 +24959,9 @@
                       "tool": {
                         "type": "string"
                       },
+                      "title": {
+                        "type": "string"
+                      },
                       "startedAt": {
                         "type": "integer",
                         "minimum": 0
@@ -25098,6 +25101,9 @@
                         "type": "string"
                       },
                       "tool": {
+                        "type": "string"
+                      },
+                      "title": {
                         "type": "string"
                       },
                       "startedAt": {
@@ -40535,6 +40541,9 @@
               "tool": {
                 "type": "string"
               },
+              "title": {
+                "type": "string"
+              },
               "startedAt": {
                 "type": "integer",
                 "minimum": 0
@@ -40731,6 +40740,9 @@
                 "type": "string"
               },
               "tool": {
+                "type": "string"
+              },
+              "title": {
                 "type": "string"
               },
               "startedAt": {
@@ -43923,6 +43935,9 @@
               "tool": {
                 "type": "string"
               },
+              "title": {
+                "type": "string"
+              },
               "startedAt": {
                 "type": "integer",
                 "minimum": 0
@@ -44053,6 +44068,9 @@
                 "type": "string"
               },
               "tool": {
+                "type": "string"
+              },
+              "title": {
                 "type": "string"
               },
               "startedAt": {

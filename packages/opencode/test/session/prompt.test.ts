@@ -12556,7 +12556,7 @@ describe.skipIf(process.platform === "win32")("tool_background", () => {
         const { sessionID, turn } = yield* work()
         const call = yield* held.call("a")
         const [started] = yield* held.moved()
-        expect(started).toMatchObject({ reason: "time", tool: "held_change", command: "a" })
+        expect(started).toMatchObject({ reason: "time", tool: "held_change", command: "a", title: "a" })
         const job = yield* (yield* BackgroundJob.Service).get(started.id)
         expect(job?.metadata).toMatchObject({ title: "a", startedAt: started.startedAt })
         expect(started.timeoutMs).toBeGreaterThanOrEqual(60_000)
@@ -12573,7 +12573,7 @@ describe.skipIf(process.platform === "win32")("tool_background", () => {
           attachments: [{ type: "file", mime: "image/png", url: image }],
         } as ToolResult)
         const [ended] = yield* held.ended()
-        expect(ended).toMatchObject({ id: started.id, tool: "held_change", command: "a", status: "completed" })
+        expect(ended).toMatchObject({ id: started.id, tool: "held_change", command: "a", title: "a", status: "completed" })
         expect(ended.startedAt).toBe(started.startedAt)
         expect(ended.turnStopped).toBeUndefined()
         const file = ended.output.match(/^the late result\nAttachment \(image\/png\) saved to: (.*)$/)?.[1]
