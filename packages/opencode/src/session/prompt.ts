@@ -808,7 +808,11 @@ export interface Interface {
   ) => Effect.Effect<SessionV1.WithParts, PromptError>
   readonly settleApprovedAction: (input: ApprovedActionReceipt) => Effect.Effect<Awaited<ReturnType<ApprovedAction["settle"]>>>
   readonly receiptApprovedAction: (input: ApprovedActionReceipt) => Effect.Effect<Awaited<ReturnType<ApprovedAction["receipt"]>>>
-  readonly loop: (input: LoopInput) => Effect.Effect<SessionV1.WithParts, FencedRunError>
+  /** `request` stores what the run is for, such as a compaction, while a Stop already reaches the run. */
+  readonly loop: <E = never>(
+    input: LoopInput,
+    request?: Effect.Effect<void, E>,
+  ) => Effect.Effect<SessionV1.WithParts, FencedRunError | E>
   readonly shell: (
     input: ShellInput,
   ) => Effect.Effect<
@@ -2826,7 +2830,11 @@ const layer = Layer.effect(
     })
 
     // Runs over the messages already stored, without adding a user message or replacing queued notes.
-    const sendNow = Effect.fn("SessionPrompt.sendNow")(function* (sessionID: SessionID, messageID?: MessageID) {
+    const sendNow = Effect.fn("SessionPrompt.sendNow")(function* (
+      after: Starting,
+      sessionID: SessionID,
+      messageID?: MessageID,
+    ) {
       const session = yield* sessions.requireExecutionHome(sessionID)
       if (session.time.archived !== undefined) return yield* new SendNowRefusedError({ sessionID, reason: "archived" })
       if (yield* pauses.get(sessionID)) return yield* new SendNowRefusedError({ sessionID, reason: "paused" })
@@ -2838,7 +2846,7 @@ const layer = Layer.effect(
       requested.set(sessionID, pending)
       for (const request of requests) pending.add(request)
       const unmet = () => requests.some(({ messageID, run }) => !run?.seen.has(messageID) && !withdrawn(sessionID).has(messageID))
-      yield* announced(sessionID, (start) => drive(sessionID, undefined, unmet, true, start, queued, true)).pipe(
+      yield* announced(sessionID, (start) => drive(sessionID, undefined, unmet, true, start, queued, true), { after }).pipe(
         Effect.catchCause((cause) =>
           Effect.gen(function* () {
             yield* Effect.logError("send now failed", { sessionID, cause })
@@ -4758,26 +4766,22 @@ const layer = Layer.effect(
         readonly origin?: SessionPauseEvent.NoticeSource["origin"]
       },
     ) {
-      const start = { sessionID, stopped: false, idles: cleared !== undefined }
-      starting.add(start)
-      yield* Deferred.succeed(admission, undefined)
       let driven = false
       // A caller that went away leaves its run going, which takes the entry itself.
       const dropUnlessLeft = <A, E>(exit: Exit.Exit<A, E>) =>
         Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause) ? Effect.void : dropTakingUp(sessionID, cleared)
-      return yield* Effect.gen(function* () {
+      return yield* announced(sessionID, (start) => Effect.gen(function* () {
+        yield* Deferred.succeed(admission, undefined)
         if (cleared) yield* releaseAdmitted(sessionID, cleared, origin)
         driven = true
         // A linked turn this prompt unpaused, or found at rest behind a cancelled compaction, goes first; the prompt's caller
         // waits for its own answer. A Stop marks every start of the session, so it stops both. The linked drive has a start
         // of its own because a run that begins already stopped takes its mark off: with one start for both, a Stop before
         // the linked run was recorded would be used up there, and this prompt's run would start after all.
-        const linkedStart = { sessionID: sessionID, stopped: start.stopped, idles: false }
-        starting.add(linkedStart)
-        const linked = yield* Effect.gen(function* () {
+        const linked = yield* announced(sessionID, Effect.fnUntraced(function* (linkedStart) {
           if (linkedStart.stopped || !(cleared || !runs.has(sessionID)) || !(yield* storedLinkedTurn(sessionID))) return
           return yield* drive(sessionID, undefined, undefined, false, linkedStart).pipe(Effect.onExit(dropUnlessLeft), Effect.exit)
-        }).pipe(Effect.ensuring(Effect.sync(() => starting.delete(linkedStart))))
+        }), { after: start })
         // An ESC that stopped it stopped this prompt too.
         if (linked && Exit.isSuccess(linked) && linked.value.info.role === "assistant" &&
           (MessageV2.isCanceled(linked.value.info) || linked.value.info.ended === "cancel") &&
@@ -4786,11 +4790,10 @@ const layer = Layer.effect(
       }).pipe(
         Effect.mapError(MachineProvenance.afterAdmission),
         Effect.onExit((exit) => driven ? dropUnlessLeft(exit) : dropTakingUp(sessionID, cleared)),
-        Effect.ensuring(leaveStart(start)),
         // The sender has its answer. Giving up on a write from here on would leave the prompt stored and never run,
         // unless a Stop came: then what is left shares a minute, as the closing writes of a run do.
         Effect.provideService(DatabaseTransaction.Deadline, SessionRunState.runDeadline(() => start.stopped)),
-      )
+      ), { idles: cleared !== undefined })
     })
 
     // What an admitted prompt still writes for the pause it cleared, shown as busy although no run exists yet.
@@ -4809,10 +4812,15 @@ const layer = Layer.effect(
 
     // For a run nobody admitted a prompt for. Until it is registered, which reads the database and the disk first, a Stop
     // finds only this.
-    const announced = <A, E, R>(sessionID: SessionID, begin: (start: Starting) => Effect.Effect<A, E, R>, shell?: true) =>
+    // `after`: the start this one takes over from, with a Stop that came by then.
+    const announced = <A, E, R>(
+      sessionID: SessionID,
+      begin: (start: Starting) => Effect.Effect<A, E, R>,
+      { after, ...kind }: { readonly after?: Starting; readonly shell?: true; readonly idles?: boolean } = {},
+    ) =>
       Effect.acquireUseRelease(
         Effect.sync((): Starting => {
-          const start = { sessionID, ...(shell && { shell }), stopped: false, idles: false }
+          const start = { idles: false, ...kind, sessionID, stopped: after?.stopped === true }
           starting.add(start)
           return start
         }),
@@ -6928,15 +6936,24 @@ const layer = Layer.effect(
       },
     )
 
-    const loop: Interface["loop"] = Effect.fn("SessionPrompt.loop")(function* (
+    const loop = Effect.fn("SessionPrompt.loop")(function* <E>(
       input: LoopInput,
+      start: Starting,
+      request: Effect.Effect<void, E>,
     ) {
-      return yield* announced(input.sessionID, Effect.fnUntraced(function* (start) {
-        yield* sessions.requireExecutionHome(input.sessionID)
-        // A caller that stored its own input first, like a compaction request, needs it answered like a prompt.
-        const newest = yield* sessions.findMessage(input.sessionID, (msg) => msg.info.role === "user").pipe(Effect.orDie)
-        return yield* drive(input.sessionID, Option.isSome(newest) ? newest.value.info.id : undefined, undefined, false, start)
-      }))
+      yield* sessions.requireExecutionHome(input.sessionID)
+      yield* request
+      // What the caller stored, like a compaction request, needs an answer like a prompt.
+      const newest = yield* sessions.findMessage(input.sessionID, (msg) => msg.info.role === "user").pipe(Effect.orDie)
+      // A Stop that came while the request was being stored can have looked for it too early. Left as it is, the next prompt
+      // would run it.
+      if (start.stopped && Option.isSome(newest)) {
+        const { info, parts } = newest.value
+        const asked = parts.some((part) => part.type === "compaction" && !part.auto)
+        if (asked && !parts.some((part) => part.type === "text" && part.metadata?.compaction_canceled !== undefined))
+          yield* sessions.updatePart(canceledPart({ sessionID: input.sessionID, messageID: info.id, resume: false, ended: false }))
+      }
+      return yield* drive(input.sessionID, Option.isSome(newest) ? newest.value.info.id : undefined, undefined, false, start)
     })
 
     /*
@@ -7080,7 +7097,11 @@ const layer = Layer.effect(
         if (settled.wake) {
           announceArrival(settled.wake, false)
           yield* OwnerQuiescence.fork(
-            announced(sessionID, (start) => drive(sessionID, messageID, undefined, false, start)).pipe(Effect.interruptible), scope)
+            announced(sessionID, (start) => drive(sessionID, messageID, undefined, false, start)).pipe(Effect.interruptible),
+            scope,
+            // Before anybody can send a Stop for it.
+            true,
+          )
         }
         return settled.result
       },
@@ -7403,12 +7424,14 @@ const layer = Layer.effect(
       prompt,
       settleApprovedAction: (input) => OwnerQuiescence.activity(settleApprovedAction(input)),
       receiptApprovedAction,
-      loop: (input) => withWritableHistory(input.sessionID, loop(input)),
-      shell: (input) => announced(input.sessionID, (start) => withWritableHistory(input.sessionID, shell(input, start)), true),
+      loop: <E = never>(input: LoopInput, request: Effect.Effect<void, E> = Effect.void) =>
+        announced(input.sessionID, (start) => withWritableHistory(input.sessionID, loop(input, start, request))),
+      shell: (input) => announced(input.sessionID, (start) => withWritableHistory(input.sessionID, shell(input, start)), { shell: true }),
       command: (input) => withWritableHistory(input.sessionID, command(input)),
       resolvePromptParts,
       unqueue: (input) => withWritableHistory(input.sessionID, unqueue(input)),
-      sendNow: (sessionID, messageID) => withWritableHistory(sessionID, sendNow(sessionID, messageID)),
+      sendNow: (sessionID, messageID) =>
+        announced(sessionID, (start) => withWritableHistory(sessionID, sendNow(start, sessionID, messageID))),
       pause: (input) => withWritableHistory(input.sessionID, pause(input)),
       unpause: (input) => withWritableHistory(input.sessionID, unpause(input)),
       resubmitParkedChild,

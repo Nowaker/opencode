@@ -5399,6 +5399,55 @@ for (const [name, begin] of [
     60_000,
   )
 
+// Before the run is asked for: a /compact still stores its request, and a send-now still reads the history.
+for (const what of ["a /compact is stored", "a send-now reads the history"] as const)
+  it.instance(`Stop while ${what} keeps it from calling the model`, () =>
+    Effect.gen(function* () {
+      const ctx = yield* setup()
+      const sessionID = ctx.chat.id
+      const compaction = yield* SessionCompaction.Service
+      yield* ctx.llm.text("the first answer")
+      yield* ctx.prompt.prompt(text(sessionID, "the work"))
+      const [reached, go] = yield* Effect.all([Deferred.make<void>(), Deferred.make<void>()])
+      const hold = Deferred.succeed(reached, undefined).pipe(Effect.andThen(Deferred.await(go)))
+      const note = text(sessionID, "a waiting note", { noReply: true })
+      if (what === "a send-now reads the history") {
+        yield* ctx.prompt.prompt(note)
+        const original = MessageV2.filterCompactedEffect
+        yield* Effect.acquireRelease(
+          Effect.sync(() => spyOn(MessageV2, "filterCompactedEffect").mockImplementationOnce((id) => hold.pipe(Effect.andThen(original(id))))),
+          (spy) => Effect.sync(() => spy.mockRestore()),
+        )
+      }
+      yield* idle(sessionID)
+      const atRest = OwnerQuiescence.status().active
+      const run = yield* (what === "a /compact is stored"
+        ? ctx.prompt.loop({ sessionID }, hold.pipe(
+            Effect.andThen(compaction.create({ sessionID, agent: "build", model: ref, auto: false })))).pipe(Effect.asVoid)
+        : ctx.prompt.sendNow(sessionID, note.messageID).pipe(Effect.asVoid)
+      ).pipe(Effect.forkScoped)
+      yield* awaitWithTimeout(Deferred.await(reached), "it never came that far", "15 seconds")
+      for (const words of ["the next answer", "unexpected"]) yield* ctx.llm.text(words)
+      yield* awaitWithTimeout(ctx.prompt.cancel(sessionID, { requester: "tui", endsTurn: true }), "Stop never returned", "15 seconds")
+      yield* Deferred.succeed(go, undefined)
+      yield* awaitWithTimeout(Fiber.join(run), "the stopped call never returned", "15 seconds")
+      // A send-now returns before its run is over. The next prompt would join one that still goes, and share its answer.
+      yield* pollWithTimeout(
+        Effect.sync(() => OwnerQuiescence.status().active <= atRest || undefined), "the stopped run was never over", "15 seconds")
+      expect(yield* ctx.llm.calls).toBe(1)
+
+      const next = text(sessionID, "do this instead")
+      const answer = yield* awaitWithTimeout(ctx.prompt.prompt(next), "the next prompt never returned", "15 seconds")
+      expect(answer.info).toMatchObject({ role: "assistant", parentID: next.messageID })
+      expect(answerTexts([answer])).toEqual(["the next answer"])
+      expect(yield* ctx.llm.calls).toBe(2)
+      // The /compact stays in the chat and says that it was canceled.
+      if (what === "a /compact is stored") expect((yield* cancelMarks(ctx, sessionID)).compaction).toBe(true)
+    }),
+    { git: true },
+    60_000,
+  )
+
 it.instance("Stop just before a shell command begins keeps it from running, and ends nothing else in a paused session", () =>
   Effect.gen(function* () {
     const ctx = yield* pausedWithThreeCalls()
