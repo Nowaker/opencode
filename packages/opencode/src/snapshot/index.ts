@@ -1253,7 +1253,8 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
                     structuredPatch(name, name, before, after, header, header, { context: contextLines }),
                   )
                 })
-                if (!result) return ""
+                // Its stored form is never smaller, and making that takes long for a huge line.
+                if (!result || Buffer.byteLength(result) > left) return ""
                 const bytes = patchBytes(result)
                 if (bytes > left) return ""
                 left -= bytes
