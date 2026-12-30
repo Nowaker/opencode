@@ -217,7 +217,9 @@ export function withoutRoutingJournals(metadata: Info["metadata"]) {
   return { ...rest, vibeterm }
 }
 
-function forkMetadata(metadata: Info["metadata"], sessionId: SessionID, forkedFrom: SessionID) {
+type ForkAsked = { readonly route: string; readonly messageId?: MessageID }
+
+function forkMetadata(metadata: Info["metadata"], sessionId: SessionID, forkedFrom: SessionID, asked?: ForkAsked) {
   const result = structuredClone(metadata) ?? {}
   const lineage: unknown = result.vibeterm?.lineage
   result.vibeterm = {
@@ -231,6 +233,9 @@ function forkMetadata(metadata: Info["metadata"], sessionId: SessionID, forkedFr
         : {}),
     },
   }
+  // Only the caller knows what made this copy; the source's own record says how the source was made.
+  delete result.vibeterm.copyRequest
+  if (asked) result.vibeterm.copyRequest = { sessionId, ...asked }
   delete result.vibeterm.lastExecution
   delete result.vibeterm.transferHome
   delete result.vibeterm.transferPending
@@ -383,6 +388,11 @@ export const ForkInput = Schema.Struct({
   ),
   permission: Schema.optional(
     PermissionV1.Ruleset.annotate({ description: "Permission rules of the copy, as session.create takes them. None when omitted." }),
+  ),
+  route: Schema.optional(
+    Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(128)).annotate({
+      description: "What asks for the copy, such as tui:fork-dialog, kept in the copy's metadata. Defaults to http.",
+    }),
   ),
 })
 export type ForkInput = Schema.Schema.Type<typeof ForkInput>
@@ -699,6 +709,7 @@ const layer: Layer.Layer<
       path?: string
       metadata?: typeof Metadata.Type
       forkedFrom?: SessionID
+      forkAsked?: ForkAsked
       permission?: PermissionV1.Ruleset
     }) {
       const ctx = yield* InstanceState.context
@@ -717,7 +728,7 @@ const layer: Layer.Layer<
         title: input.title ?? (input.parentID ? childTitlePrefix : parentTitlePrefix) + new Date().toISOString(),
         agent: input.agent,
         model: input.model,
-        metadata: input.forkedFrom ? forkMetadata(metadata, id, input.forkedFrom) : metadata,
+        metadata: input.forkedFrom ? forkMetadata(metadata, id, input.forkedFrom, input.forkAsked) : metadata,
         permission: input.permission ? [...input.permission] : undefined,
         cost: 0,
         tokens: EmptyTokens,
@@ -1017,6 +1028,7 @@ const layer: Layer.Layer<
       if (input.id && Option.isSome(yield* get(input.id).pipe(Effect.option)))
         return yield* Effect.die(new Error(`Session already exists: ${input.id}`))
       const msgs = yield* messages({ sessionID: input.sessionID, includeDiffBodies: true })
+      // A message that is gone cuts nothing: everything is copied, and the record names no cut.
       const target = input.messageID ? msgs.findIndex((msg) => msg.info.id === input.messageID) : msgs.length
       const copied = msgs.slice(0, target < 0 ? msgs.length : target)
       const context =
@@ -1052,6 +1064,7 @@ const layer: Layer.Layer<
         title,
         metadata: original.metadata,
         forkedFrom: input.sessionID,
+        forkAsked: input.route ? { route: input.route, ...(input.messageID && target >= 0 && { messageId: input.messageID }) } : undefined,
       })
       const idMap = new Map<string, MessageID>()
       const settledAt = Date.now()
