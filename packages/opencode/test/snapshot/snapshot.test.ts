@@ -3016,3 +3016,15 @@ it.instance(
   }),
   { git: true },
 )
+
+it.live("snapshot diff-files disables index preload only on macOS", () =>
+  Effect.gen(function* () {
+    expect(Snapshot.preloadIndexArgs("linux")).toEqual([])
+    expect(Snapshot.preloadIndexArgs("darwin")).toEqual(["-c", "core.preloadIndex=false"])
+    const dir = yield* scopedGitTmpdir()
+    const out = yield* Effect.promise(() =>
+      $`git ${Snapshot.preloadIndexArgs("darwin")} diff-files --name-only`.cwd(dir).quiet().text(),
+    )
+    expect(out).toBe("")
+  }),
+)

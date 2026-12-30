@@ -47,6 +47,9 @@ const core = ["-c", "core.longpaths=true", "-c", "core.symlinks=true"]
 const cfg = ["-c", "core.autocrlf=false", ...core]
 const quote = [...cfg, "-c", "core.quotepath=false"]
 const ignoreSubmodules = "--ignore-submodules=all"
+// On macOS the parallel index preload costs more than the diff-files scan it speeds up.
+export const preloadIndexArgs = (platform: NodeJS.Platform = process.platform) =>
+  platform === "darwin" ? ["-c", "core.preloadIndex=false"] : []
 interface Added {
   readonly files: number
   readonly bytes: number
@@ -458,7 +461,7 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
 
           const [diff, other] = yield* Effect.all(
             [
-              git([...quote, ...args(["diff-files", ignoreSubmodules, "--name-only", "-z", "--", "."])], {
+              git([...quote, ...preloadIndexArgs(), ...args(["diff-files", ignoreSubmodules, "--name-only", "-z", "--", "."])], {
                 cwd: state.directory,
               }),
               git(
@@ -875,7 +878,9 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
         const inStore = (options: string[], command: string[], stdin?: string) =>
           git([...options, ...core, ...args(command)], { cwd: state.worktree, stdin })
         const different = () =>
-          git([...core, ...args(["diff-files", "--name-only", "-z", ignoreSubmodules, "--", "."])], { cwd: state.directory })
+          git([...core, ...preloadIndexArgs(), ...args(["diff-files", "--name-only", "-z", ignoreSubmodules, "--", "."])], {
+            cwd: state.directory,
+          })
 
         // When this fails, the record also names files that are still there, which does no harm.
         const undone = Effect.fnUntraced(function* (
