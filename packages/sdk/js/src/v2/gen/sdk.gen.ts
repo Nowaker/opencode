@@ -16,6 +16,7 @@ import type {
   AuthSetErrors,
   AuthSetResponses,
   AutoSwitchMutation,
+  BackgroundWake,
   CommandListErrors,
   CommandListResponses,
   Config as Config3,
@@ -33,6 +34,12 @@ import type {
   ExactAbortPayload,
   ExperimentalBackgroundCancelErrors,
   ExperimentalBackgroundCancelResponses,
+  ExperimentalBackgroundChangedErrors,
+  ExperimentalBackgroundChangedResponses,
+  ExperimentalBackgroundListErrors,
+  ExperimentalBackgroundListResponses,
+  ExperimentalBackgroundWakeErrors,
+  ExperimentalBackgroundWakeResponses,
   ExperimentalCapabilitiesGetErrors,
   ExperimentalCapabilitiesGetResponses,
   ExperimentalConsoleGetErrors,
@@ -949,7 +956,7 @@ export class Session extends HeyApiClient {
   /**
    * List background work
    *
-   * The bash commands and other tool calls a session runs in the background, oldest first, then the subagents that work for it in the background. Of several subagents a plugin started with one call it finds only the one that call names, and none that went on in a new session after a failed model. Ask after an abort what still runs.
+   * The bash commands and other tool calls a session runs in the background, oldest first, then the subagents that work for it in the background. What else plugins run comes last, such as monitors and subagents that wait in a queue. Ask after an abort what still runs.
    */
   public running<ThrowOnError extends boolean = false>(
     parameters: {
@@ -985,7 +992,7 @@ export class Session extends HeyApiClient {
   /**
    * Stop what a stopped turn left running
    *
-   * Stop the calls that moved to the background by themselves during the turn a person then stopped (`leftByStop`). Work somebody put in the background on purpose goes on, and once another turn has begun nothing is stopped. With `calls`, stop exactly those instead, whoever put them in the background; a subagent stops together with those it launched.
+   * Stop the calls that moved to the background by themselves during the turn a person then stopped (`leftByStop`). Work somebody put in the background on purpose goes on, and once another turn has begun nothing is stopped. With `calls`, stop exactly those instead, whoever put them in the background; a subagent stops together with those it launched, and what a plugin runs is stopped by that plugin.
    */
   public stopLeft<ThrowOnError extends boolean = false>(
     parameters: {
@@ -1033,6 +1040,123 @@ export class Session extends HeyApiClient {
 }
 
 export class Background extends HeyApiClient {
+  /**
+   * List background items
+   *
+   * List what runs for a session outside its turn: its own background commands and whatever plugins run, such as subagents and monitors. An ended item is listed until the model has read its result.
+   */
+  public list<ThrowOnError extends boolean = false>(
+    parameters: {
+      sessionID: string
+      directory?: string
+      workspace?: string
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "path", key: "sessionID" },
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).get<
+      ExperimentalBackgroundListResponses,
+      ExperimentalBackgroundListErrors,
+      ThrowOnError
+    >({
+      url: "/experimental/session/{sessionID}/background",
+      ...options,
+      ...params,
+    })
+  }
+
+  /**
+   * Report changed background items
+   *
+   * For the plugin that runs background items: publish session.background.changed, so viewers list the session's items again.
+   */
+  public changed<ThrowOnError extends boolean = false>(
+    parameters: {
+      sessionID: string
+      directory?: string
+      workspace?: string
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "path", key: "sessionID" },
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).post<
+      ExperimentalBackgroundChangedResponses,
+      ExperimentalBackgroundChangedErrors,
+      ThrowOnError
+    >({
+      url: "/experimental/session/{sessionID}/background/changed",
+      ...options,
+      ...params,
+    })
+  }
+
+  /**
+   * Switch what a background item's result does
+   *
+   * Choose whether an item's result starts a turn or is read with the next message. Answers with what will really happen; late is true when the result had already started a turn or been read. Switching a result that is already stored to start a turn starts it now. Fails with 404 when nobody delivers a result for the item, and with 409 when a stored result cannot start a turn because the session is paused or archived.
+   */
+  public wake<ThrowOnError extends boolean = false>(
+    parameters: {
+      sessionID: string
+      itemID: string
+      directory?: string
+      workspace?: string
+      wake?: BackgroundWake
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "path", key: "sessionID" },
+            { in: "path", key: "itemID" },
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+            { in: "body", key: "wake" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).post<
+      ExperimentalBackgroundWakeResponses,
+      ExperimentalBackgroundWakeErrors,
+      ThrowOnError
+    >({
+      url: "/experimental/session/{sessionID}/background/{itemID}/wake",
+      ...options,
+      ...params,
+      headers: {
+        "Content-Type": "application/json",
+        ...options?.headers,
+        ...params.headers,
+      },
+    })
+  }
+
   /**
    * Cancel a background job
    *
