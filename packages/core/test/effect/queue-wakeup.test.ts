@@ -2,8 +2,9 @@ import { describe, expect } from "bun:test"
 import { Effect, Exit, Queue, Scheduler } from "effect"
 import { it } from "../lib/effect"
 
-// Fixed in effect 4.0.0-rc.118 (Effect-TS/effect#8472), and in patches/effect@4.0.0-beta.83.patch until then. Every
-// Stream.merge waits on such a queue: a command's output stopped arriving, and its call hung until its time limit.
+// Fixed in effect 4.0.0-rc.118 (Effect-TS/effect#8472 for takers, #8412 for offers), and in
+// patches/effect@4.0.0-beta.83.patch until then. Every Stream.merge waits on such a queue: a command's output stopped
+// arriving, and its call hung until its time limit.
 describe("a queue's taker", () => {
   const takers: ReadonlyArray<readonly [string, (queue: Queue.Queue<number>) => Effect.Effect<unknown>, unknown]> = [
     ["take", Queue.take, 1],
@@ -38,4 +39,32 @@ describe("a queue's taker", () => {
       expect(taker.pollUnsafe()).toEqual(Exit.succeed([1, 2, 3]))
     }),
   )
+})
+
+describe("a queue's offer", () => {
+  const offers: ReadonlyArray<readonly [string, (queue: Queue.Queue<number>) => Effect.Effect<unknown>]> = [
+    ["offer", (queue) => Queue.offer(queue, 2)],
+    ["offerAll", (queue) => Queue.offerAll(queue, [2])],
+  ]
+  for (const [name, send] of offers)
+    for (const capacity of [0, 1])
+      it.effect(`${name} reaches a taker that came while it yields between looking and waiting, with room for ${capacity}`, () =>
+        Effect.gen(function* () {
+          const stuck: number[] = []
+          // One of these ends the offer's turn right after it found the queue full.
+          for (let ops = 0; ops < 8; ops++) {
+            const queue = yield* Queue.bounded<number>(capacity)
+            if (capacity > 0) yield* Queue.offer(queue, 1)
+            const padding = Array.from({ length: ops }).reduce<Effect.Effect<void>>((pad) => Effect.andThen(pad, Effect.void), Effect.void)
+            yield* Effect.forkDetach(Effect.andThen(padding, send(queue)))
+            const taker = yield* Effect.forkDetach(Effect.forEach(Array.from({ length: capacity + 1 }), () => Queue.take(queue)))
+            for (let i = 0; i < 40; i++) yield* Effect.yieldNow
+            const exit = taker.pollUnsafe()
+            if (exit) expect(exit).toEqual(Exit.succeed(capacity > 0 ? [1, 2] : [2]))
+            if (!exit) stuck.push(ops)
+            yield* Queue.shutdown(queue)
+          }
+          expect(stuck).toEqual([])
+        }).pipe(Effect.provideService(Scheduler.MaxOpsBeforeYield, 8)),
+      )
 })

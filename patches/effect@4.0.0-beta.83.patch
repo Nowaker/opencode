@@ -56,10 +56,46 @@ index f2920365cf0328146523ce2e2dba04d6a8809a4a..5482d635cdf01a72063ff683d244fab8
   * Creates a streaming `Uint8Array` success response schema.
   *
 diff --git a/dist/Queue.js b/dist/Queue.js
-index cbda8a1..80e39ca 100644
+index cbda8a1..acd7fbd 100644
 --- a/dist/Queue.js
 +++ b/dist/Queue.js
-@@ -1031,7 +1031,7 @@ export const takeN = (self, n) => takeBetween(self, n, n);
+@@ -470,17 +470,26 @@ export const offerUnsafe = (self, message) => {
+  * @category Offering
+  * @since 2.0.0
+  */
+-export const offerAll = (self, messages) => internalEffect.suspend(() => {
+-  if (self.state._tag !== "Open") {
+-    return internalEffect.succeed(Arr.fromIterable(messages));
+-  }
++export const offerAll = (self, messages) =>
++// Effect-TS/effect#8412: admitting what fits and registering the rest are one
++// step, so no take can free capacity between them.
++internalEffect.callback(resume => {
+   const remaining = offerAllUnsafe(self, messages);
+-  if (remaining.length === 0) {
+-    return core.exitSucceed([]);
+-  } else if (self.strategy === "dropping") {
+-    return internalEffect.succeed(remaining);
++  if (self.state._tag !== "Open" || remaining.length === 0 || self.strategy === "dropping") {
++    return resume(core.exitSucceed(remaining));
+   }
+-  return offerRemainingArray(self, remaining);
++  const entry = {
++    _tag: "Array",
++    remaining,
++    offset: 0,
++    resume
++  };
++  self.state.offers.add(entry);
++  return internalEffect.sync(() => {
++    if (self.state._tag === "Open") {
++      self.state.offers.delete(entry);
++    }
++  });
+ });
+ /**
+  * Adds multiple messages to the queue synchronously. Returns the remaining messages that
+@@ -1031,7 +1040,7 @@ export const takeN = (self, n) => takeBetween(self, n, n);
   * @category taking
   * @since 2.0.0
   */
@@ -68,7 +104,7 @@ index cbda8a1..80e39ca 100644
  /**
   * Takes a single message from the queue, or wait for a message to be
   * available.
-@@ -1149,7 +1149,7 @@ export const peek = self => internalEffect.suspend(() => {
+@@ -1149,7 +1158,7 @@ export const peek = self => internalEffect.suspend(() => {
    if (self.messages.length > 0 && self.messages.head) {
      return internalEffect.succeed(self.messages.head.array[self.messages.head.offset]);
    }
@@ -77,7 +113,46 @@ index cbda8a1..80e39ca 100644
  });
  /**
   * Attempts to take one message from the queue synchronously.
-@@ -1547,10 +1547,15 @@ const releaseCapacity = self => {
+@@ -1483,7 +1492,11 @@ const takeBetweenUnsafe = (self, min, max) => {
+ };
+ const offerRemainingSingle = (self, message) => {
+   return internalEffect.callback(resume => {
+-    if (self.state._tag !== "Open") {
++    // Effect-TS/effect#8412: the caller's check may have yielded before this
++    // callback ran, so try again in the step that registers.
++    if (offerUnsafe(self, message)) {
++      return resume(exitTrue);
++    } else if (self.state._tag !== "Open") {
+       return resume(exitFalse);
+     }
+     const entry = {
+@@ -1499,25 +1512,6 @@ const offerRemainingSingle = (self, message) => {
+     });
+   });
+ };
+-const offerRemainingArray = (self, remaining) => {
+-  return internalEffect.callback(resume => {
+-    if (self.state._tag !== "Open") {
+-      return resume(core.exitSucceed(remaining));
+-    }
+-    const entry = {
+-      _tag: "Array",
+-      remaining,
+-      offset: 0,
+-      resume
+-    };
+-    self.state.offers.add(entry);
+-    return internalEffect.sync(() => {
+-      if (self.state._tag === "Open") {
+-        self.state.offers.delete(entry);
+-      }
+-    });
+-  });
+-};
+ const releaseCapacity = self => {
+   if (self.state._tag === "Done") {
+     return Pull.isDoneCause(self.state.exit.cause);
+@@ -1547,10 +1541,15 @@ const releaseCapacity = self => {
    }
    return false;
  };
@@ -86,7 +161,7 @@ index cbda8a1..80e39ca 100644
    if (self.state._tag === "Done") {
      return resume(self.state.exit);
    }
-+  // The caller's check may have yielded before this callback ran, so recheck
++  // Effect-TS/effect#8472: the caller's check may have yielded before this callback ran, so recheck
 +  // here, where nothing can slip in between the check and registering.
 +  if (isReady()) {
 +    return resume(internalEffect.exitVoid);
@@ -95,10 +170,45 @@ index cbda8a1..80e39ca 100644
    return internalEffect.sync(() => {
      if (self.state._tag !== "Done") {
 diff --git a/src/Queue.ts b/src/Queue.ts
-index 30248f7..456f8a5 100644
+index 30248f7..e0d9f1c 100644
 --- a/src/Queue.ts
 +++ b/src/Queue.ts
-@@ -1399,7 +1399,12 @@ export const takeBetween = <A, E>(
+@@ -744,17 +744,25 @@ export const offerUnsafe = <A, E>(self: Enqueue<A, E>, message: Types.NoInfer<A>
+  * @since 2.0.0
+  */
+ export const offerAll = <A, E>(self: Enqueue<A, E>, messages: Iterable<A>): Effect<Array<A>> =>
+-  internalEffect.suspend(() => {
+-    if (self.state._tag !== "Open") {
+-      return internalEffect.succeed(Arr.fromIterable(messages))
+-    }
++  // Effect-TS/effect#8412: admitting what fits and registering the rest are one
++  // step, so no take can free capacity between them.
++  internalEffect.callback<Array<A>>((resume) => {
+     const remaining = offerAllUnsafe(self as Queue<A, E>, messages)
+-    if (remaining.length === 0) {
+-      return core.exitSucceed([])
+-    } else if (self.strategy === "dropping") {
+-      return internalEffect.succeed(remaining)
++    if (self.state._tag !== "Open" || remaining.length === 0 || self.strategy === "dropping") {
++      return resume(core.exitSucceed(remaining))
++    }
++    const entry: Queue.OfferEntry<A> = {
++      _tag: "Array",
++      remaining,
++      offset: 0,
++      resume
+     }
+-    return offerRemainingArray(self as Queue<A, E>, remaining)
++    self.state.offers.add(entry)
++    return internalEffect.sync(() => {
++      if (self.state._tag === "Open") {
++        self.state.offers.delete(entry)
++      }
++    })
+   })
+ 
+ /**
+@@ -1399,7 +1407,12 @@ export const takeBetween = <A, E>(
    max: number
  ): Effect<Array<A>, E> =>
    internalEffect.suspend(() =>
@@ -112,7 +222,7 @@ index 30248f7..456f8a5 100644
    )
  
  /**
-@@ -1526,7 +1531,7 @@ export const peek = <A, E>(self: Dequeue<A, E>): Effect<A, E> =>
+@@ -1526,7 +1539,7 @@ export const peek = <A, E>(self: Dequeue<A, E>): Effect<A, E> =>
      if (self.messages.length > 0 && self.messages.head) {
        return internalEffect.succeed(self.messages.head.array[self.messages.head.offset])
      }
@@ -121,7 +231,47 @@ index 30248f7..456f8a5 100644
    })
  
  /**
-@@ -2029,11 +2034,21 @@ const releaseCapacity = <A, E>(self: Dequeue<A, E>): boolean => {
+@@ -1962,7 +1975,11 @@ const takeBetweenUnsafe = <A, E>(
+ 
+ const offerRemainingSingle = <A, E>(self: Enqueue<A, E>, message: A) => {
+   return internalEffect.callback<boolean>((resume) => {
+-    if (self.state._tag !== "Open") {
++    // Effect-TS/effect#8412: the caller's check may have yielded before this
++    // callback ran, so try again in the step that registers.
++    if (offerUnsafe(self, message)) {
++      return resume(exitTrue)
++    } else if (self.state._tag !== "Open") {
+       return resume(exitFalse)
+     }
+     const entry: Queue.OfferEntry<A> = { _tag: "Single", message, resume }
+@@ -1975,26 +1992,6 @@ const offerRemainingSingle = <A, E>(self: Enqueue<A, E>, message: A) => {
+   })
+ }
+ 
+-const offerRemainingArray = <A, E>(self: Enqueue<A, E>, remaining: Array<A>) => {
+-  return internalEffect.callback<Array<A>>((resume) => {
+-    if (self.state._tag !== "Open") {
+-      return resume(core.exitSucceed(remaining))
+-    }
+-    const entry: Queue.OfferEntry<A> = {
+-      _tag: "Array",
+-      remaining,
+-      offset: 0,
+-      resume
+-    }
+-    self.state.offers.add(entry)
+-    return internalEffect.sync(() => {
+-      if (self.state._tag === "Open") {
+-        self.state.offers.delete(entry)
+-      }
+-    })
+-  })
+-}
+-
+ const releaseCapacity = <A, E>(self: Dequeue<A, E>): boolean => {
+   if (self.state._tag === "Done") {
+     return Pull.isDoneCause(self.state.exit.cause)
+@@ -2029,11 +2026,21 @@ const releaseCapacity = <A, E>(self: Dequeue<A, E>): boolean => {
    return false
  }
  
@@ -136,7 +286,7 @@ index 30248f7..456f8a5 100644
      if (self.state._tag === "Done") {
        return resume(self.state.exit)
      }
-+    // The caller's check may have yielded before this callback ran, so recheck
++    // Effect-TS/effect#8472: the caller's check may have yielded before this callback ran, so recheck
 +    // here, where nothing can slip in between the check and registering.
 +    if (isReady()) {
 +      return resume(internalEffect.exitVoid)
