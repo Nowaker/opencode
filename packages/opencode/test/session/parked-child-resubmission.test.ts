@@ -7,6 +7,7 @@ import { ProviderV2 } from "@opencode-ai/core/provider"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
 import { MessageTable, SessionTable } from "@opencode-ai/core/session/sql"
 import { Ripgrep } from "@opencode-ai/core/ripgrep"
+import { NamedError } from "@opencode-ai/core/util/error"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import type { ConfigV1 } from "@opencode-ai/core/v1/config/config"
 import { eq, sql } from "drizzle-orm"
@@ -1091,37 +1092,49 @@ for (const arrivals of ["a person's prompt and then a plain delivery", "a plain 
 
 // A second engine on this host summarizes for the same request and is first. It goes on with the linked turn, and with the
 // prompt that waited, which it stored again behind its summary. The parent's call belongs to this engine.
-for (const other of ["answers later", "has answered, and the waiting prompt too", "has answered, and the prompt still waits", "is gone before its answer", "was shut down in its step"] as const) {
+for (const other of ["answers later", "has answered, and the waiting prompt too", "has answered, and the prompt still waits", "is gone before its answer", "was shut down in its step",
+  "failed, and a prompt from before the summary still waits"] as const) {
   it.instance(`a linked turn whose compaction another engine finished first: that one ${other}`, () =>
     withFixture((fixture) => Effect.gen(function* () {
       const sessions = yield* Session.Service
       const prompts = yield* SessionPrompt.Service
       const cut = other === "was shut down in its step"
       const gone = cut || other === "is gone before its answer"
+      const failed = other === "failed, and a prompt from before the summary still waits"
       const parent = yield* sessions.create({ title: "Parent" })
       const child = yield* sessions.create({ parentID: parent.id, title: "Child" })
       const originalID = MessageID.ascending()
       const arrived = yield* Latch.make()
       yield* Effect.addFinalizer(() => arrived.open)
+      const begun = yield* Latch.make(!failed)
+      yield* Effect.addFinalizer(() => begun.open)
       fixture.enqueue("openai", { refusal: "quota_exhausted" })
-      fixture.enqueue("anthropic", { tool: glob }, { claudeFailure: "too-large" }, { text: "The summary", wait: Effect.runPromise(arrived.await) },
+      fixture.enqueue("anthropic", { tool: glob, wait: Effect.runPromise(begun.await) }, { claudeFailure: "too-large" }, { text: "The summary", wait: Effect.runPromise(arrived.await) },
         gone ? "Linked answer" : "Unexpected extra step")
       const waiter = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source, variant: source.variant,
         agent: "general", parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
       const handoff = yield* request(child.id, originalID, { model: target, operationID: `two-engines-${other}`, waiter })
       expect(yield* prompts.resubmitParkedChild(handoff)).toMatchObject({ kind: "accepted", messageID: handoff.messageID })
-      yield* pollWithTimeout(Effect.sync(() => fixture.captured.find((post) => post.method === "POST" && isSummary(post))), "the summary was never asked for", "10 seconds")
+      const asksForSummary = pollWithTimeout(Effect.sync(() => fixture.captured.find((post) => post.method === "POST" && isSummary(post))), "the summary was never asked for", "10 seconds")
+      if (failed) yield* pollWithTimeout(Effect.sync(() => fixture.captured.find(({ wire }) => wire === "anthropic")), "the linked step never started", "10 seconds")
+      else yield* asksForSummary
       const promptID = MessageID.ascending()
       const admitted = yield* Deferred.make<void, SessionPrompt.AdmissionError>()
       const person = gone ? undefined : yield* prompts.prompt({ sessionID: child.id, messageID: promptID, model: source, variant: source.variant, agent: "general",
         parts: [{ type: "text", text: "What did the person ask?" }] }, admitted).pipe(Effect.forkChild)
       if (person) yield* awaitWithTimeout(Deferred.await(admitted), "the prompt was not admitted", "10 seconds")
+      if (failed) {
+        fixture.enqueue("openai", "Answer to the person")
+        yield* begun.open
+        yield* asksForSummary
+      }
 
       const sessionID = child.id
       const compactionRequest = (yield* sessions.messages({ sessionID })).find((msg) => msg.parts.some((part) => part.type === "compaction"))!.info.id
       const step = Effect.fnUntraced(function* (parentID: MessageID, text: string, summary?: true) {
         const time = yield* MessageV2.nextTime(sessionID)
-        const end = cut && !summary ? { error: new SessionV1.AbortedError({ message: "Aborted", cause: "dispose" }).toObject() } : { finish: "stop" }
+        const end = cut && !summary ? { error: new SessionV1.AbortedError({ message: "Aborted", cause: "dispose" }).toObject() }
+          : failed && !summary ? { error: new NamedError.Unknown({ message: "Failed there" }).toObject() } : { finish: "stop" }
         const info = yield* sessions.createMessage({ id: MessageID.ascending(), sessionID, role: "assistant", parentID, ...end, ...(summary && { summary }),
           mode: "general", agent: "general", modelID: target.modelID, providerID: target.providerID, cost: 0, path: { cwd: "/", root: "/" },
           tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }, time: { created: time, completed: time } })
@@ -1143,7 +1156,7 @@ for (const other of ["answers later", "has answered, and the waiting prompt too"
       yield* sessions.updatePart({ id: PartID.ascending(), messageID: compactionRequest, sessionID, type: "text", text: "", synthetic: true, ignored: true,
         metadata: { compaction_closed: true, compaction_finished_by: yield* otherEngine(gone && !cut ? "gone" : "lives") } })
       if (cut) yield* step(continuation, "Begun there")
-      if (other.startsWith("has answered")) yield* step(continuation, "Linked answer")
+      if (failed || other.startsWith("has answered")) yield* step(continuation, "Linked answer")
       if (moved && other === "has answered, and the waiting prompt too") yield* step(moved, "Answer to the person")
       yield* arrived.open
       if (other === "answers later") {
@@ -1155,10 +1168,11 @@ for (const other of ["answers later", "has answered, and the waiting prompt too"
 
       const answer = (fiber: Fiber.Fiber<SessionV1.WithParts, unknown>) => awaitWithTimeout(Fiber.join(fiber), "a caller never heard", "20 seconds").pipe(Effect.map(textsOf))
       expect(yield* answer(waiter)).toEqual(["Linked answer"])
-      if (person) expect(yield* answer(person)).toEqual(["Linked answer"])
+      // That engine leaves what waits behind a turn that failed to the callers here.
+      if (person) expect(yield* answer(person)).toEqual([failed ? "Answer to the person" : "Linked answer"])
       yield* untilAtRest(sessionID)
       expect(fixture.captured.filter(({ method }) => method === "POST").map((post) => `${post.wire}${isSummary(post) ? " summary" : ""}`))
-        .toEqual(["openai", "anthropic", "anthropic", "anthropic summary", ...(gone ? ["anthropic"] : [])])
+        .toEqual(["openai", "anthropic", "anthropic", "anthropic summary", ...(gone ? ["anthropic"] : failed ? ["openai"] : [])])
       expect((yield* sessions.messages({ sessionID })).filter((msg) => textsOf(msg).some((text) => text.startsWith(goOn)))).toHaveLength(1)
     }), autoCompact),
   )
