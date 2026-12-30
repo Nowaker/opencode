@@ -6955,6 +6955,8 @@ const layer = Layer.effect(
       start: Starting,
       request: Effect.Effect<void, E>,
     ) {
+      // The terminal sends a Stop only for a session that shows as busy, and storing a request reads the whole session.
+      if ((yield* status.get(input.sessionID)).type === "idle") yield* status.set(input.sessionID, { type: "busy" })
       // First, as it tells its caller itself when the session is on another machine and nothing was stored.
       yield* request
       yield* sessions.requireExecutionHome(input.sessionID)
@@ -7440,7 +7442,7 @@ const layer = Layer.effect(
       settleApprovedAction: (input) => OwnerQuiescence.activity(settleApprovedAction(input)),
       receiptApprovedAction,
       loop: <E = never>(input: LoopInput, request: Effect.Effect<void, E> = Effect.void) =>
-        announced(input.sessionID, (start) => withWritableHistory(input.sessionID, loop(input, start, request))),
+        announced(input.sessionID, (start) => withWritableHistory(input.sessionID, loop(input, start, request)), { idles: true }),
       shell: (input) => announced(input.sessionID, (start) => withWritableHistory(input.sessionID, shell(input, start)), { shell: true }),
       command: (input) => withWritableHistory(input.sessionID, command(input)),
       resolvePromptParts,

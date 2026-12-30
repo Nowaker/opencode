@@ -5482,6 +5482,9 @@ for (const what of ["a /compact is stored", "a send-now reads the history"] as c
         : ctx.prompt.sendNow(sessionID, note.messageID).pipe(Effect.asVoid)
       ).pipe(Effect.forkScoped)
       yield* awaitWithTimeout(Deferred.await(reached), "it never came that far", "15 seconds")
+      // Without it, ESC in the terminal sends no Stop.
+      if (what === "a /compact is stored")
+        expect((yield* (yield* SessionStatus.Service).get(sessionID)).type).toBe("busy")
       for (const words of ["the next answer", "unexpected"]) yield* ctx.llm.text(words)
       yield* awaitWithTimeout(ctx.prompt.cancel(sessionID, { requester: "tui", endsTurn: true }), "Stop never returned", "15 seconds")
       yield* Deferred.succeed(go, undefined)
@@ -5489,6 +5492,7 @@ for (const what of ["a /compact is stored", "a send-now reads the history"] as c
       // A send-now returns before its run is over. The next prompt would join one that still goes, and share its answer.
       yield* pollWithTimeout(
         Effect.sync(() => OwnerQuiescence.status().active <= atRest || undefined), "the stopped run was never over", "15 seconds")
+      yield* idle(sessionID)
       expect(yield* ctx.llm.calls).toBe(1)
 
       const next = text(sessionID, "do this instead")
