@@ -1086,9 +1086,14 @@ export function Session(props: {
   const waitsForSession = () => !!args.prompt && !startup.done && startup.sessionID === shown
   function keepStartupPrompt() {
     if (!args.prompt || !waitsForSession()) return
+    const text = args.prompt
     startup.done = true
-    toast.show({ message: "The text given with --prompt was not sent. It is in the prompt.", variant: "warning" })
-    restorePrompt({ input: args.prompt, parts: [] })
+    // The prompt that has just sent something else empties itself after it has said so.
+    queueMicrotask(() => {
+      if (!composer()) return startup.giveBack()
+      toast.show({ message: "The text given with --prompt was not sent. It is in the prompt.", variant: "warning" })
+      restorePrompt({ input: text, parts: [] })
+    })
   }
   function leaveStartupPrompt() {
     if (!waitsForSession()) return
