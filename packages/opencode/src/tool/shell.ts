@@ -684,8 +684,10 @@ export const ShellTool = Tool.define(
           if (handoff?.accepted()) yield* handoff.decision
           const interrupted = Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)
           if (record?.handle()) return yield* releaseKept(record, exited.code === null && interrupted)
-          record?.remove()
           const job = yield* background.get(id)
+          // This process ends, and the registry with it. The session thinks that the command runs: the next opencode tells it.
+          if (record && interrupted && !job && record.read()?.state === "background") return ShellJobRecord.lose(record)
+          record?.remove()
           if (job?.metadata?.background !== true) return
           yield* Deferred.await(announced)
           const takenBack = ToolBackground.takenBack(id)
@@ -797,15 +799,11 @@ export const ShellTool = Tool.define(
             }
             if (record) {
               yield* Deferred.await(announced).pipe(
-                // The shell needs a moment to open the command's pane, or leaves no handle at all.
+                // On a busy machine the shell can take long to open the command's pane. This ends with the command.
                 Effect.andThen(
-                  Effect.sync(() => record.kept()).pipe(
-                    Effect.repeat({ schedule: Schedule.exponential("100 millis"), times: 8, until: Boolean }),
-                  ),
+                  Effect.sync(() => record.survives()).pipe(Effect.repeat({ schedule: Schedule.spaced("500 millis"), until: Boolean })),
                 ),
-                Effect.flatMap((kept) =>
-                  kept ? events.publish(ShellBackgroundEvent.Kept, { sessionID: ctx.sessionID, id }) : Effect.void,
-                ),
+                Effect.andThen(events.publish(ShellBackgroundEvent.Kept, { sessionID: ctx.sessionID, id })),
                 Effect.catchCause((cause) => Effect.logError("shell background kept event failed", { id, cause })),
                 Effect.forkScoped,
               )
@@ -944,6 +942,7 @@ export const ShellTool = Tool.define(
           callID: ctx.callID,
           command: input.command,
           ...(input.runInBackground ? { background: true } : {}),
+          ...(record ? { recorded: true } : {}),
         },
         foreground: handoff,
         onPromote: Effect.sync(() => {

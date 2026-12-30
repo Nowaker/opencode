@@ -69,7 +69,8 @@ export const Lines = define({
 
 /**
  * Background work ended. `output` is the tail of what it put out; the whole output is in `outputPath`, if it has one.
- * "lost": a command no longer runs and nothing can say how it ended. An exit whose opencode died right after publishing it is published
+ * "lost": a command no longer runs and nothing can say how it ended; with `neverStarted`, nothing of it ever ran. An exit
+ * whose opencode died right after publishing it is published
  * again by the next one, under the same `id`.
  */
 export const Exited = define({
@@ -85,6 +86,7 @@ export const Exited = define({
     turnStopped: optional(Schema.Boolean),
     reportedBy: optional(Schema.Literal("background_cancel")),
     exitCode: optional(Schema.Int),
+    neverStarted: optional(Schema.Literal(true)),
     durationMs: NonNegativeInt,
     /** When it ended, which can be long before a session that was closed hears of it. */
     endedAt: optional(NonNegativeInt),

@@ -18,8 +18,8 @@ import { errorMessage } from "@/util/error"
  * handle. Any other command has no record here, and nothing in this directory knows of it.
  *
  *   job.json     written here only: whose command it is, who follows it now, and whether it stays or has to stop.
- *   handle.json  written by the configured shell before the command starts: how to follow or stop it later. Without it
- *                the command ends with its opencode.
+ *   handle.json  written by the configured shell right before the command starts: how to follow or stop it later.
+ *                Without it the command ends with its opencode, or never started.
  *   result.json  written by the configured shell: how the command really ended, once nothing of it runs.
  *   notice.json  written by the plugin that tells the session, once the news cannot get lost any more.
  *
@@ -30,7 +30,7 @@ import { errorMessage } from "@/util/error"
 /**
  * The version of these files. A shell that speaks another one takes no part, and the command ends with its opencode.
  */
-const PROTOCOL = 2
+const PROTOCOL = 3
 
 /** Names the directory to the configured shell. */
 export const DIR_ENV = "OPENCODE_SHELL_JOB_DIR"
@@ -40,6 +40,7 @@ const Ended = Schema.Struct({
   reportedBy: Schema.optional(Schema.Literal("background_cancel")),
   turnStopped: Schema.optional(Schema.Boolean),
   exitCode: Schema.optional(Schema.Int),
+  neverStarted: Schema.optional(Schema.Literal(true)),
   durationMs: Schema.Number,
   endedAt: Schema.Number,
 })
@@ -75,8 +76,6 @@ export type Info = typeof Info.Type
 
 const Handle = Schema.Struct({
   version: Schema.Literal(PROTOCOL),
-  /** False while the shell starts the command: it may run already, and can be followed and stopped either way. */
-  ready: Schema.Boolean,
   attach: Schema.NonEmptyArray(Schema.String),
   stop: Schema.NonEmptyArray(Schema.String),
 })
@@ -90,6 +89,8 @@ const Result = Schema.Struct({
   /** The command still ran when it was stopped; without it the command had ended by itself. */
   stopped: Schema.optional(Schema.Boolean),
   stopReason: Schema.optional(Schema.Literal("timeout")),
+  /** What was to become the command ended first. */
+  neverStarted: Schema.optional(Schema.Literal(true)),
 })
 export type Result = typeof Result.Type
 
@@ -149,10 +150,6 @@ export function open(id: string) {
     survives() {
       return read()?.state === "background" && this.handle() !== undefined
     },
-    /** Whether it is certain by now that the command survives. */
-    kept() {
-      return this.survives() && this.handle()?.ready === true
-    },
     /** Whether the command has to stop and may still run. */
     pendingStop() {
       return read()?.state === "stopping" && this.handle() !== undefined && this.result() === undefined
@@ -185,8 +182,18 @@ export function create(
   return record
 }
 
-/** Differs once a record came or went: a cheap look for whoever waits for one another process makes. */
-export const changedAt = () => statSync(root(), { throwIfNoEntry: false })?.mtimeMs
+/**
+ * Differs once a record came or went, or got its handle: a cheap look for whoever waits for one another process makes.
+ * Undefined while it cannot be read, so whoever looks goes on looking.
+ */
+export function changedAt() {
+  try {
+    return statSync(root(), { throwIfNoEntry: false })?.mtimeMs
+  } catch (error) {
+    if (error instanceof Error && "code" in error) return
+    throw error
+  }
+}
 
 /** What cannot be read is logged and counts as absent: no prompt, archive, deletion or cleanup may fail over it. */
 const readable = <A>(file: string, read: () => A) =>
@@ -201,27 +208,63 @@ const readable = <A>(file: string, read: () => A) =>
 /** What is stored about one command, if anything is and it can be read. */
 export const find = (id: string) => Effect.suspend(() => readable(path.join(root(), id), open(id).read))
 
-/** The commands that may outlive their opencode, without those whose files cannot be read. */
-export const list = Effect.suspend(() => readable(root(), () => readdirSync(root()))).pipe(
+/** Everything stored about commands, without what cannot be read. Without a handle a command ends with its opencode. */
+export const all = Effect.suspend(() => readable(root(), () => readdirSync(root()))).pipe(
   Effect.flatMap((ids = []) =>
     Effect.forEach(ids, (id) => {
       const record = open(id)
       return readable(record.dir, () => {
         const info = record.read()
-        return info && record.handle() ? [{ record, info }] : []
+        return info ? [{ record, info, kept: record.handle() !== undefined }] : []
       })
     }),
   ),
   Effect.map((found) => found.flatMap((entry) => entry ?? [])),
 )
 
-/** Which of these commands may still run. */
+/** The commands that may outlive their opencode. */
+export const list = all.pipe(Effect.map((found) => found.filter(({ kept }) => kept)))
+
+/** How long a shell may still write a command's handle, and start it, after the opencode that asked for it is gone. */
+const TAKE_OVER_MS = 60_000
+
+/**
+ * Whether a background command is gone because its opencode ended before the shell had taken it over: "unclear" while the
+ * shell may still be at it.
+ */
+export function neverKept(record: Record, info: Info): "no" | "unclear" | "yes" {
+  if (record.handle() || (info.state !== "background" && info.state !== "stopping")) return "no"
+  return Date.now() - info.startedAt < TAKE_OVER_MS ? "unclear" : "yes"
+}
+
+/** Stores that such a command is gone, for the next opencode of its session to tell. */
+export function lose(record: Record) {
+  const info = record.read()
+  if (!info) return
+  const endedAt = Date.now()
+  const status = info.state === "stopping" ? (info.stopReason ?? "cancelled") : "lost"
+  record.write({
+    ...info,
+    state: "ended",
+    owner: null,
+    ended: {
+      status,
+      ...(info.turn === "stopped" && { turnStopped: true }),
+      durationMs: endedAt - info.startedAt,
+      endedAt,
+    },
+  })
+}
+
+/** Which of these commands may still run, also one whose shell may be about to start it. */
 export const running = (ids: ReadonlySet<string>) =>
-  list.pipe(
+  all.pipe(
     Effect.flatMap(
-      Effect.filter(({ record, info }) =>
-        ids.has(info.id) && info.state !== "ended" && info.machine === machine()
-          ? readable(record.dir, () => record.result() === undefined).pipe(Effect.map((open) => open !== false))
+      Effect.filter(({ record, info, kept }) =>
+        ids.has(info.id) && info.machine === machine() && (info.state === "background" || info.state === "stopping")
+          ? readable(record.dir, () => (kept ? record.result() === undefined : neverKept(record, info) === "unclear")).pipe(
+              Effect.map((open) => open !== false),
+            )
           : Effect.succeed(false),
       ),
     ),
@@ -247,7 +290,7 @@ export function ending(info: Info, result: Result) {
   const code = result.exitCode ?? (result.signal === undefined ? undefined : 128 + result.signal)
   if (result.stopped || (result.kind === "lost" && info.state === "stopping"))
     return { status: info.stopReason ?? result.stopReason ?? ("cancelled" as const) }
-  if (code === undefined) return { status: "lost" as const }
+  if (code === undefined) return { status: "lost" as const, ...(result.neverStarted ? { neverStarted: true as const } : {}) }
   return { status: code === 0 ? ("completed" as const) : ("failed" as const), exitCode: code }
 }
 
