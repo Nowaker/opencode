@@ -7,9 +7,9 @@
 - Agent/platform: `Sisyphus - ultraworker` / `darwin`
 - Repository: `vibeterm/opencode`
 - Integration branch: `dev-nowaker`
-- Development branch(es): `hold-early-enter`
-- Upstream base: `v1.19.6`; the branch is cut from `dev-nowaker` at `e351c93275`
-- Source result commit(s): `f3d221d636`, `48121287d9`, `b290a96ca9`, `b322e245a2`, `3909cb5615`, `4f4500d2cf`, `ca8403e204`
+- Development branch(es): `hold-early-enter`, then `hold-early-enter-on-startup-prompt`
+- Upstream base: `v1.19.6`; the first branch is cut from `dev-nowaker` at `e351c93275`, the second from `startup-prompt-sent` at `f71190c592`
+- Source result commit(s): `12a8e8efe5`, `a81fce162b`, `bcc632f89a`, `5d1815df06`, `618b101d72`, `f16c899d2f`, `24b05ec0e4`, `ef98571fa2`; before the move to `f71190c592`: `f3d221d636`, `48121287d9`, `b290a96ca9`, `b322e245a2`, `3909cb5615`, `4f4500d2cf`, `ca8403e204`
 - Forklog commit: this file's introducing commit
 
 ## User requests
@@ -42,6 +42,15 @@ TBD - no single user prompt. The work follows from a review finding of the coord
 - GitHub, `be1ec4871e` ([run 52064206944](https://github.com/Nowaker/opencode/actions/runs/52064206944)): type check clean; `packages/tui` 1764 passed, 3 failed in both attempts, all in `test/component/prompt-startup-draft.test.ts` ("Enter on a first text sends nothing and says so ..."). The product did what it should: the right text was sent once and accepted. The test never answered the readback that frees the prompt.
 - `487eb9aa3f` answers it. GitHub, `d52bbaea29` ([run 52072519306](https://github.com/Nowaker/opencode/actions/runs/52072519306), started by `ses_d63d4bd4cffe1wuhnRs1HsBQAu`): type check clean, `test/component/prompt-startup-draft.test.ts` 76 passed, 0 failed. Only that test file and the forklog changed since the full run on `be1ec4871e`.
 - Reviewed by reading, by `ses_d63d4bd4cffe1wuhnRs1HsBQAu` and `ses_d887e9c9affebQndlW8hi6e2s4`.
+
+### On `f71190c592` (2026-12-30)
+
+- The fault was still there, tried on desktop with a first text, an Enter and then the final text with its Enter: the instant screen refused the final text and kept the older one queued, and the loaded prompt sent the older one.
+- `ef98571fa2`, desktop: types of `plugin`, `tui` and `opencode` clean; `prompt-startup-draft`, `test/instant/` and `home-startup-prompt` 186 passed, 0 failed.
+- `ef98571fa2`, desktop: the whole of `packages/tui` 2424 passed, 1 skipped, 0 failed.
+- A start with `--prompt` opens no channel for a draft (`classify()` in `packages/tui/src/instant/index.ts`), so the two don't meet while OpenCode loads. `home-startup-prompt.test.tsx` makes them meet: on the home screen `--prompt` is sent and the draft stays with Vibeterm, in an existing session both stay in the box and wait for an Enter.
+- `awaitsCommit()` ends at the deadline through `expired`, not `finished`: the message that Vibeterm gave up is skipped for a handover that is `finished`.
+- Not tested: `holdCommand()` refuses an unconfirmed text before it remembers the command. No way was found to open the popup on a handed-over text without editing it.
 
 ## Build and install
 
