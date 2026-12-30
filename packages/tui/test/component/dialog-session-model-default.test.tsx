@@ -137,6 +137,24 @@ test("a new model drops a variant it does not have", async () => {
   expect(rig.writes).toEqual([{ agent: null, model: "test/other", variant: null }])
 })
 
+test("only a ChatGPT model's default is said to keep auto-switch off", async () => {
+  for (const [model, off] of [["openai/gpt", true], ["anthropic/claude", false]] as const) {
+    await using app = await mount({ agent: null, model, variant: "high" })
+    const rig = app.rig
+    rig.setRow({
+      ...catalog,
+      models: [{ id: model, label: "Model", variants: ["high"] }],
+      stored: { agent: null, model, variant: "high" },
+    })
+    await rig.until("the editor", () => rig.line("Variant").includes("high"))
+    await rig.press("down")
+    await rig.press("down")
+    await rig.press("enter")
+    await rig.until("the variant choices", () => rig.frame().includes("Spawn model: variant"))
+    expect(rig.line("Model's default").includes("auto-switch stays off")).toBe(off)
+  }
+})
+
 test("Inherit drops the saved profile and goes back", async () => {
   await using app = await mount({ agent: "plan", model: "test/model", variant: null })
   const rig = app.rig

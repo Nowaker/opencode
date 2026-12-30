@@ -118,8 +118,12 @@ export function DialogSessionModelDefault(props: Props) {
         title={`${title}: variant`}
         current={value.variant ?? DEFAULT}
         options={[
-          // Auto-switch moves a turn only from an explicit variant.
-          { title: "Model's default", value: DEFAULT, footer: "auto-switch stays off" },
+          // Auto-switch moves a ChatGPT turn only from an explicit variant. A Claude one without it counts as medium.
+          {
+            title: "Model's default",
+            value: DEFAULT,
+            footer: value.model?.startsWith("openai") ? "auto-switch stays off" : undefined,
+          },
           ...variants(value.model).map((variant) => ({ title: variant, value: variant })),
         ]}
         onSelect={(option) => open({ draft: { ...value, variant: option.value || null }, cursor: "variant" })}
