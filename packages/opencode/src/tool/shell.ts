@@ -463,7 +463,6 @@ export const ShellTool = Tool.define(
       ctx: Tool.Context,
     ) {
       const limits = yield* trunc.limits()
-      const keep = limits.maxBytes * 2
       const instance = yield* InstanceRef
       const id = Identifier.create("bash", "ascending")
       const startedAt = Date.now()
@@ -604,10 +603,11 @@ export const ShellTool = Tool.define(
               const size = Buffer.byteLength(chunk, "utf-8")
               list.push({ text: chunk, size })
               used += size
-              while (used > keep && list.length > 1) {
-                const item = list.shift()
-                if (!item) break
-                used -= item.size
+              // A piece can be larger than all that is shown, so one goes only while the rest is more than that. With
+              // exactly that much left, nothing would tell that the first line is only the end of one.
+              while (list.length > 1 && used - list[0].size > limits.maxBytes) {
+                used -= list[0].size
+                list.shift()
                 cut = true
               }
 
@@ -1224,6 +1224,7 @@ export const ShellTool = Tool.define(
 
       let output = end.text
       if (!output) output = "(no output)"
+      if (end.lineCut) output = `The first line below is only the end of a longer line.\n\n` + output
 
       if (truncated && outputPath && !movedTo) {
         output = `...output truncated...\n\n${snapshot.partial ? "Captured" : "Full"} output saved to: ${outputPath}\n\n` + output
