@@ -52,6 +52,7 @@ TBD - no request of the user names this. It came out of the reviews of [the matc
 | `2dd2b0ff32` | 2026-12-23 | Ended work does not go on before its step says so | `withEndedSteps`, `canceledStamp`, `pendingCompactions` in `compaction-continuation.ts` |
 | `c3263191c2` | 2026-12-23 | ESC in an ordinary step also ends older work that a plain cancel left waiting | the `onInterrupt` of `tracked` in `prompt.ts` |
 | the merge that adds this row | 2026-12-30 | On top of the Stop series: all marks of a Stop in one write, a command's step counts as the ended one, and an ended continuation stays out of a kept tail | `storeCanceled`, `storedLinkedTurn` in `prompt.ts`; `withEndedSteps`, `withoutEnded` in `compaction-continuation.ts` |
+| `c851e6adda` | 2026-12-30 | One request to go on behind a summary, not two | `unreadContinuations`, `replaced` in `compaction-continuation.ts`; `processCompaction` in `compaction.ts`; "canceled work whose step is too long to be kept ..." fails without it |
 
 ## Verification
 
@@ -71,6 +72,6 @@ TBD - no request of the user names this. It came out of the reviews of [the matc
 ## Current maintenance notes
 
 - Portal's stop button and `vibeterm_abort_turn` send `endsTurn=true` when a person asked. An abort without it stays unmarked, and an automatic compaction it cancels brings the work back.
-- After a cancel without `endsTurn`, a summary that keeps the first continuation behind its cut is followed by a second one, so the model reads the request to go on twice. It was so before `1b9a01046c` too.
+- After a cancel without `endsTurn`, a compaction that follows before any step has read the request to go on puts its own in that one's place (`c851e6adda`). One that a step has read can still be in the kept tail beside the new one.
 - An OpenCode from before the ESC merge reads the `end` mark of a canceled compaction like the older marks and brings the work back. It matters only for a session that goes on on such a version after the ESC.
 - Known gaps: a process killed between a finished summary and its continuation still hides queued prompts. An approved action's outcome that arrives after a rejection still needs a continuation, as nothing else would have it answered; since 2026-12-26 (branch `answer-after-stop`, `answersOnly`) that one says not to take the ended work up again, unless canceled work is owed. If an engine is killed before it reads that text and the conversation is full again, the next one says "Continue if you have next steps" once more. Rejecting one tool while a pause deferred another in the same step leaves the deferred one to run with the next prompt.
