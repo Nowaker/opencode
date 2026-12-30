@@ -337,6 +337,38 @@ for (const kind of ["manual pause", "route park"] as const) {
   }, 60_000)
 }
 
+test("pause and unpause each update the session metadata once", async () => {
+  await using server = await fixture()
+  using db = new Database(server.databasePath)
+  const claim = { sessionID: server.sessionID, token: "fixture-claim" }
+  db.run("UPDATE session SET metadata = json_set(coalesce(metadata, '{}'), '$.vibeterm.approvedCallbackClaim', json(?)) WHERE id = ?", [
+    JSON.stringify(claim), server.sessionID,
+  ])
+  db.exec(`
+    CREATE TABLE pause_metadata_writes (session_id TEXT NOT NULL);
+    CREATE TRIGGER count_pause_metadata_write AFTER UPDATE OF metadata ON session
+    BEGIN
+      INSERT INTO pause_metadata_writes VALUES (NEW.id);
+    END;
+  `)
+  const count = db.query<{ count: number }, [string]>("SELECT count(*) AS count FROM pause_metadata_writes WHERE session_id = ?")
+  const storedClaim = db.query<{ claim: string }, [string]>("SELECT json_extract(metadata, '$.vibeterm.approvedCallbackClaim') AS claim FROM session WHERE id = ?")
+
+  const paused = await server.request("/pause", { reason: "Hold at the boundary" })
+  expect(paused.status).toBe(200)
+  expect(await paused.json()).toMatchObject({ changed: true, pause: { reason: "Hold at the boundary" } })
+  const pauseWrites = count.get(server.sessionID)?.count
+  expect(storedClaim.get(server.sessionID)?.claim).toBe(JSON.stringify(claim))
+
+  const unpaused = await server.request("/unpause", {})
+  expect(unpaused.status).toBe(200)
+  expect(await unpaused.json()).toMatchObject({ changed: true })
+  const totalWrites = count.get(server.sessionID)?.count
+
+  expect([pauseWrites, totalWrites]).toEqual([1, 2])
+  expect(storedClaim.get(server.sessionID)?.claim).toBe(JSON.stringify(claim))
+}, 60_000)
+
 test("owner health advertises the atomic unpaused admission capability", async () => {
   await using server = await fixture()
   const response = await server.health()
@@ -347,6 +379,19 @@ test("owner health advertises the atomic unpaused admission capability", async (
 test("owner health says that a switched turn can go on after its own tool calls", async () => {
   await using server = await fixture()
   expect(await (await server.health()).json()).toMatchObject({ "session.auto-switch.continues-after-tool-call.v1": true })
+}, 60_000)
+
+test("owner health advertises timed pause storage and the pause route keeps the first deadline", async () => {
+  await using server = await fixture()
+  expect(await (await server.health()).json()).toMatchObject({ "session.pause.until.v1": true })
+  const until = Date.now() + 60_000
+  const paused = await server.request("/pause", { until })
+  expect(paused.status).toBe(200)
+  expect(await paused.json()).toMatchObject({ changed: true, pause: { until } })
+  const repeated = await server.request("/pause", { until: until + 60_000 })
+  expect(repeated.status).toBe(200)
+  expect(await repeated.json()).toMatchObject({ changed: false, pause: { until } })
+  expect(await (await server.request("")).json()).toMatchObject({ metadata: { pause: { until } } })
 }, 60_000)
 
 test("owner health advertises only the admission-time archived unpause capability", async () => {

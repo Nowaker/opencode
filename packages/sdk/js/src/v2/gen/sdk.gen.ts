@@ -5222,6 +5222,7 @@ export class Session2 extends HeyApiClient {
       workspace?: string
       source?: SessionPauseSource
       reason?: string
+      until?: number
       notice?: string
     },
     options?: Options<never, ThrowOnError>,
@@ -5236,6 +5237,7 @@ export class Session2 extends HeyApiClient {
             { in: "query", key: "workspace" },
             { in: "body", key: "source" },
             { in: "body", key: "reason" },
+            { in: "body", key: "until" },
             { in: "body", key: "notice" },
           ],
         },
