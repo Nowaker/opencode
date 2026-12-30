@@ -402,6 +402,8 @@ const OPTIONS: Readonly<Record<string, string | Mapping | { readonly wire: Mappi
   strictJsonSchema: null,
   structuredOutputs: null,
   supportsStructuredOutputs: null,
+  // Marks a provider that Vibeterm generated for Meridian's plugin, which reads it from the provider. No API's field.
+  meridian: null,
 }
 
 /** AI SDK settings no native package reads, for every model type. */

@@ -1140,6 +1140,31 @@ describe("ModelResolver", () => {
     }),
   )
 
+  it.effect("keeps the Meridian provider marker out of request bodies", () =>
+    Effect.gen(function* () {
+      const body = (packageName: string, modelID: string) =>
+        ModelResolver.fromCatalogModel(
+          model(packageName, {
+            modelID,
+            settings: { baseURL: "https://meridian.example/v1", meridian: true, unlisted: "sent" },
+            body: {},
+          }),
+          Credential.Key.make({ type: "key", key: "secret" }),
+        ).pipe(
+          Effect.flatMap((resolved) => compileRequest(ai.request({ model: resolved, prompt: "Hello" }))),
+          Effect.map((prepared) => prepared.body),
+        )
+      const anthropic = yield* body("@opencode/ai/providers/anthropic", "claude-opus-5-5")
+      const responses = yield* body("@opencode/ai/providers/openai", "gpt-5")
+
+      // Any other setting the API doesn't know is still sent as written.
+      expect(anthropic).toMatchObject({ messages: expect.any(Array), unlisted: "sent" })
+      expect(responses).toMatchObject({ input: expect.any(Array), unlisted: "sent" })
+      expect(anthropic).not.toHaveProperty("meridian")
+      expect(responses).not.toHaveProperty("meridian")
+    }),
+  )
+
   it.effect("maps a v1 config's AI SDK option names onto the native API's typed options", () =>
     Effect.gen(function* () {
       const body = (packageName: string, modelID: string, settings: Info["settings"]) =>
