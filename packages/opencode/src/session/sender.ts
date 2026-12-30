@@ -31,7 +31,11 @@ const OMO_NOTICE = /^(?:<system-reminder>|\[SYSTEM DIRECTIVE)[\s\S]*\n<!--\s*OMO
  */
 export function senderOf(part: SessionV1.TextPart): Sender {
   const head = splitVibetermHead(part.text)
-  if (!head) return OMO_NOTICE.test(part.text) ? { kind: "machine", body: part.text } : { kind: "person" }
+  if (!head) {
+    if (OMO_NOTICE.test(part.text)) return { kind: "machine", body: part.text }
+    // OMO's continuation of a background task. Like the deliveries kept whole, it says what the session is to do.
+    return { kind: part.metadata?.omoInternal === true ? "unknown" : "person" }
+  }
   if (isOmoNotice(part)) return { kind: "machine", name: /^call: (.+)$/m.exec(head.fields)?.[1], body: head.body }
   const entries = readPartProvenance(part)?.entries ?? []
   const field = (key: string) =>

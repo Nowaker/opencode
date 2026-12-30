@@ -2,6 +2,7 @@ import { expect, test } from "bun:test"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { parseProvenanceBlock } from "@opencode-ai/tui/util/vibeterm-provenance"
 import { Effect } from "effect"
+import { isPersonsInput } from "../../src/session/compaction-continuation"
 import { SummaryRequest } from "../../src/session/summary-request"
 
 let next = 0
@@ -137,6 +138,7 @@ test.each<[string, Part, boolean]>([
   ["an OMO notice that was changed", stale({ type: "text", text: ownNotice.replace("bg_1", "bg_2"), metadata: { backgroundNotice: { head: ownHead } } }), false],
   ["a text whose mark holds no head", { type: "text", text: ownNotice, metadata: { backgroundNotice: { head: "h" } } }, false],
   ["a pasted OMO notice that lacks the mark", { type: "text", text: ownNotice }, false],
+  ["what OMO tells a background task to go on with", { type: "text", text: comment, metadata: { omoInternal: true } }, false],
   ["a question about a pasted OMO notice", { type: "text", text: `why this? ${notice}` }, false],
   ["a pasted OMO notice with a question behind it", { type: "text", text: `${notice}\nwhy this?` }, false],
 ])("decides by its sender whether to shorten %s", (_, part, shortened) => {
@@ -144,6 +146,11 @@ test.each<[string, Part, boolean]>([
   expect(piece.kind).toBe(shortened ? "message" : "kept")
   if (shortened) expect(piece.short).toContain("Comment: don't deploy it.")
   if (!shortened) expect(piece.short).toBeUndefined()
+})
+
+test("takes OMO's continuation of a background task for nobody's words", () => {
+  expect(isPersonsInput(user(comment))).toBe(true)
+  expect(isPersonsInput(message("user", [{ type: "text", text: comment, metadata: { omoInternal: true } }]))).toBe(false)
 })
 
 test("decides for each text of a message on its own", () => {

@@ -2363,6 +2363,16 @@ describe("session.compaction of a conversation larger than the model", () => {
       metadata: { vibeterm: { schema: 1, provenance: { block, entries: parseProvenanceBlock(block), modelText: text } } },
     })
   })
+  const taskContinuation = Effect.fnUntraced(function* (sessionID: SessionID) {
+    const ssn = yield* SessionNs.Service
+    const message = yield* ssn.updateMessage({
+      id: MessageID.ascending(), role: "user", sessionID, agent: "build", model: ref, time: { created: Date.now() },
+    })
+    yield* ssn.updatePart({
+      id: PartID.ascending(), messageID: message.id, sessionID, type: "text", text: "go on with the task",
+      metadata: { omoInternal: true },
+    })
+  })
   const summaries = (sessionID: SessionID) => SessionNs.use.messages({ sessionID }).pipe(
     Effect.map((all) => all.filter((msg) => msg.info.role === "assistant" && msg.info.summary)),
   )
@@ -2579,6 +2589,33 @@ describe("session.compaction of a conversation larger than the model", () => {
     },
     10_000,
   )
+
+  // The message arrives while the first request is open, so what it means is settled before a smaller one is due.
+  for (const [name, write, stops] of [
+    ["is put off when a person's answer came during the refused request", answer, true],
+    ["is asked for in a smaller request when OMO continued a background task during the refused one", taskContinuation, false],
+  ] as const) itCompaction.instance(name, () => {
+    const stub = llm()
+    const sent: string[] = []
+    const started = Deferred.makeUnsafe<void>()
+    const release = Deferred.makeUnsafe<void>()
+    stub.push((input) => Stream.unwrap(Deferred.succeed(started, undefined).pipe(
+      Effect.andThen(Deferred.await(release)), Effect.as(refuse(sent)(input)),
+    )))
+    stub.push(reply("the summary", (input) => sent.push(promptText(input))))
+    return Effect.gen(function* () {
+      const session = yield* SessionNs.use.create({})
+      const prompt = yield* createUserMessage(session.id, "do the work")
+      yield* addSteps(session.id, prompt.id, 30)
+      const fiber = yield* run(session.id, true).pipe(Effect.forkChild)
+      yield* Deferred.await(started)
+      yield* write(session.id)
+      yield* Deferred.succeed(release, undefined)
+
+      expect(yield* Fiber.join(fiber)).toBe(stops ? "stop" : "continue")
+      expect(sent).toHaveLength(stops ? 1 : 2)
+    }).pipe(withCompaction({ llm: stub.llmLayer, provider: small() }))
+  })
 
   itCompaction.instance("is not asked for again after an interruption", () => {
     const stub = llm()
