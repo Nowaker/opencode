@@ -3238,6 +3238,16 @@ function AssistantMessage(props: { message: AssistantMessage; parts: Part[]; las
           </text>
         </box>
       </Show>
+      <Show when={props.message.historyOmitted}>
+        {(omitted) => (
+          <box paddingLeft={3} marginTop={1}>
+            <text fg={theme.textMuted}>
+              The model didn't get {omitted().messages.toLocaleString("en-US")} of {omitted().of.toLocaleString("en-US")}{" "}
+              messages in this step
+            </text>
+          </box>
+        )}
+      </Show>
       <Show when={props.message.error?.name !== "MessageAbortedError" && props.message.error}>
         {(error) => (
           <TurnError message={props.message} error={error()} model={model()} newest={newest()} ordinal={props.parts.length} />

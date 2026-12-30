@@ -14,6 +14,7 @@ import { Token } from "@/util/token"
 import { Plugin } from "../../src/plugin"
 import { provideTmpdirInstance, TestInstance } from "../fixture/fixture"
 import { Session as SessionNs } from "@/session/session"
+import { MeridianTiming } from "../../src/provider/meridian-timing"
 import { MessageV2 } from "../../src/session/message-v2"
 import { MessageID, PartID, SessionID } from "../../src/session/schema"
 import { SessionStatus } from "../../src/session/status"
@@ -2464,6 +2465,58 @@ describe("session.compaction of a conversation larger than the model", () => {
       expect(texts(stored)[0]).toBe("the summary")
       expect(errors).toEqual([])
     }).pipe(withCompaction({ llm: stub.llmLayer, provider: small(), plugin }))
+  })
+
+  // Meridian makes a request fit by leaving out its oldest messages, and says so.
+  const cut = (sent: string[], text: string) => (input: LLM.StreamInput) => {
+    sent.push(promptText(input))
+    const fetch = MeridianTiming.observe(async () =>
+      new Response(null, { headers: { [MeridianTiming.OMITTED_HEADER]: "messages=2;of=9;tokens=70" } }))
+    return Stream.unwrap(Effect.promise(async () => {
+      await fetch("http://127.0.0.1:1/v1/messages", { headers: { "x-request-id": input.requestID ?? "" } })
+      return reply(text)(input)
+    }))
+  }
+
+  itCompaction.instance("is asked for in a smaller request when Meridian left part of the conversation out of it", () => {
+    const stub = llm()
+    const sent: string[] = []
+    stub.push(cut(sent, "a summary of the rest"))
+    stub.push(reply("the whole summary", (input) => sent.push(promptText(input))))
+    return Effect.gen(function* () {
+      const session = yield* SessionNs.use.create({})
+      const prompt = yield* createUserMessage(session.id, "do the work")
+      yield* addSteps(session.id, prompt.id, 30)
+
+      expect(yield* run(session.id)).toBe("continue")
+      expect(sent).toHaveLength(2)
+      expect(bytes(sent[1])).toBeLessThan(bytes(sent[0]))
+      const [stored, ...others] = yield* summaries(session.id)
+      expect(others).toEqual([])
+      expect(stored.info).toMatchObject({ finish: "stop", error: undefined })
+      expect(stored.info).not.toHaveProperty("historyOmitted")
+      expect(texts(stored)[0]).toBe("the whole summary")
+    }).pipe(withCompaction({ llm: stub.llmLayer, provider: small() }))
+  })
+
+  itCompaction.instance("never replaces a conversation that every request had to leave part of out", () => {
+    const stub = llm()
+    const sent: string[] = []
+    for (let i = 0; i < 6; i++) stub.push(cut(sent, "a summary of the rest"))
+    return Effect.gen(function* () {
+      const session = yield* SessionNs.use.create({})
+      const prompt = yield* createUserMessage(session.id, "do the work")
+      yield* addSteps(session.id, prompt.id, 60)
+
+      expect(yield* run(session.id)).toBe("stop")
+      expect(sent).toHaveLength(4)
+      const [stored] = yield* summaries(session.id)
+      expect(stored.info).toMatchObject({
+        finish: "error", error: { name: "ContextOverflowError", data: { message: expect.stringContaining("Meridian left part") } },
+      })
+      expect(texts(stored)).toEqual([])
+      expect(MessageV2.newestSummary(yield* SessionNs.use.messages({ sessionID: session.id }))).toBeUndefined()
+    }).pipe(withCompaction({ llm: stub.llmLayer, provider: ProviderTest.fake({ model: createModel({ context: 400_000, output: 8_000 }) }) }))
   })
 
   itCompaction.instance("fails after three smaller requests were refused as well", () => {

@@ -176,6 +176,7 @@ function buildAssistantInfo(row: typeof MessageTable.$inferSelect): Info {
     finish: d.finish,
     ...(d.ended !== undefined && { ended: d.ended }),
     ...(d.effectiveModelID !== undefined && { effectiveModelID: d.effectiveModelID }),
+    ...(d.historyOmitted !== undefined && { historyOmitted: d.historyOmitted }),
     ...(d.meridianRequestIDs !== undefined && { meridianRequestIDs: d.meridianRequestIDs }),
     id: row.id,
     sessionID: row.session_id,
@@ -1094,6 +1095,21 @@ function resolveAnchor(db: Database.Interface["db"], sessionID: SessionID, value
     return { id, time: row.time }
   })
 }
+
+/** The IDs of the messages after `messageID`, oldest first, from the index alone. */
+export const idsAfter = Effect.fnUntraced(function* (input: { sessionID: SessionID; messageID: MessageID }) {
+  const { db } = yield* Database.Service
+  const rows = yield* db
+    .select({ id: MessageTable.id })
+    .from(MessageTable)
+    .where(
+      and(eq(MessageTable.session_id, input.sessionID), newer(yield* resolveAnchor(db, input.sessionID, input.messageID))),
+    )
+    .orderBy(asc(MessageTable.time_created), asc(MessageTable.id))
+    .all()
+    .pipe(Effect.orDie)
+  return rows.map((row) => row.id)
+})
 
 export function stream(sessionID: SessionID) {
   return scanNewest(sessionID)

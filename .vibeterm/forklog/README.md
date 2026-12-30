@@ -42,6 +42,7 @@ carries every feature forward unchanged. That commit includes the full
 
 - [A note that lands in a turn's last step waits for the next turn](./features/2026-12-24-queued-notes-wait.md)
 - [What runs in the background is listed above the prompt](./features/2026-12-24-background-section.md)
+- [A step says when Meridian left history out, and a compaction follows](./features/2026-12-23-omitted-history.md)
 - [A forked session keeps what asked for it](./features/2026-12-25-fork-names-its-maker.md)
 - [The model is told how a failed bash command ended](./features/2026-12-28-bash-exit-code.md)
 - [A process told to stop during a package install stops](./features/2026-12-29-stop-during-package-install.md)
@@ -289,6 +290,9 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Session records
 
+- [2026-12-30 ESC around an automatic compaction, merged onto the Stop series](./sessions/2026-12-30-esc-compaction-merge.md) - `c4acad8ba3` and four small fixes: the nine merge points, and which rule each test guards. Not installed yet.
+- [2026-12-23 history that Meridian left out](./sessions/2026-12-23-omitted-history.md) - `78dd713806` stores and shows how many old messages Meridian left out of a step, and compacts the session at the next one.
+- [2026-12-30 a person's Stop ends the turn for good, merged onto linked resubmission](./sessions/2026-12-30-stop-series-merge.md) - `45efe5ee49`, `7041a92023`: 49 reviewed commits; which side decides about a prompt held for a subagent. Not installed yet.
 - [2026-12-29 a command ended by a signal keeps its last output](./sessions/2026-12-29-signal-keeps-output.md) - `9befeb36d4`. Not installed yet.
 - [2026-12-28 a failed bash command says how it ended](./sessions/2026-12-28-bash-exit-code.md) - `f1a3064268` ends the result of a failed command with its exit code or signal. Not installed yet.
 - [2026-12-29 a click folds what find opened, everywhere in the chat](./sessions/2026-12-29-click-folds-what-find-opened.md) - `d00d23ef8a` gives commands, tool input and output, reads, written files, thoughts and error details the fold of the other labels. Not installed yet.
@@ -311,6 +315,7 @@ carries every feature forward unchanged. That commit includes the full
 - [2026-12-28 a paused session shows its pause whatever project it is filed under](./sessions/2026-12-28-paused-footer-other-project.md) - `6abfc3989b` takes the pause from the open session itself when the status list does not name it; `b94bfa238c` shows times below the prompt on the viewer's clock. Not installed yet.
 - [2026-12-24 a person's pause wins, a hand pick stays, and the status row is safe to click](./sessions/2026-12-24-pauses-picks-status-row.md) - the reviewed work of three sessions put together, plus `ca7a9b5979`, which stops a clicked status message from crashing the TUI. Installed as `1.19.6-vt-1354-f5019b302d` on m4max, m1pro, m2pro and mini.
 - [2026-12-23 summary requests that fit the model](./sessions/2026-12-23-summary-request-fits.md) - `d90e338280` sizes a compaction's request for the model, repeats a refused one smaller and compacts a session before its history is too large to summarize; a 4.9 MB history becomes a request of 1.69 MB.
+- [2026-12-23 ESC during an automatic compaction ends the work](./sessions/2026-12-23-ended-compactions.md) - `1b9a01046c` marks a compaction that a person canceled with ESC, so their next prompt no longer gets "Continue if you have next steps" in front of it.
 - [2026-12-23 stored session events stop repeating the excluded todo texts](./sessions/2026-12-23-counted-todo-exclusions.md) - `b2c932fe8f` stores a count instead of Vibeterm's list of excluded todo texts in `session.updated` events; 20 updates of real coordinator sessions take 0.59 MB instead of 5.84 MB.
 - [2026-12-23 closing a tab ends its file watchers first](./sessions/2026-12-23-watchers-end-first.md) - `ec175003dd` ends every `@parcel/watcher` subscription before the worker is terminated; a script that aborted in 26 of 60 runs no longer does.
 - [2026-12-23 undo keeps files it cannot place](./sessions/2026-12-23-undo-keeps-unclear-files.md) - `e44fcbc0ae` undoes files listed through a symlink; `943c64ae7f` keeps and reports every file undo cannot tell the session made. Real sessions on mini and m2pro: every file right. Not installed yet.

@@ -43,15 +43,20 @@ function newestAhead(sessionID: SessionID | undefined, now: number) {
   storedAhead.delete(sessionID)
 }
 
+/** A cancel that comes now, of the run `state` belongs to or, with nothing read, of a session without one. */
+export function canceledNow(state: Pick<State, "sessionID" | "newest">, endsTurn: boolean): NonNullable<State["canceled"]> {
+  const at = Date.now()
+  // What came in while a step ran, such as a /compact, is behind what the run has read, and is canceled with it.
+  const newest = Math.max(state.newest ?? 0, newestAhead(state.sessionID, at) ?? 0)
+  return { at, ...(newest > 0 && { newest }), endsTurn }
+}
+
 /** Records a cancel, unless something stopped the run before it. */
 export function markCanceled(state: State, options: CancelOptions = {}) {
   if (state.metadata) return
   const { endsTurn = false, ...asked } = options
   state.metadata = { cause: "cancel", ...asked, ...(endsTurn && { endsTurn }) }
-  const at = Date.now()
-  // What came in while a step ran, such as a /compact, is behind what the run has read, and is canceled with it.
-  const newest = Math.max(state.newest ?? 0, newestAhead(state.sessionID, at) ?? 0)
-  state.canceled = { at, ...(newest > 0 && { newest }), endsTurn }
+  state.canceled = canceledNow(state, endsTurn)
 }
 
 /**
@@ -72,5 +77,14 @@ export const metadata = Effect.gen(function* () {
   if (!current) return undefined
   return current.metadata ?? ({ cause: "dispose" } satisfies Metadata)
 })
+
+/**
+ * What a step cut off now says besides its error: that a person ended the turn there. Only the cancel that stopped this
+ * run counts, so a Stop that comes after something else had stopped it leaves the step as it is.
+ */
+export const endedBy = Effect.map(Current, (state) => (state?.canceled?.endsTurn ? ("cancel" as const) : undefined))
+
+/** Whether a person ended the turn, so that its work does not come back. */
+export const endsTurn = Current.pipe(Effect.map((state) => state?.canceled?.endsTurn === true))
 
 export * as SessionAbort from "./abort"

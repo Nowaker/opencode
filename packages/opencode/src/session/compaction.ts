@@ -748,6 +748,7 @@ const layer = Layer.effect(
         for (const part of texts)
           yield* session.removePart({ sessionID: input.sessionID, messageID: msg.id, partID: part.id })
         delete processor.message.finish
+        delete processor.message.historyOmitted
         delete processor.message.time.completed
         yield* session.updateMessage(processor.message)
         return texts.flatMap((part) => (part.type === "text" ? [part.text.trim()] : [])).filter(Boolean).join("\n\n")
@@ -818,6 +819,8 @@ const layer = Layer.effect(
               if (result === "written") return { kind: "put-off" as const }
               if (result === "compact") return { kind: "too-large" as const, message: processor.overflow }
               if (result !== "continue" || processor.message.error) return { kind: "failed" as const }
+              // Written without the messages Meridian left out, it must not take the place of the whole conversation.
+              if (processor.message.historyOmitted) return { kind: "too-large" as const }
               if (!draft) return { kind: "written" as const, text: "" }
               const text = yield* takeText
               if (text) return { kind: "written" as const, text }
@@ -841,9 +844,14 @@ const layer = Layer.effect(
         return yield* stop
       }
       if (summarized.kind === "too-large" || summarized.kind === "too-many") {
+        // A summary of only a part isn't used, so nobody should read it as the summary either.
+        const cutShort = summarized.kind === "too-large" && processor.message.historyOmitted !== undefined
+        if (cutShort) yield* takeText
         const error = new SessionV1.ContextOverflowError({
           message: summarized.kind === "too-many"
             ? `Session too large to compact: summarizing it would take more than ${SummaryRequest.MAX_PARTS} requests. Compact before an earlier message, or switch to a model with a larger context`
+            : cutShort
+            ? "Session too large to compact: Meridian left part of the conversation out of the request for a summary, also after making it smaller, so the summary was not used and the conversation stays as it is. Compact before an earlier message, or switch to a model with a larger context"
             : replay
             ? "Conversation history too large to compact - exceeds model context limit"
             : "Session too large to compact - context exceeds model limit even after stripping media",
@@ -1032,6 +1040,7 @@ const layer = Layer.effect(
             if (!input.part || abort?.cause !== "cancel") return
             yield* session.updatePart(canceledPart({
               sessionID: input.sessionID, messageID: input.part.messageID, resume: input.resume === true,
+              ended: yield* SessionAbort.endsTurn,
             }))
           })),
           Busy.track("compaction.run", { session: input.sessionID }),

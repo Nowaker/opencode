@@ -221,7 +221,7 @@ export class PromptNotQueuedError extends Schema.TaggedErrorClass<PromptNotQueue
   {
     sessionID: Schema.String,
     messageID: Schema.String,
-    reason: Schema.Literals(["idle", "started"]),
+    reason: Schema.Literals(["idle", "started", "unqueued"]),
     message: Schema.String,
   },
   { httpApiStatus: 409 },

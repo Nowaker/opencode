@@ -455,7 +455,7 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       if (Option.isNone(payload)) return yield* new HttpApiError.BadRequest({})
       const route = yield* localExactControl
       if (route?.sessionID !== ctx.params.sessionID) return { kind: "refused", code: "unverified" } as const
-      return yield* runState.exactAbort(ctx.params.sessionID, payload.value, payload.value.fence).pipe(
+      return yield* promptSvc.exactAbort(ctx.params.sessionID, payload.value, payload.value.fence).pipe(
         Effect.mapError(() => new HttpApiError.InternalServerError({})),
       )
     })
@@ -721,10 +721,11 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
               sessionID: error.sessionID,
               messageID: error.messageID,
               reason: error.reason,
-              message:
-                error.reason === "started"
-                  ? "The running turn has already picked up this prompt"
-                  : "This prompt is not queued behind a running turn",
+              message: {
+                started: "The running turn has already picked up this prompt",
+                unqueued: "This prompt is already being unqueued",
+                idle: "This prompt is not queued behind a running turn",
+              }[error.reason],
             }),
           ),
         ),

@@ -1284,6 +1284,7 @@ const layer: Layer.Layer<
           yield* storeMetadata(input.sessionID, metadata)
           yield* publishPatch(input.sessionID, { metadata, time: { updated: Date.now() } })
         }),
+        DatabaseTransaction.boundedBatch,
       )
     })
 
@@ -1397,7 +1398,7 @@ const layer: Layer.Layer<
     ) {
       return yield* live.guard(
         sessionID,
-        DatabaseTransaction.batch(db, Effect.gen(function* () {
+        DatabaseTransaction.boundedBatch(db, Effect.gen(function* () {
           const session = yield* requireExecutionHome(sessionID)
           if (admit && !(yield* admit(session))) return false
           const stamp = MachineProvenance.execution(sessionID)

@@ -111,7 +111,9 @@ export function mapPauseChanged<A, E, R>(self: Effect.Effect<A, SessionPause.Cha
       error instanceof SessionPause.ChangedError
         ? new ApiError.PauseChangedError({
             sessionID: error.sessionID,
-            message: "The pause changed; no action was taken",
+            message: error instanceof SessionPrompt.HistoryMoved
+              ? "The session kept changing; no action was taken. Try again."
+              : "The pause changed; no action was taken",
           })
         : error,
     ),

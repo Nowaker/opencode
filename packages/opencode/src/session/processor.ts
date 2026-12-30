@@ -417,6 +417,9 @@ const layer = Layer.effect(
         // A figure without a duration (`meridian-info.attempts;desc="2"`) would be an empty span; the wait carries it.
         const notes: string[] = []
         let ok = false
+        // The attempt's own entry. An older attempt that is still being read is not the one whose answer is stored.
+        let own: typeof meridian
+        const current = () => own !== undefined && own === meridian
         const take = (timing: MeridianTiming.Timing) => {
           ignored.push(...timing.ignored)
           if (!wait || wait.closed || !meridian) return false
@@ -432,7 +435,9 @@ const layer = Layer.effect(
         }
         return {
           sent: () => {
-            meridian = { sent: Date.now(), batches: [] }
+            own = meridian = { sent: Date.now(), batches: [] }
+            // Said of each request anew: a second attempt may have reached the model whole.
+            delete ctx.assistantMessage.historyOmitted
             if (span) span.requestID = requestID
             Busy.describe(wait, "meridian")
           },
@@ -443,6 +448,8 @@ const layer = Layer.effect(
             if (!ctx.assistantMessage.meridianRequestIDs?.includes(id))
               ctx.assistantMessage.meridianRequestIDs = [...(ctx.assistantMessage.meridianRequestIDs ?? []), id]
             ok = response.ok
+            const omitted = ok && current() ? MeridianTiming.parseOmitted(response.headers.get(MeridianTiming.OMITTED_HEADER)) : undefined
+            if (omitted) ctx.assistantMessage.historyOmitted = omitted
             const timing = MeridianTiming.parse(response.headers.get("server-timing"))
             if (!take(timing)) return
             // Flushed before the model was started: Meridian's own stages go on until its comment arrives.
@@ -454,6 +461,9 @@ const layer = Layer.effect(
           },
           comment: (timing) => {
             if (take(timing)) answered()
+          },
+          omitted: (omitted) => {
+            if (ok && current()) ctx.assistantMessage.historyOmitted = omitted
           },
         }
       }
@@ -802,7 +812,8 @@ const layer = Layer.effect(
 
       /*
        * A call the paused session did not start keeps its full input as pending work. Settling it here keeps the
-       * abort cleanup from marking it interrupted, so it survives an abort or a restart until unpause or discard.
+       * abort cleanup from marking it interrupted, so it survives an abort or a restart until unpause or discard. A person's
+       * Stop settles it with its other marks.
        * The AI SDK merges tool results from their own stream, so an instant deferral can arrive before its call's
        * `tool-call` event; that event then finishes the deferral with the full input.
        */
@@ -1834,6 +1845,7 @@ const layer = Layer.effect(
                 const dropped = abort?.cause !== "cancel" && options?.dropped ? yield* options.dropped : false
                 if (!ctx.assistantMessage.error && !dropped) {
                   yield* halt(new DOMException("Aborted", "AbortError"), replacement)
+                  if (ctx.assistantMessage.error) ctx.assistantMessage.ended ??= yield* SessionAbort.endedBy
                 }
               }),
             ),

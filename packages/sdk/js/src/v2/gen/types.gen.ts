@@ -438,13 +438,21 @@ export type AssistantMessage = {
   variant?: string
   finish?: string
   /**
-   * A person ended the turn at this step, which has no error to say so: 'reject' by rejecting a permission or dismissing a question, 'cancel' by interrupting it before the next step. Absent when that is not known. Never sent to the model.
+   * A person ended the turn at this step: 'reject' by rejecting a permission or dismissing a question, 'cancel' by stopping it, during the step (which then has an error too) or before the next one. Absent when that is not known. Never sent to the model.
    */
   ended?: "cancel" | "reject"
   /**
    * On a Claude fast mode model: the model the latest step ran as, which is not `modelID`, the one asked for, when the provider answered at regular speed. Absent when that answer did not say. `cost` sums the steps, each at its own price.
    */
   effectiveModelID?: string
+  /**
+   * What Meridian left out of the history of this step's request to make it fit: `messages` of the `of` messages it was sent, about `tokens` tokens by its own estimate. Absent when nothing is known to be left out. Never sent to the model.
+   */
+  historyOmitted?: {
+    messages: number
+    of: number
+    tokens?: number
+  }
   /**
    * The x-request-id of each Meridian request behind this message, keying Meridian's telemetry. Display only; never sent to the model.
    */
@@ -3430,7 +3438,7 @@ export type PromptNotQueuedError = {
   _tag: "PromptNotQueuedError"
   sessionID: string
   messageID: string
-  reason: "idle" | "started"
+  reason: "idle" | "started" | "unqueued"
   message: string
 }
 
