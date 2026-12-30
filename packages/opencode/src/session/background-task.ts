@@ -124,7 +124,7 @@ interface Running extends ToolBackground.Running {
  * stop of the session ends the engine's own; those a plugin launched go on.
  *
  * A call's result names one session. Of several subagents a plugin started with one call only that one is found, and none
- * that took over in a new session after its call had returned. Only the plugin knows those.
+ * that took over in a new session after its call had returned. The plugin lists those (`background.list`).
  */
 export const running = Effect.fn("BackgroundTask.running")(function* (services: Services, parentID: SessionID) {
   const statuses = yield* services.status.list()

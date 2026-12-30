@@ -272,6 +272,23 @@ export async function end(record: Record) {
 }
 
 /**
+ * Stops a background command of the session by its ID, for one this process does not follow yet, or could not stop before.
+ * Undefined for any other ID; `ended` once its shell says so.
+ */
+export const stopByID = Effect.fnUntraced(function* (sessionID: string, id: string, waitMs: number) {
+  // The ID comes from a request, and names a directory here.
+  if (path.basename(id) !== id) return
+  const info = yield* find(id)
+  const record = open(id)
+  if (!info || info.sessionID !== sessionID || info.machine !== machine() || info.state === "foreground") return
+  if (info.state !== "ended" && record.handle() && !record.result()) {
+    record.stopping("cancelled")
+    yield* Effect.promise(() => end(record)).pipe(Effect.timeoutOption(waitMs))
+  }
+  return { command: info.command, ended: info.state === "ended" || record.result() !== undefined }
+})
+
+/**
  * Ends what cancelling this process's own jobs leaves of these sessions' background commands, for a session that goes
  * away: those it does not follow, and one it claimed but has not registered yet. Nothing waits for a command that takes
  * its time to stop.

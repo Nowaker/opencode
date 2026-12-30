@@ -95,9 +95,12 @@ export function leftRunningText(calls: readonly Pick<BackgroundCall, "tool" | "c
   return `${calls.length === 1 ? `1 ${kind} still runs` : `${calls.length} ${kind}s still run`} in the background: ${names.join(", ")}`
 }
 
-/** What a stop could not end for certain. A command that goes on is a failure; another tool may still be finishing. */
-export function notEnded(calls: readonly Pick<BackgroundCallStopped, "tool" | "command" | "ended">[]) {
-  const left = calls.filter((call) => !call.ended)
+/**
+ * What a stop could not end for certain. A command that goes on is a failure; another tool may still be finishing. One
+ * nobody knows any more ended before the stop.
+ */
+export function notEnded(calls: readonly Pick<BackgroundCallStopped, "tool" | "command" | "ended" | "unknown">[]) {
+  const left = calls.filter((call) => !call.ended && !call.unknown)
   const names = (bash: boolean) => left.filter((call) => (call.tool === "bash") === bash).map(nameOf).join(", ")
   return { commands: names(true), told: names(false) }
 }
