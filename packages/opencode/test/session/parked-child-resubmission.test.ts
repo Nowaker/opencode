@@ -1949,6 +1949,8 @@ it.instance("a prompt held for a child is answered though the linked run it was 
     yield* awaitWithTimeout(Fiber.await(waiter), "the linked turn never ended", "10 seconds")
     yield* pollWithTimeout(repliesTo(child.id, held.info.id).pipe(Effect.map((replies) => replies.length > 0 || undefined)),
       "the held prompt was never answered", "10 seconds")
+    // The reply is stored before its request goes out.
+    yield* pollWithTimeout(Effect.sync(() => posts().length >= 3 || undefined), "the held prompt never reached the model", "10 seconds")
     expect(posts().map(({ wire }) => wire)).toEqual(["openai", "anthropic", "openai"])
   })),
 )
