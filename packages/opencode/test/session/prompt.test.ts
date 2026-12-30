@@ -1,6 +1,7 @@
 import { ConfigV1 } from "@opencode-ai/core/v1/config/config"
 import { OwnerQuiescence } from "@/owner/quiescence"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
+import { Engine } from "@/owner/engine"
 import { Database } from "@opencode-ai/core/database/database"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { Global } from "@opencode-ai/core/global"
@@ -10531,6 +10532,8 @@ const summaryWithoutBoundary = Effect.fn("test.summaryWithoutBoundary")(function
   hook: Effect.Effect<void>,
   answer?: string,
   subagent = false,
+  /** Runs once the compaction has read the history, before it stores a row. */
+  compacting?: (sessionID: SessionID) => Effect.Effect<void>,
 ) {
   const compaction = yield* SessionCompaction.Service
   const prompt = yield* SessionPrompt.Service
@@ -10539,6 +10542,8 @@ const summaryWithoutBoundary = Effect.fn("test.summaryWithoutBoundary")(function
   const trigger = plugin.trigger
   const reached = yield* Deferred.make<void>()
   const asked = spyOn(plugin, "trigger").mockImplementation((name, input, output) => {
+    if (compacting && name === "experimental.session.compacting")
+      return Effect.andThen(compacting(sessionID), trigger(name, input, output))
     if (name !== "experimental.compaction.autocontinue" || Deferred.isDoneUnsafe(reached)) return trigger(name, input, output)
     return Deferred.succeed(reached, undefined).pipe(Effect.andThen(hook), Effect.andThen(trigger(name, input, output)))
   })
@@ -10753,7 +10758,7 @@ it.instance("when a continuation cannot be stored, the next run summarizes again
  * What another engine stores that compacted for the same request and was first: its summary, the continuation, the queued
  * prompts again behind both, and its name on the request. Answers how it stores its last step.
  */
-const compactElsewhere = Effect.fn("test.compactElsewhere")(function* (sessionID: SessionID, engine?: "lives" | "gone") {
+const compactElsewhere = Effect.fn("test.compactElsewhere")(function* (sessionID: SessionID, engine?: "lives" | "gone" | "left") {
   const sessions = yield* Session.Service
   const step = Effect.fnUntraced(function* (parentID: MessageID, text: string, summary?: true, end: Partial<SessionV1.Assistant> = {}) {
     const time = yield* MessageV2.nextTime(sessionID)
@@ -10785,15 +10790,19 @@ const compactElsewhere = Effect.fn("test.compactElsewhere")(function* (sessionID
   }
   if (engine) yield* sessions.updatePart({
     id: PartID.ascending(), messageID: request, sessionID, type: "text", text: "", synthetic: true, ignored: true,
-    metadata: { compaction_closed: true, compaction_finished_by: yield* otherEngine(engine) },
+    metadata: { compaction_closed: true, ...(engine === "left" ? { compaction_left: true } : { compaction_finished_by: yield* otherEngine(engine) }) },
   })
   return { answer: (text: string, end?: Partial<SessionV1.Assistant>) => step(continuation, text, undefined, end) }
 })
 
-for (const [name, engine, answers] of [
+const shutDown = new SessionV1.AbortedError({ message: "Aborted", cause: "dispose" }).toObject()
+for (const [name, engine, answers, cut] of [
   ["gets the answer that one has by then", "lives", "before"],
   ["waits for the answer of that one", "lives", "later"],
   ["goes on when that one is gone before its answer", "gone", undefined],
+  ["goes on when a shutdown cut that one's step off", "lives", undefined, { finish: undefined, error: shutDown }],
+  ["goes on when that one's run ended before a step", "left", undefined],
+  ["goes on when that one's run ended between two steps", "left", undefined, { finish: "tool-calls" }],
   ["ends with an error when that one left no name", undefined, undefined],
 ] as const) {
   it.instance(`a turn whose compaction another engine finished first ${name}`, () =>
@@ -10801,10 +10810,12 @@ for (const [name, engine, answers] of [
       const release = yield* Deferred.make<void>()
       const { llm, sessions, sessionID, turn, sent, open, summaries } = yield* summaryWithoutBoundary(Deferred.await(release))
       const other = yield* compactElsewhere(sessionID, engine)
+      const goesOn = engine !== undefined && answers === undefined
       if (answers === "before") yield* other.answer("answered there")
+      if (cut) yield* other.answer("begun there", cut)
       const users = Effect.map(sessions.messages({ sessionID }), (msgs) => msgs.flatMap(({ info }) => info.role === "user" ? [info.id] : []))
       const before = yield* users
-      yield* llm.text(engine === "gone" ? "answered here" : "unexpected extra response")
+      yield* llm.text(goesOn ? "answered here" : "unexpected extra response")
       yield* Deferred.succeed(release, undefined)
       if (answers === "later") {
         yield* pollWithTimeout(summaries.pipe(Effect.map((all) => all[0]?.[1] !== undefined || undefined)),
@@ -10819,14 +10830,14 @@ for (const [name, engine, answers] of [
       expect(yield* summaries).toEqual([["the lost summary", "MessageAbortedError", undefined, true], ["the other summary", undefined, "stop", true]])
       expect(yield* open).toEqual([])
       const requests = yield* sent
-      expect(requests).toHaveLength(engine === "gone" ? 1 : 0)
+      expect(requests).toHaveLength(goesOn ? 1 : 0)
       for (const body of requests) {
         expect(body).toContain("the other summary")
         expect(body).not.toContain("the lost summary")
         expect(occurrences(body, "the queued prompt")).toBe(1)
         expect(occurrences(body, goOn)).toBe(1)
       }
-      if (engine) expect(result.parts.flatMap((part) => part.type === "text" ? [part.text] : [])).toEqual([engine === "gone" ? "answered here" : "answered there"])
+      if (engine) expect(result.parts.flatMap((part) => part.type === "text" ? [part.text] : [])).toEqual([goesOn ? "answered here" : "answered there"])
       else expect(result.info.role === "assistant" && result.info.error?.name).toBe("MessageAbortedError")
     }),
     40_000,
@@ -10886,6 +10897,80 @@ for (const subagent of [false, true]) {
     40_000,
   )
 }
+
+// What the waiting engine reads: whether this one still goes on with the turn whose compaction it finished.
+for (const [name, left] of [["is shut down", true], ["is over", true], ["is canceled", false], ["stops at a pause", false]] as const) {
+  it.instance(`a run that ${name} after its compaction ${left ? "leaves its turn to another engine" : "leaves its turn to nobody"}`, () =>
+    Effect.gen(function* () {
+      const store = yield* InstanceStore.Service
+      const { directory } = yield* TestInstance
+      const release = yield* Deferred.make<void>()
+      const step = yield* Deferred.make<void>()
+      const { llm, prompt, sessions, sessionID, turn } = yield* summaryWithoutBoundary(Deferred.await(release))
+      const marks = Effect.map(sessions.messages({ sessionID }), (msgs) => msgs.flatMap((msg) => msg.parts).flatMap((part) =>
+        part.type === "text" && part.metadata?.compaction_closed ? [part.metadata] : []))
+      yield* llm.push(reply().tool("first", { value: "b" }).wait(deferredAsPromise(step)), reply().text("the answer").stop())
+      yield* Deferred.succeed(release, undefined)
+      yield* llm.wait(3)
+      expect(yield* marks).toEqual([{ compaction_closed: true, compaction_finished_by: Engine.self() }])
+
+      if (name === "is shut down") yield* store.disposeDirectory(directory, "exit")
+      if (name === "is canceled") yield* prompt.cancel(sessionID, { requester: "tui", endsTurn: true })
+      if (name === "stops at a pause") yield* prompt.pause({ sessionID })
+      yield* Deferred.succeed(step, undefined)
+      yield* awaitWithTimeout(Fiber.await(turn), "the turn never ended", "20 seconds")
+      expect(yield* marks).toEqual([{ compaction_closed: true, ...(left && { compaction_left: true }) }])
+    }),
+    40_000,
+  )
+}
+
+it.instance("a Stop while another engine that finished the compaction first is waited for leaves that one's step alone", () =>
+  Effect.gen(function* () {
+    const release = yield* Deferred.make<void>()
+    const { prompt, sessions, sessionID, turn, summaries } = yield* summaryWithoutBoundary(Deferred.await(release))
+    yield* (yield* compactElsewhere(sessionID, "lives")).answer("working there", { finish: "tool-calls" })
+    yield* Deferred.succeed(release, undefined)
+    yield* pollWithTimeout(summaries.pipe(Effect.map((all) => all[0]?.[1] !== undefined || undefined)),
+      "this engine never saw the other summary", "10 seconds")
+    yield* prompt.cancel(sessionID, { requester: "tui", endsTurn: true })
+    yield* awaitWithTimeout(Fiber.await(turn), "the turn never ended", "20 seconds")
+    const step = (yield* sessions.messages({ sessionID })).find((msg) =>
+      msg.parts.some((part) => part.type === "text" && part.text === "working there"))
+    expect(step?.info).toMatchObject({ role: "assistant", finish: "tool-calls" })
+    expect(step?.info.role === "assistant" && step.info.ended).toBeUndefined()
+  }),
+  40_000,
+)
+
+it.instance("a prompt stored after another engine finished the compaction first, before this one's summary, is answered when that turn fails", () =>
+  Effect.gen(function* () {
+    const reading = yield* Deferred.make<SessionID>()
+    const go = yield* Deferred.make<void>()
+    const setup = yield* summaryWithoutBoundary(Effect.void, undefined, false, (sessionID) =>
+      Deferred.succeed(reading, sessionID).pipe(Effect.andThen(Deferred.await(go)))).pipe(Effect.forkChild)
+    const sessionID = yield* awaitWithTimeout(Deferred.await(reading), "the compaction never began", "20 seconds")
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const other = yield* compactElsewhere(sessionID, "lives")
+    const late = yield* prompt.prompt(typedInput(sessionID, "the late prompt")).pipe(Effect.forkChild)
+    yield* pollWithTimeout(
+      sessions.messages({ sessionID }).pipe(Effect.map((msgs) => msgs.some((msg) =>
+        msg.parts.some((part) => part.type === "text" && part.text === "the late prompt")) || undefined)),
+      "the late prompt was never stored", "10 seconds")
+    yield* other.answer("how it ended", { finish: undefined, error: new NamedError.Unknown({ message: "the provider is out" }).toObject() })
+    yield* Deferred.succeed(go, undefined)
+    const { llm, sent, turn } = yield* Fiber.join(setup)
+    for (const text of ["the late answer", "unexpected extra response"]) yield* llm.text(text)
+    yield* awaitWithTimeout(Fiber.await(turn), "the turn never ended", "20 seconds")
+    const result = yield* awaitWithTimeout(Fiber.join(late), "the late prompt was never answered", "20 seconds")
+    expect(result.parts.some((part) => part.type === "text" && part.text === "the late answer")).toBe(true)
+    const requests = yield* sent
+    expect(requests).toHaveLength(1)
+    expect(occurrences(requests[0]!, "the late prompt")).toBe(1)
+  }),
+  60_000,
+)
 
 it.instance("a prompt sent during a compaction that another engine finished first is still answered", () =>
   Effect.gen(function* () {

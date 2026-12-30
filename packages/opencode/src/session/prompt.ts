@@ -31,12 +31,14 @@ import { compactAgainAt, tokenCount, usable } from "./overflow"
 import { SummaryRequest } from "./summary-request"
 import {
   canceledPart,
+  closedPart,
   continuationPart,
   finishedBy,
   isExplicitInput,
   isLinkedContinuation,
   isQueuedInput,
   isRequeueable,
+  leftPart,
   owedContinuation,
   pendingCompactions,
   recoveredHistory,
@@ -2165,6 +2167,10 @@ const layer = Layer.effect(
       readonly seen: Set<MessageID>
       readonly withdrawn: Set<MessageID>
       continuation?: SessionV1.TextPart
+      /** The marks of the compactions it finished, by which another engine waits for the turn. */
+      readonly finished: SessionV1.TextPart[]
+      /** Another engine goes on with the turn, so a Stop here ends only the wait for it. */
+      elsewhere?: boolean
       resume?: PendingResume
       drained?: boolean
       pauseRead?: boolean
@@ -2206,17 +2212,31 @@ const layer = Layer.effect(
         "session.id": sessionID, cause: Cause.pretty(cause),
       }))))
 
+    // The run is over, so no other engine is to wait for it any more. One that does goes on with the turn, unless a person
+    // stopped it or it is paused: then whoever asks for more, or unpauses, starts the next run.
+    const leaveFinished = Effect.fnUntraced(function* (sessionID: SessionID, run: Run) {
+      if (!run.finished.length) return
+      const stopped = (yield* SessionAbort.Current)?.metadata?.cause === "cancel" || (yield* pauses.get(sessionID)) !== undefined
+      yield* live.guard(sessionID, Effect.forEach(run.finished, (mark) => Effect.gen(function* () {
+        const stored = yield* sessions.getPart({ sessionID, messageID: mark.messageID, partID: mark.id })
+        if (stored?.type === "text") yield* sessions.updatePart(stopped ? closedPart(stored) : leftPart(stored))
+      }), { discard: true }))
+    }, (work, sessionID) => work.pipe(Effect.catchCause((cause) =>
+      Effect.logWarning("compaction mark not updated; another engine can wait until this one ends", {
+        "session.id": sessionID, cause: Cause.pretty(cause),
+      }))))
+
     const tracked = (
       sessionID: SessionID,
       work: (run: Run) => Effect.Effect<SessionV1.WithParts, MachineProvenance.ExecutionError>,
     ) =>
       Effect.suspend(() => {
-        const run: Run = { seen: new Set(), withdrawn: withdrawn(sessionID) }
+        const run: Run = { seen: new Set(), withdrawn: withdrawn(sessionID), finished: [] }
         runs.set(sessionID, run)
         return work(run).pipe(
           Effect.onInterrupt(() => Effect.gen(function* () {
             const canceled = (yield* SessionAbort.Current)?.canceled
-            if (!canceled) return
+            if (!canceled || run.elsewhere) return
             yield* storeCanceled(sessionID, canceled)
             if (!run.continuation) return
             const part = run.continuation
@@ -2231,6 +2251,7 @@ const layer = Layer.effect(
           // machine input that comes in then must find the marks above.
           Effect.ensuring(processor.settle(sessionID)),
           Effect.onExit((exit) => Effect.gen(function* () {
+            yield* leaveFinished(sessionID, run)
             if (runs.get(sessionID) === run) runs.delete(sessionID)
             // A run cut short (an abort, a lost owner claim) may leave the handoff it claimed open with nobody to settle it.
             // A sealed owner admits no fork; its replacement's startup scan recovers the child instead.
@@ -4293,8 +4314,9 @@ const layer = Layer.effect(
     /*
      * What a turn came to that another engine goes on with, since it finished the compaction `requestID` asked for before
      * this one did: the first step behind its summary that ended the turn, as what waited behind the turn is answered later,
-     * or the summary when nothing was to go on. Waits for it, for the callers of this run. `gone`: that engine ended before,
-     * and the turn is this run's again. Undefined when nobody can say how long it takes.
+     * or the summary when nothing was to go on. Waits for it, for the callers of this run. `gone`: that engine or its run
+     * ended before, also by a shutdown that cut its step off, and the turn is this run's again. Undefined when nobody goes on
+     * with it by itself.
      */
     const turnElsewhere = Effect.fnUntraced(function* (sessionID: SessionID, requestID: MessageID) {
       const found = yield* sessions.findMessage(sessionID, ({ info }) => info.role === "assistant" && info.summary === true &&
@@ -4303,19 +4325,23 @@ const layer = Layer.effect(
       const summary = found.value
       while (true) {
         yield* sessions.requireExecutionHome(sessionID)
+        // Before the history: that engine stores how its turn ended first, so one found over here has nothing more to tell.
+        const engine = finishedBy(yield* MessageV2.parts(requestID).pipe(Effect.provideService(Database.Service, database)))
+        const over = engine === "left" || (engine !== undefined && (yield* Engine.livesElsewhere(engine)) === false)
         const history = yield* MessageV2.filterCompactedEffect(sessionID).pipe(Effect.provideService(Database.Service, database))
         const steps = history.filter((msg) => msg.info.role === "assistant" && !msg.info.summary &&
           compareMessageTime(msg.info, summary.info) > 0 && !MessageV2.answersSubtask(msg, history))
           .toSorted((left, right) => compareMessageTime(left.info, right.info))
-        const ended = steps.find((msg) => msg.info.role === "assistant" && (!!msg.info.error || !hasOutstandingTurn(msg)))
+        const ended = steps.find((msg) => msg.info.role === "assistant" && !MessageV2.isShutDown(msg.info) &&
+          (!!msg.info.error || !hasOutstandingTurn(msg)))
         if (ended) return ended
         const waiting = history.filter((msg) => !waitsForPrompt(msg))
         if (!steps.length && !promptWaits(waiting) && !MessageV2.latest(waiting).tasks.length) return summary
-        const engine = finishedBy(yield* MessageV2.parts(requestID).pipe(Effect.provideService(Database.Service, database)))
         const pause = yield* pauses.get(sessionID)
         // A run that waits out a pause names itself in it. Without a name it ended there, and whoever unpauses starts the next.
         if (!engine || (pause?.stoppedAt !== undefined && !pause.waiter)) return undefined
-        if ((yield* Engine.livesElsewhere(engine)) === false) return "gone" as const
+        const last = steps.at(-1)?.info
+        if (over || (last?.role === "assistant" && MessageV2.isShutDown(last))) return "gone" as const
         yield* Effect.sleep("2 seconds")
       }
     }, (work, sessionID) => work.pipe(Busy.track("compaction.elsewhere", { session: sessionID })))
@@ -4328,8 +4354,10 @@ const layer = Layer.effect(
       const history = yield* MessageV2.filterCompactedEffect(sessionID).pipe(Effect.provideService(Database.Service, database))
       const until = ended.info.role === "assistant" ? ended.info.time.completed ?? ended.info.time.created : ended.info.time.created
       const stops = stopsBefore(ended, linked)
+      // A summary that failed answers nothing, and this run's own always did.
+      const steps = history.filter(({ info }) => !(info.role === "assistant" && info.summary && info.error))
       const mark = (id: MessageID, info: SessionV1.Info | undefined) => {
-        if (info && (info.time.created > until || (stops && !MessageV2.answered(history, info.id)))) run.seen.delete(id)
+        if (info && (info.time.created > until || (stops && !MessageV2.answered(steps, info.id)))) run.seen.delete(id)
         else run.seen.add(id)
       }
       for (const { info } of history) if (info.role === "user") mark(info.id, info)
@@ -4377,6 +4405,11 @@ const layer = Layer.effect(
         let handoffResult: SessionV1.WithParts | undefined
         // The answer of a turn that another engine went on with, as it finished the compaction this run was making.
         let answeredElsewhere: SessionV1.WithParts | undefined
+        // Whether this run took such a turn back from an engine that is gone. A shutdown that cut that one's step off did not
+        // end a linked turn then.
+        let tookBack = false
+        const turnSteps = (msgs: SessionV1.WithParts[]) => tookBack
+          ? msgs.filter(({ info }) => !(info.role === "assistant" && MessageV2.isShutDown(info))) : msgs
         // Whether this run works on a linked turn: it then ends with that turn's own answer and goes again for the input
         // that waited behind it: what its compactions marked as read but hid from it (`behind`), and every input stored again
         // under a new ID (`moved`) whose newest copy it did not read.
@@ -4575,7 +4608,7 @@ const layer = Layer.effect(
             handoffResult = { info, parts: [] }
             break
           }
-          const linked = journal.length > 0 ? yield* linkedTurn(stepSession, history) : undefined
+          const linked = journal.length > 0 ? yield* linkedTurn(stepSession, turnSteps(history)) : undefined
           if (linked) carriesLinked = true
           else if (carriesLinked && !handoff) break
           let meanwhile: SessionV1.WithParts[] | undefined
@@ -5043,7 +5076,7 @@ const layer = Layer.effect(
             })
             const visible = msgs.length !== history.length ? new Set(msgs.map((msg) => msg.info.id)) : undefined
             if (linked && visible) for (const { info } of history) if (!visible.has(info.id)) behind.add(info.id)
-            const compacted = yield* linkedTurn(stepSession, history, task.messageID)
+            const compacted = yield* linkedTurn(stepSession, turnSteps(history), task.messageID)
             // A request that names no input, such as a /compact, is given the linked one while the linked turn goes on
             // after the summary, before or after its receipt settled: the summary is then never the parent's answer.
             const linkedTask = compacted && resume && task.continuation_message_id === undefined
@@ -5098,6 +5131,10 @@ const layer = Layer.effect(
               onContinuation: (part) => { run.continuation = part },
               onMoved,
               onReplayed,
+              onFinished: (mark) => {
+                if (mark) run.finished.push(mark)
+                else run.elsewhere = true
+              },
               part: linkedTask,
               sessionID,
               deferQueued: inflight || takesUp !== undefined,
@@ -5127,6 +5164,8 @@ const layer = Layer.effect(
             if (result === "superseded") {
               const ended = yield* turnElsewhere(sessionID, task.messageID)
               if (ended === "gone") {
+                run.elsewhere = false
+                tookBack = true
                 compactAgain = undefined
                 continue
               }
