@@ -357,6 +357,24 @@ test("Send to background is a button, not text: a copy leaves it out and a drag 
   })
 })
 
+test("a drag from [ actions ] copies nothing, and a click on it opens the actions", async () => {
+  await withApp({ width: 80, height: 60, config: collapsed }, async (rig) => {
+    await turn(rig, [bash(0, "so far")], "so far")
+    const row = () => rows(rig).findIndex((line, index) => index > rowOf(rig, "so far") && line.includes("[ actions ]"))
+    // The hint comes a frame after the button and pushes it down.
+    await rig.until("the hint and the actions", () => rig.frame().includes("Click to expand") && row() !== -1)
+    const button = { x: rows(rig)[row()].indexOf("[ actions ]") + 3, y: row() }
+    await rig.mouse.pressDown(button.x, button.y)
+    await frame(rig)
+    await rig.mouse.moveTo(5, rowOf(rig, "so far"))
+    await frame(rig)
+    await rig.mouse.release(5, rowOf(rig, "so far"))
+    await frame(rig)
+    expect(rig.copied).toEqual([])
+    await rig.actions("so far")
+  })
+})
+
 test("only a running command registers keys and commands for Send to background", async () => {
   await withApp({ width: 60, height: 60, config: collapsed, bashBackground: owner() }, async (rig) => {
     await turn(rig, [bash(0, "done")], "done")
