@@ -19,7 +19,8 @@ Damian, passed on by the forks coordinator at 2026-12-26T00:40Z:
 ## Goals
 
 - A call to a tool without its own renderer shows the bash call's spinner until it has finished, inline and as a block, and nothing on the inline row moves when it finishes. A call that waits for permission does not spin, also behind another request.
-- A prompt queued for five seconds says what runs in front of it: `waits for second_brain_find, 1m 12s`, with `+2` for further calls. A subagent and a compaction are named the same way.
+- Only a call in the newest step of a session that is not idle spins or counts its time. One that a killed OpenCode left as running stands still, whatever the tool. A subagent in the background follows its own session.
+- A prompt queued for five seconds says what runs in front of it: `waits for second_brain_find, 1m 12s`, with `+2` for further calls. A subagent and a compaction are named the same way. It stays on the row of the badge and is cut off where the chat is too narrow.
 
 ## Non-goals
 
@@ -30,6 +31,7 @@ Damian, passed on by the forks coordinator at 2026-12-26T00:40Z:
 
 - The prompt in the report waited for a `second_brain_find` call; the next step read it 0.1 s after that call ended. The row had drawn `⚙`, the finished icon, the whole time.
 - The names come from the newest step's stored parts, so nothing new is sent or stored. They are looked up, and the shared second clock held, only while a prompt is queued.
+- A session that another OpenCode process is working on is idle in this one, so its calls stand still here although they run there. Such a chat is not live here in anything else either.
 - With `queued_prompts: "turn_end"`, or for a prompt on another model, the prompt waits for the whole turn; its footer still names only the call running now.
 
 ## Changes
@@ -38,6 +40,7 @@ Damian, passed on by the forks coordinator at 2026-12-26T00:40Z:
 |---|---|---|---|
 | `fdef87999a` | 2026-12-25 | spinner on running generic calls; the queued footer names the running work; `tui.mdx` | `turnWork`, `queueWait` (`packages/tui/src/routes/session/prompt-delivery.ts`); `GenericTool`, `InlineToolRow`'s `spinner="icon"`, `BlockTool`'s `spinner` and `UserMessage`'s `waits` (`index.tsx`) |
 | the commit that added this row | 2026-12-29 | after an outside review: no spinner on a call that waits for permission | `useAsksPermission` (`index.tsx`) |
+| the commit that added this row | 2026-12-29 | the review's follow-ups: no spinner on a call left over from a killed process, one text for a block's title, `waits for` never adds a row | `liveStep` and `live` of the session context, `toolFooter`, the title of `BlockTool`, the footer of `UserMessage` (`index.tsx`) |
 
 ## Verification
 
@@ -50,10 +53,8 @@ Damian, passed on by the forks coordinator at 2026-12-26T00:40Z:
 
 ## Follow-ups
 
-- A call that a killed OpenCode left as running spins for as long as the chat is open, also in an idle session. bash and task did that before. Spinning only in the newest step of a busy session would cure all of them.
-- In a block, the running title and the finished one are two texts, so a selection on it ends with the call. With timestamps off, **[ actions ]** can wrap a long name in a narrow chat.
-- In a narrow chat the `waits for` text can wrap, so the queued prompt gains a row after five seconds.
+- With timestamps off, **[ actions ]** joins a block's title row when the call ends and can wrap a long name in a narrow chat.
 
 ## Current maintenance notes
 
-- A new way to draw a running tool call keeps its spinner until `state.status` leaves `pending` and `running`, but for the time `useAsksPermission` says it waits for permission.
+- A new way to draw a running tool call keeps its spinner until `state.status` leaves `pending` and `running`, but for the time `useAsksPermission` says it waits for permission, and only while `ctx.live(part)`.
