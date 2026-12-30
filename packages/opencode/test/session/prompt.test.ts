@@ -4119,6 +4119,32 @@ it.instance("two compactions a full conversation needed, canceled in a row, are 
   30_000,
 )
 
+for (const failed of [false, true]) it.instance(`canceled work whose step is too long to be kept is asked for once ${failed ? "when the summary fails" : "behind the summary"}`, () =>
+  Effect.gen(function* () {
+    const { llm, sessions, sessionID, ask, requests, continuations } = yield* canceledCompaction({ usage: 95_000 })
+    const step = (yield* sessions.messages({ sessionID })).findLast(({ info }) => info.role === "assistant" && !info.summary)
+    if (!step) return yield* Effect.die(new Error("no step was stored"))
+    yield* sessions.updatePart({
+      id: PartID.ascending(), messageID: step.info.id, sessionID, type: "text", text: "a long answer ".repeat(8_000),
+    })
+    if (failed) yield* llm.error(400, { error: { message: "no summary now" } })
+    if (!failed) yield* llm.text("summary of everything")
+    yield* llm.text("the answer")
+
+    yield* ask("the person's prompt")
+
+    const last = (yield* requests).at(-1)!
+    expect(last.includes("summary of everything")).toBe(!failed)
+    expect(last).toContain("the person's prompt")
+    expect(occurrences(last, goOn)).toBe(1)
+    const [stored, ...others] = yield* continuations
+    expect(others).toEqual([])
+    // What the canceled compaction left stays settled, whichever request to go on is there now.
+    expect(stored?.type === "text" && stored.metadata?.compaction_recovered).toHaveLength(1)
+  }),
+  30_000,
+)
+
 /*
  * A person's ESC, in contrast to a cancel that only stops the turn, ends the work: their next prompt is answered without
  * a request to go on with it, whether the conversation needs the compaction again or not.

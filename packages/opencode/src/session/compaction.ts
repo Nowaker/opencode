@@ -29,7 +29,9 @@ import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
 import { buildPrompt } from "@opencode-ai/core/session/compaction"
 import { SessionCompactionEvent } from "@opencode-ai/schema/session-compaction-event"
-import { canceledPart, closedPart, isPersonsInput, isQueuedInput, openPart, openParts, settleContinuation } from "./compaction-continuation"
+import {
+  canceledPart, closedPart, isPersonsInput, isQueuedInput, openPart, openParts, settleContinuation, unreadContinuations,
+} from "./compaction-continuation"
 import { compareMessageTime, isMachineInput, queueRule, type Profile } from "./prompt-profile"
 import { LiveEvents } from "./live-events"
 import { SessionPause } from "./pause"
@@ -552,7 +554,12 @@ const layer = Layer.effect(
       // A command can be stored, and have run, behind a request that still waits. The history is cut at the request, so
       // what is newer stays as it is: it is neither summarized nor a place where the kept tail can start.
       const behind = (msg: SessionV1.WithParts) => compactionPart !== undefined && MessageV2.isAfter(msg.info, parent.info)
-      const older = visible.filter((msg) => !behind(msg))
+      const resume = !input.ended && (auto || input.resume === true)
+      // The compaction writes a request to go on itself. One that no step has read yet would be there twice, so the new one
+      // takes its place once the summary is stored.
+      const replaced = resume && !replay && !compactionPart?.cut
+        ? unreadContinuations(visible.filter((msg) => !behind(msg)), input.linked === true) : []
+      const older = visible.filter((msg) => !behind(msg) && !replaced.includes(msg))
       // An overflow replay takes its messages from before the request only.
       const newer = (replay ? MessageV2.withoutFailedCompactions(input.messages).filter((msg) => !deferred.has(msg.info.id)) : visible)
         .filter(behind)
@@ -903,7 +910,6 @@ const layer = Layer.effect(
         })
       }
 
-      const resume = !input.ended && (auto || input.resume === true)
       const tailStart = compactionPart && selected.tail_start_id && compactionPart.tail_start_id !== selected.tail_start_id
         ? { part: compactionPart, id: selected.tail_start_id } : undefined
       let committed = false
@@ -920,7 +926,7 @@ const layer = Layer.effect(
           onCommit: () => { committed = true },
           open,
           boundary: {
-            kind: "summarized", summary: processor.message, notes, queued, resume, replay, turn: input.turn,
+            kind: "summarized", summary: processor.message, notes, queued, resume, replay, replaced, turn: input.turn,
             tooLarge: overflow && (mostlyMedia(history) ? "media" : "tokens"), waits, tailStart,
             answersOnly: input.answersOnly,
           },
