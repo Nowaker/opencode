@@ -2511,7 +2511,10 @@ describe("session.compaction of a conversation larger than the model", () => {
       expect(yield* run(session.id)).toBe("stop")
       expect(sent).toHaveLength(4)
       const [stored] = yield* summaries(session.id)
-      expect(stored.info).toMatchObject({ finish: "error", error: { name: "ContextOverflowError" } })
+      expect(stored.info).toMatchObject({
+        finish: "error", error: { name: "ContextOverflowError", data: { message: expect.stringContaining("Meridian left part") } },
+      })
+      expect(texts(stored)).toEqual([])
       expect(MessageV2.newestSummary(yield* SessionNs.use.messages({ sessionID: session.id }))).toBeUndefined()
     }).pipe(withCompaction({ llm: stub.llmLayer, provider: ProviderTest.fake({ model: createModel({ context: 400_000, output: 8_000 }) }) }))
   })

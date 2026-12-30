@@ -844,9 +844,14 @@ const layer = Layer.effect(
         return yield* stop
       }
       if (summarized.kind === "too-large" || summarized.kind === "too-many") {
+        // A summary of only a part isn't used, so nobody should read it as the summary either.
+        const cutShort = summarized.kind === "too-large" && processor.message.historyOmitted !== undefined
+        if (cutShort) yield* takeText
         const error = new SessionV1.ContextOverflowError({
           message: summarized.kind === "too-many"
             ? `Session too large to compact: summarizing it would take more than ${SummaryRequest.MAX_PARTS} requests. Compact before an earlier message, or switch to a model with a larger context`
+            : cutShort
+            ? "Session too large to compact: Meridian left part of the conversation out of the request for a summary, also after making it smaller, so the summary was not used and the conversation stays as it is. Compact before an earlier message, or switch to a model with a larger context"
             : replay
             ? "Conversation history too large to compact - exceeds model context limit"
             : "Session too large to compact - context exceeds model limit even after stripping media",
