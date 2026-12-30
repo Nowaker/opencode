@@ -3023,7 +3023,10 @@ function AssistantMessage(props: { message: AssistantMessage; parts: Part[]; las
     const end = props.message.time.completed
     return [
       agent && { text: agent, fg: theme.text },
-      shows("model") && { text: model(), fg: theme.textMuted },
+      shows("model") && {
+        text: model() + Model.ranAs(ctx.providers(), props.message, ctx.tui.model_label),
+        fg: theme.textMuted,
+      },
       shows("variant") && props.message.variant && { text: props.message.variant, fg: theme.textMuted },
       shows("machine") && machine() && { text: `@${machine()}`, fg: theme.textMuted },
       shows("time") && end && { text: Locale.todayTimeOrDateFirst(end, ctx.tui.datetime_format), fg: theme.textMuted },
