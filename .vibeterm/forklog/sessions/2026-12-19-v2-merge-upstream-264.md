@@ -2,14 +2,14 @@
 
 ## Identity
 
-- Workday: 2026-12-19 (work continued on 2026-12-20, 21, 23, 24 and 27 between machine closures and quota pauses)
+- Workday: 2026-12-19 (work continued on 2026-12-20, 21, 23, 24, 27 and 30 between machine closures and quota pauses)
 - Session: [`ses_d6f311996fferXJQdQtb7X6i9I`](https://portal.vibeterm.hania-arch.ts.nowaker.net/session/ses_d6f311996fferXJQdQtb7X6i9I) on hania-arch, worker for the v2 sub-coordinator [`ses_e383ee7faffe6JX8m2EP26dXUC`](https://portal.vibeterm.m4max.ts.nowaker.net/session/ses_e383ee7faffe6JX8m2EP26dXUC) under the fork coordinator [`ses_ef8235798ffejGr4sa22eXmVNv`](https://portal.vibeterm.mini.ts.nowaker.net/session/ses_ef8235798ffejGr4sa22eXmVNv)
 - Agent/platform: Sisyphus (OMO) on `anthropic/claude-opus-5-5` and `anthropic/claude-opus-5-6` (each commit names its own) / linux
 - Repository: `webapps/opencode` (GitHub `Nowaker/opencode`, GitLab `vibeterm/opencode`)
 - Integration branch: `v2-nowaker` (not changed by this session; the fork coordinator lands it)
 - Development branches: `merge/v2-upstream-dev-2026-12`; `v2-build-skip-rune` (build script, cut from `dev-nowaker`); local checkpoints on `wip/merge-v2-upstream-dev-2026-12`
 - Upstream base: before `5f76acb125` (v2.2.6); after `748a86ceb7` (v2.6.4, upstream `dev` when the merge started)
-- Source result commits: merge `0bbdaef24d`; merge fixes `d5fffa80fb`; test fixture `2c6a77b797`; build script `2d5ee5d8d5`
+- Source result commits: merge `0bbdaef24d`; merge fixes `d5fffa80fb`; test fixture `2c6a77b797`; Meridian marker `5ff17d2139`; build script `2d5ee5d8d5`
 - Forklog commit: this file's introducing commit
 
 ## User requests
@@ -40,7 +40,7 @@ The fork coordinator's ruling on the first report:
 
 | Repository | Branch | Before | After | Action |
 |---|---|---|---|---|
-| `webapps/opencode` | `merge/v2-upstream-dev-2026-12` | `168e030634` (= `v2-nowaker`) | `0bbdaef24d`, then `d5fffa80fb` | merge of `748a86ceb7`, then a fix commit |
+| `webapps/opencode` | `merge/v2-upstream-dev-2026-12` | `168e030634` (= `v2-nowaker`) | `0bbdaef24d`, then `d5fffa80fb`, `2c6a77b797` and `5ff17d2139` | merge of `748a86ceb7`, then two fix commits and a test commit |
 | `webapps/opencode` | `v2-build-skip-rune` | `dev-nowaker` | `2d5ee5d8d5` | commit |
 | `webapps/opencode` | `v2-nowaker` | `168e030634` | `168e030634` | unchanged |
 
@@ -81,6 +81,15 @@ A baseline run of the same 34 core test files on `v2-nowaker` `168e030634` gave 
 - Fenced: upstream's `Session.setCwd`, with a sealed-engine test in `engine-stop-owners`.
 - Dropped as covered: the fork's claim-forked resume of suspended Sessions. The restart sweep holds its own engine claim, and the coordinator takes each resumed execution's claim before registering it, so no gap opens. Evidence: `engine-stop-coordinator` "holds a claim for the whole busy period" and `engine-stop-restart` "sealed restart leaves completion unacknowledged and delivers it after cancellation".
 - Not carried over: Meta protocol deferred tool discovery (upstream's Meta protocol has none), the old Code Mode MCP content assertion (upstream renders errors with a program location).
+
+## Meridian marker (`5ff17d2139`, 2026-12-30)
+
+Vibeterm marks the Meridian providers it generates with `settings.meridian: true`, and Meridian's v2 plugin reads that marker from the provider. Upstream `d5df487f20` (#69839) sends every setting an API doesn't know as written, so the merged engine put `meridian` into each request body. It is now listed in `OPTIONS` in `packages/core/src/aisdk-native.ts` as a setting that is never sent. The provider keeps it.
+
+- The new `model-resolver` test (Anthropic and OpenAI Responses) fails without the line and passes with it: 97 pass, 1 fail against 98/0. Core typecheck clean.
+- Scratch build `opencode v2.6.5-vt-69-748a86ceb7`: `vibeterm-v2-probe` 13/13. Tools' `native-meridian-providers.runtime.test.ts` (`7e95522cf3`) 2/0, all 13 provider cases included. OMO `4ca95dd80a`: six foreground probes pass, parity 35 covered, 0 failed, 9 skipped.
+- Request bodies of the 13 cases, pre-merge build against this one: the Claude requests have the same fields. No new top-level field on the ChatGPT requests either. There `instructions` is gone, because upstream sends the system prompt as a developer message in `input` (`7ca7b3feba`, `de291ab7b1`), and tools gain the Responses API's `format` (freeform tools with a grammar). These requests went to a fake Meridian, not to the real services.
+- Outside review: pending when this was written.
 
 ## Features touched
 
@@ -144,6 +153,7 @@ The whole parity suite on the merge build with `a7f64352e2`: 35 covered, 0 faile
 - `0bbdaef24d` - merge of upstream v2.6.4
 - `d5fffa80fb` - merge fixes
 - `2c6a77b797` - small model catalog for the subagent test fixture
+- `5ff17d2139` - keeps the Meridian provider marker out of request bodies
 - `2d5ee5d8d5` - headless managed v2 build
 - `c4bbfa1f24` - session-rules fence (local)
 - Required trailer: `AI-Session-ID: ses_d6f311996fferXJQdQtb7X6i9I`
