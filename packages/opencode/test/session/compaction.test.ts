@@ -1776,6 +1776,41 @@ describe("session.compaction.process", () => {
   )
 
   itCompaction.instance(
+    "prices a summary that a fast mode model answered at regular speed as the regular model",
+    () => {
+      const stub = llm()
+      stub.push(
+        Stream.make(
+          LLMEvent.textStart({ id: "txt-0" }),
+          LLMEvent.textDelta({ id: "txt-0", text: "summary" }),
+          LLMEvent.textEnd({ id: "txt-0" }),
+          LLMEvent.stepFinish({
+            index: 0,
+            reason: "stop",
+            usage: usage({ inputTokens: 1_000_000, outputTokens: 0, totalTokens: 1_000_000 }),
+            providerMetadata: { anthropic: { usage: { speed: "standard" } } },
+          }),
+          LLMEvent.finish({ reason: "stop" }),
+        ),
+      )
+      const regular = { id: ModelV2.ID.make("test-regular"), cost: { input: 4, output: 20, cache: { read: 0, write: 0 } } }
+      const fast = createModel({ context: 100_000, output: 32_000, cost: { input: 8, output: 40, cache: { read: 0, write: 0 } } })
+      return Effect.gen(function* () {
+        const ssn = yield* SessionNs.Service
+        const session = yield* ssn.create({})
+        const msg = yield* createUserMessage(session.id, "hello")
+        const msgs = yield* ssn.messages({ sessionID: session.id })
+        yield* SessionCompaction.use.process({ parentID: msg.id, messages: msgs, sessionID: session.id, auto: false })
+        const summary = (yield* ssn.messages({ sessionID: session.id })).find(
+          (item) => item.info.role === "assistant" && item.info.summary,
+        )
+        expect(summary?.info).toMatchObject({ modelID: "test-model", effectiveModelID: "test-regular", cost: 4 })
+      }).pipe(withCompaction({ llm: stub.llmLayer, provider: ProviderTest.fake({ model: { ...fast, standard: regular } }) }))
+    },
+    { git: true },
+  )
+
+  itCompaction.instance(
     "silently drops reasoning-delta arriving without prior reasoning-start",
     () => {
       // Regression: PR initially auto-created a reasoning Part for orphan deltas (no preceding

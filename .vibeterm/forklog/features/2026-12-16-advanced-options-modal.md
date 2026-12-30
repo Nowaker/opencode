@@ -77,6 +77,7 @@
 | the commit that added this row | 2026-12-28 | every list selects its first match as the filter changes. Before, Enter within a tick of typing was lost or took another match, so a fast pick could save the wrong model | the filter effect of `DialogSelect` in `ui/dialog-select.tsx` |
 | the commit that added this row | 2026-12-29 | every list scrolls to its selected row once it has a layout. Before, a list opened right after a frame did so too early and stayed at the top: in a low terminal the selected row was hidden, and the current model could be off the screen | `scrollToSelection` in `ui/dialog-select.tsx` |
 | this commit | 2026-12-28 | Escape goes one step back; a choice's `detail`; the home prompt's folder | `back` in `ui/dialog.tsx`; `pick`, `reopen` in `component/dialog-prompt-options.tsx`, `write`, `reopen` in `dialog-next-turn.tsx`; `choices[].detail` of `TuiSessionOptionRow`; `supportsHomeDirectory` of `TuiSessionOptionsSource`; `dimDescription` in `ui/dialog-select.tsx` |
+| the commit that added this row | 2026-12-29 | a read-only model row says when its tab is not answering, wraps a detail too long for its line, and the Spawn model editor is wide and says what `[coordinator]` sessions start on | `blocked`, `wrap` and `COORDINATOR_SESSIONS` (opencode-tools' label, change both together) in `component/dialog-prompt-options.tsx`; `coordinators` in `component/dialog-session-model-default.tsx` |
 
 ## Verification
 
@@ -111,6 +112,8 @@ Candidate rows for **This session**, noted and not built yet (TUI-plumbing coord
 Damian, 2026-12-21: “of note is that ctrl+o -> spawn model shows read only now. who is in charge of it, your or opencode & omo fork coordinator? whoever that is, this is now P0 - full support as per original defined scope.” He also asked that Escape return to the previous level in a nested menu instead of closing Advanced.
 
 **Spawn** is on `session-spawn-model-default`. The current owner's catalog adds structured saved and resolved profiles and guarded writes with an owner epoch and revision; the row stays read-only with an older opencode-tools or an unavailable owner. Save and Inherit return to the selected Advanced row. Escape in a picker returns to its parent, keeping the unsaved choice until the editor itself is closed.
+
+Since 2026-12-29 the variant list says "auto-switch stays off" at "Model's default" for a ChatGPT model only: a Claude session without an effort can switch since `3c9f018351`, where it counts as medium.
 
 **Subtask** is split off (2026-12-25). Damian chose to pick per row, category or named agent, instead of one model for all, so the single Subtask editor and the `experimental.task.modelDefault.resolve` hook behind it are not released. They stay on `advanced-control-model-defaults-r3` (`8ee3cce551`), where the per-row version starts.
 

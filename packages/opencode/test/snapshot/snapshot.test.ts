@@ -1613,11 +1613,16 @@ for (const { name, files, hidden, change, gone, kept } of [
       for (const [file, content] of Object.entries({ ...files, ...hidden })) yield* write(`${tmp.path}/${file}`, content)
       yield* write(`${tmp.path}/.git/info/exclude`, Object.keys(hidden).join("\n") + "\n")
       const before = (yield* snapshot.track())!
-      yield* write(`${tmp.path}/mark`, "")
-      const since = Math.ceil((yield* Effect.promise(() => fs.lstat(`${tmp.path}/mark`))).ctimeMs)
-      yield* rm(`${tmp.path}/mark`)
-      // The next change has to fall into a later millisecond.
-      while (Date.now() <= since) yield* Effect.yieldNow
+      const fileTime = Effect.gen(function* () {
+        yield* write(`${tmp.path}/mark`, "")
+        const { ctimeMs } = yield* Effect.promise(() => fs.lstat(`${tmp.path}/mark`))
+        yield* rm(`${tmp.path}/mark`)
+        return ctimeMs
+      })
+      const since = Math.ceil(yield* fileTime)
+      // The next change has to fall into a later millisecond by the clock of the files. On Linux that one can be some
+      // milliseconds behind Date.now().
+      while (Math.floor(yield* fileTime) <= since) yield* Effect.yieldNow
       yield* write(`${tmp.path}/.git/info/exclude`, "")
       yield* Effect.promise(() => change(tmp.path))
       const patch = yield* snapshot.patch(before)
@@ -1787,6 +1792,31 @@ it.live(
   }),
 )
 
+it.live(
+  "restore in a subfolder leaves the rest of the project alone",
+  Effect.gen(function* () {
+    const tmp = yield* bootstrapScoped()
+    yield* write(`${tmp.path}/app/mine.txt`, "0")
+    yield* write(`${tmp.path}/other/theirs.txt`, "0")
+    // A session of the whole project puts both into the store's index, which one of the subfolder writes back.
+    yield* Snapshot.Service.use((snapshot) => snapshot.track()).pipe(provideInstance(tmp.path))
+    yield* Effect.gen(function* () {
+      const snapshot = yield* Snapshot.Service
+      yield* write(`${tmp.path}/app/mine.txt`, "1")
+      const before = (yield* snapshot.track())!
+      yield* write(`${tmp.path}/app/mine.txt`, "2")
+      yield* write(`${tmp.path}/other/theirs.txt`, "SOMEBODY ELSE'S")
+
+      const { kept, undo } = yield* snapshot.restore(before)
+
+      expect(yield* readText(`${tmp.path}/app/mine.txt`)).toBe("1")
+      expect(yield* readText(`${tmp.path}/other/theirs.txt`)).toBe("SOMEBODY ELSE'S")
+      expect(kept).toEqual([])
+      expect(undo).toMatchObject({ overwritten: 1 })
+    }).pipe(provideInstance(`${tmp.path}/app`))
+  }),
+)
+
 for (const [name, inTheWay] of [
   ["a file", (dir: string) => fs.writeFile(`${dir}/src`, "THE USER'S")],
   ["a link", (dir: string) => fs.symlink("elsewhere", `${dir}/src`)],
@@ -1838,11 +1868,10 @@ for (const action of ["revert", "restore"] as const)
               ? `100644 blob ${id}\ta.txt\0`
               : command[0] === "cat-file"
                 ? `${id} blob 9\n`
-                : command[0] === "diff-files"
-                  ? "a.txt\0"
-                  : ""
+                : ""
           return Effect.succeed({ code: 0, text, stdout: Buffer.from(text), stderr: "" })
         },
+        different: () => Effect.succeed({ code: 0, text: "a.txt\0", stdout: Buffer.from("a.txt\0"), stderr: "" }),
         refused: copies.refused,
         save: (files: string[], kind?: "changed" | "overwritten") =>
           Effect.promise(async () => {

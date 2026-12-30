@@ -267,6 +267,9 @@ export const StepFinishPart = Schema.Struct({
       write: Schema.Finite,
     }),
   }),
+  effectiveModelID: optional(
+    Model.ID.annotate({ description: "On a Claude fast mode model: the model the answer says this step ran as, fast or regular. Absent when the answer did not say; such a step is priced as regular." }),
+  ),
 }).annotate({ identifier: "StepFinishPart" })
 export type StepFinishPart = Types.DeepMutable<Schema.Schema.Type<typeof StepFinishPart>>
 
@@ -538,6 +541,12 @@ export const Assistant = Schema.Struct({
     Schema.Literals(["cancel", "reject"]).annotate({
       description:
         "A person ended the turn at this step, which has no error to say so: 'reject' by rejecting a permission or dismissing a question, 'cancel' by interrupting it before the next step. Absent when that is not known. Never sent to the model.",
+    }),
+  ),
+  effectiveModelID: optional(
+    Model.ID.annotate({
+      description:
+        "On a Claude fast mode model: the model the latest step ran as, which is not `modelID`, the one asked for, when the provider answered at regular speed. Absent when that answer did not say. `cost` sums the steps, each at its own price.",
     }),
   ),
   meridianRequestIDs: optional(

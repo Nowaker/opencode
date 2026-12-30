@@ -188,7 +188,7 @@ export type PromptRef = {
     readonly disabled: boolean
     readonly ready: boolean
     readonly busy?: boolean
-    submit?(expected: { input: string; parts: number }): void
+    submit?(expected: { input: string; parts: number }, typed?: boolean): void
     presetPromptOptions?(take: TakePromptOptions): void
     caret?(): TuiComposerCaret
     place?(caret: TuiComposerCaret): void
@@ -306,7 +306,7 @@ type StashedStartup = {
 }
 type StartupNotice =
   | ({ type: "queued"; mountedEnter?: "early" | "settled" } & InstantSession.Queued)
-  | { type: "changed" | "options" | "commands" | "unknown" | "interrupted" | "elsewhere" | "unavailable" | "reading" | "unread" }
+  | { type: "changed" | "unseen" | "options" | "commands" | "unknown" | "interrupted" | "elsewhere" | "unavailable" | "reading" | "unread" }
 let undoDepth = PromptUndoDepthDefault
 // Shared by every prompt so that undo survives the remount after a route change, which is what
 // lets undo after a submit bring back what was sent.
@@ -1089,7 +1089,7 @@ export function Prompt(props: PromptProps) {
     // sent from here whose message is still on its way, the pick on screen holds.
     const told = message !== undefined && keys.message !== adopted.message
     const own = atDefault && identity(atDefault) === (told ? choice : untrack(currentPick)) ? atDefault : row
-    const next = due ?? (own && (switched || late) ? untrack(() => opened(own, message)) : moved ? (own ?? message) : message)
+    const next = due ?? (own && (moved || late) ? untrack(() => fromRow(own, switched || late ? message : undefined)) : message)
     Object.assign(adopted, {
       known: true,
       loaded,
@@ -1112,12 +1112,15 @@ export function Prompt(props: PromptProps) {
     })
   })
 
-  // What a session opens on: its row, and for an agent or a model this TUI does not have, the newest prompt's. The two
-  // are settled apart, so that a missing agent does not move the session to another model or account.
-  function opened(row: SessionPick, message?: SessionPick): SessionPick {
+  // What a session's row gives the prompt. Opening the session, an agent or a model this TUI does not have comes from the
+  // newest prompt instead. The two are settled apart, so that a missing agent does not move the session to another model
+  // or account, nor keep it off the one it was moved to. An agent that is there but cannot be picked, a subagent or a
+  // hidden one, is different: somebody ran one prompt on it, so its model is not for the agent on the prompt either.
+  function fromRow(row: SessionPick, message?: SessionPick): SessionPick {
+    const picks = [row, message].filter((pick) => pick && (listed(pick.agent) || !local.agent.names().includes(pick.agent ?? "")))
     return {
-      agent: [row.agent, message?.agent].find(listed) ?? local.agent.current()?.name,
-      model: [row.model, message?.model].find((model) => model && local.model.valid(model)),
+      agent: picks.map((pick) => pick?.agent).find(listed),
+      model: picks.map((pick) => pick?.model).find((model) => model && local.model.valid(model)),
     }
   }
 
@@ -1126,9 +1129,9 @@ export function Prompt(props: PromptProps) {
   }
 
   function follow(next: SessionPick) {
-    // Only a primary agent, not a subagent, and never over a command line --agent.
-    if (!next.agent || !listed(next.agent)) return
-    if (!args.agent) local.agent.set(next.agent)
+    // Only a primary agent, not a subagent, and never over a command line --agent. Without one the agent stays.
+    if (next.agent && !listed(next.agent)) return
+    if (next.agent && !args.agent) local.agent.set(next.agent)
     const model = next.model
     // The model that stays keeps its own variant.
     if (!model || !local.model.valid(model)) return
@@ -1547,12 +1550,14 @@ export function Prompt(props: PromptProps) {
   createEffect(on(() => props.sessionID, () => setPromptOptions({}), { defer: true }))
   const ref: PromptRef = {
     get handoff() {
+      const loaded = !!input && !input.isDestroyed && sync.ready && local.model.ready
+        && !workspace.creating() && !move.creating()
       return {
         revision: untrack(handoffRevision),
         visible: props.visible !== false,
         disabled: disabled(),
-        ready: !!input && !input.isDestroyed && sync.ready && local.model.ready
-          && !workspace.creating() && !move.creating() && !auto()?.visible,
+        ready: loaded && !auto()?.visible,
+        popup: loaded && !!auto()?.visible,
         busy:
           composerSeal?.busy() === true ||
           submitting ||
@@ -1561,7 +1566,16 @@ export function Prompt(props: PromptProps) {
           move.creating() ||
           admission.entries().some((entry) => entry.state !== "readback-exhausted") ||
           startupNotice()?.type === "queued",
-        submit(expected: ExpectedPrompt) { void submit({ expected, skipDuplicateGuard: true }) },
+        submit(expected: ExpectedPrompt, typed = false) {
+          auto()?.close()
+          // A person's Enter handed over runs a command as if picked in the popup, once the server's commands are known,
+          // and a name nothing has is not sent to the model: the same as for an Enter pressed while OpenCode loaded.
+          if (typed && store.mode === "normal" && expected.input.startsWith("/")) {
+            checkedCommand = { edits: edits() }
+            return queueMountedEnter(startupSelection())
+          }
+          void submit({ expected, skipDuplicateGuard: true })
+        },
         // A composer's preset fills the visible control, where later edits keep it and the person can change it.
         presetPromptOptions(take: TakePromptOptions) {
           const preset = take()
@@ -2947,6 +2961,10 @@ export function Prompt(props: PromptProps) {
   const [startupSubmission, setStartupSubmission] = createSignal<number>()
   // The Enter the text of this prompt was taken over with.
   let startupTaken: InstantSession.Queued | undefined
+  // The edit count of slash text whose Enter waits for the server's commands. Until it is edited, a further Enter does
+  // the same, so that none sends it to the model unchecked. For an Enter pressed in the popup, also the name typed there
+  // and its best match at that moment.
+  let checkedCommand: { edits: number; popup?: { name: string; first: string | undefined } } | undefined
   // The session the text was typed for, the edit count it was taken over at, and whether this prompt has loaded.
   let startupFrom: StashedStartup["from"]
   let startupEdits: number | undefined
@@ -3050,6 +3068,13 @@ export function Prompt(props: PromptProps) {
     }, (request) => {
       if (request.phase === "commit" && request.submit && input.plainText.trim() && startupNotice()?.type !== "queued")
         setStartupNotice({ type: "queued", selection: instant?.cachedSelection, inherited: true })
+    }, () => {
+      // Vibeterm gave up before its last word arrived: if an Enter was pressed there, it is not coming.
+      const current = startupDraft()
+      if (!current || !ownsStartup(target) || input.isDestroyed || submitting || startupSubmission() !== undefined ||
+        startupNotice() || edits() !== offeredAt || typing.draftID !== current.draftID ||
+        input.plainText !== current.text || !current.text.trim()) return
+      setStartupNotice({ type: "interrupted" })
     })
   }
 
@@ -3210,10 +3235,11 @@ export function Prompt(props: PromptProps) {
     // Text the instant screen handed over with an Enter: until it is edited, every Enter is queued like the first while
     // OpenCode loads, so that none skips the agent and model check. Slash text never opened the popup, so there it holds
     // after loading too: submitting it from here would send a command of the TUI to the model.
-    if (!request && startupTaken && edits() === 0 && store.mode === "normal" &&
-      (input.plainText.startsWith("/") || !startupReady() || startupNotice()?.type === "queued" || startupSubmission() !== undefined)) {
+    const slash = input.plainText.startsWith("/")
+    if (store.mode === "normal" && ((slash && checkedCommand?.edits === edits()) || (!request && startupTaken && edits() === 0 &&
+      (slash || !startupReady() || startupNotice()?.type === "queued" || startupSubmission() !== undefined)))) {
       if (startupSubmission() === undefined && startupNotice()?.type !== "queued")
-        queueMountedEnter(startupSelection() ?? startupTaken.selection)
+        queueMountedEnter(startupSelection() ?? startupTaken?.selection)
       return true
     }
     if (!request || store.mode !== "normal" || request.draftID !== typing.draftID || !input.plainText.trim())
@@ -3223,7 +3249,25 @@ export function Prompt(props: PromptProps) {
     return true
   }
 
+  // Enter in the popup on a name only the server can know, before it has listed its commands: the closest command of the
+  // TUI would run instead. The popup closes and the Enter waits, like one pressed while OpenCode loaded.
+  function holdCommand(name: string, first: string | undefined) {
+    if (store.mode !== "normal" || sync.data.command.length || sync.data.command_status === "ready") return false
+    void whilePending(async () => {
+      // The last keys reach the prompt a moment after they are typed, and would count as an edit.
+      await Bun.sleep(0)
+      await Bun.sleep(0)
+      if (!input || input.isDestroyed || disabled() || !auto()?.visible || !input.plainText.startsWith("/")) return
+      auto()?.close()
+      checkedCommand = { edits: edits(), popup: { name, first } }
+      queueStartupEnter()
+    })
+    return true
+  }
+
   function queueMountedEnter(selection: InstantCache.Selection | undefined) {
+    // A handed-over draft that was sent or replaced has no say in this text, and would take the Enter back.
+    if (startupDraft() && startupDraft()?.draftID !== typing.draftID) setStartupDraft(undefined)
     // Asks for the commands again when the last answer was a failure or never came.
     if (input.plainText.startsWith("/") && (sync.data.command_status === "failed" || startupNotice()?.type === "commands"))
       void sync.loadCommands()
@@ -3428,7 +3472,8 @@ export function Prompt(props: PromptProps) {
       (!startupPickUnknown() && profileReady && (!request?.profile || (!!appliedProfile && matches(appliedProfile)))))
     if (!same || !optionsReady) {
       refusalShown = true
-      return setStartupNotice({ type: "changed" })
+      // The first start in a directory has no agent or model to show while it loads, so none can have changed.
+      return setStartupNotice({ type: !request && !cached ? "unseen" : "changed" })
     }
     const revision = edits()
     const draftID = typing.draftID
@@ -3448,6 +3493,12 @@ export function Prompt(props: PromptProps) {
         await Bun.sleep(0)
         await Bun.sleep(0)
         if (!startupGuard()) return
+        // The popup carries out an Enter pressed in it: it runs a command of the TUI and fills in the name of a server's.
+        const popup = checkedCommand?.edits === revision ? checkedCommand.popup : undefined
+        if (popup) {
+          if (!auto()?.take(popup.name, popup.first)) setStartupNotice({ type: "unknown" })
+          return
+        }
         // Enter on a lone `/name` belongs to the popup, which never opened for this one. Submitting runs a command of the
         // TUI as if picked there, and one of the server at once, where the popup would only fill in its name.
         // A name nothing has does not go to the model. It gets a message, not the popup: that also lists loose matches,
@@ -4225,6 +4276,7 @@ export function Prompt(props: PromptProps) {
         fileStyleId={fileStyleId}
         agentStyleId={agentStyleId}
         promptPartTypeId={() => promptPartTypeId}
+        holdCommand={holdCommand}
       />
     </>
   )

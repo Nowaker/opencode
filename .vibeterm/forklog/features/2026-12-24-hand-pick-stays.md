@@ -38,7 +38,9 @@
 ## Timeline
 
 - 2026-12-24 [Next version put together](../sessions/2026-12-24-pauses-picks-status-row.md) - [`ses_d68025cadffeGgP6I9MAZi391s`](https://portal.vibeterm.mini.ts.nowaker.net/session/ses_d68025cadffeGgP6I9MAZi391s) wrote both commits.
+- 2026-12-25 [`ses_d68025cadffeGgP6I9MAZi391s`](../sessions/2026-12-25-enter-means-the-command.md) - branch `open-keeps-bump`, which fixed what the first note below used to describe; landed as `d207422aa0` to `a4557800b1`. `gone-agent-follows-bump` builds on it; tested, not landed.
 
 ## Current maintenance notes
 
-- Known, also without this change: opening a session whose row was moved to a newer model, before any prompt there, can move it back once its history loads. The first loaded message must not count as a change when the row is known.
+- The first message loaded after the row must not count as a change when the row is known: it would undo a model bump made since the last prompt (`d207422aa0`).
+- Known limits: several queued prompts on different models, copied by a compaction, can move the pick when nothing was picked by hand; the first message in a session with no recorded choice replaces a hand pick; when the first of two quick sends is refused, its hold is not given back.

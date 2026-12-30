@@ -2065,6 +2065,10 @@ describe("session.message-v2.fromError", () => {
         code: "invalid_prompt",
         message: "Invalid prompt from test",
       },
+      {
+        code: "cyber_policy",
+        message: "This content was flagged for possible cybersecurity risk.",
+      },
     ]
 
     cases.forEach((item) => {
@@ -2072,7 +2076,7 @@ describe("session.message-v2.fromError", () => {
         type: "error",
         error: {
           code: item.code,
-          message: item.code === "invalid_prompt" ? item.message : undefined,
+          message: item.code === "invalid_prompt" || item.code === "cyber_policy" ? item.message : undefined,
         },
       }
       const result = MessageV2.fromError(input, { providerID })

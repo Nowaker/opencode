@@ -1,8 +1,9 @@
 import { MouseButton, type MouseEvent, type TextRenderable } from "@opentui/core"
-import { batch, createSignal, Show, type JSX } from "solid-js"
+import { createSignal, Show, type JSX } from "solid-js"
 import { useTheme } from "../../context/theme"
 import { onClick } from "../../ui/click"
 import { markCollapsed } from "../../ui/collapsed-copy"
+import { createFindFold } from "./find-fold"
 
 export function toolOutputRowID(partID: string) {
   return `transcript-tool-output:${partID}`
@@ -33,11 +34,8 @@ export function TranscriptDisclosure(props: {
         const { theme } = useTheme()
         const [hover, setHover] = createSignal(false)
         // Full and opaque modes retire the local reveal. Label and body updates do not.
-        const [expanded, setExpanded] = createSignal(props.open === true)
-        // A click also closes what find opened; it opens again once find goes to another match.
-        const [closedAt, setClosedAt] = createSignal<object>()
-        const found = () => mode === "disclosure" && props.findReveal !== undefined && props.findReveal !== closedAt()
-        const open = () => expanded() || found()
+        const fold = createFindFold(() => (mode === "disclosure" ? props.findReveal : undefined), props.open === true)
+        const open = fold.open
         const label = () => props.label.replace(/\s+/g, " ").trim()
         const collapsed = () => {
           const content = open() || mode === "opaque" ? undefined : props.copyText?.()
@@ -47,11 +45,7 @@ export function TranscriptDisclosure(props: {
         const click = onClick((event: MouseEvent) => {
           if (!plainPress || !plainLeft(event)) return
           event.stopPropagation()
-          const close = open()
-          batch(() => {
-            setExpanded(!close)
-            setClosedAt(close ? props.findReveal : undefined)
-          })
+          fold.toggle()
         })
         const header = () => (
           <text

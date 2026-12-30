@@ -14,7 +14,7 @@ import { Global } from "@opencode-ai/core/global"
 import { Info } from "@opencode-ai/schema/file-diff"
 import { makeSnapshotStore, type CohortStats } from "./cohort"
 import { expireRemoved, keepRemoved, type Item, type Undo } from "./removed"
-import { restoreFiles, revertFiles, type Earlier, type Kept } from "./revert"
+import { restoreFiles, revertFiles, type Earlier, type Kept, type Unfinished } from "./revert"
 import { snapshotWriters } from "./writers"
 
 export const Patch = Schema.Struct({
@@ -83,6 +83,8 @@ export interface Undone {
   readonly kept: Kept[]
   /** The saved files, by what happened to them. */
   readonly undo?: { readonly id: string; readonly removed: number; readonly changed: number; readonly overwritten: number }
+  /** Set by `restore` when not every file is as in the snapshot now. */
+  readonly unfinished?: Unfinished
 }
 
 export interface Interface {
@@ -872,6 +874,8 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
 
         const inStore = (options: string[], command: string[], stdin?: string) =>
           git([...options, ...core, ...args(command)], { cwd: state.worktree, stdin })
+        const different = () =>
+          git([...core, ...args(["diff-files", "--name-only", "-z", ignoreSubmodules, "--", "."])], { cwd: state.directory })
 
         // When this fails, the record also names files that are still there, which does no harm.
         const undone = Effect.fnUntraced(function* (
@@ -903,17 +907,18 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
         ) {
           yield* Effect.logInfo("restore", { commit: snapshot })
           const copies = keepRemoved({ worktree: state.worktree, session })
-          const { kept, used } = yield* writeLocked(
+          const { kept, used, unfinished } = yield* writeLocked(
             restoreFiles({
               worktree: state.worktree,
               snapshot,
               patches,
               git: inStore,
+              different,
               save: (files, kind) => Effect.promise(() => copies.save(files, kind)),
               refused: copies.refused,
             }),
           )
-          return yield* undone(copies, kept, used)
+          return { ...(yield* undone(copies, kept, used)), unfinished }
         })
 
         const revert = Effect.fnUntraced(function* (
@@ -927,6 +932,7 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
             worktree: state.worktree,
             patches,
             git: inStore,
+            different,
             save: (files: string[], kind?: Item["kind"]) => Effect.promise(() => copies.save(files, kind)),
             refused: copies.refused,
           }

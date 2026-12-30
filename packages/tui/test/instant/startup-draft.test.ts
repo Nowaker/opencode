@@ -1,6 +1,6 @@
 import { expect, spyOn, test } from "bun:test"
 import { EventEmitter } from "node:events"
-import fs, { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs"
+import fs, { mkdirSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs"
 import path from "node:path"
 import { InstantSession } from "../../src/instant/session"
 import { transfer, watchStartupDraft, type StartupDraft } from "../../src/instant/startup-draft"
@@ -85,9 +85,75 @@ test("a commit whose receipt cannot be written keeps the new draft without armin
   mkdirSync(receipt)
 
   worker.request(commit)
-  worker.start()?.()
+  let unsent = 0
+  watchStartupDraft(worker.state, worker.editor.adopt, worker.editor.acknowledge, () => unsent++)?.()
   expect(worker.editor.editor.text).toBe(commit.text)
   expect(worker.editor.queued).toBeUndefined()
+  expect(unsent).toBe(1)
+})
+
+test.each([true, false])("a refused commit is reported as not sent only if it came with an Enter: %p", async (submit) => {
+  await using tmp = await tmpdir()
+  const { state, request, receipt } = fixture(tmp.path)
+  let unsent = 0
+  const receive = (status: "accepted" | "conflict") => watchStartupDraft(state, () => status, () => {}, () => unsent++)?.()
+  request(offer)
+  receive("accepted")
+  request({ ...commit, submit })
+  receive("conflict")
+  expect(receipt()).toMatchObject({ phase: "commit", status: "conflict" })
+  expect(unsent).toBe(submit ? 1 : 0)
+})
+
+test.each([true, false])("without an offer the recheck slows down and ends, with a file watcher at work: %p", async (watching) => {
+  await using tmp = await tmpdir()
+  const { state, request, receipt } = fixture(tmp.path)
+  const clock = { now: 1_000_000 }
+  const silent = Object.assign(new EventEmitter(), { close: () => void (closed = true) })
+  let closed = false
+  let report = () => {}
+  let look: { run: () => void; ms?: number } | undefined
+  const stand = {} as ReturnType<typeof setInterval>
+  const handle = Object.assign(stand, { unref: () => stand })
+  const spies = [
+    spyOn(Date, "now").mockImplementation(() => clock.now),
+    spyOn(fs, "watch").mockImplementation(((_dir: string, _options: object, listener: (event: string, name: string) => void) => {
+      if (!watching) throw new Error("EMFILE: too many open files, watch")
+      report = () => listener("rename", "startup-draft.request.json")
+      return silent
+    }) as unknown as typeof fs.watch),
+    spyOn(globalThis, "setInterval").mockImplementation(((run: () => void, ms?: number) => {
+      look = { run, ms }
+      return handle
+    }) as unknown as typeof setInterval),
+    spyOn(globalThis, "clearInterval").mockImplementation(() => void (look = undefined)),
+  ]
+  const after = (ms: number) => {
+    clock.now += ms
+    look?.run()
+    return look?.ms
+  }
+  let close = watchStartupDraft(state, () => "accepted", () => {})
+  try {
+    expect(after(59_000)).toBe(200)
+    expect(after(1_000)).toBe(2_000)
+    // The prompt that takes over from the loading screen goes on with the same wait.
+    close?.()
+    closed = false
+    close = watchStartupDraft(structuredClone(state), () => "accepted", () => {})
+    expect(after(28 * 60_000)).toBe(2_000)
+    expect(after(60_000)).toBeUndefined()
+    expect(closed).toBe(false)
+    if (!watching) return
+    request(offer)
+    report()
+    expect(receipt()).toMatchObject({ phase: "offer", status: "accepted" })
+    // Its commit follows soon, and its file event can be missed too.
+    expect(after(0)).toBe(200)
+  } finally {
+    close?.()
+    spies.forEach((spy) => spy.mockRestore())
+  }
 })
 
 test.each(["another session", "a modified repeated offer", "a locally edited empty prompt"])(
@@ -158,3 +224,90 @@ test.each([
     watch.mockRestore()
   }
 }, 10_000)
+
+// A handover whose file events never come, so that only the recheck finds a request.
+async function unwatched(attach: (watcher: EventEmitter) => void, body: (rig: ReturnType<typeof fixture> & { taken: Promise<StartupDraft> }) => Promise<void>) {
+  await using tmp = await tmpdir()
+  const silent = Object.assign(new EventEmitter(), { close() {}, ref() { return silent }, unref() { return silent } })
+  const watch = spyOn(fs, "watch").mockImplementation((() => {
+    attach(silent)
+    return silent
+  }) as unknown as typeof fs.watch)
+  const rig = fixture(tmp.path)
+  const taken = Promise.withResolvers<StartupDraft>()
+  const close = watchStartupDraft(rig.state, rig.editor.adopt, taken.resolve)
+  try {
+    await body({ ...rig, taken: taken.promise })
+  } finally {
+    close?.()
+    watch.mockRestore()
+  }
+}
+
+test("an offer is taken when the file watcher cannot start", async () => {
+  await unwatched(
+    () => { throw new Error("EMFILE: too many open files, watch") },
+    async ({ request, taken }) => {
+      request(offer)
+      expect(await taken).toMatchObject({ phase: "offer" })
+    },
+  )
+}, 10_000)
+
+test("an offer is taken after the file watcher failed", async () => {
+  const attached: EventEmitter[] = []
+  await unwatched((watcher) => attached.push(watcher), async ({ request, taken }) => {
+    attached[0].emit("error", new Error("watch failed"))
+    request(offer)
+    expect(await taken).toMatchObject({ phase: "offer" })
+  })
+}, 10_000)
+
+test("an offer whose first read fails is read again", async () => {
+  await unwatched(() => {}, async ({ request, taken }) => {
+    const read = spyOn(fs, "openSync").mockImplementationOnce(() => { throw new Error("EIO: i/o error, open") })
+    try {
+      request(offer)
+      expect(await taken).toMatchObject({ phase: "offer" })
+      expect(read.mock.calls.length).toBeGreaterThan(1)
+    } finally {
+      read.mockRestore()
+    }
+  })
+}, 10_000)
+
+test.each(["Vibeterm removes the directory", "the handover's time is up"])("the recheck stops once %s", async (end) => {
+  await using tmp = await tmpdir()
+  const directory = path.join(tmp.path, "handover")
+  mkdirSync(directory, { mode: 0o700 })
+  const { editor, state, request } = fixture(directory)
+  request(offer)
+  const timers: { run: () => void; handle: unknown }[] = []
+  const capture = (kind: "setInterval" | "setTimeout") => {
+    const real = globalThis[kind]
+    return spyOn(globalThis, kind).mockImplementation(((run: () => void, ms?: number) => {
+      const handle = real(() => {}, ms)
+      timers.push({ run, handle })
+      return handle
+    }) as unknown as typeof setTimeout & typeof setInterval)
+  }
+  const spies = [capture("setInterval"), capture("setTimeout")]
+  const cleared = spyOn(globalThis, "clearInterval")
+  const close = watchStartupDraft(state, editor.adopt, editor.acknowledge)
+  try {
+    // The recheck is armed first; taking the offer arms the deadline.
+    const [recheck, deadline] = timers
+    recheck.run()
+    expect(cleared).not.toHaveBeenCalledWith(recheck.handle)
+    if (end === "the handover's time is up") deadline.run()
+    if (end === "Vibeterm removes the directory") {
+      rmSync(directory, { recursive: true })
+      recheck.run()
+    }
+    expect(cleared).toHaveBeenCalledWith(recheck.handle)
+  } finally {
+    close?.()
+    spies.forEach((spy) => spy.mockRestore())
+    cleared.mockRestore()
+  }
+})

@@ -33,7 +33,7 @@ No prompt asks for the marks by themselves. Damian's request for the list is in 
 - Nothing the TUI already receives says it all: an answer arrives as a message only in the session that asked, and a withdrawal not at all. Hence `api.questions`.
 - The numbering, mark and word are texts of their own beside the line. Find indexes the line only, so a mark cannot shift a highlight. A match can no longer run over two lines of the list, and the word is not found.
 - `mark` is untrusted: one line, no escape, control or direction characters, at most six columns. The word stays, so the state never depends on the emoji alone.
-- Under tmux OpenTUI counts a narrow symbol with the emoji selector (`↩️`, `☑️`, `✏️`, `⚠️`) as one column and tmux draws two, so the cell written next erases it. A mark therefore loses the selector behind such a symbol and shows in the text style. `🗑️` counts two for both and keeps it.
+- A narrow symbol with the emoji selector (`↩️`, `☑️`, `✏️`, `⚠️`) keeps it and shows in colour since [emoji keep their place under tmux](2026-12-25-tmux-emoji-width.md). Where that has no effect, because tmux did not answer at the start or `TERM` is not tmux's own, such a mark vanishes; the line and its word stay in place (tried in a real tmux, 2026-12-29).
 - States belong to the source that sent them and go with it. They outlive a change of the lists on screen.
 
 Known gaps, both because the plugin runs no timer in a hidden tab or when every listed question is settled:
@@ -58,6 +58,7 @@ Known gaps, both because the plugin runs no timer in a hidden tab or when every 
 
 - 2026-12-25 [`ses_d54834531ffe9d0wGLrckjGqYw`](https://portal.vibeterm.mini.ts.nowaker.net/session/ses_d54834531ffe9d0wGLrckjGqYw) - initial build.
 - 2026-12-29 the same session - rebased onto `3220680687` and the slash command fix.
+- 2026-12-29 the same session - marks keep their emoji selector, on top of the emoji fix.
 
 ## Current maintenance notes
 
