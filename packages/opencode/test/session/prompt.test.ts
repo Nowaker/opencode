@@ -4728,8 +4728,14 @@ for (const ended of [false, true]) it.instance(`an approved action's outcome ${e
     yield* llm.text("summary of everything")
     yield* llm.text("the answer")
 
-    yield* prompt.loop({ sessionID })
+    const result = yield* prompt.loop({ sessionID })
 
+    // The outcome itself stays, reaches the model and is answered.
+    expect(result.parts.some((part) => part.type === "text" && part.text === "the answer")).toBe(true)
+    expect((yield* requests).some((request) => request.includes("approved action outcome"))).toBe(true)
+    const stored = (yield* sessions.messages({ sessionID })).filter(({ parts }) =>
+      parts.some((part) => part.type === "text" && part.text === "approved action outcome" && !part.ignored && !part.synthetic))
+    expect(stored).toHaveLength(1)
     const last = (yield* requests).at(-1)!
     expect(last).toContain("summary of everything")
     expect(occurrences(last, goOn)).toBe(ended ? 0 : 1)
