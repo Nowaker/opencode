@@ -1613,11 +1613,16 @@ for (const { name, files, hidden, change, gone, kept } of [
       for (const [file, content] of Object.entries({ ...files, ...hidden })) yield* write(`${tmp.path}/${file}`, content)
       yield* write(`${tmp.path}/.git/info/exclude`, Object.keys(hidden).join("\n") + "\n")
       const before = (yield* snapshot.track())!
-      yield* write(`${tmp.path}/mark`, "")
-      const since = Math.ceil((yield* Effect.promise(() => fs.lstat(`${tmp.path}/mark`))).ctimeMs)
-      yield* rm(`${tmp.path}/mark`)
-      // The next change has to fall into a later millisecond.
-      while (Date.now() <= since) yield* Effect.yieldNow
+      const fileTime = Effect.gen(function* () {
+        yield* write(`${tmp.path}/mark`, "")
+        const { ctimeMs } = yield* Effect.promise(() => fs.lstat(`${tmp.path}/mark`))
+        yield* rm(`${tmp.path}/mark`)
+        return ctimeMs
+      })
+      const since = Math.ceil(yield* fileTime)
+      // The next change has to fall into a later millisecond by the clock of the files. On Linux that one can be some
+      // milliseconds behind Date.now().
+      while (Math.floor(yield* fileTime) <= since) yield* Effect.yieldNow
       yield* write(`${tmp.path}/.git/info/exclude`, "")
       yield* Effect.promise(() => change(tmp.path))
       const patch = yield* snapshot.patch(before)
