@@ -89,7 +89,9 @@ export function DialogModel(props: {
       providers(),
       map((option) => ({
         ...option,
-        category: "Popular providers",
+        category: sync.data.provider_next.all.length
+          ? "Popular providers"
+          : "Popular providers: not loaded, reopen to retry",
       })),
       take(6),
     )

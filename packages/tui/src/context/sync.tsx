@@ -708,14 +708,17 @@ export const {
     // Every known provider and model (megabytes) and how to sign in to each; only the connect dialog reads them.
     const providers = createOnDemand(async () => {
       const workspace = project.workspace.current()
-      const [list, auth] = await Promise.all([
+      // Both are awaited before either is shown: a provider without its sign-in methods offers only an API key.
+      const [list, auth] = await Promise.allSettled([
         sdk.client.provider.list({ workspace }, { throwOnError: true }),
         sdk.client.provider.auth({ workspace }, { throwOnError: true }),
       ])
       batch(() => {
-        setStore("provider_next", reconcile(list.data))
-        setStore("provider_auth", reconcile(auth.data))
+        if (list.status === "fulfilled") setStore("provider_next", reconcile(list.value.data))
+        if (auth.status === "fulfilled") setStore("provider_auth", reconcile(auth.value.data))
       })
+      if (list.status === "rejected") throw list.reason
+      if (auth.status === "rejected") throw auth.reason
     })
 
     async function bootstrap(input: { fatal?: boolean; initial?: boolean } = {}) {

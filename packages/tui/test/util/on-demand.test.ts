@@ -50,6 +50,17 @@ test("a change during a read makes one more read, however many changes there wer
   expect([list.status(), reads.length]).toEqual(["ready", 2])
 })
 
+test("a read that fails after a change came in is made again at once", async () => {
+  const { reads, list } = rig()
+  const loaded = list.load()
+  void list.changed()
+  reads[0].reject(new Error("down"))
+  while (reads.length < 2) await new Promise((resolve) => setImmediate(resolve))
+  reads[1].resolve()
+  await loaded
+  expect([list.status(), reads.length]).toEqual(["ready", 2])
+})
+
 test("a failed read is tried again by the next one who asks", async () => {
   const { reads, list } = rig()
   const failed = list.load()
