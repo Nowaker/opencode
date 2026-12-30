@@ -750,6 +750,8 @@ export const ShellTool = Tool.define(
                     else if (Cause.hasFails(exit.cause)) exitReceipt = null
                   }),
                 ),
+                // It fails when a signal ended the command. That is an end like any other: its last output is still to be read.
+                Effect.catch(() => Effect.succeed(null)),
                 Effect.map((exitCode) => {
                   handoff?.close()
                   return { kind: "exit" as const, code: exitCode }
