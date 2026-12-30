@@ -49,7 +49,7 @@
 - A fence that tmux has already accepted when an editor or ctrl+z takes the terminal reaches that program as stray text. It holds no Enter, so nothing is run.
 - OpenTUI's parser drops the first part of a fence when a read ends inside it and the TUI is then busy for over 20 ms; the rest is typed into the prompt. The fix belongs in OpenTUI: keep waiting while the pending bytes start with `ESC ]9997;`.
 - Over ssh, tmux recognizes an outer tmux by its environment, its TERM or its answer to the version query. The first bytes after attaching can still count when only the last applies, and another program that types cannot be told from a person.
-- `createUserMessage` returns the origin it proved, and only `releaseAdmitted` uses it, for the notice. A prompt sent again after the session gave it another ID (`retryMoved`) runs no hook and proves nothing about this send, so the notice of the pause it lifts has no origin.
+- `createUserMessage` returns the origin it proved, and only `releaseAdmitted` uses it, for the notice. If a prompt sent again after the session gave it another ID (`retryMoved`) lifts a pause, its notice has no origin.
 - An enter that startup held back and sent later has no key, so its origin stays unknown.
 
 ## Timeline
