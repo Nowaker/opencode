@@ -748,6 +748,7 @@ const layer = Layer.effect(
         for (const part of texts)
           yield* session.removePart({ sessionID: input.sessionID, messageID: msg.id, partID: part.id })
         delete processor.message.finish
+        delete processor.message.historyOmitted
         delete processor.message.time.completed
         yield* session.updateMessage(processor.message)
         return texts.flatMap((part) => (part.type === "text" ? [part.text.trim()] : [])).filter(Boolean).join("\n\n")
@@ -818,6 +819,8 @@ const layer = Layer.effect(
               if (result === "written") return { kind: "put-off" as const }
               if (result === "compact") return { kind: "too-large" as const, message: processor.overflow }
               if (result !== "continue" || processor.message.error) return { kind: "failed" as const }
+              // Written without the messages Meridian left out, it must not take the place of the whole conversation.
+              if (processor.message.historyOmitted) return { kind: "too-large" as const }
               if (!draft) return { kind: "written" as const, text: "" }
               const text = yield* takeText
               if (text) return { kind: "written" as const, text }
