@@ -1705,6 +1705,50 @@ for (const settled of ["by a second /compact", "by a pause and an unpause"] as c
   )
 }
 
+// The step gets its mark in a later write than the compaction, so a crash in between leaves only the compaction's.
+for (const marked of [true, false]) it.instance(`an unpause after a person ended a linked turn's compaction uses the model it names${marked ? "" : ", though that turn's step does not say it ended"}`, () =>
+  withFixture((fixture) => Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const prompts = yield* SessionPrompt.Service
+    const compaction = yield* SessionCompaction.Service
+    const parent = yield* sessions.create({ title: "Parent" })
+    const child = yield* sessions.create({ parentID: parent.id, title: "Child" })
+    const originalID = MessageID.ascending()
+    const [first, second, summary] = [yield* Latch.make(), yield* Latch.make(), yield* Latch.make()]
+    yield* Effect.addFinalizer(() => Effect.all([first.open, second.open, summary.open]))
+    fixture.enqueue("openai", { refusal: "quota_exhausted" }, "Answer on the prompt's own model")
+    fixture.enqueue("anthropic", { tool: glob, wait: Effect.runPromise(first.await) }, { tool: glob, wait: Effect.runPromise(second.await) },
+      { tool: glob, wait: Effect.runPromise(summary.await) }, "Answer to the person", "The ended work went on")
+    const waiter = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source, variant: source.variant,
+      agent: "general", parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
+    const handoff = yield* request(child.id, originalID, { model: target, operationID: `ended-compaction-${marked}`, waiter })
+    expect(yield* prompts.resubmitParkedChild(handoff)).toMatchObject({ kind: "accepted", messageID: handoff.messageID })
+    const posts = () => fixture.captured.filter(({ method }) => method === "POST")
+    yield* settleAfterFirstStep(fixture, child.id, handoff.messageID, first)
+    yield* pollWithTimeout(Effect.sync(() => posts().length >= 3 ? true : undefined), "the second linked step never started", "10 seconds")
+    yield* compaction.create({ sessionID: child.id, agent: "general", model: target, auto: true })
+    yield* second.open
+    yield* pollWithTimeout(Effect.sync(() => posts().some(isSummary) || undefined), "the summary was never asked for", "10 seconds")
+    yield* prompts.cancel(child.id, { requester: "tui", endsTurn: true })
+    yield* awaitWithTimeout(Fiber.await(waiter), "the stopped linked turn never returned", "10 seconds")
+    const step = (yield* sessions.messages({ sessionID: child.id })).findLast(({ info }) => info.role === "assistant" && !info.summary)?.info
+    if (step?.role !== "assistant" || step.ended !== "cancel") throw new Error("expected a step the person had ended")
+    const { ended: _, ...unmarked } = step
+    if (!marked) yield* sessions.updateMessage(unmarked)
+
+    const before = posts().length
+    yield* prompts.pause({ sessionID: child.id, source: { kind: "tui" } })
+    const held = yield* prompts.prompt({ sessionID: child.id, model: source, variant: source.variant, agent: "general",
+      parts: [{ type: "text", text: "What did the person ask?" }] })
+    yield* prompts.unpause({ sessionID: child.id, source: { kind: "tui" }, selection: { agent: "general", model: target } })
+    yield* pollWithTimeout(repliesTo(child.id, held.info.id).pipe(Effect.map((replies) => replies.length > 0 || undefined)),
+      "the person's prompt was never answered", "20 seconds")
+    yield* untilAtRest(child.id)
+    expect(posts().slice(before).map(({ wire }) => wire)).toEqual(["anthropic"])
+    expect(JSON.stringify(yield* sessions.messages({ sessionID: child.id }))).not.toContain("The ended work went on")
+  })),
+)
+
 // A /compact stored while the linked child is paused at a step boundary runs after the unpause, linked to the input, and
 // the linked turn goes on after the summary.
 it.instance("a /compact stored while a linked child is paused goes on with the linked turn after the unpause", () =>

@@ -45,6 +45,8 @@ import {
   settleContinuation,
   waitForPrompt,
   waitsForPrompt,
+  withEndedSteps,
+  withoutEnded,
   withoutOwed,
 } from "./compaction-continuation"
 import {
@@ -1057,7 +1059,7 @@ const layer = Layer.effect(
         // One that was still waiting to be recorded has tried. With a stuck writer, a second try is another minute.
         if (entry.tried) return
         // Its writes share a minute, as the closing writes of a run do. It has logged what it could not store.
-        yield* storeCanceled(sessionID, entry).pipe(
+        yield* storeCanceled(sessionID, entry, undefined).pipe(
           Effect.provideService(DatabaseTransaction.Deadline, SessionRunState.runDeadline(() => true)),
           Effect.catchCause(() => Effect.void),
         )
@@ -2359,6 +2361,8 @@ const layer = Layer.effect(
     const storeCanceled = Effect.fnUntraced(function* (
       sessionID: SessionID,
       canceled: NonNullable<SessionAbort.State["canceled"]>,
+      /** What the run had stored to go on with and no step has read yet. */
+      continuation: SessionV1.TextPart | undefined,
     ) {
       for (const entry of marking) if (coveredBy(sessionID, canceled)(entry)) entry.tried = true
       const stored = yield* MessageV2.filterCompactedEffect(sessionID).pipe(Effect.provideService(Database.Service, database))
@@ -2373,11 +2377,19 @@ const layer = Layer.effect(
       // Canceled between two steps, a compaction that was due would still run on the next wake and bring the
       // canceled work back with it. One asked for since the cancel is not part of the canceled turn.
       const resume = leftUnfinished(history)
-      const due = pendingCompactions(history, until)
+      const due = pendingCompactions(history, { at: until, endsTurn: canceled.endsTurn })
       // Calls a pause deferred belong to the turn a person ended, wherever in its step the Stop came. Any other abort leaves
       // them to the unpause.
       const deferred = canceled.endsTurn ? history.filter((msg) => msg.parts.some(isDeferredToolPart)) : []
-      if (!cut && !due.length && !deferred.length) return
+      // A person who ends the turn also ends the work that an earlier cancel left waiting for their next prompt.
+      const owed = canceled.endsTurn
+        ? owedContinuation(recoveredHistory(MessageV2.withoutSettledCompactions(history))) : undefined
+      const debts = owed?.debts.filter((debt) => !debt.ended && !due.some(({ info }) => info.id === debt.info.id)) ?? []
+      const waiting = new Set([continuation, ...debts.map((debt) => {
+        const msg = debt.waits ? history.find(({ info }) => info.id === debt.info.id) : undefined
+        return msg && continuationPart(msg)
+      })].filter((part) => part !== undefined))
+      if (!cut && !due.length && !deferred.length && !debts.length && !waiting.size) return
       yield* live.guard(sessionID, DatabaseTransaction.boundedBatch(db, Effect.gen(function* () {
         // Moved to another machine while this waited for the writer: the marks would only change the copy left here.
         if (Option.isNone(yield* sessions.requireExecutionHome(sessionID).pipe(Effect.option))) return
@@ -2395,7 +2407,15 @@ const layer = Layer.effect(
         for (const { info } of deferred)
           for (const part of yield* MessageV2.parts(info.id).pipe(Effect.provideService(Database.Service, database)))
             if (isDeferredToolPart(part)) yield* sessions.updatePart(discardedPart(part, SessionPause.STOPPED_CALL, Date.now()))
-        for (const { info } of due) yield* sessions.updatePart(canceledPart({ sessionID, messageID: info.id, resume }))
+        for (const { info } of due)
+          yield* sessions.updatePart(canceledPart({ sessionID, messageID: info.id, resume, ended: canceled.endsTurn }))
+        for (const debt of debts)
+          if (!debt.waits) yield* sessions.updatePart(canceledPart({ sessionID, messageID: debt.info.id, resume: false, ended: true }))
+        for (const { messageID, id: partID } of waiting) {
+          // Read again: a new run stops waiting for these marks after a minute, and can have taken it up.
+          const current = yield* sessions.getPart({ sessionID, messageID, partID })
+          if (current?.type === "text") yield* sessions.updatePart(waitForPrompt(current, canceled.endsTurn))
+        }
       }))).pipe(Effect.catchTag("SqlError", Effect.die))
     }, (work, sessionID, canceled) => work.pipe(
       Effect.tapCause((cause) =>
@@ -2433,14 +2453,7 @@ const layer = Layer.effect(
           Effect.onInterrupt(() => Effect.gen(function* () {
             const canceled = (yield* SessionAbort.Current)?.canceled
             if (!canceled || run.elsewhere) return
-            yield* storeCanceled(sessionID, canceled)
-            if (!run.continuation) return
-            const part = run.continuation
-            yield* live.guard(sessionID, Effect.gen(function* () {
-              const stored = yield* sessions.getPart({ sessionID, messageID: part.messageID, partID: part.id })
-              if (stored?.type !== "text") return
-              yield* sessions.updatePart(waitForPrompt(stored))
-            }))
+            yield* storeCanceled(sessionID, canceled, run.continuation)
           })),
           Effect.ensuring(Effect.suspend(() => {
             run.closing = true
@@ -2524,7 +2537,7 @@ const layer = Layer.effect(
       const session = yield* sessions.get(sessionID).pipe(Effect.orDie)
       if (!ParkedChildResubmission.receipts(session)?.length) return undefined
       const history = yield* MessageV2.filterCompactedEffect(sessionID).pipe(Effect.provideService(Database.Service, database))
-      return yield* linkedTurn(session, MessageV2.withoutSettledCompactions(history))
+      return yield* linkedTurn(session, MessageV2.withoutSettledCompactions(withEndedSteps(history)))
     })
 
     const pickUp = (run: Run, msgs: SessionV1.WithParts[]) => {
@@ -4925,11 +4938,13 @@ const layer = Layer.effect(
             yield* settleLost(sessionID, run.withdrawn)
             continue
           }
-          const filtered = recoveredHistory(MessageV2.withoutSettledCompactions(unwithdrawn))
+          // Only now, or a mark meant for reading would be stored with the steps settled above.
+          const marked = withEndedSteps(unwithdrawn)
+          const filtered = recoveredHistory(MessageV2.withoutSettledCompactions(marked))
           const handoff = childHandoff
           // A handoff carries its own linked input, and a pause stops the turn: no canceled work is owed in either.
           const owed = !paused && !resume && !handoff ? owedContinuation(filtered) : undefined
-          const history = owed ? withoutOwed(filtered, owed) : filtered
+          const history = withoutEnded(owed ? withoutOwed(filtered, owed) : filtered)
           const handoffTarget = handoff && history.find(({ info }) => info.id === handoff.messageID)?.info
           if (handoff && (handoffTarget?.role !== "user" || !handoffTarget.resubmittedFrom))
             return yield* Effect.die(new AdmissionRejected({ message: "Parked child handoff lost its exact input" }))
@@ -5004,7 +5019,9 @@ const layer = Layer.effect(
             // Nobody asked for the interrupted step to go on. A command asked for since runs all the same.
             if (!running && !unread.length && !MessageV2.latest(history).tasks.length) break
             for (const debt of owed.debts)
-              if (!debt.stored) yield* sessions.updatePart(canceledPart({ sessionID, messageID: debt.info.id, resume: true }))
+              if (!debt.stored) yield* sessions.updatePart(canceledPart({
+                sessionID, messageID: debt.info.id, resume: true, ended: false,
+              }))
             // A compaction this turn needs summarizes the canceled work. What the turn answers is not part of that: it
             // goes behind the summary and is answered there, while the canceled work goes on waiting.
             const answering = running && canceled ? readByTurn(history, running, canceled.info) : []
@@ -5471,7 +5488,7 @@ const layer = Layer.effect(
             const unread = last || (!inflight && !task.auto) ? unreadAfter(history, last) : []
             // Once a person ended the turn, that goes without a continuation, which would take the ended work up again.
             // Input that cannot move behind the summary still needs one to be answered.
-            const over = stopped && !owed?.resume && !unreadContinuation
+            const over = (stopped || owed?.ended === true) && !owed?.resume && !unreadContinuation
             const ended = over && unread.every(isRequeueable)
             const profileDeferred = new Set(held.flatMap((msg) => !rule.turnEnd || (override && compareMessageTime(msg.info, override.info) >= 0)
               ? [msg.info.id] : []))
@@ -5505,7 +5522,7 @@ const layer = Layer.effect(
             const readBefore = new Set(run.seen)
             const result = yield* compaction.process({
               messages: withoutForeignReasoning(rule.turnEnd || visible ? history : msgs, model),
-              settled: unwithdrawn.filter((msg) => !filtered.includes(msg)),
+              settled: marked.filter((msg) => !filtered.includes(msg)),
               profileDeferred,
               claimQueued: claimQueued(run),
               onContinuation: (part) => { run.continuation = part },
@@ -6629,7 +6646,7 @@ const layer = Layer.effect(
         },
         // Stopped while it still waits to be recorded, which can take minutes: `tracked` has not begun by then.
         Effect.flatMap(SessionAbort.Current, (abort) =>
-          abort?.canceled ? storeCanceled(sessionID, abort.canceled) : Effect.void),
+          abort?.canceled ? storeCanceled(sessionID, abort.canceled, undefined) : Effect.void),
       )
     })
 

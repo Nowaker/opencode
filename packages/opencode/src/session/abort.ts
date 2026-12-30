@@ -84,4 +84,7 @@ export const metadata = Effect.gen(function* () {
  */
 export const endedBy = Effect.map(Current, (state) => (state?.canceled?.endsTurn ? ("cancel" as const) : undefined))
 
+/** Whether a person ended the turn, so that its work does not come back. */
+export const endsTurn = Current.pipe(Effect.map((state) => state?.canceled?.endsTurn === true))
+
 export * as SessionAbort from "./abort"
