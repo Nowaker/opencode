@@ -2,6 +2,7 @@ import { SqliteFailure } from "@opencode-ai/core/database/sqlite-error"
 import type { NamedError } from "@opencode-ai/core/util/error"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { Cause, Clock, Duration, Effect, Schedule } from "effect"
+import { ProviderError } from "@/provider/error"
 import { MessageV2 } from "./message-v2"
 import { iife } from "@/util/iife"
 import { isRecord } from "@/util/record"
@@ -86,7 +87,8 @@ function exponential(attempt: number, random: number) {
 export function retryable(error: Err, provider: string) {
   // context overflow errors should not be retried
   if (SessionV1.ContextOverflowError.isInstance(error)) return undefined
-  if (isRecord(error.data) && (refused(error.data.responseBody) || refused(error.data.message))) return undefined
+  // A refusal is an answer, whatever number in it matches a pattern above.
+  if (isRecord(error.data) && [error.data.responseBody, error.data.message].some(ProviderError.refusedByFilter)) return undefined
   if (SessionV1.APIError.isInstance(error)) {
     const status = error.data.statusCode
     // 5xx errors are transient server failures and should always be retried,
@@ -158,12 +160,6 @@ export function retryable(error: Err, provider: string) {
 
 function matchesRetryableMessage(value: unknown) {
   return typeof value === "string" && RETRYABLE_MESSAGE_PATTERNS.some((pattern) => pattern.test(value))
-}
-
-/** ChatGPT's safety filter refused the request. That is an answer, whatever number in it matches a pattern above. */
-function refused(value: unknown) {
-  const body = parseJSON(value)
-  return (body?.error?.code ?? body?.code) === "cyber_policy"
 }
 
 function str(value: unknown) {

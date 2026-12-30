@@ -86,6 +86,12 @@ function json(input: unknown) {
   return undefined
 }
 
+/** Whether ChatGPT's safety filter refused the request, by the code in an `error` or a `response.failed` event. */
+export function refusedByFilter(input: unknown) {
+  const body = json(input)
+  return (body?.error?.code ?? body?.response?.error?.code ?? body?.code) === "cyber_policy"
+}
+
 export type ParsedStreamError =
   | {
       type: "context_overflow"
@@ -192,7 +198,9 @@ export function parseAPICallError(input: { providerID: ProviderV2.ID; error: API
     type: "api_error",
     message: m,
     statusCode: input.error.statusCode,
-    isRetryable: input.providerID.startsWith("openai") ? isOpenAiErrorRetryable(input.error) : input.error.isRetryable,
+    isRetryable:
+      !refusedByFilter(input.error.responseBody) &&
+      (input.providerID.startsWith("openai") ? isOpenAiErrorRetryable(input.error) : input.error.isRetryable),
     responseHeaders: input.error.responseHeaders,
     responseBody: input.error.responseBody,
     metadata,

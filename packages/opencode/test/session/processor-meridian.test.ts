@@ -243,27 +243,30 @@ for (const fault of ["wrong id", "wrong model", "sent", "wrong path", "redirect"
   )
 }
 
-it.live("sends a request ChatGPT's safety filter refused once, although the event carries a number that looks like a server error", () =>
-  Effect.gen(function* () {
-    let requests = 0
-    const server = yield* serve((request) => {
-      if (request.method === "GET") return Response.json({ data: [{ id: wireChatgpt }] })
-      // Another try would end here at once.
-      if (++requests > 1) return Response.json({ error: { message: "no second request" } }, { status: 400 })
-      const event = {
-        type: "error",
-        sequence_number: 500,
-        error: { type: "invalid_request", code: "cyber_policy", message: "flagged", param: null },
-      }
-      return new Response(`event: error\ndata: ${JSON.stringify(event)}\n\n`, { headers: { "content-type": "text/event-stream" } })
-    })
-    const { handle, result, errors } = yield* provideTmpdirInstance((dir) => attempt(dir, chatgpt), fixture(server.url, chatgpt))
-    expect(requests).toBe(1)
-    expect(result).toBe("stop")
-    expect(handle.message.error).toMatchObject({ name: "APIError", data: { message: "flagged", isRetryable: false } })
-    expect(errors).toHaveLength(1)
-  }),
-)
+const refusedByFilter = { code: "cyber_policy", message: "flagged" }
+// The numbers look like a server error, which would be worth another try.
+for (const event of [
+  { type: "error", sequence_number: 500, error: { type: "invalid_request", ...refusedByFilter, param: null } },
+  { type: "response.failed", sequence_number: 500, response: { id: "resp_500", status: "failed", error: refusedByFilter } },
+]) {
+  it.live(`sends a request ChatGPT's safety filter refused once, as ${event.type}`, () =>
+    Effect.gen(function* () {
+      let requests = 0
+      const server = yield* serve((request) => {
+        if (request.method === "GET") return Response.json({ data: [{ id: wireChatgpt }] })
+        // Another try would end here at once.
+        if (++requests > 1) return Response.json({ error: { message: "no second request" } }, { status: 400 })
+        return new Response(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`, { headers: { "content-type": "text/event-stream" } })
+      })
+      const { handle, result, errors } = yield* provideTmpdirInstance((dir) => attempt(dir, chatgpt), fixture(server.url, chatgpt))
+      expect(requests).toBe(1)
+      expect(result).toBe("stop")
+      expect(handle.message.error).toMatchObject({ name: "APIError", data: { isRetryable: false } })
+      expect(JSON.stringify(handle.message.error)).toContain("cyber_policy")
+      expect(errors).toHaveLength(1)
+    }),
+  )
+}
 
 for (const outcome of ["allowed", "mapped effort", "sticky failure", "revoked", "budget rejected", "wire variant mismatch", "untrusted destination"] as const) {
   it.live(`fences the real alternate HTTP request when ${outcome}`, () =>
