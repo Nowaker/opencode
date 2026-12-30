@@ -25,6 +25,8 @@ export type Reply = string | boolean | {
   readonly stopReason?: string
   /** Anthropic only: the stream stops after its tool call and, once `wait` resolves, ends with this error instead. */
   readonly breakAfterTool?: { readonly error: "refusal" | "overloaded"; readonly wait?: Promise<void> }
+  /** OpenAI only: ChatGPT's safety filter refuses the request in this event, after the reply's tool call and once `wait` resolves. */
+  readonly filtered?: { readonly event: "error" | "response.failed"; readonly wait?: Promise<void> }
   /** Anthropic only: the stream stands still in the middle of this call, which follows its tool call, and never ends. */
   readonly stallsInCall?: string
 }
@@ -120,6 +122,7 @@ function openai(reply: StreamReply, id: number) {
     )
     index++
   }
+  if (reply.filtered) return events
   if (reply.text !== undefined) {
     const itemID = `msg_${id}`
     events.push(
@@ -146,17 +149,28 @@ function stalledStream(events: ReadonlyArray<Record<string, unknown>>) {
   }), { headers: streamHeaders })
 }
 
-function brokenStream(events: ReadonlyArray<Record<string, unknown>>, broken: NonNullable<StreamReply["breakAfterTool"]>) {
+function breakAfterTool(kind: NonNullable<StreamReply["breakAfterTool"]>["error"]) {
+  return { type: "error", error: kind === "refusal"
+    ? { type: "rate_limit_error", message: "No routable Claude account: 3 accounts spent (incident inc_1763330000000_7)" }
+    : { type: "overloaded_error", message: "Overloaded" } }
+}
+
+function filterRefusal(event: NonNullable<StreamReply["filtered"]>["event"], id: number) {
+  // The number looks like a server error, which would be worth another try.
+  const refused = { code: "cyber_policy", message: "Flagged by the fixture's safety filter" }
+  return event === "error"
+    ? { type: event, sequence_number: 500, error: { type: "invalid_request", ...refused, param: null } }
+    : { type: event, sequence_number: 500, response: { id: `resp_${id}`, status: "failed", error: refused } }
+}
+
+function brokenStream(events: ReadonlyArray<Record<string, unknown>>, last: Record<string, unknown>, wait?: Promise<void>) {
   const encoder = new TextEncoder()
   const line = (event: Record<string, unknown>) => encoder.encode(`data: ${JSON.stringify(event)}\n\n`)
-  const error = broken.error === "refusal"
-    ? { type: "rate_limit_error", message: "No routable Claude account: 3 accounts spent (incident inc_1763330000000_7)" }
-    : { type: "overloaded_error", message: "Overloaded" }
   return new Response(new ReadableStream<Uint8Array>({
     async start(controller) {
       for (const event of events) controller.enqueue(line(event))
-      await broken.wait
-      controller.enqueue(line({ type: "error", error }))
+      await wait
+      controller.enqueue(line(last))
       controller.close()
     },
   }), { headers: streamHeaders })
@@ -267,7 +281,10 @@ export function createProviderFixture(gptModel = "gpt-6.2-sol", port = 0, moreGp
             },
           }, { status: 429, headers: reply.omitResponseMarker ? {} : { "x-meridian-route-refusal": "1" } })
         }
-        if (wire === "anthropic" && reply.breakAfterTool) return brokenStream(anthropic(reply, id), reply.breakAfterTool)
+        if (wire === "anthropic" && reply.breakAfterTool)
+          return brokenStream(anthropic(reply, id), breakAfterTool(reply.breakAfterTool.error), reply.breakAfterTool.wait)
+        if (wire === "openai" && reply.filtered)
+          return brokenStream(openai(reply, id), filterRefusal(reply.filtered.event, id), reply.filtered.wait)
         if (wire === "anthropic" && reply.stallsInCall) return stalledStream(anthropic(reply, id))
         const events = wire === "anthropic" ? anthropic(reply, id) : openai(reply, id)
         if (!reply.brokenOff) return eventStream(events)

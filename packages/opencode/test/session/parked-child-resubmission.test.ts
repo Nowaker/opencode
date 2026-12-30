@@ -1350,6 +1350,53 @@ it.instance("a linked step refused after its tool ran parks the child normally, 
   })),
 )
 
+// ChatGPT's safety filter refuses the same request again however often it is sent. So the turn ends with that error, and the
+// parent gets it: a tool that ran before is no reason to go on, as it is after a broken stream.
+for (const event of ["error", "response.failed"] as const) for (const refused of ["its first request", "the request its tool ran in", "the request after its tool ran"] as const) {
+  it.instance(`a linked input whose filter refusal ends ${refused}, as ${event}, is not sent again and answers its waiter with it`, () =>
+    withFixture((fixture) => Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const prompts = yield* SessionPrompt.Service
+      const pauses = yield* SessionPause.Service
+      const parent = yield* sessions.create({ title: "Parent" })
+      const child = yield* sessions.create({ parentID: parent.id, title: "Child" })
+      const originalID = MessageID.ascending()
+      const ran = yield* Latch.make()
+      yield* Effect.addFinalizer(() => ran.open)
+      const tool = { ...glob, id: "call_filtered" }
+      const linked = {
+        "its first request": [{ filtered: { event } }],
+        "the request its tool ran in": [{ tool, filtered: { event, wait: Effect.runPromise(ran.await) } }],
+        "the request after its tool ran": [{ tool }, { filtered: { event } }],
+      }[refused]
+      fixture.enqueue("anthropic", { refusal: "quota_exhausted" })
+      fixture.enqueue("openai", ...linked, "Answer to the refused request sent again")
+      const waiter = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: target, variant: target.variant,
+        agent: "general", parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
+      const handoff = yield* request(child.id, originalID, { model: source, operationID: "filtered", waiter })
+      expect(yield* prompts.resubmitParkedChild(handoff)).toMatchObject({ kind: "accepted", messageID: handoff.messageID })
+      if (refused !== "its first request")
+        yield* pollWithTimeout(toolCalls(child.id, tool.id).pipe(Effect.map((calls) =>
+          calls.some((call) => call.state.status === "completed") ? true : undefined)), "the linked step's tool never ran", "10 seconds")
+      yield* ran.open
+
+      const result = yield* awaitWithTimeout(Fiber.join(waiter), "the refused linked turn never answered its waiter", "20 seconds")
+      // Joins a run that would send it again, or starts none: either way every send there is has been made.
+      yield* awaitWithTimeout(prompts.loop({ sessionID: child.id }).pipe(Effect.exit), "the child's run never ended", "10 seconds")
+      expect(fixture.captured.filter(({ method }) => method === "POST").map(({ wire }) => wire))
+        .toEqual(["anthropic", ...linked.map(() => "openai" as const)])
+      expect(result.info).toMatchObject({ role: "assistant", parentID: handoff.messageID, providerID: source.providerID })
+      expect(JSON.stringify(result.info.role === "assistant" && result.info.error)).toContain("cyber_policy")
+      expect((yield* toolCalls(child.id, tool.id)).map((call) => call.state.status))
+        .toEqual(refused === "its first request" ? [] : ["completed"])
+      const receipt = yield* linkedReceipt(child.id, handoff.messageID)
+      expect(receipt?.state).toBe("settled")
+      expect(receipt?.recovery).toBeUndefined()
+      expect(yield* pauses.get(child.id)).toBeUndefined()
+    })),
+  )
+}
+
 // A later step has no handoff once the receipt settled mid-turn. A stream that breaks after its tool call goes on in a new
 // step, still on the linked route, and the parent gets one answer.
 it.instance("a later linked step whose stream breaks after its tool call goes on on the linked route and answers once", () =>

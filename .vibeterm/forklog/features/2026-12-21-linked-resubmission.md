@@ -70,6 +70,7 @@ As relayed to the engine worker by the coordinator `ses_d696b412cffeV0bHMa497ubl
 
 ## Verification
 
+- A linked input ChatGPT's safety filter refuses (`cyber_policy`), as `error` and as `response.failed`, on its first request, on the one its tool ran in and on the one after it: the refused request goes out once, the receipt settles and the waiter gets the error (`parked-child-resubmission.test.ts`, 2026-12-30). Without the filter rule the four cases with a tool send it again; the first request is sent once whatever the error.
 - At `ee18567b01` on mini (heavy-run `hrd_mxzobzmz279c60ce12`): typechecks of opencode, schema and sdk/js clean; `parked-child-resubmission` 107, `pause` 86, `prompt` 151, `compaction` 72, `approved-action` 10, `noreply-mark` 2, all passing. The new tests of each fix failed on the source before it.
 - The three "cancelled" recovery cases passed in 25 of 25 repeated runs at `4f4a519752`.
 - After the merge with the landing stack `55a4fbb9b1`: see that merge commit's report. Typechecks of the opencode and TUI packages on the pushed tip, on hania-arch: pending.
