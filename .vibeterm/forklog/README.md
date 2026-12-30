@@ -293,6 +293,7 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Session records
 
+- [2026-12-30 a TUI plugin's package names are looked up once, carried over](./sessions/2026-12-30-tui-plugin-lookups.md) - `61188fea0d` brings `69fa4ef3e7` to the current base, in one patch section with the synchronous loaders. With today's plugins it saves no memory; it keeps the waste from coming back. Not installed yet.
 - [2026-12-27 a TUI plugin's package names are looked up once](./sessions/2026-12-27-tui-plugin-lookups.md) - `69fa4ef3e7` carries our OpenTUI fix: text in a plugin that only looks like an import, or a package name with a dot, no longer makes OpenTUI's lookup call itself until the stack overflows. Not installed yet.
 - [2026-12-30 Stop, ESC and compaction joined with the background set, stop by name and the undo](./sessions/2026-12-30-joined-build-merge.md) - `783336cc8b`, `c36b60a823`: one way to cancel for Stop and for a stop by name, and what else the two sides decide together. Not installed yet.
 - [2026-12-30 ESC around an automatic compaction, merged onto the Stop series](./sessions/2026-12-30-esc-compaction-merge.md) - `c4acad8ba3` and four small fixes: the nine merge points, and which rule each test guards. Not installed yet.
