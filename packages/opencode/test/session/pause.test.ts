@@ -5343,6 +5343,44 @@ it.instance("Stop between a prompt's admission and its run ends it without a mod
   }),
 )
 
+for (const [name, begin] of [
+  ["a /compact", (ctx: Effect.Success<ReturnType<typeof setup>>) => Effect.gen(function* () {
+    yield* (yield* SessionCompaction.Service).create({ sessionID: ctx.chat.id, agent: "build", model: ref, auto: false })
+    return ctx.prompt.loop({ sessionID: ctx.chat.id }).pipe(Effect.asVoid)
+  })],
+  ["a note a person asks an answer for", (ctx: Effect.Success<ReturnType<typeof setup>>) => Effect.gen(function* () {
+    const note = text(ctx.chat.id, "a waiting note", { noReply: true })
+    yield* ctx.prompt.prompt(note)
+    return ctx.prompt.sendNow(ctx.chat.id, note.messageID).pipe(Effect.asVoid, Effect.orDie)
+  })],
+] as const)
+  it.instance(`Stop just before the run of ${name} begins ends it without a model call`, () =>
+    Effect.gen(function* () {
+      const ctx = yield* setup()
+      const sessionID = ctx.chat.id
+      yield* ctx.llm.text("the first answer")
+      yield* ctx.prompt.prompt(text(sessionID, "the work"))
+      const [reached, go] = yield* Effect.all([Deferred.make<void>(), Deferred.make<void>()])
+      const run = yield* (yield* begin(ctx)).pipe(
+        Effect.provideService(BeforeRun, Deferred.succeed(reached, undefined).pipe(Effect.andThen(Deferred.await(go)))),
+        Effect.forkScoped,
+      )
+      yield* awaitWithTimeout(Deferred.await(reached), "the run was never about to begin", "15 seconds")
+      for (const words of ["the next answer", "unexpected"]) yield* ctx.llm.text(words)
+      yield* awaitWithTimeout(ctx.prompt.cancel(sessionID, { requester: "tui", endsTurn: true }), "Stop never returned", "15 seconds")
+      yield* Deferred.succeed(go, undefined)
+      yield* awaitWithTimeout(Fiber.join(run), "the stopped run never returned", "15 seconds")
+
+      const next = text(sessionID, "do this instead")
+      const answer = yield* awaitWithTimeout(ctx.prompt.prompt(next), "the next prompt never returned", "15 seconds")
+      expect(answer.info).toMatchObject({ role: "assistant", parentID: next.messageID })
+      expect(answerTexts([answer])).toEqual(["the next answer"])
+      expect(yield* ctx.llm.calls).toBe(2)
+    }),
+    { git: true },
+    60_000,
+  )
+
 it.instance("a prompt that joins the run a Stop ended before it began is answered", () =>
   Effect.gen(function* () {
     const ctx = yield* setup()
