@@ -40,6 +40,7 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Active features
 
+- [A title for a new session, before its first prompt](./features/2026-12-29-session-title-field.md)
 - [A forked session keeps what asked for it](./features/2026-12-25-fork-names-its-maker.md)
 - [The model is told how a failed bash command ended](./features/2026-12-28-bash-exit-code.md)
 - [A process told to stop during a package install stops](./features/2026-12-29-stop-during-package-install.md)
