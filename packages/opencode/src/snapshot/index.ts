@@ -40,8 +40,13 @@ const CleanupPlan = Schema.Struct({ failures: Schema.Number, next: Schema.Number
 const decodePlan = Schema.decodeUnknownOption(Schema.fromJsonString(CleanupPlan))
 const oversize = 50 * 1024 * 1024
 const contextLines = 3
-/** The patches of one diffFull result take at most this many bytes. A user message stores them, and so does its event. */
+/** The patches of one diffFull result take at most this many stored bytes. A user message stores them, and so does its event. */
 export const maxPatchBytes = 1024 * 1024
+/** The bytes a patch takes in stored JSON, which writes every newline, tab, quote and backslash as two. */
+export const patchBytes = (patch: string) => Buffer.byteLength(JSON.stringify(patch)) - 2
+// jsdiff works on this thread, and its time grows with the square of the changed lines: rewriting 1,000 lines took
+// 0.3 s and 5,000 took 15 s. Git diffs a file with more changed lines than this, in a process the timeout can stop.
+const maxLineDiff = 500
 const topLimit = 10
 const core = ["-c", "core.longpaths=true", "-c", "core.symlinks=true"]
 const cfg = ["-c", "core.autocrlf=false", ...core]
@@ -1129,7 +1134,9 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
               const statuses = yield* git(
                 [
                   ...quote,
-                  ...args(["diff", "--no-ext-diff", ignoreSubmodules, "--name-status", "--no-renames", from, to, "--", "."]),
+                  ...args([
+                    "diff", "--no-ext-diff", ignoreSubmodules, "--name-status", "--no-renames", "-z", from, to, "--", ".",
+                  ]),
                 ],
                 opts,
               )
@@ -1141,21 +1148,22 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
                 return []
               }
 
-              for (const line of statuses.text.trim().split("\n")) {
-                if (!line) continue
-                const [code, file] = line.split("\t")
-                if (!code || !file) continue
-                status.set(file, code.startsWith("A") ? "added" : code.startsWith("D") ? "deleted" : "modified")
+              // With -z git leaves names unquoted, and each status and each name ends in NUL.
+              const entries = statuses.text.split("\0")
+              for (let i = 0; i + 1 < entries.length; i += 2) {
+                const code = entries[i]
+                status.set(entries[i + 1], code === "A" ? "added" : code === "D" ? "deleted" : "modified")
               }
 
-              const gitlinks = /^T\t/m.test(statuses.text) ? yield* gitlinkTypeChanges([from, to], opts) : []
+              const typeChanged = entries.some((entry, index) => index % 2 === 0 && entry === "T")
+              const gitlinks = typeChanged ? yield* gitlinkTypeChanges([from, to], opts) : []
               if (!gitlinks) return []
               const excluded = gitlinks.map((file) => `:(top,exclude,literal)${file}`)
               const numstat = yield* git(
                 [
                   ...quote,
                   ...args([
-                    "diff", "--no-ext-diff", ignoreSubmodules, "--no-renames", "--numstat", from, to, "--", ".", ...excluded,
+                    "diff", "--no-ext-diff", ignoreSubmodules, "--no-renames", "--numstat", "-z", from, to, "--", ".", ...excluded,
                   ]),
                 ],
                 opts,
@@ -1169,11 +1177,11 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
               }
 
               const rows = numstat.text
-                .trim()
-                .split("\n")
+                .split("\0")
                 .filter(Boolean)
                 .flatMap((line) => {
-                  const [adds, dels, file] = line.split("\t")
+                  const [adds, dels, ...name] = line.split("\t")
+                  const file = name.join("\t")
                   if (!file) return []
                   const binary = adds === "-" && dels === "-"
                   const additions = binary ? 0 : parseInt(adds)
@@ -1199,29 +1207,68 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
 
               const step = 100
               let left = maxPatchBytes
-              const patch = (row: Row, before: string, after: string) => {
+              // A changed line takes at least three stored bytes: its sign and an escaped newline.
+              const fits = (row: Row) => 3 * (row.additions + row.deletions) <= left
+              const diffedByGit = (row: Row) =>
+                row.status === "modified" && row.additions + row.deletions > maxLineDiff
+              const gitHunks = Effect.fnUntraced(function* (row: Row) {
+                const diffed = yield* git(
+                  [
+                    ...quote,
+                    ...args([
+                      "diff", "--no-ext-diff", "--no-textconv", "--no-color", ignoreSubmodules, "--no-renames",
+                      `--unified=${contextLines}`, "--inter-hunk-context=0", from, to, "--", `:(top,literal)${row.file}`,
+                    ]),
+                  ],
+                  opts,
+                )
+                const start = diffed.text.indexOf("\n@@ ")
+                // A file that became a symlink, or the reverse, comes as two diffs, which one patch cannot hold.
+                if (diffed.code === 0 && start !== -1 && !diffed.text.includes("\ndiff --git "))
+                  return diffed.text.slice(start + 1)
+                yield* Effect.logWarning("failed to diff a snapshot file", {
+                  file: row.file,
+                  exitCode: diffed.code,
+                  stderr: diffed.stderr,
+                })
+              })
+              const patch = Effect.fnUntraced(function* (row: Row, text: Effect.Success<ReturnType<typeof load>>) {
+                if (row.binary || !fits(row)) return ""
+                // Let other work and the timeout run between files.
+                yield* Effect.yieldNow
+                // A control character would break the header's lines; patch readers take a quoted name.
+                const name = /[\t\r\n]/.test(row.file) ? JSON.stringify(row.file) : row.file
                 // An empty header writes a tab after the file name. The web app takes a patch with it for the whole
                 // file, which only an added or deleted file's patch is.
                 const header = row.status === "modified" ? undefined : ""
-                const text = formatPatch(
-                  structuredPatch(row.file, row.file, before, after, header, header, { context: contextLines }),
-                )
-                const bytes = Buffer.byteLength(text)
+                const head = { oldFileName: name, newFileName: name, oldHeader: header, newHeader: header, hunks: [] }
+                const result = yield* Effect.gen(function* () {
+                  if (diffedByGit(row)) {
+                    const hunks = yield* gitHunks(row)
+                    return hunks && formatPatch(head) + hunks
+                  }
+                  const hit = text?.get(row.file) ?? { before: "", after: "" }
+                  const [before, after] = text ? [hit.before, hit.after] : yield* show(row)
+                  return formatPatch(
+                    structuredPatch(name, name, before, after, header, header, { context: contextLines }),
+                  )
+                })
+                // Its stored form is never smaller, and making that takes long for a huge line.
+                if (!result || Buffer.byteLength(result) > left) return ""
+                const bytes = patchBytes(result)
                 if (bytes > left) return ""
                 left -= bytes
-                return text
-              }
+                return result
+              })
 
               for (let i = 0; i < rows.length; i += step) {
                 const run = rows.slice(i, i + step)
-                const text = yield* load(run)
+                const text = yield* load(run.filter((row) => fits(row) && !diffedByGit(row)))
 
                 for (const row of run) {
-                  const hit = text?.get(row.file) ?? { before: "", after: "" }
-                  const [before, after] = row.binary ? ["", ""] : text ? [hit.before, hit.after] : yield* show(row)
                   result.push({
                     file: row.file,
-                    patch: row.binary ? "" : patch(row, before, after),
+                    patch: yield* patch(row, text),
                     additions: row.additions,
                     deletions: row.deletions,
                     status: row.status,

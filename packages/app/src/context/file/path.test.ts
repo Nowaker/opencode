@@ -54,6 +54,9 @@ describe("file path helpers", () => {
     expect(unquoteGitPath('"a/\\303\\251.txt"')).toBe("a/\u00e9.txt")
     expect(unquoteGitPath('"plain\\nname"')).toBe("plain\nname")
     expect(unquoteGitPath("a/b/c.ts")).toBe("a/b/c.ts")
+    // Git quotes only a name that needs a backslash, so these quotes are part of the name.
+    expect(unquoteGitPath('"foo"')).toBe('"foo"')
+    expect(unquoteGitPath('"żółw"')).toBe('"żółw"')
   })
 })
 

@@ -507,9 +507,18 @@ export function SessionTurn(
                               </StickyAccordionHeader>
                               <Accordion.Content>
                                 <Show when={shown()}>
-                                  <div data-slot="session-turn-diff-view" data-scrollable>
-                                    <Dynamic component={fileComponent} mode="diff" fileDiff={view.fileDiff} />
-                                  </div>
+                                  <Show
+                                    when={!view.omitted}
+                                    fallback={
+                                      <div class="px-2 py-2 text-12-regular text-text-weak">
+                                        {i18n.t("ui.sessionReview.largeDiff.title")}
+                                      </div>
+                                    }
+                                  >
+                                    <div data-slot="session-turn-diff-view" data-scrollable>
+                                      <Dynamic component={fileComponent} mode="diff" fileDiff={view.fileDiff} />
+                                    </div>
+                                  </Show>
                                 </Show>
                               </Accordion.Content>
                             </Accordion.Item>

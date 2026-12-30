@@ -20,6 +20,8 @@ function unquoteGitPath(input: string) {
   if (!input.startsWith('"')) return input
   if (!input.endsWith('"')) return input
   const body = input.slice(1, -1)
+  // Git quotes a name only when something in it needs a backslash. Without one, the quotes are part of the name.
+  if (!body.includes("\\")) return input
   const bytes: number[] = []
 
   for (let i = 0; i < body.length; i++) {
@@ -107,7 +109,8 @@ function changedLines(patch: string) {
 function sameChanges(stored: readonly Snapshot.FileDiff[] | undefined, next: readonly Snapshot.FileDiff[]) {
   if (isDeepStrictEqual(stored, next)) return true
   if (stored?.length !== next.length) return false
-  const unbounded = stored.reduce((sum, item) => sum + Buffer.byteLength(item.patch ?? ""), 0) > Snapshot.maxPatchBytes
+  const unbounded =
+    stored.reduce((sum, item) => sum + Snapshot.patchBytes(item.patch ?? ""), 0) > Snapshot.maxPatchBytes
   return stored.every((item, index) => {
     const other = next[index]
     if (!isDeepStrictEqual({ ...item, patch: undefined }, { ...other, patch: undefined })) return false
@@ -242,7 +245,9 @@ const layer = Layer.effect(
             )
             if (Option.isNone(current) || current.value.info.role !== "user") return
             const info = current.value.info
-            if (sameChanges(info.summary?.diffs, msgDiffs)) return
+            // Compared as they are: matching an old whole-file patch line by line is too slow to do while this
+            // transaction holds the database, and was done above.
+            if (isDeepStrictEqual(info.summary?.diffs, msgDiffs)) return
             yield* sessions.updateMessage({
               ...info,
               promptOrigin: MessageV2.storedPromptOrigin(info),

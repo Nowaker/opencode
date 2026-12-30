@@ -8,6 +8,7 @@ import {
   SessionReviewV2Sidebar,
 } from "@opencode-ai/session-ui/v2/session-review-v2"
 import { SessionReviewFilePreviewV2 } from "@opencode-ai/session-ui/v2/session-review-file-preview-v2"
+import { normalize } from "@opencode-ai/session-ui/session-diff"
 import { DiffChanges } from "@opencode-ai/ui/v2/diff-changes-v2"
 import type {
   SessionReviewComment,
@@ -100,6 +101,11 @@ export function ReviewPanelV2(props: ReviewPanelV2Props) {
     return source
   })
 
+  const expandable = createMemo(() => {
+    const diff = activeItem()
+    return !diff || loadedDiff.loading || !normalize(diff).fileDiff.isPartial
+  })
+
   const readFile = async (path: string) =>
     sdk()
       .client.file.read({ path })
@@ -137,6 +143,7 @@ export function ReviewPanelV2(props: ReviewPanelV2Props) {
       onDiffStyleChange={props.onDiffStyleChange}
       expandMode={props.state.expandMode()}
       onExpandModeChange={props.state.setExpandMode}
+      expandable={expandable()}
       hasDiffs={diffs().length > 0}
       preview={
         // Key on the file path, not the diff object identity, so refreshed diff data
@@ -150,6 +157,7 @@ export function ReviewPanelV2(props: ReviewPanelV2Props) {
                   diff={diff()}
                   diffStyle={props.diffStyle}
                   expandMode={props.state.expandMode()}
+                  loading={loadedDiff.loading}
                   readFile={readFile}
                   onLineComment={props.onLineComment}
                   onLineCommentUpdate={props.onLineCommentUpdate}
