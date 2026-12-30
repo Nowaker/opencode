@@ -245,6 +245,21 @@ describe("Runner", () => {
     }),
   )
 
+  it.live("a run that waits behind a claimed one is not repeated for the caller it was made for", () =>
+    Effect.gen(function* () {
+      const { runner, aborted, settle } = yield* claimedRun
+      const calls = yield* Ref.make(0)
+      const next = yield* runner
+        .ensureRunning(Ref.updateAndGet(calls, (n) => n + 1).pipe(Effect.map((n) => `run ${n}`)), () => true)
+        .pipe(Effect.forkChild({ startImmediately: true }))
+      yield* Deferred.succeed(settle, undefined)
+      yield* Fiber.join(aborted)
+      expect(yield* Fiber.join(next)).toBe("run 1")
+      expect(yield* Ref.get(calls)).toBe(1)
+      expect(runner.state._tag).toBe("Idle")
+    }),
+  )
+
   it.live("cancel ends the run that waits behind a claimed one", () =>
     Effect.gen(function* () {
       const { runner, aborted, settle } = yield* claimedRun

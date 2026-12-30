@@ -277,8 +277,12 @@ export const make = <A, E = never>(
         switch (st._tag) {
           case "Running": {
             if (st.run.selection.aborted) {
-              const [caller, run] = yield* join(st.run.next ?? (yield* pending(work)), again)
-              return [caller, { _tag: "Running", run: { ...st.run, next: run } }] as const
+              if (!st.run.next) {
+                const next = yield* pending(work)
+                return [awaitDone(next.done), { _tag: "Running", run: { ...st.run, next } }] as const
+              }
+              const [caller, next] = yield* join(st.run.next, again)
+              return [caller, { _tag: "Running", run: { ...st.run, next } }] as const
             }
             const [caller, run] = yield* join(st.run, again)
             return [caller, { _tag: "Running", run }] as const
