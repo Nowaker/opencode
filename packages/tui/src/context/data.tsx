@@ -23,6 +23,7 @@ import { createSimpleContext } from "./helper"
 import { useSDK } from "./sdk"
 import { useEvent } from "./event"
 import { createSignal, onCleanup, onMount } from "solid-js"
+import { createOnDemand } from "../util/on-demand"
 
 type LocationData = {
   agent?: AgentV2Info[]
@@ -121,13 +122,26 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
       },
     }
 
+    // Nobody asks for these lists at the start: building them costs the server seconds. A change reads again only what
+    // was read before.
+    function refreshLoaded(list: "integration" | "model" | "provider", ref?: LocationRef) {
+      if (store.location[locationKey(ref ?? defaultLocation())]?.[list]) return result.location[list].refresh(ref)
+    }
+
+    // A list can arrive for a folder that has no entry yet. It is stored as an object, which Solid merges into the entry
+    // or stores as a new one; by path it throws without an entry. The answer to a request without a folder also says
+    // which one is the default.
+    function storeLists(ref: LocationRef | undefined, location: LocationRef, lists: LocationData) {
+      setStore("location", locationKey(location), lists)
+      if (!ref) setDefaultLocation({ directory: location.directory, workspaceID: location.workspaceID })
+    }
+
+    const defaultReferences = createOnDemand(() => result.location.reference.refresh())
+
     function handleEvent(event: V2Event) {
       switch (event.type) {
         case "catalog.updated":
-          void Promise.all([
-            result.location.model.refresh(event.location),
-            result.location.provider.refresh(event.location),
-          ])
+          void Promise.all([refreshLoaded("model", event.location), refreshLoaded("provider", event.location)])
           break
         case "session.next.agent.switched":
           message.update(event.data.sessionID, (draft) => {
@@ -390,13 +404,13 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
           })
           break
         case "reference.updated":
-          void result.location.reference.refresh()
+          void defaultReferences.changed()
           break
         case "integration.updated":
           void Promise.all([
-            result.location.integration.refresh(event.location),
-            result.location.model.refresh(event.location),
-            result.location.provider.refresh(event.location),
+            refreshLoaded("integration", event.location),
+            refreshLoaded("model", event.location),
+            refreshLoaded("provider", event.location),
           ])
           break
       }
@@ -461,18 +475,13 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
           },
         },
       },
-      // A list can arrive before `refresh` below has made its folder's entry, or for a folder nobody refreshed. Each is
-      // stored as an object, which Solid merges into the entry or stores as a new one; by path it throws without an entry.
       location: {
         default() {
           return defaultLocation()
         },
         async refresh(ref?: LocationRef) {
           const response = await sdk.client.v2.location.get({ location: locationQuery(ref) }, { throwOnError: true })
-          const location = response.data
-          const key = locationKey(location)
-          if (!store.location[key]) setStore("location", key, {})
-          if (!ref) setDefaultLocation({ directory: location.directory, workspaceID: location.workspaceID })
+          storeLists(ref, response.data, {})
         },
         agent: {
           list(location?: LocationRef) {
@@ -480,8 +489,7 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
           },
           async refresh(ref?: LocationRef) {
             const result = await sdk.client.v2.agent.list({ location: locationQuery(ref) }, { throwOnError: true })
-            const key = locationKey(result.data.location)
-            setStore("location", key, { agent: result.data.data })
+            storeLists(ref, result.data.location, { agent: result.data.data })
           },
         },
         command: {
@@ -490,8 +498,7 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
           },
           async refresh(ref?: LocationRef) {
             const result = await sdk.client.v2.command.list({ location: locationQuery(ref) }, { throwOnError: true })
-            const key = locationKey(result.data.location)
-            setStore("location", key, { command: result.data.data })
+            storeLists(ref, result.data.location, { command: result.data.data })
           },
         },
         integration: {
@@ -503,8 +510,7 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
               { location: locationQuery(ref) },
               { throwOnError: true },
             )
-            const key = locationKey(result.data.location)
-            setStore("location", key, { integration: result.data.data })
+            storeLists(ref, result.data.location, { integration: result.data.data })
           },
         },
         model: {
@@ -513,8 +519,7 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
           },
           async refresh(ref?: LocationRef) {
             const result = await sdk.client.v2.model.list({ location: locationQuery(ref) }, { throwOnError: true })
-            const key = locationKey(result.data.location)
-            setStore("location", key, { model: result.data.data })
+            storeLists(ref, result.data.location, { model: result.data.data })
           },
         },
         provider: {
@@ -523,18 +528,19 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
           },
           async refresh(ref?: LocationRef) {
             const result = await sdk.client.v2.provider.list({ location: locationQuery(ref) }, { throwOnError: true })
-            const key = locationKey(result.data.location)
-            setStore("location", key, { provider: result.data.data })
+            storeLists(ref, result.data.location, { provider: result.data.data })
           },
         },
         reference: {
           list(location?: LocationRef) {
             return store.location[locationKey(location ?? defaultLocation())]?.reference
           },
+          // Those of the default folder, for the `@` menu.
+          load: defaultReferences.load,
+          status: defaultReferences.status,
           async refresh(ref?: LocationRef) {
             const result = await sdk.client.v2.reference.list({ location: locationQuery(ref) }, { throwOnError: true })
-            const key = locationKey(result.data.location)
-            setStore("location", key, { reference: result.data.data })
+            storeLists(ref, result.data.location, { reference: result.data.data })
           },
         },
         skill: {
@@ -543,28 +549,11 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
           },
           async refresh(ref?: LocationRef) {
             const result = await sdk.client.v2.skill.list({ location: locationQuery(ref) }, { throwOnError: true })
-            const key = locationKey(result.data.location)
-            setStore("location", key, { skill: result.data.data })
+            storeLists(ref, result.data.location, { skill: result.data.data })
           },
         },
       },
     }
-
-    onMount(() => {
-      void Promise.allSettled([
-        result.location.refresh(),
-        result.location.agent.refresh(),
-        result.location.integration.refresh(),
-        result.location.model.refresh(),
-        result.location.provider.refresh(),
-        result.location.reference.refresh(),
-        result.location.command.refresh(),
-        result.location.skill.refresh(),
-      ]).then((settled) => {
-        for (const failure of settled.filter((item) => item.status === "rejected"))
-          console.error("Failed to refresh default location data", failure.reason)
-      })
-    })
 
     return result
   },
