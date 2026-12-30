@@ -230,6 +230,16 @@ function remoteCost(input: NonNullable<(typeof ConfigProviderV1.Model.Type)["cos
     output: input.output,
     cache: { read: input.cache_read ?? 0, write: input.cache_write ?? 0 },
   }
+  if (input.tiers?.length)
+    return [
+      base,
+      ...input.tiers.map((item) => ({
+        tier: item.tier,
+        input: item.input,
+        output: item.output,
+        cache: { read: item.cache_read ?? 0, write: item.cache_write ?? 0 },
+      })),
+    ]
   if (!input.context_over_200k) return [base]
   return [
     base,

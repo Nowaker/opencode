@@ -180,7 +180,13 @@ describe("OpencodePlugin", () => {
                           modalities: { input: ["text", "image"], output: ["text"] },
                           options: { apiKey: "model-secret", temperature: 0.5 },
                           variants: { high: { apiKey: "variant-secret", temperature: 0.2 } },
-                          cost: { input: 1, output: 2, cache_read: 0.1 },
+                          cost: {
+                            input: 1,
+                            output: 2,
+                            cache_read: 0.1,
+                            tiers: [{ input: 2, output: 3, tier: { type: "context", size: 272_000 } }],
+                            context_over_200k: { input: 2, output: 3 },
+                          },
                           limit: { context: 1000, output: 100 },
                         },
                         disabled: { name: "Disabled", status: "deprecated" },
@@ -237,7 +243,10 @@ describe("OpencodePlugin", () => {
             name: "Remote Model",
             family: "remote",
             capabilities: { tools: true, input: ["text", "image"], output: ["text"] },
-            cost: [{ input: 1, output: 2, cache: { read: 0.1, write: 0 } }],
+            cost: [
+              { input: 1, output: 2, cache: { read: 0.1, write: 0 } },
+              { tier: { type: "context", size: 272_000 }, input: 2, output: 3, cache: { read: 0, write: 0 } },
+            ],
             limit: { context: 1000, output: 100 },
           })
           expect(model.request.body).toEqual({ custom: "value", temperature: 0.5 })

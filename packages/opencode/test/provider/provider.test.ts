@@ -1414,6 +1414,8 @@ it.instance(
     expect(cost("flat", 300_000)).toBe(0.3)
     expect(cost("long", 200_000)).toBe(0.2)
     expect(cost("long", 300_000)).toBe(0.9)
+    expect(cost("tiered", 250_000)).toBe(0.25)
+    expect(cost("tiered", 300_000)).toBe(0.6)
   }),
   {
     config: {
@@ -1424,6 +1426,15 @@ it.instance(
             renamed: { id: "gpt-5.4" },
             flat: { id: "gpt-5.4", cost: { input: 1, output: 2 } },
             long: { id: "gpt-5.4", cost: { input: 1, output: 2, context_over_200k: { input: 3, output: 4 } } },
+            tiered: {
+              id: "gpt-5.4",
+              cost: {
+                input: 1,
+                output: 2,
+                tiers: [{ input: 2, output: 3, tier: { type: "context", size: 272_000 } }],
+                context_over_200k: { input: 2, output: 3 },
+              },
+            },
           },
         },
       },

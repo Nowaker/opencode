@@ -87,6 +87,23 @@ describe("Config", () => {
     }),
   )
 
+  it.effect("migrates the tiers of a v1 price, which stand above its over-200k rates", () =>
+    Effect.sync(() => {
+      const long = { input: 2, output: 3 }
+      const prices = (cost: object) =>
+        ConfigMigrateV1.migrate({ provider: { acme: { models: { m: { cost: { input: 1, output: 2, ...cost } } } } } })
+          .providers?.acme?.models?.m?.cost
+      const tiers = [{ ...long, tier: { type: "context" as const, size: 272_000 } }]
+
+      expect(prices({ tiers, context_over_200k: long })).toMatchObject([{ input: 1 }, tiers[0]])
+      expect(prices({ tiers, context_over_200k: long })).toHaveLength(2)
+      expect(prices({ context_over_200k: long })).toMatchObject([
+        { input: 1 },
+        { ...long, tier: { type: "context", size: 200_000 } },
+      ])
+    }),
+  )
+
   it.effect("migrates v1 provider setup options into AISDK settings", () =>
     Effect.sync(() => {
       const migrated = ConfigMigrateV1.migrate({

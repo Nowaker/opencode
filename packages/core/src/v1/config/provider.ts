@@ -50,6 +50,20 @@ export const Model = Schema.Struct({
       output: Schema.Finite,
       cache_read: Schema.optional(Schema.Finite),
       cache_write: Schema.optional(Schema.Finite),
+      tiers: Schema.optional(
+        Schema.Array(
+          Schema.Struct({
+            input: Schema.Finite,
+            output: Schema.Finite,
+            cache_read: Schema.optional(Schema.Finite),
+            cache_write: Schema.optional(Schema.Finite),
+            tier: Schema.Struct({ type: Schema.Literal("context"), size: Schema.Int }),
+          }),
+        ).annotate({
+          description:
+            "Prices of a whole request with more input tokens than the tier's size. With tiers, context_over_200k is not used",
+        }),
+      ),
       context_over_200k: Schema.optional(
         Schema.Struct({
           input: Schema.Finite,

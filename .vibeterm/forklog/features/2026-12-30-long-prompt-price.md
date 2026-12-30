@@ -23,12 +23,12 @@ From `ses_d63d4bd4cffe1wuhnRs1HsBQAu`, 2026-12-30:
 
 - `gpt-6.2-sol-ultrafast` and `gpt-6.2-astra-ultrafast`, which the catalog lists without a price, cost what OpenAI's page says: 3 times the model's price through February 28, 2027, 6 times from March 1, Pacific time. Before, they cost what the regular model costs.
 - A model that a config only renames or adjusts keeps the catalog's rates for long prompts. A price in the config replaces the catalog's as a whole, and its `context_over_200k` now counts. OpenCode v2 does the same (`packages/core/src/config/plugin/provider.ts`).
+- A price in the config can have `tiers`, as in the catalog. Before, a config file lost them without a word, and only a plugin that changes the loaded config could set them, as Vibeterm's generated providers do.
 
 ## Non-goals
 
 - Costs already stored.
 - A mode the catalog gives no price, other than the two ultrafast ones below. It is priced as the regular model.
-- Tiers in a config's own price. The config format has only `context_over_200k`.
 
 ## Rationale and constraints
 
@@ -45,6 +45,7 @@ From `ses_d63d4bd4cffe1wuhnRs1HsBQAu`, 2026-12-30:
 
 | "ultrafast on GPT-6.2 has OpenAI's price" | 2026-12-30 | The price of the two ultrafast models, until the catalog lists one | `unlistedModeCost` in `packages/core/src/models-dev.ts` |
 | "a config that names no price keeps the long-prompt rates" | 2026-12-30 | The config merge keeps or replaces the whole price | `cost` of `parsedModel` in `packages/opencode/src/provider/provider.ts` |
+| "a price in the config can have tiers" | 2026-12-30 | `tiers` in the config's price, for v1, its migration to v2 and OpenCode's remote config | `cost` in `packages/core/src/v1/config/provider.ts`; `costs` in `v1/config/migrate.ts`; `remoteCost` in `plugin/provider/opencode.ts` |
 
 ## Verification
 
@@ -54,6 +55,7 @@ From `ses_d63d4bd4cffe1wuhnRs1HsBQAu`, 2026-12-30:
 - Manual surface: none yet. No prompt above 200,000 tokens was sent to a model for this.
 
 - After the two later commits: `packages/core` `test/models.test.ts` 11 pass and `test/plugin/models-dev.test.ts` 2 pass, `test/provider/provider.test.ts` 140 pass, `test/session/compaction.test.ts` 92 pass, 1 skip. The three new tests failed before.
+- With `tiers` in the config: `packages/core` `config/config`, `config/provider` and `plugin/provider-opencode` 31 pass, `test/provider/provider.test.ts` 140 pass. The three changed or new expectations failed before. Vibeterm's `openai-unrestricted`, written to a config file by its generator, cost the same as `openai` for 77 of 79 models at 100,000, 250,000 and 300,000 tokens; the two others are ultrafast on GPT-6.2.
 
 ## Current maintenance notes
 
