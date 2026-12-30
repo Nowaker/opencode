@@ -27,7 +27,7 @@ From the cluster coordinator `ses_db3847fb5ffejnoEK26vSvBe4c`: undo has to work 
 ## Non-goals
 
 - No stored patch is rewritten.
-- Redo does not look at stored paths one by one: it writes the snapshot from before the undo back, within the session's folder.
+- Redo does not look at stored paths one by one: it writes the snapshot from before the undo back, within the session's folder. Only when that folder changed since the undo does it also look at the undone files outside it.
 
 ## Rationale and constraints
 
@@ -57,9 +57,12 @@ From the cluster coordinator `ses_db3847fb5ffejnoEK26vSvBe4c`: undo has to work 
   - A file that is as in the snapshot of the first undone patch that lists it is undo's own work and not saved again. The comparison uses the blob id without git's filters. If that differs, the file is compared with what git writes for the blob, so line endings alone are no edit.
   - Only the undone part counts. An undo can begin in the middle of a message, and the patches before that point say nothing about what undo left.
   - The whole-snapshot comparison is limited to the session's folder. The store's index can hold the whole project, from another session.
-  - `read-tree` removes the current file before it finds that a blob is missing. The blobs are looked up first, and a file without one stays.
+  - A session can be moved to another folder of the project between undo and redo. The undone files outside its present folder are put back too. One that was edited since is left alone and named, and that does not keep the undo open.
+  - `read-tree` removes the current file before it finds that a blob is missing. The blobs are looked up first, by id because a name can have a line break, and a file without one stays.
+  - An undo to another message, which a redo of one of several prompts is too, says when the files undone before could not all be put back first.
 - A redo that did not bring back everything keeps the undo open while another try can help, and says so. When the snapshot itself is gone it cannot, so redo brings back the messages and says that the files stay.
-- `opencode recover --delete` names every undo it deletes. With `--project` it leaves those younger than a minute, because an undo saves its files right before it removes them.
+- `opencode recover --delete` names every undo it deletes. With `--project` it leaves one that has not finished, which its record tells. One that was broken off never finishes, so that counts for a day only.
+- `git check-ignore` refuses all names when one lies behind a link. For what is shown, such as the undo diff, the others are asked for again. What undo may delete needs an answer for every name.
 - Files too large for a snapshot are listed in `opencode-oversized` in the snapshot store. It only grows.
 - git refuses to add a path behind a link, and with it every other path of the same call. So files that have a link in place of a folder above them leave the snapshot index before anything is added. The link itself is recorded as a new file.
   - `read-tree --reset` keeps what the index knows of equal files, so they are not rewritten and keep their change time.
@@ -92,6 +95,12 @@ From the cluster coordinator `ses_db3847fb5ffejnoEK26vSvBe4c`: undo has to work 
 | `3120e231d5` | 2026-12-29 | Leave the content of ignored files out of the undo diff | `withoutContent` in `packages/opencode/src/snapshot/index.ts` |
 | `429a82d995` | 2026-12-29 | Keep a file that was once too large for a snapshot | `oversized` in `packages/opencode/src/snapshot/index.ts` and `revertFiles` |
 | `e198e8c94b` | 2026-12-29 | A link in place of a folder no longer stops the snapshots | `behindLinks` and `unlist` in `packages/opencode/src/snapshot/index.ts` |
+| `b197ee886b` | 2026-12-29 | A line break in one name no longer turns off the check for missing content | `missingContent` and `blobs` in `packages/opencode/src/snapshot/revert.ts` |
+| `aeccfc1f4e` | 2026-12-29 | A redo of one of several prompts says when git put no file back | `unfinished` in `packages/opencode/src/session/revert.ts`; `before` in `revert` in `packages/opencode/src/snapshot/index.ts` |
+| `a3b4f42f4c` | 2026-12-29 | Redo brings back files outside the session's present folder | `undoneElsewhere` in `packages/opencode/src/snapshot/revert.ts` |
+| `076dd04b73` | 2026-12-29 | The undo diff leaks no ignored content through links or colours | `ignoredShown` and `diff` in `packages/opencode/src/snapshot/index.ts` |
+| `43c19c877c` | 2026-12-29 | `recover --delete --project` leaves an undo that has not finished | `finished` and `mayGoOn` in `packages/opencode/src/snapshot/removed.ts` |
+| `c19bef9b1e` | 2026-12-29 | A saved undo goes by its folder, not by the id in its record | `read` in `packages/opencode/src/snapshot/removed.ts` |
 
 ## Verification
 
@@ -155,6 +164,8 @@ Other:
 - Patches stored before `dc3a2cc9de` still have `/` for a backslash in a name.
 - Between the last check of a folder and the deletion, another process can still swap that folder for a link.
 - An undo from a step on whose message has no text or tool before that point takes back the messages of the whole prompt, but only the files from that step on. Redo then reports undo's own version as an edit and saves it.
+- When snapshots are switched off between two undos, the second runs without one, as any undo with snapshots off. `opencode recover` has what it removed, but redo cannot bring the files back.
+- Redo does not notice when only the mode of a file was changed since the undo, and sets it back.
 - Not run on Windows.
 
 ## Timeline
@@ -162,6 +173,7 @@ Other:
 - 2026-12-23 [`ses_d6592fd18ffelC1AL9Kxpn221f`](../sessions/2026-12-23-undo-keeps-unclear-files.md) - introduced.
 - 2026-12-29 the same session - redo no longer loses files, and saved undos can be deleted.
 - 2026-12-29 the same session - snapshots go on while a link stands in place of a folder.
+- 2026-12-29 the same session - what two outside reviews of the redo and undo changes found.
 
 ## Current maintenance notes
 
