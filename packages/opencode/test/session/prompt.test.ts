@@ -9844,6 +9844,44 @@ it.instance("a person's Stop right after a program's abort still marks the turn 
   30_000,
 )
 
+it.instance("a /compact sent after a person's Stop is not marked with it, though the clock was set back and the Stop still stores its marks", () =>
+  Effect.gen(function* () {
+    const { prompt, compaction, sessions, sessionID, release, turn } = yield* heldBetweenSteps({}, true)
+    const background = yield* BackgroundJob.Service
+    const listed = yield* Effect.acquireRelease(
+      Effect.sync(() => spyOn(background, "list")),
+      (spy) => Effect.sync(() => spy.mockRestore()),
+    )
+    // The run reads its history for the marks of the abort, then the Stop reads it for its own.
+    const [abortReads, abortGoes, stopReads, stopGoes] = yield* Effect.all(Array.from({ length: 4 }, () => Deferred.make<void>()))
+    const original = MessageV2.filterCompactedEffect
+    const held = (reads: Deferred.Deferred<void>, goes: Deferred.Deferred<void>) => (id: SessionID) =>
+      Deferred.succeed(reads, undefined).pipe(Effect.andThen(Deferred.await(goes)), Effect.andThen(original(id)))
+    yield* Effect.acquireRelease(
+      Effect.sync(() => spyOn(MessageV2, "filterCompactedEffect")
+        .mockImplementationOnce(held(abortReads, abortGoes)).mockImplementationOnce(held(stopReads, stopGoes))),
+      (spy) => Effect.sync(() => spy.mockRestore()),
+    )
+    const abort = yield* prompt.cancel(sessionID, { requester: "api" }).pipe(Effect.forkChild)
+    yield* pollWithTimeout(Effect.sync(() => listed.mock.calls.length > 0 || undefined), "the abort never began")
+    yield* Deferred.succeed(release, undefined)
+    yield* Effect.gen(function* () {
+      yield* awaitWithTimeout(Deferred.await(abortReads), "the abort never stored its marks", "10 seconds")
+      const before = listed.mock.calls.length
+      const stop = yield* prompt.cancel(sessionID, { requester: "tui", endsTurn: true }).pipe(Effect.forkChild)
+      yield* pollWithTimeout(Effect.sync(() => listed.mock.calls.length > before || undefined), "the Stop never began")
+      yield* Deferred.succeed(abortGoes, undefined)
+      yield* awaitWithTimeout(Deferred.await(stopReads), "the Stop never stored its marks", "10 seconds")
+      yield* compaction.create({ sessionID, agent: "build", model: ref, auto: false })
+      yield* Deferred.succeed(stopGoes, undefined)
+      yield* Effect.all([Fiber.join(abort), Fiber.join(stop), Fiber.await(turn)])
+    }).pipe(Effect.ensuring(Effect.forEach([abortGoes, stopGoes], (go) => Deferred.succeed(go, undefined))))
+    const request = (yield* sessions.messages({ sessionID })).find(({ parts }) => parts.some((part) => part.type === "compaction"))
+    expect(request?.parts.map((part) => part.type)).toEqual(["compaction"])
+  }),
+  30_000,
+)
+
 // Stop, a new prompt, and Stop again while the first run still closes its step: the marks of the second Stop are for that
 // step too, and what the first run stored can land between their read and their write.
 for (const [name, change] of [
