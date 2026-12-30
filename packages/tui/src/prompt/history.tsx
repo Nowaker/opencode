@@ -105,8 +105,9 @@ export const { use: usePromptHistory, provider: PromptHistoryProvider } = create
       const lines = retainPromptHistory([...saved, ...unwrap(store.history).filter((entry) => !known.has(JSON.stringify(entry)))], scope())
       setStore("history", lines)
 
-      // Rewrite valid retained entries to self-heal corruption and enforce the limit.
-      if (lines.length > 0) writeText(historyPath, serialize(lines)).catch(() => {})
+      // Rewrite valid retained entries to self-heal corruption and enforce the limit. A read that failed or gave nothing
+      // says nothing about the file: it must not be replaced with what was sent since.
+      if (saved.length > 0) writeText(historyPath, serialize(lines)).catch(() => {})
     })
 
     const [store, setStore] = createStore({

@@ -1,4 +1,4 @@
-import { expect, setDefaultTimeout, test } from "bun:test"
+import { expect, setDefaultTimeout, spyOn, test } from "bun:test"
 import type { TuiPluginApi } from "@opencode-ai/plugin/tui"
 import { wait, withPrompt } from "../fixture/prompt-app"
 import { json } from "../fixture/tui-sdk"
@@ -313,4 +313,64 @@ test("--prompt for a subagent's session, whose screen has no prompt, waits on th
       await wait(() => api.route.current.name === "session")
     },
   })
+})
+
+test("--prompt with --session is in the box after another prompt was sent while the session loaded", async () => {
+  const run = launch()
+  const history = Promise.withResolvers<void>()
+  await withPrompt(async (rig) => {
+    for (const char of "mine") await rig.press(char)
+    await rig.press("\r")
+    await wait(() => run.sends.length > 0)
+    expect(await rig.settle()).toContain("was not sent. It is in")
+    expect(rig.text()).toBe("say hello")
+    history.resolve()
+    await rig.settle()
+    expect([rig.text(), run.sends, run.into]).toEqual(["say hello", ["mine"], [opened]])
+  }, {
+    prompt: "say hello", args: { sessionID: opened }, starting: async () => run.load(),
+    async fetch(url, request) {
+      if (request.method === "GET" && url.pathname === `/session/${opened}/message`) await history.promise
+      return run.fetch(url, request)
+    },
+  })
+})
+
+const line = (input: string) => JSON.stringify({ input, parts: [] }) + "\n"
+
+test.each([
+  { read: "what the file holds", answer: (file: string) => file, recalled: ["say hello", "second", "first"] },
+  { read: "nothing, although the file has a history", answer: () => "", recalled: ["say hello"] },
+])("a prompt sent before the history was read stays, and so does the file, when the read gives $read", async ({ answer, recalled }) => {
+  const persistence = await import("../../src/util/persistence")
+  const before = line("first") + line("second")
+  const release = Promise.withResolvers<void>()
+  let path = ""
+  const read = spyOn(persistence, "readText").mockImplementation(async (file) => {
+    if (!file.endsWith("prompt-history.jsonl")) return Bun.file(file).text()
+    if (path) return Bun.file(file).text()
+    path = file
+    await Bun.write(file, before)
+    await release.promise
+    return answer(before)
+  })
+  const run = launch()
+  try {
+    await withPrompt(async (rig) => {
+      await wait(() => run.sends.length > 0)
+      const saved = () => Bun.file(path).text()
+      while (!(await saved()).includes("say hello")) await Bun.sleep(5)
+      await wait(() => inSession(rig.api, sessionID))
+      release.resolve()
+      await rig.settle()
+      await home(rig.api)
+      for (const text of recalled) {
+        await rig.press("\x1b[A")
+        expect(rig.text()).toBe(text)
+      }
+      expect((await saved()).split("\n").filter(Boolean).map((entry) => JSON.parse(entry).input)).toEqual(["first", "second", "say hello"])
+    }, { prompt: "say hello", fetch: run.fetch, starting: async () => run.load() })
+  } finally {
+    read.mockRestore()
+  }
 })
