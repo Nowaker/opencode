@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `new-session-title` (on `1ee2b793b9`)
 - First local commit: `4bf02c21b3`
-- Current local commit(s): `4bf02c21b3`, `1e59c37999`, `6b28c34c0b`
+- Current local commit(s): `4bf02c21b3`, `1e59c37999`, `6b28c34c0b`, `88503d1734`, `392014015e`
 - Upstream base when introduced: `006d837c50`
 - Last checked against upstream: `006d837c50`
 
@@ -25,6 +25,8 @@
 - `home.session_title`, off by default; Vibeterm turns it on.
 - The engine says which model writes the title, by the code it runs after a first prompt, so the field cannot show another one. The same code generates a title without a session.
 - A model picked in the field is for that one title. When the field stays empty it goes with the new session as `metadata.titleModel`, because another process may run the first prompt. **Make default** writes `agent.title.model`, not `small_model`, which has other uses.
+- **Make default** writes nothing while a session of the same engine works: saving the global config disposes every instance, and with it the running turns.
+- An error the provider sends as a stream event (native runtime) fails a title asked for with **Generate now**, but after a first prompt it still leaves the prompt's first line as the title.
 - `ctrl+g` makes a model the default, not `ctrl+s`: Vibeterm stars the session with that key before OpenCode sees it.
 - The prompt never gives up a row: the logo goes first, then the field, whose text is kept and still sent.
 - The field's bar is `│`. Vibeterm finds the prompt on the screen by its `┃`.
@@ -37,6 +39,8 @@
 | `4bf02c21b3` | 2026-12-29 | `GET /session-title/model`, `POST /session-title/generate`, `titleModel` on `POST /session`, `session.title.generate.v1` in `/global/health` | `packages/opencode/src/session/title-generation.ts`, used by `ensureTitle` in `session/prompt.ts` |
 | `1e59c37999` | 2026-12-29 | the field, its model list, the instant screen, the startup draft and `api.prompt` | `packages/tui/src/component/prompt/session-title.tsx`; `sessionTitleFits` and `sessionTitleEnd` in `src/layout.ts`; `paintSessionTitle` in `src/instant/frame.ts` |
 | `6b28c34c0b` | 2026-12-29 | docs | `packages/web/src/content/docs/tui.mdx`, "Session title" |
+| `88503d1734` | 2026-12-30 | a provider error after the first prompt falls back to the prompt's first line | `strict` in `title-generation.ts` |
+| `392014015e` | 2026-12-30 | Make default writes nothing while a session works; a session's prompt leaves the home title alone | `makeDefault` in `component/dialog-session-title-model.tsx`; `kept` in `component/prompt/session-title.tsx` |
 
 ## Verification
 
