@@ -111,9 +111,11 @@ export function parseStreamError(input: unknown): ParsedStreamError | undefined 
   if (!body) return
 
   const responseBody = JSON.stringify(body)
-  if (body.type !== "error") return
+  // The Responses API reports a failure in either event.
+  if (body.type !== "error" && body.type !== "response.failed") return
+  const error = body.type === "error" ? body.error : body.response?.error
 
-  switch (body?.error?.code) {
+  switch (error?.code) {
     case "context_length_exceeded":
       return {
         type: "context_overflow",
@@ -137,14 +139,14 @@ export function parseStreamError(input: unknown): ParsedStreamError | undefined 
     case "invalid_prompt":
       return {
         type: "api_error",
-        message: typeof body?.error?.message === "string" ? body?.error?.message : "Invalid prompt.",
+        message: typeof error?.message === "string" ? error.message : "Invalid prompt.",
         isRetryable: false,
         responseBody,
       }
     case "cyber_policy":
       return {
         type: "api_error",
-        message: typeof body?.error?.message === "string" ? body.error.message : "Refused by the safety filter.",
+        message: typeof error?.message === "string" ? error.message : "Refused by the safety filter.",
         isRetryable: false,
         responseBody,
       }
@@ -152,7 +154,7 @@ export function parseStreamError(input: unknown): ParsedStreamError | undefined 
     case "server_error":
       return {
         type: "api_error",
-        message: typeof body?.error?.message === "string" ? body?.error?.message : "Server error.",
+        message: typeof error?.message === "string" ? error.message : "Server error.",
         isRetryable: true,
         responseBody,
       }
@@ -160,7 +162,7 @@ export function parseStreamError(input: unknown): ParsedStreamError | undefined 
 
   return {
     type: "api_error",
-    message: typeof body?.error?.message === "string" ? body.error.message : "Server error.",
+    message: typeof error?.message === "string" ? error.message : "Server error.",
     isRetryable: true,
     responseBody,
   }

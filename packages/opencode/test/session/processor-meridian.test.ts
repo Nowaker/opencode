@@ -248,20 +248,29 @@ const refusedByFilter = { code: "cyber_policy", message: "flagged" }
 for (const event of [
   { type: "error", sequence_number: 500, error: { type: "invalid_request", ...refusedByFilter, param: null } },
   { type: "response.failed", sequence_number: 500, response: { id: "resp_500", status: "failed", error: refusedByFilter } },
-]) {
-  it.live(`sends a request ChatGPT's safety filter refused once, as ${event.type}`, () =>
+]) for (const begun of [false, true]) {
+  it.live(`sends a request ChatGPT's safety filter refused once, as ${event.type}${begun ? " after the reply has begun" : ""}`, () =>
     Effect.gen(function* () {
       let requests = 0
       const server = yield* serve((request) => {
         if (request.method === "GET") return Response.json({ data: [{ id: wireChatgpt }] })
         // Another try would end here at once.
         if (++requests > 1) return Response.json({ error: { message: "no second request" } }, { status: 400 })
-        return new Response(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`, { headers: { "content-type": "text/event-stream" } })
+        const item = { type: "message", id: "msg_begun", phase: "final_answer" }
+        const events = [
+          ...(begun ? [
+            { type: "response.created", response: { id: "resp_500", created_at: 1, model: wireChatgpt } },
+            { type: "response.output_item.added", output_index: 0, item },
+            { type: "response.output_text.delta", item_id: item.id, delta: "begun" },
+          ] : []),
+          event,
+        ]
+        return new Response(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } })
       })
       const { handle, result, errors } = yield* provideTmpdirInstance((dir) => attempt(dir, chatgpt), fixture(server.url, chatgpt))
       expect(requests).toBe(1)
       expect(result).toBe("stop")
-      expect(handle.message.error).toMatchObject({ name: "APIError", data: { isRetryable: false } })
+      expect(handle.message.error).toMatchObject({ name: "APIError", data: { message: "flagged", isRetryable: false } })
       expect(JSON.stringify(handle.message.error)).toContain("cyber_policy")
       expect(errors).toHaveLength(1)
     }),

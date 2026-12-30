@@ -2056,21 +2056,21 @@ describe("session.message-v2.boundImages", () => {
 
 describe("session.message-v2.fromError", () => {
   test("serializes context_length_exceeded as ContextOverflowError", () => {
-    const input = {
-      type: "error",
-      error: {
-        code: "context_length_exceeded",
-      },
-    }
-    const result = MessageV2.fromError(input, { providerID })
+    const error = { code: "context_length_exceeded" }
+    for (const input of [
+      { type: "error", error },
+      { type: "response.failed", response: { status: "failed", error } },
+    ]) {
+      const result = MessageV2.fromError(input, { providerID })
 
-    expect(result).toStrictEqual({
-      name: "ContextOverflowError",
-      data: {
-        message: "Input exceeds context window of this model",
-        responseBody: JSON.stringify(input),
-      },
-    })
+      expect(result).toStrictEqual({
+        name: "ContextOverflowError",
+        data: {
+          message: "Input exceeds context window of this model",
+          responseBody: JSON.stringify(input),
+        },
+      })
+    }
   })
 
   test("serializes response error codes", () => {
@@ -2094,23 +2094,25 @@ describe("session.message-v2.fromError", () => {
     ]
 
     cases.forEach((item) => {
-      const input = {
-        type: "error",
-        error: {
-          code: item.code,
-          message: item.code === "invalid_prompt" || item.code === "cyber_policy" ? item.message : undefined,
-        },
+      const error = {
+        code: item.code,
+        message: item.code === "invalid_prompt" || item.code === "cyber_policy" ? item.message : undefined,
       }
-      const result = MessageV2.fromError(input, { providerID })
+      for (const input of [
+        { type: "error", error },
+        { type: "response.failed", response: { status: "failed", error } },
+      ]) {
+        const result = MessageV2.fromError(input, { providerID })
 
-      expect(result).toStrictEqual({
-        name: "APIError",
-        data: {
-          message: item.message,
-          isRetryable: false,
-          responseBody: JSON.stringify(input),
-        },
-      })
+        expect(result).toStrictEqual({
+          name: "APIError",
+          data: {
+            message: item.message,
+            isRetryable: false,
+            responseBody: JSON.stringify(input),
+          },
+        })
+      }
     })
   })
 
