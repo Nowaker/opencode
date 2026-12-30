@@ -12557,6 +12557,8 @@ describe.skipIf(process.platform === "win32")("tool_background", () => {
         const call = yield* held.call("a")
         const [started] = yield* held.moved()
         expect(started).toMatchObject({ reason: "time", tool: "held_change", command: "a" })
+        const job = yield* (yield* BackgroundJob.Service).get(started.id)
+        expect(job?.metadata).toMatchObject({ title: "a", startedAt: started.startedAt })
         expect(started.timeoutMs).toBeGreaterThanOrEqual(60_000)
         yield* turn
         expect(OwnerQuiescence.status().active).toBeGreaterThan(0)

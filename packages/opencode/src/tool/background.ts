@@ -629,6 +629,8 @@ const moveCall = Effect.fn("ToolBackground.move")(function* <A extends Output>(
         callID: call.callID,
         tool: call.tool,
         command: subject.command,
+        title: titleOf(call.args),
+        startedAt,
       },
       canReportCancellation: Effect.sync(() => !Deferred.isDoneUnsafe(outcome)),
       run: follow.pipe(
@@ -735,6 +737,12 @@ const saveAttachment = Effect.fnUntraced(function* (attachment: { readonly mime:
     Effect.catch((error) => Effect.succeed(`Attachment (${attachment.mime}) could not be saved: ${errorMessage(error)}`)),
   )
 })
+
+/** What names a call to a person: its description, or the first text it was given, such as an address. */
+export function titleOf(args: Record<string, unknown>) {
+  const text = [args.description, ...Object.values(args)].find((value) => typeof value === "string" && value.trim())
+  return typeof text === "string" ? oneLine(text) : summary(args)
+}
 
 /** What the call was asked, on one line. */
 function summary(args: Record<string, unknown>) {

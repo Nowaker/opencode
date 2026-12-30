@@ -160,7 +160,7 @@ const startMoved = Effect.fnUntraced(function* (id: string, parent: SessionID) {
     id,
     type: ToolBackground.JOB_TYPE,
     title: "webfetch https://example.com",
-    metadata: { background: true, parentSessionId: parent, tool: "webfetch", command: "https://example.com" },
+    metadata: { background: true, parentSessionId: parent, tool: "webfetch", command: '{"url":"https://example.com","format":"text"}', title: "https://example.com", startedAt: 5_000 },
     run: Effect.never,
   })
 })
@@ -479,16 +479,16 @@ describe("background activity", () => {
     }),
   )
 
-  it.instance("lists any call that moved to the background, under its tool's name, and switches its result", () =>
+  it.instance("lists any call that moved to the background, under its tool's name and since it was made, and switches its result", () =>
     withPlugin(
       choosing,
       Effect.gen(function* () {
         const activity = yield* BackgroundActivity.Service
-        const job = yield* startMoved("job_fetch", sessionID)
+        yield* startMoved("job_fetch", sessionID)
         yield* startMoved("job_elsewhere", other)
 
         expect(yield* activity.list(sessionID)).toEqual([
-          { id: "job_fetch", tool: "webfetch", title: "https://example.com", startedAt: job.started_at, status: "running", wake: "turn" },
+          { id: "job_fetch", tool: "webfetch", title: "https://example.com", startedAt: 5_000, status: "running", wake: "turn" },
         ])
         expect(yield* activity.setWake({ sessionID, id: "job_fetch", wake: "queue" })).toEqual({ wake: "queue", late: false })
         expect(yield* activity.list(sessionID)).toMatchObject([{ id: "job_fetch", wake: "queue" }])
@@ -772,6 +772,29 @@ describe("background activity", () => {
         expect(yield* told).toBe("")
         yield* activity.quiet(sessionID, new Map([["bg_1", "second"], ["bash_1", undefined]]))
         expect(yield* told).toBe("bg_1:queue:true bash_1:queue:true")
+      }),
+    ),
+  )
+
+  it.instance("an owner that fails as it is told of a stop keeps nobody from being told, nor the stop from going on", () =>
+    withPlugin(
+      `export default { id: "owner", async server() {
+        const told = []
+        return {
+          "background.list": async (_, output) => {
+            if (told.length === 0) throw new Error("disk full")
+            output.items.push({ id: "told", tool: "monitor", title: told.join(), startedAt: 5, status: "running", wake: "turn" })
+          },
+          "background.wake": async (input) => {
+            told.push(input.id)
+            if (input.id === "bg_1") throw new Error("disk full")
+          },
+        }
+      } }`,
+      Effect.gen(function* () {
+        const activity = yield* BackgroundActivity.Service
+        yield* activity.quiet(sessionID, new Map([["bg_1", "first"], ["bg_2", undefined]]))
+        expect(yield* activity.list(sessionID)).toMatchObject([{ title: "bg_1,bg_2" }])
       }),
     ),
   )

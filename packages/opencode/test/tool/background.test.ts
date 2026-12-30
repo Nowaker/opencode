@@ -22,6 +22,14 @@ describe("tool.background", () => {
     }),
   )
 
+  it.effect("a call is titled by its description, or the first text it was given", () =>
+    Effect.sync(() => {
+      expect(ToolBackground.titleOf({ url: "https://example.com", format: "text" })).toBe("https://example.com")
+      expect(ToolBackground.titleOf({ prompt: "Read all of it", description: "Read  the\ndocs" })).toBe("Read the docs")
+      expect(ToolBackground.titleOf({ limit: 5, all: true })).toBe('{"limit":5,"all":true}')
+    }),
+  )
+
   it.effect("a stop holds for the calls of its turn until the next one begins, also for one that moves late", () =>
     Effect.sync(() => {
       const session = SessionID.make("ses_marks")

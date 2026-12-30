@@ -199,9 +199,9 @@ const layer = Layer.effect(
           const item: BackgroundActivityEvent.Item = {
             id: job.id,
             tool: (moved && textOf(job.metadata?.tool)) || job.type,
-            title: (moved && textOf(job.metadata?.command)) || (job.title ?? ""),
-            // The job of a command followed again after a restart began with that restart.
-            startedAt: record?.startedAt ?? job.started_at,
+            title: (moved && textOf(job.metadata?.title)) || (job.title ?? ""),
+            // The job of a command followed again after a restart began with that restart, that of another call as it moved.
+            startedAt: record?.startedAt ?? (typeof job.metadata?.startedAt === "number" ? job.metadata.startedAt : job.started_at),
             status: "running",
             // What was chosen before it was told to stop goes out with its end.
             ...(record?.state === "stopping" || record?.state === "ended" ? { wakeFixed: true } : {}),
@@ -293,12 +293,23 @@ const layer = Layer.effect(
     })
 
     const quiet: Interface["quiet"] = Effect.fn("BackgroundActivity.quiet")(function* (sessionID, calls) {
-      const items = calls.values().some((run) => run !== undefined) ? yield* list(sessionID) : []
+      // A turn too many is better than a stop that stops nothing, so whatever fails here is only logged.
+      const items = calls.values().some((run) => run !== undefined)
+        ? yield* list(sessionID).pipe(
+            Effect.catchCause((cause) =>
+              Effect.logWarning("a stop could not list the background items", { sessionID, cause }).pipe(Effect.as([])),
+            ),
+          )
+        : []
       for (const [id, run] of calls) {
         const now = items.find((item) => item.id === id)?.run
         if (run !== undefined && now !== undefined && now !== run) continue
-        if ((yield* jobs.get(id))?.metadata?.parentSessionId === sessionID) yield* Effect.sync(() => ShellJobRecord.keepQuiet(id))
-        yield* plugin.trigger("background.wake", { sessionID, id, wake: "queue", stop: true }, {})
+        yield* Effect.gen(function* () {
+          if ((yield* jobs.get(id))?.metadata?.parentSessionId === sessionID) ShellJobRecord.keepQuiet(id)
+          yield* plugin.trigger("background.wake", { sessionID, id, wake: "queue", stop: true }, {})
+        }).pipe(
+          Effect.catchCause((cause) => Effect.logWarning("the owner of a background item was not told of its stop", { id, cause })),
+        )
       }
     })
 
