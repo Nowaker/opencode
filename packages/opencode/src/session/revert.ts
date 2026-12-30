@@ -251,9 +251,13 @@ const layer = Layer.effect(
         yield* storage.write(["session_diff", input.sessionID], diffs).pipe(Effect.ignore)
         yield* events.publish(Session.Event.Diff, { sessionID: input.sessionID, diff: diffs })
       }
+      // Stopping commands and putting files back takes time. A notice stored meanwhile is no part of what is undone.
+      const newest = all.at(-1)
+      const meanwhile = newest ? (yield* newerThan(input.sessionID, newest.info.id)).map((msg) => msg.info.id) : []
+      const kept = [...(session.revert?.kept ?? []), ...meanwhile]
       yield* sessions.setRevert({
         sessionID: input.sessionID,
-        revert: { ...rev, kept: session.revert?.kept },
+        revert: { ...rev, kept: kept.length ? kept : undefined },
         summary:
           diffs === undefined
             ? undefined
@@ -319,7 +323,8 @@ const layer = Layer.effect(
         yield* report(input.sessionID, "Redo", result)
         if (result.unfinished === "open") {
           // Stored again as it is, so that a client which already shows the undo as gone hears that it is not.
-          yield* sessions.setRevert({ sessionID: input.sessionID, revert: session.revert, summary: session.summary })
+          const still = yield* sessions.get(input.sessionID).pipe(Effect.orDie)
+          if (still.revert) yield* sessions.setRevert({ sessionID: input.sessionID, revert: still.revert, summary: still.summary })
           return yield* sessions.get(input.sessionID).pipe(Effect.orDie)
         }
       }

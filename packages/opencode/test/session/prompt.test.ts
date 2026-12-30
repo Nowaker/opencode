@@ -11934,6 +11934,35 @@ describe.skipIf(process.platform === "win32")("tool_background", () => {
     60_000,
   )
 
+  for (const open of [false, true])
+    it.instance(
+      `${open ? "a further" : "an"} undo keeps a notice stored while it waits for a command to end`,
+      () =>
+        Effect.gen(function* () {
+          const run = yield* keepsWriting("trap '' TERM; ")
+          const prompt = yield* SessionPrompt.Service
+          const note = (text: string) =>
+            prompt
+              .prompt({ sessionID: run.sessionID, agent: "build", model: ref, noReply: true, parts: [{ type: "text", text, synthetic: true }] })
+              .pipe(Effect.map((stored) => stored.info.id))
+          const undo = { sessionID: run.sessionID, messageID: run.asked }
+          const before = open ? (yield* run.revert.revert({ ...undo, files: false }), [yield* note("stored before")]) : []
+          const undoing = yield* run.revert.revert(undo).pipe(Effect.forkChild({ startImmediately: true }))
+          yield* pollWithTimeout(
+            run.jobs.get(run.command.id).pipe(Effect.map((job) => (job?.status === "cancelled" ? true : undefined))),
+            "the command was not told to end",
+          )
+          // The command ignores the first signal, so the undo still waits for it.
+          const meanwhile = yield* note("stored meanwhile")
+          expect(undoing.pollUnsafe()).toBeUndefined()
+
+          expect((yield* Fiber.join(undoing)).revert).toMatchObject({ messageID: run.asked, kept: [...before, meanwhile] })
+          expect(yield* run.read).toBe("before\n")
+        }),
+      { git: true },
+      60_000,
+    )
+
   for (const { tool, holds } of [
     { tool: "held_change", holds: true },
     { tool: "held_look", holds: false },
