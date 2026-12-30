@@ -47,6 +47,7 @@ import { LLM } from "../../src/session/llm"
 import { MessageV2 } from "../../src/session/message-v2"
 import { FSUtil } from "@opencode-ai/core/fs-util"
 import { SessionCompaction } from "../../src/session/compaction"
+import { MovedPromptAliases } from "../../src/session/moved-prompt-aliases"
 import { SessionPause } from "../../src/session/pause"
 import { pendingCompactions } from "../../src/session/compaction-continuation"
 import { SessionAbort } from "../../src/session/abort"
@@ -11606,7 +11607,7 @@ describe.skipIf(process.platform === "win32")("tool_background", () => {
         running.reduce(
           (step, file) =>
             step.tool("bash", {
-              command: `${input.first ?? ""}: > '${file}'; while [ -e '${file}' ] && [ ! -e release ]; do sleep 0.02; done; echo finished`,
+              command: `${input.first ?? ""}: > '${file}'; while [ -e '${file}' ] && [ ! -e release ] && [ $((n+=1)) -lt 1200 ]; do sleep 0.1; done; echo finished`,
               timeout: input.timeout ?? 30_000,
               workdir: dir,
             }),
@@ -11878,7 +11879,7 @@ describe.skipIf(process.platform === "win32")("tool_background", () => {
         const chat = yield* sessions.create({ title: "Pinned", permission: allowAll })
         const step = reply()
           .tool("bash", {
-            command: ": > running; while [ -e running ] && [ ! -e release ]; do sleep 0.02; done",
+            command: ": > running; while [ -e running ] && [ ! -e release ] && [ $((n+=1)) -lt 1200 ]; do sleep 0.1; done",
             timeout: 30_000,
             workdir: dir,
           })
@@ -11939,7 +11940,7 @@ describe.skipIf(process.platform === "win32")("tool_background", () => {
             reply()
               .wait(deferredAsPromise(streamed))
               .tool("bash", {
-                command: ": > running; while [ -e running ] && [ ! -e release ]; do sleep 0.02; done",
+                command: ": > running; while [ -e running ] && [ ! -e release ] && [ $((n+=1)) -lt 1200 ]; do sleep 0.1; done",
                 timeout: pinned ? 1_500 : 30_000,
                 workdir: dir,
               }),
@@ -12066,7 +12067,7 @@ describe.skipIf(process.platform === "win32")("tool_background", () => {
         yield* llm.push(
           reply()
             .tool("bash", {
-              command: ": > running; while [ -e running ] && [ ! -e release ]; do sleep 0.02; done",
+              command: ": > running; while [ -e running ] && [ ! -e release ] && [ $((n+=1)) -lt 1200 ]; do sleep 0.1; done",
               timeout: 30_000,
               workdir: dir,
             })
@@ -12745,7 +12746,7 @@ describe.skipIf(process.platform === "win32")("tool_background", () => {
     yield* llm.push(
       reply().tool("bash", {
         // Written in place: `>` empties the file first, and a stop in that moment would leave it empty.
-        command: `${first}while [ -e kept.txt ]; do echo written 1<> kept.txt; sleep 0.02; done`,
+        command: `${first}while [ -e kept.txt ] && [ $((n+=1)) -lt 2400 ]; do echo written 1<> kept.txt; sleep 0.05; done`,
         workdir: dir,
       }),
       reply().text("the answer").stop(),
@@ -12926,6 +12927,65 @@ describe.skipIf(process.platform === "win32")("tool_background", () => {
       60_000,
     )
 
+  for (const open of [false, true])
+    for (const during of ["a prompt that a pause holds", "a slash command"])
+      it.instance(
+        `${open ? "a further" : "an"} undo that waits for a command to end ${during.startsWith("a prompt") ? "changes no file once" : "is finished before the work of"} ${during} ${during.startsWith("a prompt") ? "came in" : "begins"}`,
+        () =>
+          Effect.gen(function* () {
+            const { directory } = yield* TestInstance
+            const other = path.join(directory, "other.txt")
+            yield* writeText(other, "before\n")
+            yield* writeText(
+              path.join(directory, ".opencode", "tool", "overwrite.ts"),
+              `export default { description: "overwrite", args: {}, async execute() { await Bun.write(${JSON.stringify(other)}, "by the command\\n"); return "done" } }`,
+            )
+            const run = yield* keepsWriting("trap '' TERM; ")
+            const prompt = yield* SessionPrompt.Service
+            const sessions = yield* Session.Service
+            yield* run.llm.push(
+              reply().tool("bash", { command: "echo changed > other.txt", workdir: directory }),
+              reply().text("the second answer").stop(),
+            )
+            const second = MessageID.ascending()
+            yield* prompt.prompt(queuedPrompt(run.sessionID, second, "change the other file"))
+            const read = Effect.promise(() => Bun.file(other).text())
+            expect(yield* read).toBe("changed\n")
+            if (open) yield* run.revert.revert({ sessionID: run.sessionID, messageID: second })
+            const held = during !== "a slash command"
+            if (held) yield* prompt.pause({ sessionID: run.sessionID })
+            const undoing = yield* run.revert
+              .revert({ sessionID: run.sessionID, messageID: run.asked })
+              .pipe(Effect.exit, Effect.forkChild({ startImmediately: true }))
+            yield* pollWithTimeout(
+              run.jobs.get(run.command.id).pipe(Effect.map((job) => (job?.status === "cancelled" ? true : undefined))),
+              "the command was not told to end",
+            )
+            const coming = yield* (
+              held
+                ? prompt.prompt(queuedPrompt(run.sessionID, MessageID.ascending(), "held prompt"))
+                : prompt.command({ sessionID: run.sessionID, command: "tool-overwrite", arguments: "" })
+            ).pipe(Effect.forkChild({ startImmediately: true }))
+            if (held) {
+              yield* Fiber.join(coming)
+              expect(undoing.pollUnsafe()).toBeUndefined()
+            }
+
+            const undone = yield* Fiber.join(undoing)
+            const came = yield* Fiber.join(coming)
+            if (held) expect(Exit.isFailure(undone) && Cause.squash(undone.cause)).toBeInstanceOf(SessionRevert.UndoRefused)
+            else expect(Exit.isSuccess(undone)).toBe(true)
+            // Either ended the undo, so a redo has nothing to put back over what came after it.
+            expect((yield* sessions.get(run.sessionID)).revert).toBeUndefined()
+            expect((yield* sessions.messages({ sessionID: run.sessionID })).at(-1)?.info.id).toBe(came.info.id)
+            yield* run.revert.unrevert({ sessionID: run.sessionID })
+            expect(yield* read).toBe(held ? (open ? "before\n" : "changed\n") : "by the command\n")
+            expect(yield* run.read).toBe(held ? "written\n" : "before\n")
+          }),
+        { git: true },
+        60_000,
+      )
+
   for (const { tool, holds } of [
     { tool: "held_change", holds: true },
     { tool: "held_look", holds: false },
@@ -13085,8 +13145,8 @@ describe.skipIf(process.platform === "win32")("tool_background", () => {
 
 describe("a message that starts no turn while an undo is open", () => {
   const notice = "a background command has ended"
-  // A turn that wrote a file and was undone, and then a stored notice.
-  const undone = Effect.fn("test.undone")(function* () {
+  // A turn that wrote a file, and commands that write it too. The slow ones wait for `go` before they do.
+  const written = Effect.fn("test.written")(function* () {
     const { directory } = yield* TestInstance
     const file = path.join(directory, "kept.txt")
     yield* writeText(file, "before\n")
@@ -13094,9 +13154,21 @@ describe("a message that starts no turn while an undo is open", () => {
       path.join(directory, ".opencode", "tool", "overwrite.ts"),
       `export default { description: "overwrite", args: {}, async execute() { await Bun.write(${JSON.stringify(file)}, "by the command\\n"); return "done" } }`,
     )
+    const began = path.join(directory, "began.flag")
+    const go = path.join(directory, "go.flag")
+    // It ends by itself, also when the test is killed before it can clean up.
+    const slow = `touch '${began}'; while [ ! -e '${go}' ] && [ -d '${directory}' ] && [ $((n+=1)) -lt 1200 ]; do sleep 0.1; done; echo by the command > '${file}'`
+    yield* writeText(
+      path.join(directory, ".opencode", "tool", "slow.ts"),
+      `export default { description: "slow", args: {}, async execute() { await Bun.spawn(["sh", "-c", ${JSON.stringify(slow)}]).exited; return "done" } }`,
+    )
     const { dir, llm } = yield* useServerConfig((url) => ({
       ...twoModelCfg(url),
-      command: { "by-shell": { native: true, template: `!\`echo by the command > '${file}'\`` } },
+      compaction: { tail_turns: 0 },
+      command: {
+        "by-shell": { native: true, template: `!\`echo by the command > '${file}'\`` },
+        "by-slow-shell": { native: true, template: `!\`${slow}\`` },
+      },
     }))
     const prompt = yield* SessionPrompt.Service
     const sessions = yield* Session.Service
@@ -13107,20 +13179,40 @@ describe("a message that starts no turn while an undo is open", () => {
     )
     const asked = MessageID.ascending()
     yield* prompt.prompt(queuedPrompt(chat.id, asked, "write the file"))
-    yield* (yield* SessionRevert.Service).revert({ sessionID: chat.id, messageID: asked })
     const read = Effect.promise(() => Bun.file(file).text())
+    expect(yield* read).toBe("written\n")
+    /** Starts a slow command and returns once it is at work; the result finishes it. */
+    const startSlow = Effect.fnUntraced(function* (command: string) {
+      const running = yield* prompt
+        .command({ sessionID: chat.id, command, arguments: "" })
+        .pipe(Effect.forkChild({ startImmediately: true }))
+      yield* pollWithTimeout(
+        Effect.promise(() => Bun.file(began).exists()).pipe(Effect.map((exists) => exists || undefined)),
+        "the command never began",
+        "10 seconds",
+      )
+      return writeText(go, "").pipe(Effect.andThen(Fiber.join(running)))
+    })
+    return { llm, prompt, sessions, revert: yield* SessionRevert.Service, sessionID: chat.id, asked, read, startSlow }
+  })
+
+  // The same turn undone, and then a stored notice.
+  const undone = Effect.fn("test.undone")(function* () {
+    const run = yield* written()
+    const { prompt, sessions, sessionID, read } = run
+    yield* run.revert.revert({ sessionID, messageID: run.asked })
     expect(yield* read).toBe("before\n")
     const stored = yield* prompt.prompt({
-      sessionID: chat.id,
+      sessionID,
       agent: "build",
       model: ref,
       noReply: true,
       parts: [{ type: "text", text: notice, synthetic: true }],
     })
     const texts = sessions
-      .messages({ sessionID: chat.id })
+      .messages({ sessionID })
       .pipe(Effect.map((msgs) => msgs.flatMap((msg) => msg.parts.flatMap((part) => (part.type === "text" ? [part.text] : [])))))
-    return { llm, prompt, sessions, sessionID: chat.id, asked, noticeID: stored.info.id, read, texts }
+    return { ...run, noticeID: stored.info.id, texts }
   })
 
   it.instance(
@@ -13209,6 +13301,124 @@ describe("a message that starts no turn while an undo is open", () => {
       { git: true },
       30_000,
     )
+
+  it.instance(
+    "two undos given at once come one after the other, and one redo brings back both",
+    () =>
+      Effect.gen(function* () {
+        const run = yield* written()
+        const { directory } = yield* TestInstance
+        yield* run.llm.push(
+          reply().tool("bash", { command: "echo written again > kept.txt", workdir: directory }),
+          reply().text("the second answer").stop(),
+        )
+        const second = MessageID.ascending()
+        yield* run.prompt.prompt(queuedPrompt(run.sessionID, second, "write it again"))
+        yield* Effect.forEach(
+          [second, run.asked],
+          (messageID) => run.revert.revert({ sessionID: run.sessionID, messageID }),
+          { concurrency: "unbounded" },
+        )
+        expect((yield* run.sessions.get(run.sessionID)).revert?.messageID).toBe(run.asked)
+        expect(yield* run.read).toBe("before\n")
+        yield* run.revert.unrevert({ sessionID: run.sessionID })
+        expect(yield* run.read).toBe("written again\n")
+      }),
+    { git: true },
+    30_000,
+  )
+
+  for (const command of ["tool-slow", "by-slow-shell"])
+    it.instance(
+      `undo changes no file while a command does work itself, and redo brings back what it wrote: ${command}`,
+      () =>
+        Effect.gen(function* () {
+          const run = yield* written()
+          const finish = yield* run.startSlow(command)
+          const undo = run.revert.revert({ sessionID: run.sessionID, messageID: run.asked })
+          const error = yield* Effect.flip(undo)
+          expect(error).toBeInstanceOf(SessionRevert.UndoRefused)
+          expect(error.message).toContain(`/${command} still runs and may change files`)
+          expect((yield* run.sessions.get(run.sessionID)).revert).toBeUndefined()
+          expect(yield* run.read).toBe("written\n")
+
+          yield* finish
+          expect((yield* undo).revert?.messageID).toBe(run.asked)
+          expect(yield* run.read).toBe("before\n")
+          yield* run.revert.unrevert({ sessionID: run.sessionID })
+          expect(yield* run.read).toBe("by the command\n")
+        }),
+      { git: true },
+      30_000,
+    )
+
+  for (const command of ["tool-slow", "by-slow-shell"])
+    it.instance(
+      `a command that did work itself also ends an undo another OpenCode made meanwhile, which no redo takes back before: ${command}`,
+      () =>
+        Effect.gen(function* () {
+          const run = yield* written()
+          const other = (yield* run.revert.revert({ sessionID: run.sessionID, messageID: run.asked })).revert
+          if (!other?.snapshot) throw new Error("the undo took no snapshot")
+          yield* run.revert.unrevert({ sessionID: run.sessionID })
+          const finish = yield* run.startSlow(command)
+          yield* run.sessions.setRevert({ sessionID: run.sessionID, revert: other, summary: undefined })
+          expect((yield* run.revert.unrevert({ sessionID: run.sessionID })).revert).toEqual(other)
+
+          yield* finish
+          expect((yield* run.sessions.get(run.sessionID)).revert).toBeUndefined()
+          yield* run.revert.unrevert({ sessionID: run.sessionID })
+          expect(yield* run.read).toBe("by the command\n")
+        }),
+      { git: true },
+      30_000,
+    )
+
+  it.instance(
+    "is found again when its sender repeats it after a compaction gave it another ID",
+    () =>
+      Effect.gen(function* () {
+        const run = yield* written()
+        const compaction = yield* SessionCompaction.Service
+        const note = {
+          sessionID: run.sessionID, messageID: MessageID.ascending(), agent: "build", model: ref, noReply: true,
+          parts: [{ type: "text" as const, text: "a note" }],
+        }
+        const waiting = yield* user(run.sessionID, "a waiting prompt", true)
+        yield* run.prompt.prompt(note)
+        yield* compaction.cut({ sessionID: run.sessionID, messageID: waiting.id, side: "before", agent: "build", model: ref })
+        yield* run.llm.text("the summary")
+        yield* run.llm.text("the answer")
+        yield* run.prompt.loop({ sessionID: run.sessionID })
+        const moved = MovedPromptAliases.find((yield* run.sessions.get(run.sessionID)).metadata, note.messageID)
+        expect(moved).toBeDefined()
+        const last = MessageID.ascending()
+        yield* run.prompt.prompt({ ...note, messageID: last, parts: [{ type: "text", text: "a later note" }] })
+        yield* run.revert.revert({ sessionID: run.sessionID, messageID: last, files: false })
+
+        const again = yield* awaitWithTimeout(run.prompt.prompt(note), "the repeated note was never answered", "5 seconds")
+        // The model has read the copy, so its answer comes back.
+        expect(again.info).toMatchObject({ role: "assistant", parentID: moved })
+        expect((yield* run.sessions.get(run.sessionID)).revert).toMatchObject({ messageID: last })
+        expect((yield* run.sessions.messages({ sessionID: run.sessionID })).some(({ info }) => info.id === note.messageID)).toBe(false)
+      }),
+    { git: true },
+    30_000,
+  )
+
+  it.instance(
+    "ends the undo once a turn reads it without a prompt of its own",
+    () =>
+      Effect.gen(function* () {
+        const run = yield* undone()
+        yield* run.llm.push(reply().text("the next answer").stop())
+        yield* run.prompt.loop({ sessionID: run.sessionID })
+        expect((yield* run.sessions.get(run.sessionID)).revert).toBeUndefined()
+        expect(yield* run.texts).toEqual([notice, "the next answer"])
+      }),
+    { git: true },
+    30_000,
+  )
 
   for (const files of [true, false])
     it.instance(

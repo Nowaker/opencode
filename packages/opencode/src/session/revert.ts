@@ -1,6 +1,7 @@
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { Effect, Layer, Context, Option, Schema } from "effect"
 import { Database } from "@opencode-ai/core/database/database"
+import { DatabaseTransaction } from "@opencode-ai/core/database/transaction"
 import { MessageTable, SessionTable } from "@opencode-ai/core/session/sql"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { and, eq, or, sql } from "drizzle-orm"
@@ -12,6 +13,7 @@ import { recoverDays } from "../snapshot/removed"
 import { keptReasons, type Step } from "../snapshot/revert"
 import { TuiEvent } from "@/server/tui-event"
 import { Storage } from "@/storage/storage"
+import { FileWork } from "./file-work"
 import { Session } from "./session"
 import { MessageV2 } from "./message-v2"
 import { ParkedChildRecovery } from "./parked-child-recovery"
@@ -54,6 +56,8 @@ export interface Interface {
   readonly unrevert: (input: { sessionID: SessionID }) => Effect.Effect<Session.Info, Session.BusyError | MessageHistoryState.Error>
   readonly apply: (input: { sessionID: SessionID }) => Effect.Effect<Session.Info, Session.BusyError | MessageHistoryState.Error>
   readonly cleanup: (session: Session.Info) => Effect.Effect<void, MessageHistoryState.Error>
+  /** `cleanup` of the session as it is stored, in a transaction of its own, so that no message stored meanwhile is lost. */
+  readonly settle: (sessionID: SessionID) => Effect.Effect<void, MessageHistoryState.Error>
   /** Lets a pending revert stand beside a message about to be stored that starts no turn. The revert does not take it. */
   readonly keep: (session: Session.Info, messageID: MessageID) => Effect.Effect<void>
 }
@@ -85,43 +89,49 @@ const layer = Layer.effect(
         return yield* work
       }))
 
+    // Every message stored beside an open revert is added to its `kept`, so that is read and written in one transaction.
+    const updateRevert = (
+      sessionID: SessionID,
+      update: (session: Session.Info) => Effect.Effect<Pick<Session.Info, "revert" | "summary"> | undefined>,
+    ) =>
+      DatabaseTransaction.batch(
+        database.db,
+        Effect.gen(function* () {
+          const next = yield* update(yield* sessions.get(sessionID).pipe(Effect.orDie))
+          if (next) yield* sessions.setRevert({ sessionID, revert: next.revert, summary: next.summary })
+        }),
+      ).pipe(Effect.orDie, Effect.andThen(sessions.get(sessionID).pipe(Effect.orDie)))
+
     // Messages only: nothing is snapshotted, diffed or written. A revert that already put files back keeps its
     // snapshot, because those files are still put back and unrevert is the only way to restore them.
-    const revertMessages = Effect.fnUntraced(function* (
-      session: Session.Info,
-      rev: NonNullable<Session.Info["revert"]>,
-    ) {
-      const { snapshot, diff, kept } = session.revert ?? {}
-      yield* sessions.setRevert({
-        sessionID: session.id,
-        revert: { ...rev, ...(snapshot && { snapshot, diff }), kept },
-        summary: session.summary,
+    const revertMessages = (sessionID: SessionID, rev: NonNullable<Session.Info["revert"]>) =>
+      updateRevert(sessionID, (session) => {
+        const { snapshot, diff, kept } = session.revert ?? {}
+        return Effect.succeed({ revert: { ...rev, ...(snapshot && { snapshot, diff }), kept }, summary: session.summary })
       })
-      return yield* sessions.get(session.id).pipe(Effect.orDie)
-    })
+
+    const report = (sessionID: SessionID, message: string) =>
+      events.publish(Session.Event.Error, { sessionID, error: new NamedError.Unknown({ message }).toObject() })
 
     const refuse = Effect.fnUntraced(function* (sessionID: SessionID, reason: string, background?: string) {
       const message = [reason, background].filter(Boolean).join("\n")
-      yield* events.publish(Session.Event.Error, {
-        sessionID,
-        error: new NamedError.Unknown({ message }).toObject(),
-      })
+      yield* report(sessionID, message)
       return yield* new UndoRefused({ message })
     })
 
     const revert = Effect.fn("SessionRevert.revert")(function* (input: RevertInput) {
+      yield* FileWork.hold(input.sessionID)
       yield* state.assertNotBusy(input.sessionID)
       const undone = yield* sessions.get(input.sessionID).pipe(Effect.orDie)
-      const at = undone.revert?.kept?.indexOf(input.messageID) ?? -1
-      if (undone.revert && at >= 0) {
+      if (undone.revert?.kept?.includes(input.messageID)) {
         // It was stored beside the open undo. Moving the undo up to it would bring the undone turn back, so it and what
         // was stored after it join the undo instead.
-        yield* sessions.setRevert({
-          sessionID: input.sessionID,
-          revert: { ...undone.revert, kept: at ? undone.revert.kept?.slice(0, at) : undefined },
-          summary: undone.summary,
+        return yield* updateRevert(input.sessionID, ({ revert, summary }) => {
+          const at = revert?.kept?.indexOf(input.messageID) ?? -1
+          return Effect.succeed(
+            revert && at >= 0 ? { revert: { ...revert, kept: at ? revert.kept?.slice(0, at) : undefined }, summary } : undefined,
+          )
         })
-        return yield* sessions.get(input.sessionID).pipe(Effect.orDie)
       }
       if (input.files === false && !input.partID) {
         // A prompt is its own revert point, so reading it alone avoids loading the whole session.
@@ -130,7 +140,7 @@ const layer = Layer.effect(
           Effect.option,
         )
         if (Option.isSome(target) && (target.value.info.role === "user" || input.exact))
-          return yield* revertMessages(undone, { messageID: input.messageID })
+          return yield* revertMessages(input.sessionID, { messageID: input.messageID })
       }
       const all = yield* sessions.messages({ sessionID: input.sessionID }).pipe(Effect.orDie)
       let lastUser: SessionV1.User | undefined
@@ -200,7 +210,7 @@ const layer = Layer.effect(
       }
 
       if (!rev) return session
-      if (input.files === false) return yield* revertMessages(session, rev)
+      if (input.files === false) return yield* revertMessages(input.sessionID, rev)
       if (crossesGap) {
         return yield* refuse(
           input.sessionID,
@@ -208,6 +218,12 @@ const layer = Layer.effect(
         )
       }
 
+      const working = FileWork.running(input.sessionID)
+      if (working.length)
+        return yield* refuse(
+          input.sessionID,
+          `No file was changed, because ${working.join(", ")} still runs and may change files. Undo again once it has ended, or use Revert messages to keep file changes.`,
+        )
       // Before the files are read: a command that goes on would write over what this puts back.
       const calls = jobsIn(all, rev)
       const changing = ToolBackground.changing(input.sessionID, calls)
@@ -223,7 +239,8 @@ const layer = Layer.effect(
           `No file was changed, because this command did not stop within ${ToolTimeout.format(background.wait)} and could write over them: ${named(background.stuck)}. Undo again once it has ended, or use Revert messages to keep file changes.`,
           backgroundNotice(background),
         )
-      // A prompt sent during that wait has begun a turn, which reads and changes the files this would put back.
+      // A prompt that came in during that wait ended the undo this goes on from, also if its turn has not begun yet. The
+      // turn reads and changes the files this would put back.
       const newest = all.at(-1)
       // By its time, because that prompt also deletes what an open undo had taken back.
       const stored = newest
@@ -233,7 +250,14 @@ const layer = Layer.effect(
         Effect.as(false),
         Effect.catchTag("SessionBusyError", () => Effect.succeed(true)),
       )
-      if (busy || (yield* stored).some((msg) => msg.info.role === "assistant"))
+      const { revert: open } = yield* sessions.get(input.sessionID).pipe(Effect.orDie)
+      if (
+        busy ||
+        open?.messageID !== session.revert?.messageID ||
+        open?.partID !== session.revert?.partID ||
+        open?.snapshot !== session.revert?.snapshot ||
+        (yield* stored).some(({ info }) => info.role === "assistant" || info.noReply !== true)
+      )
         return yield* refuse(
           input.sessionID,
           "No file was changed, because the session went on while a background command was stopping. Undo again once the turn has ended, or use Revert messages to keep file changes.",
@@ -260,7 +284,7 @@ const layer = Layer.effect(
             }
           : undefined,
       )
-      yield* report(input.sessionID, "Undo", result, backgroundNotice(background))
+      yield* reportFiles(input.sessionID, "Undo", result, backgroundNotice(background))
       if (rev.snapshot) rev.diff = yield* snap.diff(rev.snapshot)
       const index = all.findIndex((msg) => msg.info.id === rev.messageID)
       const range = index < 0 ? [] : all.slice(index)
@@ -270,23 +294,27 @@ const layer = Layer.effect(
         yield* events.publish(Session.Event.Diff, { sessionID: input.sessionID, diff: diffs })
       }
       // Stopping commands and putting files back takes time. A notice stored meanwhile is no part of what is undone.
-      const kept = [...(session.revert?.kept ?? []), ...(yield* stored).map((msg) => msg.info.id)]
-      yield* sessions.setRevert({
-        sessionID: input.sessionID,
-        revert: { ...rev, kept: kept.length ? kept : undefined },
-        summary:
-          diffs === undefined
-            ? undefined
-            : {
-                additions: diffs.reduce((sum, x) => sum + x.additions, 0),
-                deletions: diffs.reduce((sum, x) => sum + x.deletions, 0),
-                files: diffs.length,
-              },
-      })
-      return yield* sessions.get(input.sessionID).pipe(Effect.orDie)
+      const undo = rev
+      return yield* updateRevert(
+        input.sessionID,
+        Effect.fnUntraced(function* (current) {
+          const kept = new Set([...(current.revert?.kept ?? []), ...(yield* stored).map((msg) => msg.info.id)])
+          return {
+            revert: { ...undo, kept: kept.size ? [...kept] : undefined },
+            summary:
+              diffs === undefined
+                ? undefined
+                : {
+                    additions: diffs.reduce((sum, x) => sum + x.additions, 0),
+                    deletions: diffs.reduce((sum, x) => sum + x.deletions, 0),
+                    files: diffs.length,
+                  },
+          }
+        }),
+      )
     })
 
-    const report = Effect.fnUntraced(function* (
+    const reportFiles = Effect.fnUntraced(function* (
       sessionID: SessionID,
       action: "Undo" | "Redo",
       result: Snapshot.Undone,
@@ -315,18 +343,26 @@ const layer = Layer.effect(
         return `${name} kept ${count(names.length)} as is because ${keptReasons[reason]}: ${listed}`
       })
       // One message, because the TUI shows only the last.
-      yield* events.publish(Session.Event.Error, {
-        sessionID,
-        error: new NamedError.Unknown({ message: [...lines, ...(notice ? [notice] : [])].join("\n") }).toObject(),
-      })
+      yield* report(sessionID, [...lines, ...(notice ? [notice] : [])].join("\n"))
     })
 
     const unrevert = Effect.fn("SessionRevert.unrevert")(function* (input: { sessionID: SessionID }) {
       yield* Effect.logInfo("unreverting", { sessionID: input.sessionID })
+      yield* FileWork.hold(input.sessionID)
       yield* state.assertNotBusy(input.sessionID)
       const session = yield* sessions.get(input.sessionID).pipe(Effect.orDie)
       if (!session.revert) return session
+      // Stored again as it is, so that a client which already shows the undo as gone hears that it is not.
+      const stays = updateRevert(input.sessionID, ({ revert, summary }) => Effect.succeed(revert && { revert, summary }))
       if (session.revert.snapshot) {
+        const working = FileWork.running(input.sessionID)
+        if (working.length) {
+          yield* report(
+            input.sessionID,
+            `No file was changed, because ${working.join(", ")} still runs and may change files. Redo again once it has ended.`,
+          )
+          return yield* stays
+        }
         const target = yield* MessageV2.get({ sessionID: input.sessionID, messageID: session.revert.messageID }).pipe(
           Effect.provideService(Database.Service, database),
           Effect.option,
@@ -336,13 +372,8 @@ const layer = Layer.effect(
           id: input.sessionID,
           title: session.title,
         })
-        yield* report(input.sessionID, "Redo", result)
-        if (result.unfinished === "open") {
-          // Stored again as it is, so that a client which already shows the undo as gone hears that it is not.
-          const still = yield* sessions.get(input.sessionID).pipe(Effect.orDie)
-          if (still.revert) yield* sessions.setRevert({ sessionID: input.sessionID, revert: still.revert, summary: still.summary })
-          return yield* sessions.get(input.sessionID).pipe(Effect.orDie)
-        }
+        yield* reportFiles(input.sessionID, "Redo", result)
+        if (result.unfinished === "open") return yield* stays
       }
       yield* sessions.clearRevert(input.sessionID)
       return yield* sessions.get(input.sessionID).pipe(Effect.orDie)
@@ -418,17 +449,21 @@ const layer = Layer.effect(
       })
     })
 
+    const settle = (sessionID: SessionID) =>
+      DatabaseTransaction.batch(database.db, sessions.get(sessionID).pipe(Effect.orDie, Effect.flatMap(cleanup))).pipe(Effect.orDie)
+
     const apply = Effect.fn("SessionRevert.apply")(function* (input: { sessionID: SessionID }) {
       yield* state.assertNotBusy(input.sessionID)
-      yield* cleanup(yield* sessions.get(input.sessionID).pipe(Effect.orDie))
+      yield* settle(input.sessionID)
       return yield* sessions.get(input.sessionID).pipe(Effect.orDie)
     })
 
     return Service.of({
       revert: (input) => withWritableHistory(input.sessionID, Effect.scoped(revert(input))),
-      unrevert: (input) => withWritableHistory(input.sessionID, unrevert(input)),
+      unrevert: (input) => withWritableHistory(input.sessionID, Effect.scoped(unrevert(input))),
       apply: (input) => withWritableHistory(input.sessionID, apply(input)),
       cleanup: (session) => withWritableHistory(session.id, cleanup(session)),
+      settle: (sessionID) => withWritableHistory(sessionID, settle(sessionID)),
       keep,
     })
   }),
