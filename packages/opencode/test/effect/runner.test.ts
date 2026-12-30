@@ -10,6 +10,20 @@ const waitForState = <A, E>(runner: Runner.Runner<A, E>, tag: Runner.State<A, E>
   }).pipe(Effect.timeout("1 second"))
 
 describe("Runner", () => {
+  it.live(
+    "a cancel that is refused as it is about to interrupt leaves the run alone",
+    Effect.gen(function* () {
+      const runner = Runner.make<string>(yield* Scope.Scope)
+      const answer = yield* Deferred.make<string>()
+      const run = yield* runner.ensureRunning(Deferred.await(answer)).pipe(Effect.forkChild)
+      yield* waitForState(runner, "Running")
+      yield* runner.cancelWith(() => false)
+      expect(runner.busy).toBe(true)
+      yield* Deferred.succeed(answer, "done")
+      expect(yield* Fiber.join(run)).toBe("done")
+    }),
+  )
+
   // --- ensureRunning semantics ---
 
   it.live(

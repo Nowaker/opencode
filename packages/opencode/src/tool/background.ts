@@ -263,6 +263,8 @@ export interface Running {
   readonly leftByStop: boolean
   /** The session of a background subagent. */
   readonly childSessionID?: string
+  /** Names the current run of a background subagent. It is another one once the subagent has been continued. */
+  readonly run?: string
 }
 
 /** The session's commands and calls that run in the background, oldest first. */
@@ -299,7 +301,7 @@ export const StopWait = Context.Reference<number>("@opencode/ToolBackground/Stop
 export const stopLeft = Effect.fn("ToolBackground.stopLeft")(function* (
   jobs: BackgroundJob.Interface,
   sessionID: SessionID,
-  only?: ReadonlySet<string>,
+  only?: Pick<ReadonlySet<string>, "has">,
 ) {
   const wait = yield* StopWait
   const left = (yield* running(jobs, sessionID)).filter((call) => (only ? only.has(call.id) : call.leftByStop))

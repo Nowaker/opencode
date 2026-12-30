@@ -6,6 +6,7 @@ import { PartTable } from "@opencode-ai/core/session/sql"
 import type { Database } from "@opencode-ai/core/database/database"
 import { ToolBackground } from "@/tool/background"
 import type { SessionPrompt } from "./prompt"
+import type { SessionRunState } from "./run-state"
 import type { Session } from "./session"
 import type { MessageID, SessionID } from "./schema"
 import type { SessionStatus } from "./status"
@@ -85,6 +86,7 @@ export const delivered = (db: Database.Interface["db"], parentID: SessionID, mes
 interface Services {
   readonly sessions: Session.Interface
   readonly status: SessionStatus.Interface
+  readonly runs: Pick<SessionRunState.Interface, "current">
   readonly db: Database.Interface["db"]
 }
 
@@ -136,12 +138,14 @@ export const running = Effect.fn("BackgroundTask.running")(function* (services: 
     Effect.fnUntraced(function* (child) {
       const launch = yield* backgroundCall(services.db, parentID, child.id)
       if (!launch) return []
+      const run = yield* services.runs.current(child.id)
       const task: Running = {
         id: launch.jobID ?? child.id,
         tool: "task",
         command: child.title,
         leftByStop: false,
         childSessionID: child.id,
+        ...(run && { run }),
       }
       return [task]
     }),
@@ -149,11 +153,14 @@ export const running = Effect.fn("BackgroundTask.running")(function* (services: 
   return tasks.flat()
 })
 
-/** Stops those of the session's background subagents that `only` names, with the ones they launched themselves. */
+/**
+ * Stops those of the session's background subagents that `only` names, with the ones they launched themselves. A
+ * continued subagent keeps its ID, so a name can come with the run somebody was shown: a later one then goes on.
+ */
 export const stop = Effect.fn("BackgroundTask.stop")(function* (
-  services: Services & { readonly cancel: SessionPrompt.Interface["cancel"] },
+  services: Services & Pick<SessionPrompt.Interface, "cancel" | "cancelRun">,
   parentID: SessionID,
-  only: ReadonlySet<string>,
+  only: ReadonlyMap<string, string | undefined>,
 ) {
   const wait = yield* ToolBackground.StopWait
   // Read before the stop: a subagent that ends first would hide what it launched.
@@ -166,13 +173,18 @@ export const stop = Effect.fn("BackgroundTask.stop")(function* (
   return yield* Effect.forEach(
     named,
     Effect.fnUntraced(function* (task) {
-      const stopping = yield* Effect.forEach(
-        yield* under(task.childSessionID),
-        (sessionID) => services.cancel(sessionID, { requester: "api", endsTurn: true }),
-        { discard: true },
-      ).pipe(Effect.forkDetach({ startImmediately: true }))
-      yield* Fiber.join(stopping).pipe(Effect.timeoutOption(wait))
-      return { ...task, ended: (yield* services.status.get(task.childSessionID)).type === "idle" }
+      const how = { requester: "api", endsTurn: true } as const
+      const run = only.get(task.id)
+      const launched = (yield* under(task.childSessionID)).slice(1)
+      const stopping = yield* Effect.gen(function* () {
+        if (run === undefined) yield* services.cancel(task.childSessionID, how)
+        else if (!(yield* services.cancelRun(task.childSessionID, run, how))) return false
+        yield* Effect.forEach(launched, (sessionID) => services.cancel(sessionID, how), { discard: true })
+        return true
+      }).pipe(Effect.forkDetach({ startImmediately: true }))
+      const stopped = yield* Fiber.join(stopping).pipe(Effect.timeoutOption(wait))
+      const ended = (yield* services.status.get(task.childSessionID)).type === "idle"
+      return { ...task, ended, ...(!ended && Option.isSome(stopped) && !stopped.value && { continued: true }) }
     }),
     { concurrency: "unbounded" },
   )

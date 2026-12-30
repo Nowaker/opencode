@@ -700,6 +700,8 @@ function sourceOf(source: SessionPause.Source | undefined): SessionPause.Source 
 
 export interface Interface {
   readonly cancel: (sessionID: SessionID, options?: SessionAbort.CancelOptions) => Effect.Effect<void>
+  /** Cancels the run `run` (`SessionRunState.current`) and tells whether it did. A later run goes on. */
+  readonly cancelRun: (sessionID: SessionID, run: string, options?: SessionAbort.CancelOptions) => Effect.Effect<boolean>
   readonly prompt: (
     input: PromptInput,
     admission?: Deferred.Deferred<void, AdmissionError>,
@@ -899,6 +901,21 @@ const layer = Layer.effect(
         Effect.catchCause(() => Effect.void),
       )
     }, Effect.uninterruptible)
+
+    // Unlike `cancel` it leaves prompts alone whose run has not begun: that is another run.
+    const cancelRun: Interface["cancelRun"] = Effect.fn("SessionPrompt.cancelRun")(function* (sessionID, run, options) {
+      yield* Effect.logInfo("cancel", { "session.id": sessionID, run })
+      return yield* state.cancelRun(sessionID, run, {
+        ...options,
+        taken: () => {
+          releasedInput.delete(sessionID)
+          LeftSelection.drop(sessionID)
+          const running = runs.get(sessionID)
+          if (running) running.resume = undefined
+          if (options?.endsTurn === true) ToolBackground.stopTurn(sessionID)
+        },
+      })
+    })
 
     const resolvePromptParts = Effect.fn("SessionPrompt.resolvePromptParts")(function* (template: string) {
       const ctx = yield* InstanceState.context
@@ -5639,6 +5656,7 @@ const layer = Layer.effect(
 
     return Service.of({
       cancel,
+      cancelRun,
       prompt,
       settleApprovedAction: (input) => OwnerQuiescence.activity(settleApprovedAction(input)),
       receiptApprovedAction,

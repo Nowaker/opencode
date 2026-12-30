@@ -10,7 +10,8 @@ export interface Runner<A, E = never> {
   readonly exactTarget: () => ExactTarget | null
   readonly claimExact: (target: ExactTarget, checkDeadline: () => boolean, beforeInterrupt?: () => void) => ExactClaim
   readonly cancel: Effect.Effect<void>
-  readonly cancelWith: (beforeInterrupt: () => void) => Effect.Effect<void>
+  /** Asks `beforeInterrupt` under the lock that starts and ends runs. `false` leaves the run alone. */
+  readonly cancelWith: (beforeInterrupt: () => void | false) => Effect.Effect<void>
 }
 
 export class Cancelled extends Schema.TaggedErrorClass<Cancelled>()("RunnerCancelled", {}) {}
@@ -314,9 +315,9 @@ export const make = <A, E = never>(
     }
   }
 
-  const cancelWith = (beforeInterrupt: () => void) =>
+  const cancelWith: Runner<A, E>["cancelWith"] = (beforeInterrupt) =>
     SynchronizedRef.modify(ref, (st) => {
-      if (st._tag !== "Idle") beforeInterrupt()
+      if (st._tag !== "Idle" && beforeInterrupt() === false) return [Effect.void, st] as const
       switch (st._tag) {
         case "Idle":
           return [Effect.void, st] as const

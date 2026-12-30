@@ -11613,7 +11613,7 @@ describe.skipIf(process.platform === "win32")("tool_background", () => {
         const held = yield* heldTools({ after_message: false, after: false })
         const { db } = yield* Database.Service
         const status = yield* SessionStatus.Service
-        const services = { sessions: yield* Session.Service, status, db }
+        const services = { sessions: yield* Session.Service, status, runs: yield* SessionRunState.Service, db }
         // What oh-my-openagent's task tool leaves on its call.
         const launch = (sessionId: string, run_in_background: boolean) => ({
           sessionId,
@@ -11659,14 +11659,16 @@ describe.skipIf(process.platform === "win32")("tool_background", () => {
         yield* parent.turn
 
         const id = `bg_${child.sessionID}`
-        const entry = { id, tool: "task", command: "Pinned", leftByStop: false, childSessionID: child.sessionID }
+        const entry = { id, tool: "task", command: "Pinned", leftByStop: false, childSessionID: child.sessionID, run: expect.any(String) }
+        const names = (...ids: string[]) => new Map(ids.map((id) => [id, undefined] as const))
         // Nothing says that the other child works in the background, so it is left out.
         expect(yield* BackgroundTask.running(services, parent.sessionID)).toEqual([entry])
-        const stopping = { ...services, cancel: parent.prompt.cancel }
-        expect(yield* BackgroundTask.stop(stopping, parent.sessionID, new Set(["job_earlier", `bg_${waited.sessionID}`]))).toEqual([])
+        const { cancel, cancelRun } = parent.prompt
+        const stopping = { ...services, cancel, cancelRun }
+        expect(yield* BackgroundTask.stop(stopping, parent.sessionID, names("job_earlier", `bg_${waited.sessionID}`))).toEqual([])
         expect((yield* status.get(child.sessionID)).type).toBe("busy")
 
-        expect(yield* BackgroundTask.stop(stopping, parent.sessionID, new Set([id]))).toEqual([
+        expect(yield* BackgroundTask.stop(stopping, parent.sessionID, names(id))).toEqual([
           { ...entry, ended: true },
         ])
         yield* child.turn
@@ -11678,6 +11680,63 @@ describe.skipIf(process.platform === "win32")("tool_background", () => {
         waited.call.finish("found")
         yield* waited.turn
         yield* Deferred.succeed(answer, undefined)
+      }),
+    { git: true },
+    30_000,
+  )
+
+  it.instance(
+    "a stop that names an earlier run of a subagent leaves the run it was continued with alone",
+    () =>
+      Effect.gen(function* () {
+        const held = yield* heldTools({ after_message: false, after: false })
+        const { db } = yield* Database.Service
+        const prompt = yield* SessionPrompt.Service
+        const services = {
+          sessions: yield* Session.Service,
+          status: yield* SessionStatus.Service,
+          runs: yield* SessionRunState.Service,
+          db,
+          cancel: prompt.cancel,
+          cancelRun: prompt.cancelRun,
+        }
+        yield* held.llm.push(reply().tool("held_change", { name: "launch" }))
+        const parent = yield* work()
+        const launch = yield* held.call("launch")
+        yield* held.llm.push(reply().tool("held_look", { name: "first" }))
+        const child = yield* work(parent.sessionID)
+        const first = yield* held.call("first")
+        yield* held.llm.push(reply().text("launched").stop())
+        launch.finish({
+          output: "launched",
+          metadata: { sessionId: child.sessionID, run_in_background: true, backgroundTaskId: "bg_child" },
+        } as ToolResult)
+        yield* parent.turn
+        const listed = BackgroundTask.running(services, parent.sessionID)
+        const stop = (run?: string) => BackgroundTask.stop(services, parent.sessionID, new Map([["bg_child", run]]))
+        const [before] = yield* listed
+        expect(before).toMatchObject({ id: "bg_child", run: expect.any(String) })
+
+        yield* held.llm.push(reply().text("done").stop())
+        first.finish("found")
+        yield* child.turn
+        expect(yield* listed).toEqual([])
+        yield* held.llm.push(reply().tool("held_look", { name: "second" }))
+        const again = yield* prompt
+          .prompt(queuedPrompt(child.sessionID, MessageID.ascending(), "go on"))
+          .pipe(Effect.forkChild)
+        const second = yield* held.call("second")
+        second.context.abort.addEventListener("abort", () => second.fail(new Error("stopped")))
+        const [after] = yield* listed
+        expect(after.id).toBe("bg_child")
+        expect(after.run).not.toBe(before.run)
+
+        expect(yield* stop(before.run)).toEqual([{ ...after, ended: false, continued: true }])
+        expect(second.context.abort.aborted).toBe(false)
+        expect(yield* listed).toEqual([after])
+        expect(yield* stop(after.run)).toEqual([{ ...after, ended: true }])
+        yield* awaitWithTimeout(Fiber.join(again), "the stopped run did not end", "10 seconds")
+        expect(second.context.abort.aborted).toBe(true)
       }),
     { git: true },
     30_000,
