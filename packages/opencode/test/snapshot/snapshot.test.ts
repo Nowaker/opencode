@@ -2803,6 +2803,36 @@ it.instance(
   { git: true },
 )
 
+for (const became of ["a symlink", "a file"] as const)
+  it.instance(
+    `diffFull patches a path with thousands of lines that became ${became}`,
+    Effect.gen(function* () {
+      const tmp = yield* bootstrap()
+      const snapshot = yield* Snapshot.Service
+      const states = [
+        write(`${tmp.path}/large.txt`, Array.from({ length: 5_000 }, (_, i) => `line ${i}\n`).join("")),
+        Effect.promise(() => fs.symlink("elsewhere", `${tmp.path}/large.txt`, "file")),
+      ]
+      const [first, second] = became === "a symlink" ? states : states.toReversed()
+      yield* first
+      const before = yield* snapshot.track()
+      yield* rm(`${tmp.path}/large.txt`)
+      yield* second
+      const after = yield* snapshot.track()
+
+      const [large] = yield* snapshot.diffFull(before!, after!)
+      const [text, link] = became === "a symlink" ? ["-", "+"] : ["+", "-"]
+      expect(large).toMatchObject({
+        file: "large.txt", status: "modified",
+        additions: text === "+" ? 5_000 : 1, deletions: text === "-" ? 5_000 : 1,
+      })
+      const lines = large?.patch?.split("\n") ?? []
+      expect(lines.filter((line) => line.startsWith(`${text}line `))).toHaveLength(5_000)
+      expect(lines).toContain(`${link}elsewhere`)
+    }),
+    { git: true },
+  )
+
 it.instance(
   "diffFull patches a file with thousands of changed lines",
   Effect.gen(function* () {
