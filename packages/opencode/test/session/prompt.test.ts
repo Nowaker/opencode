@@ -4415,6 +4415,50 @@ for (const ends of [true, false]) for (const usage of [undefined, 95_000]) {
   )
 }
 
+/** A subagent is stopped through its parent, and the parent's next task call goes to the same subagent. */
+for (const ends of [true, false]) for (const which of ["a subagent", "a subagent's own subagent", "a background subagent"] as const) {
+  it.instance(`${ends ? "a person's ESC in" : "a plain abort of"} the parent ${ends ? "ends" : "only stops"} the work of ${which} that is being compacted`, () =>
+    Effect.gen(function* () {
+      const { llm } = yield* useServerConfig((url) => ({
+        ...providerCfg(url), subagent_depth: 2, agent: { general: { permission: { task: "allow" as const } } },
+      }))
+      const jobs = yield* BackgroundJob.Service
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const { id: sessionID } = yield* sessions.create({ title: "Pinned", permission: allowAll })
+      const nested = which === "a subagent's own subagent"
+      const task = { description: "look", prompt: "the first task", subagent_type: "general" }
+      yield* llm.tool("task", task)
+      if (nested) yield* llm.tool("task", task)
+      yield* llm.push(reply().tool("first", { value: "first" }).usage({ input: 95_000, output: 10 }))
+      yield* llm.push(reply().hang())
+      const turn = yield* prompt.prompt(typedInput(sessionID, "the work")).pipe(Effect.forkChild)
+      yield* llm.wait(nested ? 4 : 3)
+      const child = (yield* sessions.children(sessionID))[0]!
+      const stopped = nested ? (yield* sessions.children(child.id))[0]! : child
+      if (which === "a background subagent") {
+        yield* llm.text("the parent's answer")
+        yield* jobs.promote(stopped.id)
+        yield* Fiber.join(turn)
+      }
+      yield* prompt.cancel(sessionID, { requester: ends ? "tui" : "api", endsTurn: ends })
+      yield* Fiber.await(turn)
+      const calls = yield* llm.calls
+
+      yield* llm.tool("task", { ...task, prompt: "the next task", task_id: stopped.id })
+      for (const text of ["the summary", "the subagent's answer", "done", "unexpected extra response"]) yield* llm.text(text)
+      yield* prompt.prompt(typedInput(sessionID, "go on"))
+
+      const sent = (yield* llm.hits).slice(calls).map((hit) => JSON.stringify(hit.body))
+      expect(sent).toHaveLength(4)
+      expect(sent[2]).toContain("the summary")
+      expect(sent[2]).toContain("the next task")
+      expect(occurrences(sent[2]!, goOn)).toBe(ends ? 0 : 1)
+    }),
+    30_000,
+  )
+}
+
 for (const ends of [true, false]) for (const auto of [true, false]) {
   it.instance(`${ends ? "a person's ESC" : "a cancel"} between two steps, with ${auto ? "an automatic compaction" : "/compact"} pending, ${ends ? "ends the work" : "leaves the work to a person's next prompt"}`, () =>
     Effect.gen(function* () {
