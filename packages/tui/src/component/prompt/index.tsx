@@ -1766,7 +1766,8 @@ export function Prompt(props: PromptProps) {
         void submit(startup && {
           expected: { input: startup.input, parts: 0 },
           initialSessionTitle: startup.title,
-          skipDuplicateGuard: true,
+          // A new session holds nothing to repeat. In an existing one the same command may have been run before.
+          skipDuplicateGuard: !props.sessionID,
         })
       })
     },

@@ -18,10 +18,7 @@ import { useTheme } from "../context/theme"
 import { useExit } from "../context/exit"
 import { TuiLayout } from "../layout"
 import { isClick } from "../ui/click"
-
-// What became of `--prompt`, per start of the TUI: the home screen comes and goes. `offered`: it is in the prompt, and
-// nothing goes in again. `done`: it was sent, or is no longer the text to send.
-const startups = new WeakMap<object, { offered: boolean; done: boolean }>()
+import { startupPrompt } from "../prompt/startup"
 
 export function Home() {
   const pluginRuntime = usePluginRuntime()
@@ -95,9 +92,8 @@ export function Home() {
       </box>
     </box>
   )
-  const startup = startups.get(args) ?? { offered: false, done: false }
-  startups.set(args, startup)
-  let startupPrompt: PromptRef | undefined
+  const startup = startupPrompt(args)
+  let offeredIn: PromptRef | undefined
 
   onMount(() => {
     editor.clearSelection()
@@ -118,7 +114,7 @@ export function Home() {
     // opens the home screen. `--continue` with no session to continue ends here, and starts a new one.
     if (args.sessionID || (args.continue && (sync.status === "loading" || sync.data.session.some((session) => !session.parentID)))) return
     r.set({ input: args.prompt, parts: [] })
-    startupPrompt = r
+    offeredIn = r
     startup.offered = true
   }
 
@@ -129,7 +125,7 @@ export function Home() {
     if (startup.done || !startup.offered || !r || !args.prompt) return
     if (r.current.input !== args.prompt) {
       // Edited, or gone with something else that was sent: what is there now is the person's.
-      if (r === startupPrompt) startup.done = true
+      if (r === offeredIn) startup.done = true
       return
     }
     if (!sync.ready || !local.model.ready || !local.agent.current()) return
@@ -138,7 +134,7 @@ export function Home() {
     startup.done = true
     r.submit({
       input: args.prompt,
-      title: router.initial && r === startupPrompt ? args.initialSessionTitle : undefined,
+      title: router.initial && r === offeredIn ? args.initialSessionTitle : undefined,
     })
   })
 

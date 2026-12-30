@@ -127,8 +127,11 @@ if (process.platform !== "win32") {
           }),
         )
 
+        yield* llm.text("tui-resumed-reply")
         const resumed = yield* launch({ home, llmURL: llm.url, title: "Do not use", sessionID: initial.id })
         yield* resumed.waitForOutput(/OC \| Title supplied by Vibeterm/)
+        yield* resumed.waitForOutput(/tui-resumed-reply/)
+        expect(created(database)).toHaveLength(2)
         yield* llm.text("tui-post-resume-reply")
         yield* resumed.newSession
         yield* resumed.waitForOutput(/tui-post-resume-reply/)

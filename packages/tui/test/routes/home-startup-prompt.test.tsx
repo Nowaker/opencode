@@ -14,6 +14,7 @@ const agents = [{ name: "build", mode: "primary", permission: [], options: {}, h
 function launch() {
   const loaded = Promise.withResolvers<void>()
   const sends: string[] = []
+  const into: string[] = []
   const creating = { asked: false, wait: Promise.resolve() }
   const fetch = async (url: URL, request: Request) => {
     if (url.pathname === "/agent") {
@@ -30,10 +31,11 @@ function launch() {
     })
     if (!url.pathname.endsWith("/message")) return
     const body: { parts: { type: string; text?: string }[] } = await request.json()
+    into.push(url.pathname.split("/")[2])
     sends.push(body.parts.flatMap((part) => part.text ?? []).join(""))
     return json({})
   }
-  return { sends, fetch, creating, load: () => loaded.resolve() }
+  return { sends, into, fetch, creating, load: () => loaded.resolve() }
 }
 
 const holds = (api: TuiPluginApi, text: string) => wait(() => api.prompt.read().input === text)
@@ -116,37 +118,94 @@ test.each([true, false])("what is typed while --prompt goes out is sent with it 
   }, { prompt: "say hello", fetch: run.fetch, starting: async () => run.load() })
 })
 
+const inSession = (api: TuiPluginApi, id: string) => {
+  const route = api.route.current
+  return route.name === "session" && route.params?.sessionID === id && api.prompt.snapshot().ready
+}
+const home = async (api: TuiPluginApi) => {
+  api.route.navigate("home")
+  await wait(() => api.route.current.name === "home" && api.prompt.snapshot().ready)
+}
+
 test.each([
   ["--session", { sessionID: opened }],
   ["--continue", { continue: true }],
-])("--prompt with %s never goes out on the home screen, into a new session", async (_, args) => {
+])("--prompt with %s goes out once, in that session, and not again when it or the home screen is opened", async (_, args) => {
   const run = launch()
   await withPrompt(async (rig) => {
-    await wait(() => {
-      const route = rig.api.route.current
-      return route.name === "session" && route.params?.sessionID === opened && rig.api.prompt.snapshot().ready
-    })
-    rig.api.route.navigate("home")
-    await wait(() => rig.api.route.current.name === "home" && rig.api.prompt.snapshot().ready)
+    await wait(() => run.sends.length > 0 && inSession(rig.api, opened))
+    await home(rig.api)
     await rig.settle()
-    expect([rig.text(), run.creating.asked, run.sends]).toEqual(["", false, []])
+    expect(rig.text()).toBe("")
+    rig.api.route.navigate("session", { sessionID: opened })
+    await wait(() => inSession(rig.api, opened))
+    await rig.settle()
+    expect([rig.text(), run.sends, run.into, run.creating.asked]).toEqual(["", ["say hello"], [opened], false])
   }, { prompt: "say hello", args, fetch: run.fetch, starting: async () => run.load() })
 })
 
-test("--prompt with --session and --fork does not start a new session while the fork is being made", async () => {
+test("--prompt with --session joins what was typed while OpenCode loaded, and waits for an Enter", async () => {
+  const run = launch()
+  await withPrompt(async (rig) => {
+    await wait(() => rig.text().includes("say hello"))
+    await wait(() => rig.frame().includes("was not sent"))
+    expect([rig.text(), run.sends]).toEqual(["say hello\n\n--\n\nmine", []])
+    await rig.press("\r")
+    await wait(() => run.sends.length > 0)
+    expect([run.sends, run.into]).toEqual([["say hello\n\n--\n\nmine"], [opened]])
+  }, {
+    prompt: "say hello", args: { sessionID: opened }, fetch: run.fetch,
+    async starting({ api, press }) {
+      await wait(() => api.route.current.name === "session" && api.prompt.snapshot().visible)
+      press("mine")
+      await holds(api, "mine")
+      run.load()
+    },
+  })
+})
+
+test("--prompt with --session is not sent once the session was left before it had loaded", async () => {
+  const run = launch()
+  await withPrompt(async (rig) => {
+    expect(await rig.settle()).toContain("was not sent")
+    rig.api.route.navigate("session", { sessionID: opened })
+    await wait(() => inSession(rig.api, opened))
+    await rig.settle()
+    expect([rig.text(), run.creating.asked, run.sends]).toEqual(["", false, []])
+  }, {
+    prompt: "say hello", args: { sessionID: opened }, fetch: run.fetch,
+    async starting({ api }) {
+      await wait(() => api.route.current.name === "session" && api.prompt.snapshot().visible)
+      api.route.navigate("home")
+      await wait(() => api.route.current.name === "home")
+      run.load()
+    },
+  })
+})
+
+test.each([true, false])("--prompt with --session and --fork goes into the fork, and nowhere without one (made: %p)", async (made) => {
   const run = launch()
   const forked = Promise.withResolvers<void>()
+  const fork = "ses_forked"
   await withPrompt(async (rig) => {
     await wait(() => rig.paths.includes(`/session/${opened}/fork`))
     await rig.settle()
     expect([rig.text(), run.creating.asked, run.sends]).toEqual(["", false, []])
     forked.resolve()
+    await wait(() => made ? run.sends.length > 0 : rig.frame().includes("Failed to fork"))
+    await rig.settle()
+    expect([run.sends, run.into, run.creating.asked]).toEqual(made ? [["say hello"], [fork], false] : [[], [], false])
   }, {
     prompt: "say hello", args: { sessionID: opened, fork: true }, starting: async () => run.load(),
     async fetch(url, request) {
-      if (!url.pathname.endsWith("/fork")) return run.fetch(url, request)
-      await forked.promise
-      return json({ name: "UnknownError", data: { message: "not forked" } }, { status: 500 })
+      const info = { id: fork, title: "Fork", slug: fork, projectID: "proj_test", directory: "/", version: "0", time: { created: 1, updated: 1 } }
+      if (url.pathname.endsWith("/fork")) {
+        await forked.promise
+        return made ? json(info) : json({ name: "UnknownError", data: { message: "not forked" } }, { status: 500 })
+      }
+      if (request.method === "GET" && url.pathname === `/session/${fork}`) return json(info)
+      if (request.method === "GET" && url.pathname.startsWith(`/session/${fork}/`)) return json([])
+      return run.fetch(url, request)
     },
   })
 })

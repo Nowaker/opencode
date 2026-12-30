@@ -45,6 +45,7 @@ import type { NextTurnSource } from "./component/prompt/next-turn"
 import { StartupLoading } from "./component/startup-loading"
 import { mountInstantScreen } from "./component/instant-screen"
 import { InstantPrompt } from "./instant"
+import { startupPrompt } from "./prompt/startup"
 import { SyncProvider, useSync } from "./context/sync"
 import { DataProvider } from "./context/data"
 import { LocationProvider } from "./context/location"
@@ -663,6 +664,7 @@ function App(props: { instant: Accessor<boolean>; onSnapshot?: () => Promise<str
         local.model.set({ providerID, modelID }, { recent: true })
       }
       if (args.sessionID && !args.fork) {
+        startupPrompt(args).sessionID = args.sessionID
         route.navigate({
           type: "session",
           sessionID: args.sessionID,
@@ -678,6 +680,7 @@ function App(props: { instant: Accessor<boolean>; onSnapshot?: () => Promise<str
       await (progress ? progress.track("Bind startup session", task) : task()).catch(toast.error)
     }
     setStartupTarget(sessionID)
+    startupPrompt(args).sessionID = sessionID
     InstantPrompt.continueIn(sessionID)
     route.navigate({ type: "session", sessionID })
   }
