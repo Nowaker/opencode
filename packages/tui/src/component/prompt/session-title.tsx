@@ -40,14 +40,16 @@ export function createSessionTitle(input: {
   const sync = useSync()
   const local = useLocal()
   const toast = useToast()
-  const [title, setTitle] = createSignal(kept?.title ?? "")
-  const [chosen, setChosen] = createSignal<TitleModel | undefined>(kept?.titleModel)
+  // A session's prompt has no such field: it leaves what is kept to the next home prompt.
+  const before = input.enabled() ? kept : undefined
+  if (before) kept = undefined
+  const [title, setTitle] = createSignal(before?.title ?? "")
+  const [chosen, setChosen] = createSignal<TitleModel | undefined>(before?.titleModel)
   // Undefined until the engine answered, null when it writes no titles.
   const [answered, setAnswered] = createSignal<TitleModel | null>()
   const configured = () => answered() ?? undefined
   const [failure, setFailure] = createSignal<string>()
   const [working, setWorking] = createSignal<AbortController>()
-  kept = undefined
   onCleanup(() => {
     working()?.abort()
     if (title() || chosen()) kept = draft()

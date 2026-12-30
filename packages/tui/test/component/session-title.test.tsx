@@ -11,7 +11,7 @@ const ref = (modelID: string) => ({ providerID: "test", modelID })
 type Asked = { text: string; model?: object; titleModel?: object }
 type Reply = (asked: Asked, signal: AbortSignal) => Response | Promise<Response>
 
-function engine(input: { reply?: Reply; model?: object | null | "old" } = {}) {
+function engine(input: { reply?: Reply; model?: object | null | "old"; busy?: boolean } = {}) {
   const asked: Asked[] = []
   const created: Record<string, unknown>[] = []
   const saved: unknown[] = []
@@ -25,6 +25,7 @@ function engine(input: { reply?: Reply; model?: object | null | "old" } = {}) {
       asked.push(body)
       return input.reply?.(body, request.signal) ?? json({ title: "Repair the cache", model: ref("small") })
     }
+    if (url.pathname === "/session/status") return json(input.busy ? { ses_prompt_app: { type: "busy" } } : {})
     if (url.pathname === "/global/config" && request.method === "PATCH") {
       saved.push(await request.json())
       return json({})
@@ -270,6 +271,66 @@ test("Make default saves the title agent's model and leaves this title to it", a
       await wait(() => server.saved.length === 1)
       expect(server.saved).toEqual([{ agent: { title: { model: "test/other" } } }])
       expect(rig.api.prompt.read().titleModel).toBeUndefined()
+    },
+    { home: true, config: on, fetch: server.fetch },
+  )
+})
+
+test("Make default leaves the config alone while a session in the tab works, and says so", async () => {
+  const server = engine({ busy: true })
+  await withPrompt(
+    async (rig) => {
+      await shows(rig, "Small One")
+      const makeDefault = async () => {
+        await rig.press("\x12")
+        await rig.press("\t")
+        await rig.press("\r")
+        await rig.press("other")
+        await rig.press("\x07")
+      }
+      await makeDefault()
+      await wait(() => {
+        rig.renderer.requestRender()
+        return rig.frame().includes("A session is still working in this tab")
+      })
+      expect(server.saved).toEqual([])
+      rig.emit({
+        directory,
+        payload: {
+          id: "evt_idle",
+          type: "session.status",
+          properties: { sessionID: "ses_prompt_app", status: { type: "idle" } },
+        },
+      })
+      await wait(() => rig.api.state.session.status("ses_prompt_app")?.type === "idle")
+      await rig.press("\r")
+      await makeDefault()
+      await wait(() => server.saved.length === 1)
+    },
+    { home: true, config: on, fetch: server.fetch },
+  )
+})
+
+test("a prompt sent in another session leaves the title typed on the home screen", async () => {
+  const server = engine()
+  await withPrompt(
+    async (rig) => {
+      await shows(rig, "Small One")
+      await rig.press("\x12")
+      await rig.press("Mine")
+      await shows(rig, "Mine")
+      rig.api.route.navigate("session", { sessionID: "ses_prompt_app" })
+      await wait(() => rig.api.prompt.snapshot().sessionID === "ses_prompt_app" && rig.api.prompt.snapshot().ready)
+      await rig.press("go on")
+      await rig.press("\r")
+      await wait(() => rig.text() === "")
+      rig.api.route.navigate("home")
+      await wait(() => rig.api.prompt.snapshot().sessionID === null)
+      await shows(rig, "Mine")
+      // Left there, it would go on to the next home prompt mounted, in the next test.
+      await rig.press("\x12")
+      await rig.press("\x03")
+      await shows(rig, "Title (optional)")
     },
     { home: true, config: on, fetch: server.fetch },
   )

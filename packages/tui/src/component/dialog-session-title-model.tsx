@@ -26,6 +26,12 @@ export function DialogSessionTitleModel(props: { state: SessionTitle }) {
 
   async function makeDefault(model: ModelChoice) {
     dialog.clear()
+    // Saving the config reloads the engine, which would end every turn it is running, subagents' too.
+    if (Object.values(sync.data.session_status).some((status) => status.type !== "idle"))
+      return toast.show({
+        message: "A session is still working in this tab. Make it the default when it is done.",
+        variant: "warning",
+      })
     const saved = await sdk.client.global.config
       .update({ config: { agent: { title: { model: `${model.providerID}/${model.modelID}` } } } })
       .catch((error: unknown) => ({ error }))
