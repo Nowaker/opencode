@@ -6828,7 +6828,7 @@ it.instance("a note asked for as the session gets another one is answered", () =
     expect(yield* run.prompt.sendNow(run.sessionID, run.noteID)).toEqual([run.noteID])
     expect(run.acted()).toBe(true)
     yield* run.llm.wait(2)
-    expect(yield* run.note).not.toHaveProperty("noReply")
+    expect(yield* run.note).toHaveProperty("noReply", false)
   }),
 )
 

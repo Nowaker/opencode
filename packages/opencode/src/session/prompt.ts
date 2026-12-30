@@ -2630,8 +2630,7 @@ const layer = Layer.effect(
               )
               if (note.role !== "user" || note.noReply !== true)
                 return yield* new SendNowRefusedError({ sessionID, reason: "empty" })
-              const { noReply: _note, ...asked } = note
-              yield* sessions.updateMessage(asked)
+              yield* sessions.updateMessage({ ...note, noReply: false })
               return true
             }),
           )
