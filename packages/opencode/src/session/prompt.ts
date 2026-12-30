@@ -2773,35 +2773,40 @@ const layer = Layer.effect(
       const { at, source } = next
       const expected = { sessionID: input.sessionID, expectedPauseAt: at, expectedPauseSource: source }
       const { error: _, ...inherited } = next
+      const hold = Effect.fnUntraced(function* (id: SessionID) {
+        // A provider refusal holds live loops, not historical subagents or their future admissions. Still walk
+        // through idle children: a grandchild can own a live loop even after its parent finishes.
+        const run = runs.get(id)
+        if (error && (!run || run.drained)) return
+        if (SessionPause.onlyAtWork(source) && !(yield* atWork(id))) return
+        const gone = yield* runnerJudge(id, replaced && (yield* pauses.get(id)))
+        yield* live.guard(
+          id,
+          pauses.mutate(expected, () =>
+            Effect.gen(function* () {
+              // Release and inheritance use the same write lock: neither a changed root nor a separately paused
+              // child can race this write. The run may also have finished while the mutation waited for the lock.
+              const child = yield* sessions.get(id).pipe(Effect.catchIf(NotFoundError.isInstance, () => Effect.void))
+              if (!child || !(yield* canInheritPauseChange(id))) return
+              const own = SessionPause.read(child.metadata)
+              // One that holds the pause taken over follows it, or the end of that one would set it free.
+              const follows = own && replaced && own.root === (replaced.root ?? input.sessionID) &&
+                SessionPause.samePause(own, replaced)
+              if (own && !follows) return
+              if (error && (!run || run.drained || runs.get(id) !== run)) return
+              yield* pauses.write(id, own
+                ? succeedPause(id, own, { ...next, root: input.sessionID }, gone)
+                : { ...inherited, ...pauseState(id), root: input.sessionID })
+            }),
+          ),
+        )
+      }, (work, id) => work.pipe(
+        // One that cannot be read, such as one under maintenance, must not keep the ones after it and the notice out.
+        Effect.catchDefect((defect) =>
+          Effect.logWarning("subagent not paused", { "session.id": id, root: input.sessionID, cause: Cause.pretty(Cause.die(defect)) })),
+      ))
       yield* Effect.gen(function* () {
-        for (const { id } of yield* descendants(input.sessionID)) {
-          // A provider refusal holds live loops, not historical subagents or their future admissions. Still walk
-          // through idle children: a grandchild can own a live loop even after its parent finishes.
-          const run = runs.get(id)
-          if (error && (!run || run.drained)) continue
-          if (SessionPause.onlyAtWork(source) && !(yield* atWork(id))) continue
-          const gone = yield* runnerJudge(id, replaced && (yield* pauses.get(id)))
-          yield* live.guard(
-            id,
-            pauses.mutate(expected, () =>
-              Effect.gen(function* () {
-                // Release and inheritance use the same write lock: neither a changed root nor a separately paused
-                // child can race this write. The run may also have finished while the mutation waited for the lock.
-                const child = yield* sessions.get(id).pipe(Effect.catchIf(NotFoundError.isInstance, () => Effect.void))
-                if (!child || !(yield* canInheritPauseChange(id))) return
-                const own = SessionPause.read(child.metadata)
-                // One that holds the pause taken over follows it, or the end of that one would set it free.
-                const follows = own && replaced && own.root === (replaced.root ?? input.sessionID) &&
-                  SessionPause.samePause(own, replaced)
-                if (own && !follows) return
-                if (error && (!run || run.drained || runs.get(id) !== run)) return
-                yield* pauses.write(id, own
-                  ? succeedPause(id, own, { ...next, root: input.sessionID }, gone)
-                  : { ...inherited, ...pauseState(id), root: input.sessionID })
-              }),
-            ),
-          )
-        }
+        for (const { id } of yield* descendants(input.sessionID)) yield* hold(id)
         if (quiet) return
         yield* notice(
           input.sessionID,
