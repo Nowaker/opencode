@@ -1,6 +1,6 @@
 export * as SessionTodo from "./todo"
 
-import { and, asc, desc, eq, sql } from "drizzle-orm"
+import { and, asc, desc, eq, sql, type SQL } from "drizzle-orm"
 import { Context, Effect, Layer } from "effect"
 import { SessionTodo } from "@opencode-ai/schema/session-todo"
 import { Database } from "../database/database"
@@ -90,6 +90,19 @@ const usedNumber = (db: Pick<Db, "select">, sessionID: SessionSchema.ID) => {
     .pipe(Effect.map((row) => row?.last ?? 0))
 }
 
+/** Moves the positions of a list that starts at 0. By way of negative ones, because no two rows may meet. */
+const renumberRows = (db: Pick<Db, "update">, sessionID: SessionSchema.ID, first: number) =>
+  Effect.gen(function* () {
+    const move = (position: SQL) =>
+      db
+        .update(TodoTable)
+        .set({ position, time_updated: sql`${TodoTable.time_updated}` })
+        .where(eq(TodoTable.session_id, sessionID))
+        .run()
+    yield* move(sql`-${TodoTable.position} - ${first}`)
+    yield* move(sql`-${TodoTable.position}`)
+  })
+
 /** Reads the list and writes what the changes make of it, all in the caller's transaction: two calls at once both count. */
 export const mergeRows = (
   db: Pick<Db, "select" | "delete" | "insert" | "update">,
@@ -101,11 +114,11 @@ export const mergeRows = (
     // An older version wrote this list and numbered it from 0, or it is empty, perhaps because one cleared it.
     const rewritten = TodoMerge.rewritten(stored)
     const used = rewritten || stored.length === 0 ? yield* usedNumber(db, sessionID) : 0
-    const result = TodoMerge.merge(TodoMerge.numbered(stored, used), changes, used)
-    if (rewritten && (used > 0 || result.changed.length + result.added.length > 0)) {
-      yield* replaceRows(db, sessionID, result.list)
-      return used > 0 ? { ...result, renumbered: true } : result
-    }
+    const items = TodoMerge.numbered(stored, used)
+    // The numbers are kept from here on, also when a call only looks: the next one goes by what it was shown.
+    if (rewritten) yield* renumberRows(db, sessionID, items[0].id)
+    const merged = TodoMerge.merge(items, changes, used)
+    const result = rewritten && used > 0 ? { ...merged, renumbered: true } : merged
     if (result.changed.length + result.added.length === 0) return result
     // Only the rows that changed, so that each item keeps the times it was added and last changed.
     yield* Effect.forEach(

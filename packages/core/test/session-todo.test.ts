@@ -141,11 +141,20 @@ describe("SessionTodo", () => {
             status: "pending",
             priority: "low",
             position,
+            time_updated: 7,
           })),
         )
         .run()
         .pipe(Effect.orDie)
       expect((yield* todos.get(sessionID)).map((todo) => todo.id)).toEqual([1, 2])
+
+      // A call that only looks: the numbers it is shown hold for the next one, and no item counts as changed.
+      expect((yield* todos.merge({ sessionID, changes: [] })).list.map((todo) => todo.id)).toEqual([1, 2])
+      const rows = yield* db.select().from(TodoTable).orderBy(asc(TodoTable.position)).all().pipe(Effect.orDie)
+      expect(rows.map((row) => [row.position, row.time_updated])).toEqual([
+        [1, 7],
+        [2, 7],
+      ])
 
       yield* todos.merge({ sessionID, changes: [{ id: 2, status: "completed" }] })
       expect(yield* todos.get(sessionID)).toEqual([
