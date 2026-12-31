@@ -130,6 +130,7 @@ export const StartupNotice = {
   // The text Vibeterm handed over first, before it says that nothing was typed there since; it keeps all of it in Drafts.
   unconfirmed: "Not submitted: newer text may be in Drafts",
   elsewhere: "Typed for another session, not submitted",
+  elsewhereNewer: "Typed elsewhere: newer text may be in Drafts",
   unknown: "Not run: no such command here",
   unavailable: "Agent/model you chose is not available here",
   reading: "Reading commands…",

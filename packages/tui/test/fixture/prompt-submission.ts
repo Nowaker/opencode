@@ -18,6 +18,8 @@ export const session = {
   version: "0.0.0-test",
   time: { created: 1_700_000_000_000, updated: 1_700_000_000_000 },
 }
+/** A second, idle session of the same server. */
+export const otherSession = { ...session, id: "ses_prompt_other", slug: "ses_prompt_other", title: "Another session" }
 const model = { providerID: "test", modelID: "model" }
 
 /** How long a prompt still sending waits before the footer says it is submitting. */
@@ -173,21 +175,24 @@ export async function whileRunning(
         { headers: { "content-type": "text/event-stream" } },
       )
     }
-    if (url.pathname === `/session/${sessionID}/command` && options.onCommand) {
+    const at = `/session/${url.pathname.startsWith(`/session/${otherSession.id}`) ? otherSession.id : sessionID}`
+    if (url.pathname === `${at}/command` && options.onCommand) {
       options.onCommand(await request.clone().text())
       return json({ info: storedInfo({ messageID: "msg_command", parts: [] }), parts: [] })
     }
     if (url.pathname === "/command" && options.commands) return options.commands()
-    if (url.pathname === "/session") return json(request.method === "POST" ? session : [session])
+    if (url.pathname === "/session") return json(request.method === "POST" ? session : [session, otherSession])
     if (url.pathname === "/session/status") return json({ [sessionID]: { type: "busy" } })
+    if (url.pathname === `/session/${otherSession.id}`) return json(otherSession)
+    if (url.pathname === `/session/${sessionID}/fork`) return json(otherSession)
     if (url.pathname === `/session/${sessionID}`) return options.session ? options.session() : json(session)
-    if (url.pathname === `/session/${sessionID}/message` && url.searchParams.has("limit")) {
-      if (!options.hydrate) return json([])
+    if (url.pathname === `${at}/message` && url.searchParams.has("limit")) {
+      if (!options.hydrate || at !== `/session/${sessionID}`) return json([])
       const load = withhold(url)
       loads.put(load.held)
       return load.response
     }
-    if (url.pathname === `/session/${sessionID}/message`) {
+    if (url.pathname === `${at}/message`) {
       const sent: Sent = await request.clone().json()
       prompts.push(sent)
       const post = withhold(url)
@@ -195,14 +200,14 @@ export async function whileRunning(
       posts.put({ ...post.held, sent })
       return post.response
     }
-    if (url.pathname.startsWith(`/session/${sessionID}/message/`)) {
+    if (url.pathname.startsWith(`${at}/message/`)) {
       const messageID = url.pathname.split("/").at(-1) ?? ""
       lookups.push(messageID)
       const read = withhold(url)
       reads.put({ ...read.held, messageID })
       return read.response
     }
-    if (url.pathname === `/session/${sessionID}/todo` || url.pathname === `/session/${sessionID}/diff`) return json([])
+    if (url.pathname === `${at}/todo` || url.pathname === `${at}/diff`) return json([])
     if (url.pathname === "/agent")
       return json([
         { name: "build", mode: "primary", permission: [], options: {}, hidden: false, ...(options.pinned ? { model, variant: options.pinned } : {}) },
