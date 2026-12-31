@@ -15,6 +15,63 @@ function frame(...rows: string[]) {
 const area = (x: number, y: number, width: number, height: number) => ({ x, y, width, height, parent: null })
 
 describe("ui.id-click", () => {
+  test("an indexed question targets its bare ID from every cell, including the hash and number", () => {
+    const value = "qst_a"
+    const reference = `${value}#12`
+    const cells = frame(`(${reference})`)
+    for (let x = 1; x <= reference.length; x++) {
+      expect(idAt(cells, x, 0)).toEqual({ kind: "id", value, reference, before: "(" })
+    }
+    expect(idAt(cells, 0, 0)).toBeUndefined()
+    expect(idAt(cells, reference.length + 1, 0)).toBeUndefined()
+  })
+
+  test("question suffixes respect the clicked renderable's right edge", () => {
+    const value = "qst_13b3002ef001ioi4WZ80sx8d6t"
+    const cells = frame(`${value}#2abc`)
+    const target = area(0, 0, value.length + 2, 1)
+    expect(idUnder(cells, { x: value.length + 1, y: 0, target })).toEqual({
+      kind: "id", value, reference: `${value}#2`, before: "", own: false,
+    })
+    expect(idAt(cells, value.length + 2, 0, target)).toBeUndefined()
+    expect(idAt(cells, 0, 0, area(0, 0, value.length + 1, 1))).toEqual({ kind: "id", value, before: "" })
+  })
+
+  test("an indexed question fits through the last cell, but a wrapped suffix stays on its own row", () => {
+    const value = "qst_13b3002ef001ioi4WZ80sx8d6t"
+    const reference = `${value}#2`
+    const edge = frame(reference)
+    const target = area(0, 0, reference.length, 1)
+    for (const x of [0, value.length, reference.length - 1]) {
+      expect(idAt(edge, x, 0, target)).toEqual({ kind: "id", value, reference, before: "" })
+    }
+
+    const wrapped = frame(`${value}#`, "2")
+    const bothRows = area(0, 0, value.length + 1, 2)
+    expect(idAt(wrapped, 0, 0, bothRows)).toEqual({ kind: "id", value, before: "" })
+    expect(idAt(wrapped, value.length, 0, bothRows)).toBeUndefined()
+    expect(idAt(wrapped, 0, 1, bothRows)).toBeUndefined()
+  })
+
+  test("malformed question suffixes and numbers after unrelated IDs are not part of those IDs", () => {
+    const value = "qst_13b3002ef001ioi4WZ80sx8d6t"
+    for (const suffix of ["#", "#0", "#02", "#1000", "#2abc", "#2_"]) {
+      const cells = frame(value + suffix)
+      expect(idAt(cells, 0, 0)).toEqual({ kind: "id", value, before: "" })
+      for (let x = value.length; x < value.length + suffix.length; x++) expect(idAt(cells, x, 0)).toBeUndefined()
+    }
+    for (const id of [SES, MSG, "prt_13b3002ef001ioi4WZ80sx8d6t"]) {
+      const cells = frame(`${id}#12`)
+      expect(idAt(cells, 0, 0)).toEqual(idAt(frame(id), 0, 0))
+      expect(idAt(cells, id.length, 0)).toBeUndefined()
+      expect(idAt(cells, id.length + 2, 0)).toBeUndefined()
+    }
+    expect(idAt(frame("see #12"), 5, 0)).toBeUndefined()
+    expect(idAt(frame(`not_${value}#2`), value.length + 5, 0)).toBeUndefined()
+    const sha = "2ab1234"
+    expect(idAt(frame(`${value}#${sha}`), value.length + 1, 0)).toEqual({ kind: "commit", value: sha })
+  })
+
   test("finds a session or message ID under any of its cells", () => {
     const cells = frame(`see \`${SES}\` and ${MSG}.`)
     const ses = 5

@@ -1,5 +1,6 @@
 import { TextareaRenderable } from "@opentui/core"
 import type { TuiClickEvent } from "@opencode-ai/plugin/tui"
+import { parseQuestionRef } from "../util/question-ref"
 
 // IDs are clickable wherever they are drawn: session and message IDs in
 // message footers and the sidebar, and any ID in what the AI and tools wrote.
@@ -51,9 +52,21 @@ export function idAt(cells: Cells, x: number, y: number, area?: Area) {
   const right = Math.min(cells.width, area ? area.x + area.width : cells.width)
   if (y < top || y >= bottom || x < left || x >= right) return
   const at = (column: number) => cells.buffers.char[y * cells.width + column]
-  if (!word(at(x))) return
-  const start = scan(x, -1, (column) => column >= left && word(at(column))) + 1
-  const end = scan(x, 1, (column) => column < right && word(at(column)))
+  const hashCell = 35
+  if (!word(at(x)) && at(x) !== hashCell) return
+  const inWord = (column: number) => column >= left && column < right && word(at(column))
+  const start = scan(x, -1, inWord) + 1
+  const end = scan(x, 1, inWord)
+  for (const hash of at(x) === hashCell ? [x] : [end, start - 1]) {
+    if (hash <= left || hash >= right || at(hash) !== hashCell) continue
+    const idStart = scan(hash, -1, inWord) + 1
+    const refEnd = scan(hash, 1, inWord)
+    const reference = cellText(cells, y, idStart, refEnd)
+    const ref = parseQuestionRef(reference)
+    if (ref?.number !== undefined)
+      return { kind: "id" as const, value: ref.id, reference, before: cellText(cells, y, left, idStart) }
+  }
+  if (at(x) === hashCell) return
   const value = String.fromCharCode(...Array.from({ length: end - start }, (_, index) => at(start + index)))
   const match = PATTERN.exec(value)
   if (match) return { kind: KINDS[match[1] as keyof typeof KINDS], value }
