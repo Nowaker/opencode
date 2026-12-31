@@ -12299,6 +12299,74 @@ const summaryWithoutBoundary = Effect.fn("test.summaryWithoutBoundary")(function
   return { llm, prompt, sessions, sessionID, turn, sent, open, summaries }
 })
 
+it.instance("a person's ESC between a summary and its request to go on ends the work, also when the marks after it are lost", () =>
+  Effect.gen(function* () {
+    const { llm, prompt, sessions, sessionID, turn } = yield* summaryWithoutBoundary(Effect.never)
+    // As when the engine is killed right after the summary's own write.
+    const read = yield* Effect.acquireRelease(
+      Effect.sync(() => spyOn(MessageV2, "filterCompactedEffect").mockImplementationOnce(() => Effect.die(new Error("killed")))),
+      (spy) => Effect.sync(() => spy.mockRestore()),
+    )
+    yield* prompt.cancel(sessionID, { requester: "tui", endsTurn: true })
+    yield* Fiber.await(turn)
+    yield* pollWithTimeout(Effect.sync(() => read.mock.calls.length > 0 || undefined), "the marks were never tried", "10 seconds")
+    const requests = (yield* sessions.messages({ sessionID })).flatMap(({ parts }) => parts)
+      .filter((part) => part.type === "text" && part.metadata?.compaction_continue)
+    expect(requests).toHaveLength(1)
+
+    yield* llm.text("the answer")
+    yield* llm.text("unexpected extra response")
+    yield* prompt.prompt(typedInput(sessionID, "the person's question"))
+    const sent = (yield* llm.inputs).slice(2).map((body) => JSON.stringify(body))
+    expect(sent).toHaveLength(1)
+    expect(sent[0]).toContain("the person's question")
+    expect(sent[0]).not.toContain(goOn)
+  }),
+  30_000,
+)
+
+for (const [who, options, ended] of [
+  ["a person's ESC", { requester: "tui", endsTurn: true }, true],
+  ["an abort that does not say a person asked", { requester: "api" }, false],
+] as const)
+  it.instance(`${who} before the first step after a killed engine ${ended ? "ends" : "leaves"} the work its summary was to go on with`, () =>
+    Effect.gen(function* () {
+      const store = yield* InstanceStore.Service
+      const { directory } = yield* TestInstance
+      const events = yield* EventV2Bridge.Service
+      const [stored, between, release] = yield* Effect.all(Array.from({ length: 3 }, () => Deferred.make<void>()))
+      let killed = false
+      const off = yield* events.listen((event) => {
+        if (event.type === SessionCompaction.Event.Compacted.type)
+          return Deferred.succeed(stored, undefined).pipe(Effect.andThen(Effect.never))
+        if (!killed || event.type !== SessionStatus.Event.Status.type) return Effect.void
+        const { status } = event.data as { status: SessionStatus.Info }
+        if (status.type !== "busy" || status.stage?.path.at(-1)?.detail !== "1") return Effect.void
+        return Deferred.succeed(between, undefined).pipe(Effect.andThen(Deferred.await(release)))
+      })
+      yield* Effect.addFinalizer(() => off)
+      const { llm, prompt, sessionID, turn } = yield* summaryWithoutBoundary(Effect.void)
+      yield* awaitWithTimeout(Deferred.await(stored), "the summary was never published", "10 seconds")
+      yield* store.disposeDirectory(directory, "exit")
+      yield* Fiber.await(turn)
+      killed = true
+
+      const next = yield* prompt.loop({ sessionID }).pipe(Effect.forkChild)
+      yield* awaitWithTimeout(Deferred.await(between), "the next run never began", "10 seconds")
+      yield* cancelHeld(sessionID, release, options)
+      yield* Fiber.await(next)
+      killed = false
+      yield* llm.text("the answer")
+      yield* llm.text("unexpected extra response")
+      yield* prompt.prompt(typedInput(sessionID, "the person's question"))
+      const sent = (yield* llm.inputs).slice(2).map((body) => JSON.stringify(body))
+      expect(sent).toHaveLength(1)
+      expect(sent[0]).toContain("the person's question")
+      expect(sent[0]!.includes(goOn)).toBe(!ended)
+    }),
+    30_000,
+  )
+
 for (const next of ["the engine's next run", "a new prompt"] as const) {
   it.instance(`${next} finishes a compaction whose engine went away between the summary and its continuation`, () =>
     Effect.gen(function* () {
