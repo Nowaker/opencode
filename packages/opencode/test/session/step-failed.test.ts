@@ -467,6 +467,42 @@ it.instance("a Stop ends the wait and its turn, and the next prompt is answered 
     expect(replies(yield* ctx.sessions.messages({ sessionID })).at(-1)).toMatchObject({ text: "the next answer", info: { parentID: next.messageID } })
   }), { git: true }, 30_000)
 
+// What a Stop leaves of a wait in which these prompts came in: a pause that holds them, and nothing that tries the step again.
+const holdsOnly = (pause: SessionPause.Info | undefined, prompts: { messageID: MessageID }[]) => {
+  expect(pause?.held?.map(({ messageID }) => messageID)).toEqual(prompts.map(({ messageID }) => messageID))
+  expect(Object.keys(pause ?? {}).toSorted()).toEqual(["at", "held", "mode", "reason", "source", "state"])
+  expect(pause).toMatchObject({ state: "paused", source: { kind: "tui" } })
+}
+
+for (const waiting of ["session", "subagent"] as const)
+  it.instance(`a Stop that ends the wait of a ${waiting} keeps the prompts held in it, and an unpause answers them`, () =>
+    Effect.gen(function* () {
+      const ctx = yield* setup()
+      const sessionID = waiting === "session" ? ctx.sessionID : yield* child(ctx)
+      plugin.decide = () => ({ kind: "wait", until: Date.now() + HOUR, reason: REASON })
+      yield* ctx.llm.push(broken(), reply().text("the held answer").stop())
+      const stopped = ask(sessionID)
+      const turn = yield* ctx.prompt.prompt(stopped).pipe(Effect.forkChild)
+      yield* waits(ctx, sessionID)
+      const held = ask(sessionID, "from another agent")
+      yield* ctx.prompt.prompt(held)
+
+      yield* ctx.prompt.cancel(sessionID, { requester: "tui", endsTurn: true })
+      yield* awaitWithTimeout(Fiber.await(turn), "the stopped turn never ended", "10 seconds")
+      holdsOnly(yield* ctx.pauses.get(sessionID), [held])
+      expect(yield* steps(ctx.llm)).toHaveLength(1)
+
+      yield* ctx.prompt.unpause({ sessionID, source: { kind: "tui" } })
+      yield* answered(ctx.llm, 2)
+      yield* idle(sessionID)
+      expect(yield* ctx.pauses.get(sessionID)).toBeUndefined()
+      const messages = replies(yield* ctx.sessions.messages({ sessionID }))
+      expect(messages).toHaveLength(2)
+      expect(messages.find(({ info }) => info.parentID === stopped.messageID)).toMatchObject({ info: { ended: "cancel", error: { name: "MessageAbortedError" } } })
+      expect(messages.find(({ info }) => info.parentID === held.messageID)).toMatchObject({ text: "the held answer" })
+      expect(yield* steps(ctx.llm)).toHaveLength(2)
+    }), { git: true }, 30_000)
+
 for (const [when, by, gate] of [
   ["a wait's time came, before its run is there", "time", "run"],
   ["an unpause ended a wait, before its run is there", "unpause", "run"],
@@ -932,6 +968,19 @@ it.instance("a Stop here just after an unpause here still ends a wait in another
       { info: { parentID: input.messageID, ended: "cancel", error: { name: "MessageAbortedError" } } }])
   }), { git: true }, 30_000)
 
+it.instance("a Stop here keeps the prompts that wait for a subagent's turn in another engine", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const { sessionID, input, counted } = yield* waitsElsewhere(ctx)
+    const prompts = [ask(sessionID, "more"), ask(sessionID, "go on", { unpause: true })]
+    for (const prompt of prompts) yield* ctx.prompt.prompt(prompt)
+    yield* ctx.prompt.cancel(sessionID, { requester: "tui", endsTurn: true })
+    holdsOnly(yield* ctx.pauses.get(sessionID), prompts)
+    expect(replies(yield* ctx.sessions.messages({ sessionID }))).toMatchObject([
+      { info: { parentID: input.messageID, ended: "cancel", error: { name: "MessageAbortedError" } } }])
+    expect(counted.runs).toBe(0)
+  }), { git: true }, 30_000)
+
 it.instance("a parent unpaused here keeps nothing of a subagent whose wait it took over in another engine", () =>
   Effect.gen(function* () {
     const ctx = yield* setup()
@@ -976,7 +1025,7 @@ it.instance("a subagent that waits here goes on within seconds once its pause is
     expect(yield* steps(ctx.llm)).toHaveLength(2)
   }), { git: true }, 30_000)
 
-it.instance("a subagent that waits here ends its turn within seconds once it is stopped in another engine", () =>
+for (const held of [false, true]) it.instance(`a subagent that waits here ends its turn within seconds once it is stopped in another engine${held ? ", which keeps a held prompt" : ""}`, () =>
   Effect.gen(function* () {
     const ctx = yield* setup()
     const sessionID = yield* child(ctx)
@@ -985,7 +1034,9 @@ it.instance("a subagent that waits here ends its turn within seconds once it is 
     const input = ask(sessionID)
     const turn = yield* ctx.prompt.prompt(input).pipe(Effect.forkChild)
     yield* waits(ctx, sessionID)
-    // All that a Stop in another engine does here: the reply that ends the turn, and no pause any more.
+    const more = ask(sessionID, "from another agent")
+    if (held) yield* ctx.prompt.prompt(more)
+    // All that a Stop in another engine does here: the reply that ends the turn, and no pause any more but for held prompts.
     const now = Date.now()
     yield* ctx.sessions.updateMessage({
       id: MessageID.ascending(), role: "assistant", sessionID, parentID: input.messageID, mode: "build", agent: "build", ...ref,
@@ -993,11 +1044,13 @@ it.instance("a subagent that waits here ends its turn within seconds once it is 
       tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
       time: { created: now, completed: now }, finish: "error", ended: "cancel", error: { name: "MessageAbortedError", data: { message: "Aborted" } },
     })
-    yield* ctx.pauses.write(sessionID, undefined)
+    yield* ctx.pauses.write(sessionID, held
+      ? { at: now, mode: "soft", state: "paused", source: { kind: "tui" }, held: [{ messageID: more.messageID, at: now }] } : undefined)
     expect(yield* awaitWithTimeout(Fiber.join(turn), "the subagent never ended", "10 seconds")).toMatchObject({
       info: { parentID: input.messageID, error: { name: "MessageAbortedError" } },
     })
     expect(yield* steps(ctx.llm)).toHaveLength(1)
+    expect((yield* ctx.pauses.get(sessionID))?.held?.map(({ messageID }) => messageID)).toEqual(held ? [more.messageID] : undefined)
   }), { git: true }, 30_000)
 
 it.instance("a parent's pause holds a subagent that waits, and the parent's unpause lets it go on", () =>

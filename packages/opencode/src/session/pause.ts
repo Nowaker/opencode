@@ -140,6 +140,15 @@ export function withoutTurn(pause: Info, messageID: string): Info {
   return { ...rest, error: retryMessageID === messageID ? refusal : error }
 }
 
+/**
+ * What a Stop leaves of `pause`, the wait for a failed step that it ended: a pause of whoever stopped it, for the prompts
+ * that came in meanwhile, as they were accepted. Nothing of the wait stays, so no timer, engine or plugin takes it for one.
+ */
+export function afterWait(pause: Info, source: Source): Info | undefined {
+  if (!pause.held?.length) return undefined
+  return { at: Date.now(), mode: "soft", state: "paused", source, reason: STOPPED_WAIT_REASON, held: pause.held }
+}
+
 function withoutRoute({ model: _model, ...refusal }: Refusal): Refusal {
   return refusal
 }
@@ -220,6 +229,9 @@ export function parkReason(message: string, code: Refusal["code"] = REFUSAL_CODE
 /** No step fits the model any more, and every try at compacting the conversation failed. */
 export const COMPACTION_PARK_REASON =
   "opencode paused this session because its conversation no longer fits the model and compacting it failed, also for its older part alone. Unpausing tries again. Switch to another model first if this one keeps failing, or undo the last prompt."
+
+export const STOPPED_WAIT_REASON =
+  "A Stop ended the wait for a failed step. Prompts that came in during the wait are held: unpausing answers them."
 
 /** An automatic switch to another provider stopped the step for `cause`. */
 export function switchParkReason(reason: string) {

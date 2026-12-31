@@ -3379,7 +3379,7 @@ const layer = Layer.effect(
       )
     })
 
-    // A Stop ends a wait for good: the step is not tried again, and its turn is over. An unpause may have ended the wait
+    // A Stop ends a wait for good: the step is not tried again, and its turn is over. Prompts held in it stay held. An unpause may have ended the wait
     // just before (`lifted`), also while this waits for the write lock.
     const endWait: (sessionID: SessionID, options: SessionAbort.CancelOptions | undefined,
       lifted: () => SessionPause.Info | undefined) => Effect.Effect<void> = Effect.fnUntraced(function* (sessionID, options, lifted) {
@@ -3393,7 +3393,8 @@ const layer = Layer.effect(
         // One write: with the wait gone and no reply stored, the next prompt would take the stopped input up again.
         const written = yield* pauses.mutate({ sessionID, ...expected }, (current) => Effect.gen(function* () {
           if (!resting && current) return
-          if (resting) yield* pauses.write(sessionID, undefined)
+          if (current) yield* pauses.write(sessionID, SessionPause.afterWait(withoutWithdrawn(sessionID, current),
+            options?.requester?.startsWith("tui") ? { kind: "tui" } : { kind: "api" }))
           const asked = messageID
             ? yield* MessageV2.get({ sessionID, messageID }).pipe(Effect.provideService(Database.Service, database), Effect.option)
             : Option.none<SessionV1.WithParts>()
@@ -4798,6 +4799,8 @@ const layer = Layer.effect(
         while (true) {
           const current = yield* pauses.get(sessionID)
           if (!current || ParkedChildRecovery.isFinal(current)) return
+          // A Stop in another engine ended the wait and the turn, and what is paused now only holds prompts (`afterWait`).
+          if (SessionPause.waitsOutFailure(pause) && current.stoppedAt === undefined) return
           // Another engine made the wait due for this one to end (`leaveToWaiter`).
           if (SessionPause.waitsOutFailure(current) && current.resumeAt !== undefined && current.resumeAt !== resumeAt) {
             resumeAt = current.resumeAt
