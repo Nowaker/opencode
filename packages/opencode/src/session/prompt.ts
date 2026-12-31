@@ -3097,6 +3097,8 @@ const layer = Layer.effect(
     // history does not tell a turn a pause cut from one a person ended, whose waiting notes must start no turn.
     // An entry is for the run of the unpause that made it: left behind, it would start a turn at a later compaction.
     const takingUp = new Map<SessionID, SessionPause.Info>()
+    // Waits to try a failed step again that ended while no undo was open. One made since, before the run is there, is newer.
+    const endedWhole = new WeakSet<SessionPause.Info>()
     const dropTakingUp = (sessionID: SessionID, pause: SessionPause.Info | undefined) =>
       Effect.sync(() => {
         if (takingUp.get(sessionID) === pause) takingUp.delete(sessionID)
@@ -3759,11 +3761,16 @@ const layer = Layer.effect(
     // Ends a session's pause in the open transaction. A loop still on its turn, or waiting in it, needs no new run.
     const endPause = Effect.fnUntraced(function* (sessionID: SessionID, pause: SessionPause.Info, start?: Starting) {
       yield* pauses.write(sessionID, undefined)
+      if (SessionPause.waitsOutFailure(pause) && !(yield* sessions.get(sessionID).pipe(Effect.orDie)).revert) endedWhole.add(pause)
       if (start) yield* DatabaseTransaction.afterCommit(Effect.sync(() => lifts(start, pause)))
       const run = runs.get(sessionID)
       if (waiting.has(sessionID) || (pause.stoppedAt === undefined && (!pause.held?.length || (run && !run.drained)))) return
       yield* DatabaseTransaction.afterCommit(Effect.sync(() => takingUp.set(sessionID, pause)))
     })
+
+    // A wait that began in another engine since a release looked is not what that was asked for (`leaveToWaiter`).
+    const beganElsewhere = (session: Session.Info, stored: SessionPause.Info) =>
+      session.time.archived === undefined && !waiting.has(session.id) && ParkedChildRecovery.waitsElsewhere(stored)
 
     // Clears this session's own pause under the write lock. The pauses its subagents inherited are released after it.
     const clearPause = Effect.fnUntraced(function* (
@@ -3782,9 +3789,7 @@ const layer = Layer.effect(
         Effect.gen(function* () {
           const session = yield* sessions.requireExecutionHome(input.sessionID)
           if (!stored) return undefined
-          // One that waits in another engine since this release looked is not what it was asked for.
-          const foreign = session.time.archived === undefined && !waiting.has(input.sessionID) && ParkedChildRecovery.waitsElsewhere(stored)
-          if (foreign || claimedRetry(session, stored) || !(yield* reopenRecovered(session, stored)))
+          if (beganElsewhere(session, stored) || claimedRetry(session, stored) || !(yield* reopenRecovered(session, stored)))
             return yield* new SessionPause.ChangedError({ sessionID: input.sessionID })
           const current = withoutWithdrawn(input.sessionID, stored)
           // A reopened recovery sends its input on the receipt's own route; the TUI's current choice must not retarget it.
@@ -4337,7 +4342,7 @@ const layer = Layer.effect(
           const handoff = resume && run && !run.drained ? run : undefined
           // Only a person ends an open undo, and a run would.
           const undone = session.revert !== undefined && SessionPause.waitsOutFailure(stored) && !SessionPause.byPerson(sourceOf(input.source))
-          if (!stored || undone || claimedRetry(session, stored) || session.time.archived !== undefined || JSON.stringify(stored) !== JSON.stringify(observed) ||
+          if (!stored || undone || beganElsewhere(session, stored) || claimedRetry(session, stored) || session.time.archived !== undefined || JSON.stringify(stored) !== JSON.stringify(observed) ||
             sequence !== (yield* EventV2.latestSequence(db, sessionID)) ||
             (!handoff && targets.some((target) => !target || withdrawals.get(sessionID)?.has(target.id))) ||
             !(yield* reopenRecovered(session, stored)))
@@ -5652,7 +5657,8 @@ const layer = Layer.effect(
         // A turn can begin without a prompt of its own, such as one that only reads stored notes.
         if (session.revert) {
           // A redo gives it its turn, or brings it back for the next prompt.
-          if (!session.parentID && !requested.has(sessionID) && (yield* keptOnly(sessionID, session.revert, takesUp))) {
+          const since = takesUp !== undefined && endedWhole.has(takesUp)
+          if (!session.parentID && !requested.has(sessionID) && (since || (yield* keptOnly(sessionID, session.revert, takesUp)))) {
             releasedInput.delete(sessionID)
             return yield* lastAssistant(sessionID)
           }

@@ -48,14 +48,15 @@ const plugin: {
   after: Effect.void,
   asked: [],
 }
-// Runs between a run being asked for and its runner being there.
-const runner: { ready: Effect.Effect<void> } = { ready: Effect.void }
+// `ready` runs between a run being asked for and its runner being there, `over` once that run has ended.
+const runner: { ready: Effect.Effect<void>; over: Effect.Effect<void> } = { ready: Effect.void, over: Effect.void }
 beforeEach(() => {
   runner.ready = Effect.void
+  runner.over = Effect.void
   release.ready = Effect.void
   release.look = Effect.void
+  release.looked = Effect.void
   guarded.tries = 0
-  change.before = Effect.void
   plugin.decide = () => undefined
   plugin.ready = Effect.void
   plugin.after = Effect.void
@@ -90,11 +91,11 @@ const decidingPlugin = LayerNode.make({
 
 // `ready` runs between the end of a session's pause and the release of whoever waits in it, `look` once, as a pause is
 // read next: set as a run is asked for, that is the run's own first look, before it has a step.
-const release: { ready: Effect.Effect<void>; look: Effect.Effect<void> } = { ready: Effect.void, look: Effect.void }
+// `looked` runs once right after that read.
+const release: { ready: Effect.Effect<void>; look: Effect.Effect<void>; looked: Effect.Effect<void> } =
+  { ready: Effect.void, look: Effect.void, looked: Effect.void }
 // Unpauses that may only end the very pause they name, as a wait's own timer does.
 const guarded: { tries: number } = { tries: 0 }
-// Runs once, right before a pause is next changed: what another engine wrote since this one read it.
-const change: { before: Effect.Effect<void> } = { before: Effect.void }
 const gatedPause = LayerNode.make({
   service: SessionPause.Service,
   layer: Layer.effect(SessionPause.Service, Effect.map(SessionPause.Service, (real) => SessionPause.Service.of({
@@ -103,12 +104,14 @@ const gatedPause = LayerNode.make({
       const { look } = release
       release.look = Effect.void
       return look
-    }).pipe(Effect.andThen(real.get(sessionID))),
+    }).pipe(Effect.andThen(real.get(sessionID)), Effect.tap(() => Effect.suspend(() => {
+      const { looked } = release
+      release.looked = Effect.void
+      return looked
+    }))),
     mutate: (input, f) => Effect.suspend(() => {
       if (input.expectedPauseAt !== undefined) guarded.tries++
-      const { before } = change
-      change.before = Effect.void
-      return before.pipe(Effect.andThen(real.mutate(input, f)))
+      return real.mutate(input, f)
     }),
     inherited: (...args) => Effect.suspend(() => release.ready).pipe(Effect.andThen(real.inherited(...args))),
   }))).pipe(Layer.provide(SessionPause.node.implementation as Layer.Layer<SessionPause.Service>)),
@@ -119,7 +122,8 @@ const gatedRunState = LayerNode.make({
   service: SessionRunState.Service,
   layer: Layer.effect(SessionRunState.Service, Effect.map(SessionRunState.Service, (real) => SessionRunState.Service.of({
     ...real,
-    ensureRunning: (...args) => Effect.suspend(() => runner.ready).pipe(Effect.andThen(real.ensureRunning(...args))),
+    ensureRunning: (...args) => Effect.suspend(() => runner.ready).pipe(
+      Effect.andThen(real.ensureRunning(...args)), Effect.ensuring(Effect.suspend(() => runner.over))),
   }))).pipe(Layer.provide(SessionRunState.node.implementation as Layer.Layer<SessionRunState.Service>)),
   deps: [BackgroundJob.node, ShellAdoption.node, SessionStatus.node, Session.node, Database.node],
 })
@@ -510,6 +514,35 @@ for (const [who, source] of [
     }), { git: true }, 30_000)
 }
 
+for (const by of ["its time", "a person"] as const) {
+  it.instance(`an undo just after ${by} ended a wait, before its run is there, stays open`, () =>
+    Effect.gen(function* () {
+      const ctx = yield* setup()
+      const { sessionID } = ctx
+      const [asked, ready, over] = [yield* Deferred.make<void>(), yield* Deferred.make<void>(), yield* Deferred.make<void>()]
+      const hold = () => { runner.ready = Deferred.succeed(asked, undefined).pipe(Effect.andThen(Deferred.await(ready))) }
+      plugin.decide = () => {
+        if (by === "its time") hold()
+        return { kind: "wait", until: Date.now() + (by === "its time" ? 2_000 : HOUR), reason: REASON }
+      }
+      yield* ctx.llm.push(broken(), reply().text("too late").stop())
+      const input = ask(sessionID)
+      yield* ctx.prompt.prompt(input)
+      if (by === "a person") {
+        hold()
+        yield* ctx.prompt.unpause({ sessionID, source: { kind: "tui" } })
+      }
+      yield* awaitWithTimeout(Deferred.await(asked), "the wait never ended", "10 seconds")
+      runner.over = Effect.asVoid(Deferred.succeed(over, undefined))
+      yield* (yield* SessionRevert.Service).revert({ sessionID, messageID: input.messageID })
+      yield* Deferred.succeed(ready, undefined)
+      yield* awaitWithTimeout(Deferred.await(over), "the run never ended", "10 seconds")
+      expect((yield* ctx.sessions.get(sessionID)).revert).toMatchObject({ messageID: input.messageID })
+      expect((yield* ctx.sessions.messages({ sessionID })).some(({ info }) => info.id === input.messageID)).toBe(true)
+      expect(yield* steps(ctx.llm)).toHaveLength(1)
+    }), { git: true }, 30_000)
+}
+
 const child = Effect.fnUntraced(function* (ctx: Context) {
   return (yield* ctx.sessions.create({ parentID: ctx.sessionID, title: "Child" })).id
 })
@@ -647,16 +680,21 @@ it.instance("a wait in another engine is made due by an unpause here, and stays 
     expect(yield* steps(ctx.llm)).toHaveLength(1)
   }), { git: true }, 30_000)
 
-it.instance("an unpause here does not end a wait that began in another engine since it looked", () =>
-  Effect.gen(function* () {
-    const ctx = yield* setup()
-    const { sessionID } = yield* waitsElsewhere(ctx)
-    const pause = yield* ctx.pauses.get(sessionID)
-    yield* ctx.pauses.write(sessionID, undefined)
-    change.before = ctx.pauses.write(sessionID, pause)
-    expect((yield* ctx.prompt.unpause({ sessionID, source: { kind: "tui" } }).pipe(Effect.exit))._tag).toBe("Failure")
-    expect(yield* ctx.pauses.get(sessionID)).toEqual(pause)
-  }), { git: true }, 30_000)
+for (const guard of [false, true]) {
+  it.instance(`an unpause here ${guard ? "of such a pause " : ""}does not end a wait that began in another engine since it looked`, () =>
+    Effect.gen(function* () {
+      const ctx = yield* setup()
+      const { sessionID } = yield* waitsElsewhere(ctx)
+      const pause = yield* ctx.pauses.get(sessionID)
+      yield* ctx.pauses.write(sessionID, undefined)
+      release.looked = ctx.pauses.write(sessionID, pause)
+      const exit = yield* ctx.prompt.unpause({
+        sessionID, source: { kind: "tui" }, ...(guard && { expectedPauseSource: { kind: "api", client: "step_failed" } }),
+      }).pipe(Effect.exit)
+      expect(exit._tag).toBe("Failure")
+      expect(yield* ctx.pauses.get(sessionID)).toEqual(pause)
+    }), { git: true }, 30_000)
+}
 
 it.instance("the input of a wait in another engine cannot be undone here", () =>
   Effect.gen(function* () {
