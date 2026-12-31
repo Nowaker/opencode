@@ -15,7 +15,7 @@ describe("normalizeSessionInfo", () => {
       title: "New session",
       location: { directory: "/repo/worktree", workspaceID: "workspace-1" },
       subpath: "worktree",
-      revert: { messageID: "message-1", partID: "part-1", snapshot: "snapshot", files: [] },
+      revert: { messageID: "message-1", partID: "part-1", snapshot: "snapshot", files: [], kept: ["message-2"] },
     } as SessionInfo)
 
     expect(result).toEqual({
@@ -33,7 +33,7 @@ describe("normalizeSessionInfo", () => {
       model: { id: "gpt-5", providerID: "openai", variant: "high" },
       version: "",
       time: { created: 1, updated: 1 },
-      revert: { messageID: "message-1", partID: "part-1", snapshot: "snapshot" },
+      revert: { messageID: "message-1", partID: "part-1", snapshot: "snapshot", kept: ["message-2"] },
     })
   })
 

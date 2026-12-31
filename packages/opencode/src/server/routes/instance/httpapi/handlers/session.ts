@@ -694,12 +694,9 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
 
     const unrevert = Effect.fn("SessionHttpApi.unrevert")(function* (ctx: { params: { sessionID: SessionID } }) {
       yield* requireSession(ctx.params.sessionID)
-      const kept: MessageID[] = []
-      const redone = yield* revertSvc
-        .unrevert(ctx.params, (ids) => kept.push(...ids))
+      return yield* revertSvc
+        .unrevert(ctx.params, (kept) => promptSvc.answerKept(ctx.params.sessionID, kept))
         .pipe(SessionError.mapBusy, SessionError.mapProtectedHistory)
-      yield* promptSvc.answerKept(ctx.params.sessionID, kept)
-      return redone
     })
 
     const permissionRespond = Effect.fn("SessionHttpApi.permissionRespond")(function* (ctx: {
