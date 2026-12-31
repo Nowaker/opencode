@@ -1704,7 +1704,7 @@ export function isRead(msgs: WithParts[], messageID: string) {
 }
 
 /** Whether an assistant message only records what a person ran, a shell command or a stored subtask command. */
-function isRecord(msg: WithParts, msgs: readonly WithParts[]) {
+export function isRecord(msg: WithParts, msgs: readonly WithParts[]) {
   // A model step stores its step-start before any call.
   if (msg.info.role !== "assistant" || msg.parts.some((part) => part.type === "step-start")) return false
   return msg.parts.some((part) => part.type === "tool") || answersSubtask(msg, msgs)
