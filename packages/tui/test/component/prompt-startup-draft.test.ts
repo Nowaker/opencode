@@ -563,6 +563,20 @@ test("a narrow terminal still says that nothing was sent", async () => {
   })
 })
 
+test("a narrow terminal still says that nothing was sent of a first text held in another prompt", async () => {
+  await handedOver({ draft: drafted("an older text") }, async (rig, commit) => {
+    rig.api.route.navigate("home")
+    await shows(rig, TuiLayout.StartupNotice.elsewhere)
+    rig.input.pressEnter()
+    await shows(rig, TuiLayout.StartupNotice.elsewhereNewer)
+    rig.resize(44)
+    await shows(rig, "Not submitted")
+    expect(await rig.show()).not.toContain("Typed elsewhere")
+    expect(rig.prompts).toHaveLength(0)
+    expect(await commit(false)).toBe("conflict")
+  })
+})
+
 test("a key typed after the TUI took over, before the session has loaded, cancels the queued Enter", async () => {
   await takenOver({ text: "not finished", sessionID }, async (rig) => {
     const history = await rig.history()
