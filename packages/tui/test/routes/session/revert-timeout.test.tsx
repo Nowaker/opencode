@@ -1,9 +1,14 @@
 import { expect, spyOn, test } from "bun:test"
-import { revertPath, session, sessionID, withApp } from "../../fixture/apply-revert"
+import { applyPath, revertPath, session, sessionID, withApp } from "../../fixture/apply-revert"
 import { json } from "../../fixture/tui-sdk"
 
-test("an unanswered undo drops queued undo and ignores its late response", async () => {
-  await withApp({ width: 110 }, async (rig) => {
+test.each(["session.undo.messages", "session.revert.apply"] as const)("an unanswered undo drops queued undo and reports %s during recovery", async (duringRecovery) => {
+  const reread = Promise.withResolvers<void>()
+  let hold = false
+  await withApp({ width: 110, history: async (_url, messages) => {
+    if (hold) await reread.promise
+    return json(messages)
+  } }, async (rig) => {
     await rig.ready("second answer")
     const request = rig.gate(revertPath)
     const set = globalThis.setTimeout
@@ -21,7 +26,15 @@ test("an unanswered undo drops queued undo and ignores its late response", async
       rig.api.keymap.dispatchCommand("session.undo.messages")
       const expire = waits.at(-1)
       expect(expire).toBeDefined()
+      hold = true
       expire?.()
+      await rig.until("the timeout notice while the engine reread is held", () =>
+        ["result is unknown", "queued steps dropped", "Rereading"].every((text) => rig.frame().includes(text)),
+      )
+      rig.api.keymap.dispatchCommand(duringRecovery)
+      await rig.until("feedback on a fresh press during the reread", () => /still reading/i.test(rig.frame()))
+      expect([rig.posts(revertPath), rig.posts(applyPath)]).toEqual([1, 0])
+      reread.resolve()
       await rig.until("the engine reread restored the visible history", () => !rig.api.state.session.get(sessionID)?.revert)
       request.resolve(json({ ...session, revert: { messageID: "msg_0003" } }))
       await new Promise<void>((resolve) => setImmediate(resolve))
@@ -30,6 +43,7 @@ test("an unanswered undo drops queued undo and ignores its late response", async
     } finally {
       timer.mockRestore()
       request.resolve(json(session))
+      reread.resolve()
     }
   })
 })

@@ -248,7 +248,14 @@ export async function withApp(
       run({
         url: "http://test",
         directory,
-        config: createTuiResolvedConfig({ plugin_enabled: {}, ...options.config }),
+        config: createTuiResolvedConfig({
+          plugin_enabled: {},
+          ...options.config,
+          transcript: {
+            bound_offscreen_history: process.env.OPENCODE_TEST_BOUND_OFFSCREEN_HISTORY === "1",
+            ...options.config?.transcript,
+          },
+        }),
         fetch,
         events: events.source,
         approvedAction: options.approvedAction,

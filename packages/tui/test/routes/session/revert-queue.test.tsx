@@ -153,7 +153,7 @@ test("undo warns about a hidden cut before aborting a running turn", async () =>
 
     const abort = rig.gate(abortPath)
     const revert = rig.gate(revertPath)
-    const warning = () => /load the hidden messages/i.test(rig.frame())
+    const warning = () => /load all hidden messages/i.test(rig.frame())
     await rig.press(UNDO)
     await rig.until("an undo warning or abort request", () => warning() || rig.posts(abortPath) > 0)
     if (rig.posts(abortPath)) {
@@ -197,7 +197,7 @@ test.each([
     )
     const abort = rig.gate(abortPath)
     const revert = rig.gate(revertPath)
-    const warning = () => /load the hidden messages/i.test(rig.frame())
+    const warning = () => /load all hidden messages/i.test(rig.frame())
     await rig.press(UNDO)
     await rig.until("an undo warning or abort request", () => warning() || rig.posts(abortPath) > 0)
     if (rig.posts(abortPath)) {

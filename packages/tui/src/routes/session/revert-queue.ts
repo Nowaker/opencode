@@ -53,10 +53,19 @@ export function revertQueued(sync: Sync, sessionID: string) {
   return state.tails.has(sessionID) || state.recovering.has(sessionID) || state.unknown.has(sessionID)
 }
 
+export function revertRecovering(sync: Sync, sessionID: string) {
+  const state = queue(sync)
+  state.revision()
+  return state.recovering.has(sessionID)
+}
+
 export function queueRevert(input: { sync: Sync; toast: Toast; sessionID: string }, run: (lifetime: RevertLifetime) => Promise<boolean>) {
   const state = queue(input.sync)
   const { sessionID } = input
-  if (state.recovering.has(sessionID)) return Promise.resolve(false)
+  if (state.recovering.has(sessionID)) {
+    input.toast.show({ variant: "warning", message: "Still reading the session. Try again when the read finishes." })
+    return Promise.resolve(false)
+  }
   const previous = state.tails.get(sessionID)
   const batch = previous ?? { tail: Promise.resolve(false), dropped: false }
   const release = input.sync.session.hold(sessionID)
@@ -81,11 +90,11 @@ export function queueRevert(input: { sync: Sync; toast: Toast; sessionID: string
       state.unknown.add(sessionID)
       state.recovering.add(sessionID)
       state.changed((value) => value + 1)
+      input.toast.show({ variant: "warning", message: "Revert result is unknown; queued steps dropped. Rereading the session." })
       const releaseRecovery = input.sync.session.hold(sessionID)
-      void input.sync.session.sync(sessionID, { force: true, wait: revertLifetime().wait }).then(
-        () => input.toast.show({ variant: "warning", message: "Revert timed out; queued steps dropped. Press again to continue." }),
-        () => input.toast.show({ variant: "error", message: "Revert timed out; queued steps dropped and state is unknown. Press again to reread." }),
-      ).finally(() => {
+      void input.sync.session.sync(sessionID, { force: true, wait: revertLifetime().wait }).catch(() => {
+        input.toast.show({ variant: "error", message: "Revert state is unknown. Press again to reread the session." })
+      }).finally(() => {
         releaseRecovery()
         state.recovering.delete(sessionID)
         state.changed((value) => value + 1)

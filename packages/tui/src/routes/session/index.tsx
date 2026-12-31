@@ -90,7 +90,7 @@ import { DialogAlert } from "../../ui/dialog-alert"
 import { TodoItem, todoMark } from "../../component/todo-item"
 import { DialogMessage } from "./dialog-message"
 import { applyRevertSession, revertSession, unrevertSession } from "./revert"
-import { queueRevert, revertQueued } from "./revert-queue"
+import { queueRevert, revertQueued, revertRecovering } from "./revert-queue"
 import { pressedTurn } from "./revert-turn"
 import { createRevertComposer } from "./revert-composer"
 import { AutomaticInput } from "./automatic-input"
@@ -855,13 +855,18 @@ export function Session(props: {
     return entry?.status === "failed" && entry.messageID === session()?.revert?.messageID
   }
   const sessionIdle = () => (sync.data.session_status?.[route.sessionID]?.type ?? "idle") === "idle"
-  const canApplyRevert = () => !!session()?.revert?.messageID && sessionIdle() && !applyingRevert()
+  const canApplyRevert = () => revertRecovering(sync, route.sessionID) ||
+    (!!session()?.revert?.messageID && sessionIdle() && !applyingRevert())
   // Makes the pending revert permanent. It never touches the composer draft and starts no turn.
   const applyRevert = () => {
+    const sessionID = route.sessionID
+    if (revertRecovering(sync, sessionID)) {
+      void queueRevert({ sync, toast, sessionID }, async () => false)
+      return
+    }
     const cut = session()?.revert
     if (!cut || !canApplyRevert()) return
     const { messageID, partID } = cut
-    const sessionID = route.sessionID
     setRevertApply(sessionID, { status: "applying", messageID })
     void queueRevert({ sync, toast, sessionID }, async (lifetime) => {
       const current = sync.session.get(sessionID)?.revert
@@ -1360,16 +1365,13 @@ export function Session(props: {
         const press = revertComposer.press()
         void queueRevert({ sync, toast, sessionID }, async (lifetime) => {
           await sync.session.sync(sessionID, { wait: lifetime.wait })
+          if (!requirePromptHistory(sync, toast, sessionID)) return false
           const revert = sync.session.get(sessionID)?.revert
           if (!revert) return false
           const history = sync.data.message[sessionID] ?? []
           const at = history.findIndex((item) => item.id === revert.messageID)
           const gap = sync.session.hidden(sessionID)
-          if (!gap || sync.data.history_error[sessionID]) {
-            toast.show({ variant: "warning", message: "Cannot redo until the conversation has loaded." })
-            return false
-          }
-          if (gap.count > 0 && (at < 0 || at < gap.head)) {
+          if (gap && gap.count > 0 && (at < 0 || at < gap.head)) {
             toast.show({ variant: "warning", message: "Load the hidden messages before redoing this undo." })
             return false
           }

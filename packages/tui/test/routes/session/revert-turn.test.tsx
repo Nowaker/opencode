@@ -154,7 +154,7 @@ test("an abort that is never answered drops the queued undo and leaves the turn 
       await rig.press(UNDO + UNDO)
       await rig.until("the abort request", () => rig.posts(abortPath) === 1)
       waits.at(-1)?.()
-      await rig.until("the timeout", () => rig.frame().includes("Revert timed out; queued steps dropped"))
+      await rig.until("the timeout", () => rig.frame().includes("Revert result is unknown; queued steps dropped."))
       expect([rig.posts(abortPath), rig.posts(revertPath)]).toEqual([1, 0])
 
       rig.gate(abortPath).resolve(json(true))
