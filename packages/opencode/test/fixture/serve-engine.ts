@@ -30,12 +30,21 @@ export async function startEngine(home: string, config: string) {
   })
   const errors = new Response(child.stderr).text()
   const reader = child.stdout.pipeThrough(new TextDecoderStream()).getReader()
-  const timer = setTimeout(() => child.kill("SIGKILL"), 20_000)
+  const startupBudget = 120_000
+  let timedOut = false
+  const timer = setTimeout(() => {
+    timedOut = true
+    child.kill("SIGKILL")
+  }, startupBudget)
   try {
     let output = ""
     while (true) {
       const next = await reader.read()
-      if (next.done) throw new Error(`isolated engine never published its listener: ${await errors}`)
+      if (next.done) {
+        await child.exited
+        const cause = timedOut ? `timed out after ${startupBudget} ms` : `exited (${child.signalCode ?? child.exitCode})`
+        throw new Error(`isolated engine (${config}) ${cause} before publishing its listener\nstdout:\n${output}\nstderr:\n${await errors}`)
+      }
       output += next.value
       const baseURL = /opencode server listening on (http:\/\/127\.0\.0\.1:\d+)\r?\n/.exec(output)?.[1]
       if (!baseURL) continue
