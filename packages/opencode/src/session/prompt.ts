@@ -5196,22 +5196,29 @@ const layer = Layer.effect(
       }
     })
 
-    // Whether a run has nothing to answer but what an open undo keeps from it: input nobody typed beside the undo, and what
-    // the undo has taken back since the run was asked for, as right behind a redo. To end the undo would delete that.
-    // A lifted pause names in `released` what it lets go. A turn that it had cut goes on.
+    // Whether a run has nothing to do but what an open undo keeps from it: input nobody typed beside the undo, and what the
+    // undo has taken back since the run was asked for, as right behind a redo. To end the undo would delete that.
+    // A lifted pause names in `released` what it lets go: held input, and the turn it had cut. The one input it can have
+    // pinned, as a refused one to send again, is in `releasedInput`.
     const keptOnly = Effect.fnUntraced(function* (
       sessionID: SessionID,
       { messageID, kept }: NonNullable<Session.Info["revert"]>,
       released: SessionPause.Info | undefined,
     ) {
-      if (released && (released.stoppedAt !== undefined || released.cutTurn || !released.held?.length)) return false
       const history = yield* MessageV2.filterCompactedEffect(sessionID).pipe(
         Effect.provideService(Database.Service, database), Effect.orDie)
-      const first = history.findIndex(({ info }) => info.id === messageID)
-      const asking = MessageV2.unread(history.slice(Math.max(first, 0)))
-        .filter(({ info }) => info.role === "user" && info.noReply !== true)
-      return asking.length > 0 && asking.every(({ info, parts }) => !kept?.includes(info.id) || nobodyTyped(parts)) &&
-        (released?.held ?? []).every((held) => asking.some(({ info }) => info.id === held.messageID))
+      const undone = history.slice(Math.max(history.findIndex(({ info }) => info.id === messageID), 0))
+      const takenBack = (id: string) => undone.some(({ info }) => info.id === id)
+      const due = MessageV2.unread(history).filter(({ info }) => info.role === "user" && info.noReply !== true)
+      const asking = due.filter(({ info }) => takenBack(info.id))
+      // An undo that begins inside a turn leaves the prompt, and the turn goes on.
+      const step = undone.findLast(({ info }) => info.role === "assistant" && !info.summary)?.info
+      const turnUndone = step?.role === "assistant" && takenBack(step.parentID)
+      const exact = releasedInput.get(sessionID)
+      if (![...(released?.held ?? []).map((held) => held.messageID), ...(exact ? [exact] : [])].every(takenBack)) return false
+      if (released?.stoppedAt !== undefined && !(released.cutTurn ? turnUndone : asking.length === due.length)) return false
+      return (asking.length > 0 || (released !== undefined && turnUndone)) &&
+        asking.every(({ info, parts }) => !kept?.includes(info.id) || nobodyTyped(parts))
     })
 
     // A redo puts files back as they were at the undo, so work that can change some ends the undo first.

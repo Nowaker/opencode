@@ -1888,6 +1888,8 @@ for (const [what, stopped] of (["an unpause", "a prompt", "a ! command"] as cons
 ))
   it.instance(stopped
     ? `${what} that is stopped while it waits for an undo leaves the undo open`
+    : what === "an unpause"
+    ? "an unpause of a turn that is being undone waits for the undo and leaves it open"
     : `${what} during an undo begins once the undo is over, and without the undone turn`, () =>
     Effect.gen(function* () {
       const ctx = what === "an unpause" ? yield* pausedWithThreeCalls() : yield* setup()
@@ -1930,7 +1932,7 @@ for (const [what, stopped] of (["an unpause", "a prompt", "a ! command"] as cons
       if (stop) yield* awaitWithTimeout(Fiber.join(stop), "the Stop never returned", "15 seconds")
       yield* idle(sessionID)
 
-      if (stopped) {
+      if (stopped || what === "an unpause") {
         expect((yield* ctx.sessions.get(sessionID)).revert?.messageID).toBe(turn)
         expect((yield* ctx.sessions.messages({ sessionID })).some(({ info }) => info.id === turn)).toBe(true)
         expect(yield* ctx.llm.calls).toBe(1)
@@ -1942,6 +1944,92 @@ for (const [what, stopped] of (["an unpause", "a prompt", "a ! command"] as cons
       expect(yield* ctx.llm.calls).toBe(what === "a prompt" ? 2 : 1)
       if (what === "a prompt") expect(JSON.stringify((yield* ctx.llm.inputs).at(-1))).not.toContain("do the work")
       if (what === "a ! command") expect(yield* Effect.promise(() => Bun.file(marker).exists())).toBe(true)
+    }),
+    { git: true },
+    60_000,
+  )
+
+// An unpause returns before the run it starts.
+const quiet = pollWithTimeout(
+  Effect.sync(() => (OwnerQuiescence.status().active === 0 ? (true as const) : undefined)), "the session never came to rest", "20 seconds")
+
+it.instance("an unpause with nothing but an undone turn to go on with leaves the undo open, and a redo brings the turn back", () =>
+  Effect.gen(function* () {
+    const ctx = yield* pausedWithThreeCalls()
+    const sessionID = ctx.chat.id
+    const undo = yield* SessionRevert.Service
+    const before = yield* ctx.sessions.messages({ sessionID })
+    yield* undo.revert({ sessionID, messageID: before[0]!.info.id })
+    yield* ctx.prompt.unpause({ sessionID })
+    yield* quiet
+    expect((yield* ctx.sessions.get(sessionID)).revert?.messageID).toBe(before[0]!.info.id)
+    expect(yield* ctx.llm.calls).toBe(1)
+
+    yield* undo.unrevert({ sessionID })
+    const ids = (yield* ctx.sessions.messages({ sessionID })).map(({ info }) => info.id)
+    expect(before.map(({ info }) => info.id).filter((id) => !ids.includes(id))).toEqual([])
+    yield* ctx.llm.text("the next answer")
+    yield* ctx.prompt.prompt(text(sessionID, "go on"))
+    expect(yield* ctx.llm.calls).toBe(2)
+    // The next prompt takes the turn up where the pause had cut it, with the calls the pause had deferred.
+    expect(toolParts(yield* ctx.sessions.messages({ sessionID })).map((part) => part.state.status))
+      .toEqual(["completed", "completed", "completed"])
+  }),
+  { git: true },
+  60_000,
+)
+
+it.instance("an unpause still goes on with a cut turn when only a prompt behind it was undone", () =>
+  Effect.gen(function* () {
+    const ctx = yield* pausedWithThreeCalls()
+    const sessionID = ctx.chat.id
+    const undo = yield* SessionRevert.Service
+    const turn = (yield* ctx.sessions.messages({ sessionID }))[0]!.info.id
+    const { info } = yield* ctx.prompt.prompt(text(sessionID, "held behind it", { noReply: false }))
+    const held = info.role === "user" ? info.id : (yield* ctx.sessions.messages({ sessionID })).findLast((msg) => msg.info.role === "user")!.info.id
+    yield* undo.revert({ sessionID, messageID: held })
+    yield* ctx.llm.text("the turn went on")
+    yield* ctx.prompt.unpause({ sessionID })
+    yield* pollWithTimeout(ctx.llm.calls.pipe(Effect.map((calls) => calls === 2 || undefined)), "the cut turn never went on", "15 seconds")
+    yield* quiet
+    expect((yield* ctx.sessions.get(sessionID)).revert).toBeUndefined()
+    expect((yield* ctx.sessions.messages({ sessionID })).some((msg) => msg.info.id === turn)).toBe(true)
+    expect(JSON.stringify((yield* ctx.llm.inputs).at(-1))).not.toContain("held behind it")
+  }),
+  { git: true },
+  60_000,
+)
+
+for (const [name, rest] of [
+  ["had stopped", () => ({ stoppedAt: 1 })],
+  ["is to send again after a refusal", (messageID: MessageID) => ({
+    error: { code: "no_routable_account" as const, message: "refused", api_error: {}, retryMessageID: messageID },
+  })],
+] as const)
+  it.instance(`an unpause still answers a prompt the pause ${name} when only one behind it was undone`, () =>
+    Effect.gen(function* () {
+      const ctx = yield* setup()
+      const sessionID = ctx.chat.id
+      const undo = yield* SessionRevert.Service
+      const ask = Effect.fnUntraced(function* (words: string) {
+        const { info } = yield* ctx.prompt.prompt(text(sessionID, words, { noReply: true }))
+        if (info.role !== "user") throw new Error("expected the prompt")
+        yield* ctx.sessions.updateMessage({ ...info, noReply: false })
+        return info.id
+      })
+      const first = yield* ask("asked first")
+      const second = yield* ask("asked second")
+      yield* ctx.prompt.pause({ sessionID, source: { kind: "tui" } })
+      const pause = (yield* ctx.pauses.get(sessionID))!
+      yield* ctx.pauses.write(sessionID, { ...pause, state: "paused", ...rest(first) })
+      yield* undo.revert({ sessionID, messageID: second })
+      yield* ctx.llm.text("the answer")
+      yield* ctx.prompt.unpause({ sessionID })
+      yield* quiet
+      expect(yield* ctx.llm.calls).toBe(1)
+      const sent = JSON.stringify((yield* ctx.llm.inputs)[0])
+      expect(sent).toContain("asked first")
+      expect(sent).not.toContain("asked second")
     }),
     { git: true },
     60_000,
