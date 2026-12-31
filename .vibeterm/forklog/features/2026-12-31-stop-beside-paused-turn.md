@@ -36,7 +36,7 @@
 
 - New with `b90f2a8ca8` (2026-12-25), so in `de8c800ac8` and in no version installed before it: until then no Stop ended a turn that rests in a pause.
 - `!ls` ran for 37 ms and was over 64 ms before the Stop arrived. With nothing running, a person's Stop counted as one of the turn that rests in the pause, and `storeCanceled` settled its deferred calls. An API client may mean exactly that, so the Stop has to say which.
-- The TUI sends the field whenever the session shows as paused. It can be behind, so `SessionPrompt.cancel` honours it only while the turn rests: the pause is in force, no unpause has taken it up, and no run is there but that of a `/compact`. A subagent's turn that waits for its parent's unpause has a run, and is ended.
+- The TUI sends the field with every Stop, as only the engine knows whether the turn rests by then. `SessionPrompt.cancel` honours it only while it does: the pause is in force, no unpause has taken it up, and no run is there but that of a `/compact`, or the turn's own while it saves the snapshots of its last step (`rests` in `Starting`). A subagent's turn that waits for its parent's unpause has a run, and is ended.
 - Such a Stop is an abort that ends no turn, with two differences. It leaves background subagents alone. And a `/compact` it cancels does not leave the work to the next prompt, as another abort between two steps does: with that mark the unpause ran nothing.
 - A compaction the paused turn was due itself (`auto`) stays due.
 
@@ -44,7 +44,7 @@
 
 | Commit | Workday | Change | Stable seam |
 |---|---|---|---|
-| the first above | 2026-12-31 | `!` commands, the field, the TUI | `keepsPausedTurn` in `AbortQuery`, `SessionAbort.CancelOptions` and `sendAbort` (`component/prompt/index.tsx`); `keeps` in `SessionPrompt.cancel`; `SessionRunState.cancel` |
+| the first above | 2026-12-31 | `!` commands, the field, the TUI | `keepsPausedTurn` in `AbortQuery`, `SessionAbort.CancelOptions` and `abort` (`component/prompt/index.tsx`); `keeps` in `SessionPrompt.cancel`; `SessionRunState.cancel` |
 | the second above | 2026-12-31 | `/compact` | `compact` in `Starting`; `resume` and `due` in `storeCanceled` |
 
 ## Verification

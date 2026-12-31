@@ -97,6 +97,14 @@ export const AbortQuery = Schema.Struct({
     description:
       "Meant for what runs beside a turn that rests in a pause, such as a '!' command or a compaction. When that is over by the time the abort arrives, nothing is ended: the turn, the tool calls the pause deferred and its background subagents stay for the unpause. An abort without it would end them. A turn that runs, or that an unpause has taken up, is ended as without it.",
   }),
+  requests: Schema.optional(Schema.String).annotate({
+    description:
+      "The requests this abort is also for, separated by commas: the names their client gave them in the x-opencode-request-id header of a shell, command, summarize or unpause request. One that has started nothing yet, or that this abort has overtaken, ends as it starts.",
+  }),
+  onlyRequests: Schema.optional(QueryBoolean).annotate({
+    description:
+      "Nothing ran when the person asked, so the abort is only for the work of `requests`. While none of them runs, whatever else runs in the session goes on.",
+  }),
 })
 const ExactAbortTarget = Schema.Struct({
   ownerGeneration: Schema.NonEmptyString,

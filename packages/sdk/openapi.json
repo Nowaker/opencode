@@ -9352,6 +9352,23 @@
               "enum": ["true", "false"]
             },
             "required": false
+          },
+          {
+            "name": "requests",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          },
+          {
+            "name": "onlyRequests",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": ["true", "false"]
+            },
+            "required": false
           }
         ],
         "responses": {

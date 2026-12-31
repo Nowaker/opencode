@@ -12060,6 +12060,8 @@ export type SessionAbortData = {
     requester?: "tui" | "tui-revert" | "api"
     endsTurn?: "true" | "false"
     keepsPausedTurn?: "true" | "false"
+    requests?: string
+    onlyRequests?: "true" | "false"
   }
   url: "/session/{sessionID}/abort"
 }

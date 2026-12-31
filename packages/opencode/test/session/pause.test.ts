@@ -44,6 +44,7 @@ import { LiveEvents } from "../../src/session/live-events"
 import { SessionPrompt } from "../../src/session/prompt"
 import { SessionPause } from "../../src/session/pause"
 import { SessionAbort } from "../../src/session/abort"
+import { RequestStop } from "../../src/session/request-stop"
 import { LeftSelection } from "../../src/session/left-selection"
 import { SessionRevert } from "../../src/session/revert"
 import { SessionRunState } from "../../src/session/run-state"
@@ -739,8 +740,9 @@ const idle = (sessionID: SessionID) =>
  */
 const pausedWithThreeCalls = Effect.fn("test.pausedWithThreeCalls")(function* (
   origin: Promise<"human" | undefined> = Promise.resolve(undefined),
+  config?: Partial<ConfigV1.Info>,
 ) {
-  const ctx = yield* setup()
+  const ctx = yield* setup(config)
   const file = path.join(ctx.directory, "notes.txt")
   yield* (yield* FSUtil.Service).writeWithDirs(file, "read me words")
   const gate = yield* Deferred.make<void>()
@@ -2552,7 +2554,7 @@ for (const keeps of [true, false])
       const ctx = yield* pausedWithThreeCalls()
       const sessionID = ctx.chat.id
       yield* ctx.prompt.shell({ sessionID, agent: "build", model: ref, command: "true" })
-      yield* ctx.prompt.cancel(sessionID, { ...stopBeside, keepsPausedTurn: keeps })
+      expect(yield* ctx.prompt.cancel(sessionID, { ...stopBeside, keepsPausedTurn: keeps })).toBe(keeps)
       expect(toolParts(yield* ctx.sessions.messages({ sessionID })).filter(SessionPause.isDeferred)).toHaveLength(keeps ? 3 : 0)
       if (!keeps) return
 
@@ -2670,6 +2672,106 @@ for (const [name, begin] of [
     { git: true },
     60_000,
   )
+
+/** As the terminal sends it while it shows an idle session: for the requests it has sent, whether they are here yet or not. */
+const stopRequests = (...requests: string[]) => ({ ...stopBeside, requests, onlyRequests: true })
+const named = (request: string) => Effect.provideService(RequestStop.Current, request)
+
+it.instance("a Stop that overtakes an unpause ends the turn it would go on with, and no later one", () =>
+  Effect.gen(function* () {
+    const ctx = yield* pausedWithThreeCalls()
+    const sessionID = ctx.chat.id
+    expect(yield* ctx.prompt.cancelRequests(sessionID, stopRequests("unpause"))).toBe(false)
+    expect(toolParts(yield* ctx.sessions.messages({ sessionID })).filter(SessionPause.isDeferred)).toHaveLength(3)
+
+    yield* ctx.prompt.unpause({ sessionID, source: { kind: "tui" } }).pipe(named("unpause"))
+    yield* idle(sessionID)
+    expect(yield* ctx.pauses.get(sessionID)).toBeUndefined()
+    expect(toolParts(yield* ctx.sessions.messages({ sessionID })).filter(SessionPause.isDeferred)).toEqual([])
+    expect(yield* ctx.llm.calls).toBe(1)
+
+    yield* ctx.llm.text("the next answer")
+    yield* awaitWithTimeout(ctx.prompt.prompt(text(sessionID, "something else")), "the next prompt got no answer", "15 seconds")
+    expect(answerTexts(assistants(yield* ctx.sessions.messages({ sessionID }))).at(-1)).toBe("the next answer")
+  }),
+  { git: true },
+  60_000,
+)
+
+it.instance("one Stop ends two shell commands that both come after it, and a third one runs", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const sessionID = ctx.chat.id
+    const ran = (name: string) => Effect.promise(() => Bun.file(path.join(ctx.directory, name)).exists())
+    const run = (name: string) =>
+      ctx.prompt.shell({ sessionID, agent: "build", model: ref, command: `touch '${path.join(ctx.directory, name)}'` }).pipe(named(name))
+    yield* ctx.prompt.cancelRequests(sessionID, stopRequests("first", "second"))
+    for (const name of ["first", "second", "third"]) yield* run(name)
+    expect(yield* Effect.forEach(["first", "second", "third"], ran)).toEqual([false, false, true])
+  }),
+  { git: true },
+  60_000,
+)
+
+it.instance("a Stop that overtakes a shell command in a paused session ends it and keeps the paused turn", () =>
+  Effect.gen(function* () {
+    const ctx = yield* pausedWithThreeCalls()
+    const sessionID = ctx.chat.id
+    const file = path.join(ctx.directory, "ran")
+    yield* ctx.prompt.cancelRequests(sessionID, stopRequests("shell"))
+    yield* ctx.prompt.shell({ sessionID, agent: "build", model: ref, command: `touch '${file}'` }).pipe(named("shell"))
+    expect(yield* Effect.promise(() => Bun.file(file).exists())).toBe(false)
+    expect(toolParts(yield* ctx.sessions.messages({ sessionID })).filter(SessionPause.isDeferred)).toHaveLength(3)
+  }),
+  { git: true },
+  60_000,
+)
+
+it.instance("a Stop for a request that is not here leaves another turn alone, and one for a request that runs ends it", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup({ command: { probe: { template: "the work" } } })
+    const sessionID = ctx.chat.id
+    yield* ctx.llm.push(reply().hang())
+    const turn = yield* ctx.prompt.command({ sessionID, command: "probe", arguments: "" }).pipe(named("command"), Effect.forkScoped)
+    yield* awaitWithTimeout(ctx.llm.wait(1), "the turn never reached the model", "15 seconds")
+    yield* ctx.prompt.cancelRequests(sessionID, stopRequests("gone"))
+    expect((yield* (yield* SessionStatus.Service).get(sessionID)).type).toBe("busy")
+    expect(turn.pollUnsafe()).toBeUndefined()
+
+    yield* awaitWithTimeout(ctx.prompt.cancelRequests(sessionID, stopRequests("gone", "command")), "the Stop never returned", "15 seconds")
+    yield* awaitWithTimeout(Fiber.await(turn), "the stopped turn never returned", "15 seconds")
+    expect((yield* cancelMarks(ctx, sessionID)).ended).toEqual(["cancel"])
+  }),
+  { git: true },
+  60_000,
+)
+
+it.instance("a Stop that overtakes a command starts no turn for it", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup({ command: { probe: { template: "the work" } } })
+    const sessionID = ctx.chat.id
+    yield* ctx.prompt.cancelRequests(sessionID, stopRequests("command"))
+    yield* ctx.prompt.command({ sessionID, command: "probe", arguments: "" }).pipe(named("command"))
+    yield* idle(sessionID)
+    expect(yield* ctx.llm.calls).toBe(0)
+  }),
+  { git: true },
+  60_000,
+)
+
+it.instance("a Stop that overtakes a command which lifts the pause ends the turn it would go on with", () =>
+  Effect.gen(function* () {
+    const ctx = yield* pausedWithThreeCalls(undefined, { command: { probe: { template: "more work" } } })
+    const sessionID = ctx.chat.id
+    yield* ctx.prompt.cancelRequests(sessionID, stopRequests("command"))
+    yield* ctx.prompt.command({ sessionID, command: "probe", arguments: "", unpause: true }).pipe(named("command"))
+    yield* idle(sessionID)
+    expect(toolParts(yield* ctx.sessions.messages({ sessionID })).filter(SessionPause.isDeferred)).toEqual([])
+    expect(yield* ctx.llm.calls).toBe(1)
+  }),
+  { git: true },
+  60_000,
+)
 
 for (const when of ["is stored", "is about to run", "has its run"] as const)
   it.instance(`a Stop that keeps the paused turn ends a /compact that ${when} beside it`, () =>

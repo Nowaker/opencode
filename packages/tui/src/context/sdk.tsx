@@ -8,6 +8,7 @@ import type { InputOrigin } from "../prompt/human-submission"
 import { createApprovedActivity, type ApprovedActivitySource } from "../routes/session/approved-action"
 import { createBackgroundActivity } from "../routes/session/background-activity"
 import { createNextTurn, engineNextTurn, type NextTurnSource } from "../component/prompt/next-turn"
+import { createOpenRequests } from "../component/prompt/open-requests"
 
 export type EventSource = {
   subscribe: (handler: (event: GlobalEvent) => void) => Promise<() => void>
@@ -239,6 +240,7 @@ export const { use: useSDK, provider: SDKProvider } = createSimpleContext({
       approvedAction,
       nextTurn,
       background,
+      requests: createOpenRequests(),
       bashBackground: props.bashBackground,
       bindSessionOwner: props.bindSessionOwner,
       humanSubmissionFetch: props.humanSubmissionFetch,

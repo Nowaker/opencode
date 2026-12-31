@@ -16,6 +16,7 @@ import { SessionCompaction } from "@/session/compaction"
 import { MessageHistoryState } from "@/session/message-history-state"
 import { MessageV2 } from "@/session/message-v2"
 import { SqlErrorMessage } from "@/session/sql-error"
+import { RequestStop } from "@/session/request-stop"
 import { SessionPrompt } from "@/session/prompt"
 import { SessionRevert } from "@/session/revert"
 import { SessionRunState } from "@/session/run-state"
@@ -426,16 +427,30 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       return yield* fork({ params: ctx.params, payload })
     })
 
+    // What the client calls the request, so that an abort can name it.
+    const named = <A, E, R>(work: Effect.Effect<A, E, R>) =>
+      Effect.flatMap(HttpServerRequest.HttpServerRequest, (request) =>
+        work.pipe(Effect.provideService(RequestStop.Current, request.headers[RequestStop.Header])))
+
     const abort = Effect.fn("SessionHttpApi.abort")(function* (ctx: {
       params: { sessionID: SessionID }
       query: typeof AbortQuery.Type
     }) {
       const requester = ctx.query.requester ?? "api"
-      yield* promptSvc.cancel(ctx.params.sessionID, {
+      const kept = yield* promptSvc.cancelRequests(ctx.params.sessionID, {
         requester,
         endsTurn: requester !== "api" || ctx.query.endsTurn === true,
         keepsPausedTurn: ctx.query.keepsPausedTurn === true,
+        requests: ctx.query.requests?.split(",").filter((request) => request !== "") ?? [],
+        onlyRequests: ctx.query.onlyRequests === true,
       })
+      if (kept)
+        yield* HttpEffect.appendPreResponseHandler((_request, response) =>
+          Effect.succeed(HttpServerResponse.setHeaders(response, {
+            "Access-Control-Expose-Headers": "X-Opencode-Paused-Turn",
+            "X-Opencode-Paused-Turn": "kept",
+          })),
+        )
       return true
     })
 
@@ -905,18 +920,18 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       .handle("init", init)
       .handle("share", share)
       .handle("unshare", unshare)
-      .handle("summarize", (ctx) => OwnerQuiescence.activity(summarize(ctx)).pipe(SessionError.mapProtectedHistory))
+      .handle("summarize", (ctx) => OwnerQuiescence.activity(named(summarize(ctx))).pipe(SessionError.mapProtectedHistory))
       .handle("prompt", prompt)
       .handle("promptAsync", promptAsync)
-      .handle("command", command)
-      .handle("shell", shell)
+      .handle("command", (ctx) => named(command(ctx)))
+      .handle("shell", (ctx) => named(shell(ctx)))
       .handle("revert", revert)
       .handle("applyRevert", applyRevert)
       .handle("unrevert", unrevert)
       .handle("unqueue", unqueue)
       .handle("sendNow", sendNow)
       .handleRaw("pause", pause)
-      .handleRaw("unpause", unpause)
+      .handleRaw("unpause", (ctx) => named(unpause(ctx)))
       .handleRaw("discard", discard)
       .handle("permissionRespond", permissionRespond)
       .handle("deleteMessage", deleteMessage)

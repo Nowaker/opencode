@@ -108,6 +108,7 @@ import { InstanceState } from "@/effect/instance-state"
 import { TaskTool, type TaskPromptOps } from "@/tool/task"
 import { SessionRunState } from "./run-state"
 import { SessionAbort } from "./abort"
+import { RequestStop } from "./request-stop"
 import { LeftSelection } from "./left-selection"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { EventV2Bridge } from "@/event-v2-bridge"
@@ -813,7 +814,16 @@ function sourceOf(source: SessionPauseEvent.NoticeSource | undefined): SessionPa
 }
 
 export interface Interface {
-  readonly cancel: (sessionID: SessionID, options?: SessionAbort.CancelOptions) => Effect.Effect<void>
+  /** Tells whether a turn that rests in a pause was kept, as `keepsPausedTurn` asks. */
+  readonly cancel: (sessionID: SessionID, options?: SessionAbort.CancelOptions) => Effect.Effect<boolean>
+  /**
+   * `cancel` by a client that names the requests it is for. One that has started nothing yet ends as it arrives. With
+   * `onlyRequests` the client saw nothing run: when none of them runs either, whatever does is not what it means.
+   */
+  readonly cancelRequests: (
+    sessionID: SessionID,
+    options: SessionAbort.CancelOptions & { readonly requests: readonly string[]; readonly onlyRequests: boolean },
+  ) => Effect.Effect<boolean>
   /** Cancels the run `run` (`SessionRunState.current`) and tells whether it did. A later run goes on. */
   readonly cancelRun: (sessionID: SessionID, run: string, options?: SessionAbort.CancelOptions) => Effect.Effect<boolean>
   readonly exactAbort: SessionRunState.Interface["exactAbort"]
@@ -1039,7 +1049,8 @@ const layer = Layer.effect(
       const earlier = new Set(stops)
       return {
         cancel: (sessionID: SessionID) =>
-          Effect.suspend(() => cancel(sessionID, { endsTurn: [...stops].some((stop) => stop.sessionID === parentID && !earlier.has(stop)) })),
+          Effect.suspend(() => cancel(sessionID, { endsTurn: [...stops].some((stop) => stop.sessionID === parentID && !earlier.has(stop)) }))
+            .pipe(Effect.asVoid),
         resolvePromptParts: (template: string) => resolvePromptParts(template),
         prompt: (input: PromptInput) => prompt(input),
       } satisfies TaskPromptOps
@@ -1054,6 +1065,7 @@ const layer = Layer.effect(
     // the parent finds only this. `withParent`: it was ended that way, and the parent is told nothing.
     // `subagentsToo`: a Stop also ends the subagents this start still releases. An exact abort ends its one run alone.
     // `rests`: its turn has stopped for a pause. It stays here until its run has saved the last step's snapshots.
+    // `request`: the client's name for it. `early`: a Stop that named it and came first.
     type Starting = {
       readonly sessionID: SessionID
       readonly shell?: true
@@ -1065,10 +1077,18 @@ const layer = Layer.effect(
       withParent?: true
       subagentsToo?: true
       rests?: true
+      readonly request?: string
+      readonly early?: SessionAbort.CancelOptions
     }
     const starting = new Set<Starting>()
-    const announce = (sessionID: SessionID, kind: Partial<Omit<Starting, "sessionID">> = {}) => {
-      const start: Starting = { stopped: false, reached: false, idles: false, ...kind, sessionID }
+    const requestStops = RequestStop.make()
+    const announce = (sessionID: SessionID, kind: Partial<Omit<Starting, "sessionID" | "early">> = {}) => {
+      const early = requestStops.of(sessionID, kind.request)
+      const start: Starting = { stopped: false, reached: false, idles: false, ...kind, ...(early && { early }), sessionID }
+      if (early) {
+        start.stopped = true
+        reachWithSubagents(start, early)
+      }
       starting.add(start)
       return start
     }
@@ -1188,7 +1208,23 @@ const layer = Layer.effect(
         state.cancel(sessionID, options, markCanceled(sessionID, begun)).pipe(Effect.ensuring(endCancel(begun))),
         keeps ? Effect.void : stopResumed(sessionID, options),
       ], { concurrency: "unbounded", discard: true })
+      return keeps
     }, Effect.uninterruptible)
+
+    const cancelRequests: Interface["cancelRequests"] = Effect.fn("SessionPrompt.cancelRequests")(function* (
+      sessionID,
+      { requests, onlyRequests, ...options },
+    ) {
+      const here = [...starting].filter((start) => start.sessionID === sessionID)
+      const away = requests.filter((request) => !here.some((start) => start.request === request))
+      requestStops.remember(sessionID, away, options)
+      if (onlyRequests && away.length === requests.length) return false
+      return yield* cancel(sessionID, options)
+    }, Effect.uninterruptible)
+
+    // Behind the end of a pause, a request that was stopped before it came has more to end than its own start: the turn it
+    // would have gone on with, whose work the next prompt would take up.
+    const endTakenUp = (start: Starting) => (start.early ? cancel(start.sessionID, start.early) : Effect.void)
 
     // The subagents of the session that `resumed` says, as its background jobs end with it.
     const stopResumed = (parentID: SessionID, options?: SessionAbort.CancelOptions): Effect.Effect<void> =>
@@ -4117,7 +4153,8 @@ const layer = Layer.effect(
           yield* resumeOrphans(orphans)
           return { sessionID: input.sessionID, deferred: 0, ...result }
         }))
-      const start = announce(input.sessionID)
+      const start = announce(input.sessionID, { request: yield* RequestStop.Current })
+      yield* endTakenUp(start)
       const { drives, orphans, orphaned, unread, asked, ...result } = yield* prepareResume(input, guarded, current).pipe(
         Effect.onError(() => dropTakingUp(input.sessionID, current).pipe(Effect.andThen(leaveStart(start)))),
       )
@@ -4955,7 +4992,10 @@ const layer = Layer.effect(
         Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause) ? Effect.void : dropTakingUp(sessionID, cleared)
       return yield* announced(sessionID, (start) => Effect.gen(function* () {
         yield* Deferred.succeed(admission, undefined)
-        if (cleared) yield* releaseAdmitted(start, cleared, origin)
+        if (cleared) {
+          yield* endTakenUp(start)
+          yield* releaseAdmitted(start, cleared, origin)
+        }
         driven = true
         // A linked turn this prompt unpaused, or found at rest behind a cancelled compaction, goes first; the prompt's caller
         // waits for its own answer. A Stop marks every start of the session, so it stops both. The linked drive has a start
@@ -5004,7 +5044,7 @@ const layer = Layer.effect(
       { after, ...kind }: { readonly after?: Starting; readonly shell?: true; readonly compact?: true; readonly idles?: boolean } = {},
     ) =>
       Effect.acquireUseRelease(
-        Effect.sync(() => announce(sessionID, { ...kind, stopped: after?.stopped === true })),
+        Effect.map(RequestStop.Current, (request) => announce(sessionID, { ...kind, ...(after ? { stopped: after.stopped } : { request }) })),
         begin,
         (start) => leaveStart(start),
       )
@@ -7658,6 +7698,7 @@ const layer = Layer.effect(
 
     return Service.of({
       cancel,
+      cancelRequests,
       cancelRun,
       exactAbort,
       prompt,

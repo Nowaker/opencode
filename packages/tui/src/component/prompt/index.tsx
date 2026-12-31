@@ -101,7 +101,7 @@ import { OPENCODE_BASE_MODE, SLASH_COMMAND, useBindings, useCommandShortcut, use
 import { useTuiConfig } from "../../config"
 import { AdvancedLine } from "./advanced-line"
 import { StatusButton, StatusMessage } from "./status-message"
-import { createEarlyStop, createPressWindow, SHOWS_MS } from "./early-stop"
+import { createPressWindow } from "./early-stop"
 import { createLeftRunning, escapesIn, leftRunningText, notEnded } from "./left-running"
 import { usePromptWorkspace } from "./workspace"
 import { usePromptMove } from "./move"
@@ -401,6 +401,7 @@ export function Prompt(props: PromptProps) {
   const typingObservers = promptRef.typing
   const admissionGuard = promptRef.admissionGuard
   const executionHomeRefusals = promptRef.executionHomeRefusals
+  const openRequests = sdk.requests
   const [recordingSubmit, setRecordingSubmit] = createSignal(false)
   const sealed = () => composerSeal?.sealed() === true
   const disabled = () => props.disabled === true || sealed() || recordingSubmit()
@@ -995,87 +996,59 @@ export function Prompt(props: PromptProps) {
 
   const aborting = createMemo(() => !!props.sessionID && store.aborting === props.sessionID)
   let abortTimeout: ReturnType<typeof setTimeout> | undefined
-  // A Stop can come before its turn shows, and an idle session does not mean yet that it has ended.
-  let abortedShown = false
-  let gone = false
-  function showAborting(sessionID: string) {
-    interruptPresses.over()
-    abortedShown = status().type !== "idle"
-    setStore({ interrupt: 0, aborting: sessionID })
-  }
   function endAborting() {
     clearTimeout(abortTimeout)
     setStore("aborting", undefined)
   }
+  const running = createMemo(() => status().type !== "idle")
+  // An idle session does not mean that nothing is to be stopped: a request can still be on its way.
+  const stoppable = createMemo(() => running() || openRequests.of(props.sessionID).length > 0)
   createEffect(() => {
-    const idle = status().type === "idle"
-    if (!aborting()) return
-    if (!idle) abortedShown = true
-    else if (abortedShown) endAborting()
+    if (running() && props.sessionID) openRequests.shown(props.sessionID)
   })
-  onCleanup(() => {
-    gone = true
-    clearTimeout(abortTimeout)
+  createEffect(() => {
+    if (aborting() && !stoppable()) endAborting()
   })
+  onCleanup(() => clearTimeout(abortTimeout))
 
-  const earlyStop = createEarlyStop({
-    sessionID: () => props.sessionID,
-    idle: () => status().type === "idle",
-    stop: sendAbort,
-    dropped: (sessionID) => {
-      if (!gone && store.aborting === sessionID) endAborting()
-    },
-  })
   const interruptPresses = createPressWindow({ ms: 5_000, reset: () => setStore("interrupt", 0) })
   onCleanup(interruptPresses.over)
 
+  // Show "aborting" before the request leaves, so the key press is acknowledged on the next frame rather than
+  // whenever the server confirms. The end of the turn clears it; a failure or a stuck turn reports itself.
   function abort() {
     const sessionID = props.sessionID
     if (!sessionID) return
-    if (earlyStop.waiting()) {
-      showAborting(sessionID)
-      earlyStop.stop()
-      return
-    }
-    if (status().type === "idle") {
+    if (!stoppable()) {
       // Several Escapes read at once arrive here too, as alt+escape.
       if (leftRunning.visible()) return leftRunning.quiet() ? leftRunning.stop() : undefined
       toast.show({ message: "Session is not running", variant: "info", duration: 2000 })
       return
     }
-    sendAbort(sessionID)
-  }
-
-  // Show "aborting" before the request leaves, so the key press is acknowledged on the next frame rather than
-  // whenever the server confirms. The end of the turn clears it; a failure or a stuck turn reports itself.
-  function sendAbort(sessionID: string) {
-    // A kept Stop can go out after the person left for another session. Nothing here shows that turn any more.
-    const here = !gone && props.sessionID === sessionID
-    if (here) {
-      showAborting(sessionID)
-      clearTimeout(abortTimeout)
-      abortTimeout = setTimeout(() => {
-        // Stopped before it ever showed.
-        if (!abortedShown) return endAborting()
-        abortTimeout = setTimeout(() => {
-          const left = store.aborting !== props.sessionID
-          endAborting()
-          if (left) return
-          toast.show({
-            message: `Session still running ${ABORT_TIMEOUT_MS / 1000}s after abort; press again to retry`,
-            variant: "warning",
-          })
-        }, ABORT_TIMEOUT_MS - SHOWS_MS)
-      }, SHOWS_MS)
-    }
-    // What runs while the session rests in a pause is not its turn. It can be over once this arrives, and the paused turn
-    // then stays as it is.
-    const beside = sync.session.reported(sessionID)?.paused?.state === "paused"
-    void sdk.client.session.abort({ sessionID, requester: "tui", ...(beside && { keepsPausedTurn: "true" as const }) }, { throwOnError: true }).catch((error) => {
-      if (here) {
-        if (gone || store.aborting !== sessionID) return
-        endAborting()
-      }
+    interruptPresses.over()
+    setStore({ interrupt: 0, aborting: sessionID })
+    clearTimeout(abortTimeout)
+    abortTimeout = setTimeout(() => {
+      if (store.aborting !== sessionID) return
+      endAborting()
+      // Another session's status is not known here.
+      if (props.sessionID !== sessionID || !running()) return
+      toast.show({
+        message: `Session still running ${ABORT_TIMEOUT_MS / 1000}s after abort; press again to retry`,
+        variant: "warning",
+      })
+    }, ABORT_TIMEOUT_MS)
+    const requests = openRequests.of(sessionID)
+    void sdk.client.session.abort({
+      sessionID,
+      requester: "tui",
+      // The engine knows whether the turn rests in a pause by now, and what still runs beside it.
+      keepsPausedTurn: "true",
+      ...(requests.length && { requests: requests.join(",") }),
+      ...(!running() && { onlyRequests: "true" as const }),
+    }, { throwOnError: true }).catch((error) => {
+      if (store.aborting !== sessionID) return
+      endAborting()
       toast.show({ title: "Failed to abort session", message: errorMessage(error), variant: "error" })
     })
   }
@@ -1120,7 +1093,7 @@ export function Prompt(props: PromptProps) {
             if (!result.data.changed) toast.show({ message: "Session is already paused", variant: "info", duration: 2000 })
           })
         : action === "unpause"
-          ? earlyStop.sent(sessionID, sdk.client.session.unpause({ ...body, selection }, options), (result) => result.data.changed).then((result) => {
+          ? openRequests.send(sessionID, (headers) => sdk.client.session.unpause({ ...body, selection }, { ...options, headers }), (result) => result.data.changed).then((result) => {
               // The notice an unpause leaves names them too, but a session that was not paused itself gets none.
               if (result.data.skipped)
                 toast.show({
@@ -1408,7 +1381,7 @@ export function Prompt(props: PromptProps) {
         name: "session.interrupt",
         category: "Session",
         hidden: true,
-        enabled: status().type !== "idle" || earlyStop.waiting() || leftRunning.visible(),
+        enabled: stoppable() || leftRunning.visible(),
         run: () => {
           if (auto()?.visible) return
           if (!input.focused) return
@@ -1418,7 +1391,7 @@ export function Prompt(props: PromptProps) {
             return
           }
           if (!props.sessionID) return
-          if (status().type === "idle" && !earlyStop.waiting()) return leftRunning.press()
+          if (!stoppable()) return leftRunning.press()
 
           setStore("interrupt", store.interrupt + 1)
 
@@ -1673,7 +1646,7 @@ export function Prompt(props: PromptProps) {
   // Only while the session runs, so a key shared with the input (ctrl+k deletes to line end) keeps working when idle.
   useBindings(() => ({
     mode: OPENCODE_BASE_MODE,
-    enabled: status().type !== "idle" || earlyStop.waiting(),
+    enabled: stoppable(),
     priority: 1,
     bindings: tuiConfig.keybinds.get("session.abort"),
   }))
@@ -2186,10 +2159,10 @@ export function Prompt(props: PromptProps) {
   }
 
   // The failure goes to the prompt that shows the session by then, which need not be this one.
-  function sendRun(send: (unarchive: boolean) => Promise<{ error?: unknown; response?: Response }>, unarchive: boolean, run: Omit<FailedRun, "error" | "status" | "unarchive">) {
+  function sendRun(send: (unarchive: boolean, headers: Record<string, string>) => Promise<{ error?: unknown; response?: Response }>, unarchive: boolean, run: Omit<FailedRun, "error" | "status" | "unarchive">) {
     const fail = (error: unknown, status?: number) =>
       admission.failRun({ ...run, error, status, unarchive: () => sendRun(send, true, run) })
-    void earlyStop.sent(run.sessionID, send(unarchive)).then((result) => {
+    void openRequests.send(run.sessionID, (headers) => send(unarchive, headers)).then((result) => {
       if (result.error) fail(result.error, result.response?.status)
     }, fail)
   }
@@ -2801,14 +2774,14 @@ export function Prompt(props: PromptProps) {
 
     if (store.mode === "shell") {
       move.startSubmit()
-      sendRun((unarchive) => sdk.client.session.shell({
+      sendRun((unarchive, headers) => sdk.client.session.shell({
         sessionID,
         messageID,
         agent: pick.agent,
         model: pick.model,
         command: inputText,
         unarchive,
-      }), unarchive, { draft, typed: options.typed === true, messageID, sessionID, created: timeMs, kind: "shell", parts: [] })
+      }, { headers }), unarchive, { draft, typed: options.typed === true, messageID, sessionID, created: timeMs, kind: "shell", parts: [] })
       setStore("mode", "normal")
     } else if (serverCommand) {
       move.startSubmit()
@@ -2820,7 +2793,7 @@ export function Prompt(props: PromptProps) {
       const args = firstLineArgs.join(" ") + (restOfInput ? "\n" + restOfInput : "")
       const fileParts = nonTextParts.filter((x) => x.type === "file")
 
-      sendRun((unarchive) => sdk.client.session.command({
+      sendRun((unarchive, headers) => sdk.client.session.command({
         sessionID,
         messageID,
         command: command.slice(1),
@@ -2831,7 +2804,7 @@ export function Prompt(props: PromptProps) {
         parts: fileParts,
         unpause: true,
         unarchive,
-      }), unarchive, { draft, typed: options.typed === true, messageID, sessionID, created: timeMs, kind: "command", parts: fileParts })
+      }, { headers }), unarchive, { draft, typed: options.typed === true, messageID, sessionID, created: timeMs, kind: "command", parts: fileParts })
     } else {
       // The claim is the last step before admission, with no await between, so nothing it allowed is left unsent.
       if (admissionRequest) {
