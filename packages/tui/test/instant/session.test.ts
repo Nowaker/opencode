@@ -1,5 +1,7 @@
-import { describe, expect, test } from "bun:test"
+import { describe, expect, spyOn, test } from "bun:test"
+import { InstantEditor } from "../../src/instant/editor"
 import { InstantSession } from "../../src/instant/session"
+import { TuiLayout } from "../../src/layout"
 
 const create = (state?: InstantSession.State) =>
   InstantSession.create(
@@ -19,6 +21,11 @@ const create = (state?: InstantSession.State) =>
     state,
   )
 const bytes = (text: string) => new TextEncoder().encode(text)
+const bound = (keybinds: Record<string, unknown>, init = create().init) => {
+  return InstantSession.create({ ...init, config: { ...init.config, keybinds } })
+}
+const shown = (session: InstantSession.Session) =>
+  session.compute(120, 40).grid.map((row) => row.map((cell) => cell.ch).join("")).join("\n")
 const createSession = () =>
   InstantSession.create({
     screen: true,
@@ -252,6 +259,129 @@ describe("instant session", () => {
     expect(session.action).toBe(defaultKey || Array.isArray(keybinds.prompt_options) ? "prompt.options" : undefined)
     expect(session.editor.text).toBe("hello")
     expect(session.queued).toBeUndefined()
+  })
+
+  test.each([
+    { keys: "\x18m", keybinds: {}, action: "model.list", text: "hello" },
+    { keys: "\x1b[120;5um", keybinds: {}, action: "model.list", text: "hello" },
+    { keys: "\x18m typed on", keybinds: {}, action: "model.list", text: "hello typed on" },
+    { keys: "\x18z", keybinds: {}, action: undefined, text: "helloz" },
+    { keys: "\x18\x18m", keybinds: {}, action: undefined, text: "hellom" },
+    { keys: "\x18\x7fm", keybinds: {}, action: undefined, text: "hellom" },
+    { keys: "\x18\x1b[27um", keybinds: {}, action: undefined, text: "hellom" },
+    { keys: "\x18\x1b[200~m\x1b[201~", keybinds: {}, action: undefined, text: "hellom" },
+    { keys: "\x18m", keybinds: { leader: "ctrl+g" }, action: undefined, text: "hellom" },
+    { keys: "\x07m", keybinds: { leader: "ctrl+g" }, action: "model.list", text: "hello" },
+    { keys: "\x07m", keybinds: { leader: ["ctrl+x", "ctrl+g"] }, action: undefined, text: "hellom" },
+    { keys: ",m", keybinds: { leader: "," }, action: "model.list", text: "hello" },
+    { keys: " a,mb,z,,c", keybinds: { leader: "," }, action: "model.list", text: "hello abz,c" },
+    { keys: "\x18k", keybinds: { model_list: ["f2", { key: "<leader>k" }] }, action: "model.list", text: "hello" },
+    { keys: "\x18m", keybinds: { model_list: "none" }, action: undefined, text: "hellom" },
+  ])("a key after the leader is what it is in the loaded prompt: $keys with $keybinds", ({ keys, keybinds, action, text }) => {
+    const session = bound(keybinds)
+    session.input(bytes("hello"))
+    session.input(bytes(keys))
+    expect([session.action, session.editor.text]).toEqual([action, text])
+  })
+
+  test.each(["n", "c", "u", "r", "v", "e", "y", "1", "\x1b[B", "x", "q"])("a command that acts is not kept for later, and the line says so for a moment: %j", (key) => {
+    const clock = spyOn(Date, "now").mockReturnValue(1_000)
+    try {
+      const session = createSession()
+      session.input(bytes("hello\r\x18" + key))
+      expect([session.action, session.editor.text, !!session.queued]).toEqual([undefined, "hello", true])
+      expect(shown(session)).toContain(TuiLayout.StartupNotice.notRun)
+      clock.mockReturnValue(4_000)
+      expect(session.tick()).toContain(TuiLayout.StartupNotice.queued)
+      expect(shown(session)).not.toContain(TuiLayout.StartupNotice.notRun)
+    } finally {
+      clock.mockRestore()
+    }
+  })
+
+  test("every other command of a leader key waits, and what a person binds there does not if it acts", () => {
+    const defaults = InstantEditor.leaderBindings().map((binding) => binding.command)
+    const waits = (key: string, keybinds = {}) => {
+      const session = bound(keybinds, createSession().init)
+      session.input(bytes("hello\x18" + key))
+      return session.action
+    }
+    expect([..."abfgjlmpst"].map((key) => waits(key))).toEqual(["agent.list", "session.sidebar.toggle", "session.transcript_filter",
+      "session.timeline", "background.activity", "session.list", "model.list", "session.toggle.provenance", "opencode.status", "theme.switch"])
+    // On the home screen, one that only a session has would never open.
+    const home = create()
+    expect([..."abfgjlmpst"].filter((key) => {
+      home.input(bytes("\x1b[27u\x18" + key))
+      if (!home.action) expect(shown(home)).toContain(TuiLayout.StartupNotice.notRun)
+      return home.action
+    }).join("")).toBe("almst")
+    expect(defaults).toContain("session.compact")
+    for (const name of ["session_share", "session_interrupt", "session_pause", "input_clear", "prompt_stash", "prompt_submit", "terminal_suspend"])
+      expect(waits("z", { [name]: "<leader>z" })).toBeUndefined()
+  })
+
+  test("the leader with q leaves an empty prompt at once and never one with text", () => {
+    const empty = create()
+    expect(empty.input(bytes("\x18q"))).toBe("quit")
+    for (const session of [create(), createSession()]) {
+      expect(session.input(bytes("x\r\x18q"))).toBeUndefined()
+      expect([session.action, session.editor.text, !!session.queued]).toEqual([undefined, "x", true])
+    }
+  })
+
+  test("an Enter before a command stays, and one after it has to be pressed again", () => {
+    const first = create()
+    first.input(bytes("send it\r\x18m"))
+    expect([!!first.queued, first.action, first.notice]).toEqual([true, "model.list", undefined])
+    const model = (session: ReturnType<typeof create>) => {
+      const at = session.compute(120, 40).targets.find((target) => target.command === "model.list")!
+      return `\x1b[<0;${at.x + 1};${at.y + 1}M\x1b[<0;${at.x + 1};${at.y + 1}m`
+    }
+    for (const pick of [() => "\x18m", model]) {
+      const session = create()
+      session.input(bytes("send it"))
+      session.input(bytes(pick(session)))
+      session.input(bytes("\r"))
+      expect([!!session.queued, session.action, session.notice]).toEqual([false, "model.list", "commandFirst"])
+      expect(shown(session)).toContain(TuiLayout.StartupNotice.commandFirst)
+    }
+  })
+
+  test("a command with nothing on the screen to highlight says that it waits", () => {
+    const session = create()
+    session.input(bytes("\x18l"))
+    expect(shown(session)).toContain(TuiLayout.StartupNotice.waiting)
+    session.input(bytes("\x18m"))
+    expect(shown(session)).not.toContain(TuiLayout.StartupNotice.waiting)
+    session.input(bytes("\x18l\x1b[27u"))
+    expect(shown(session)).not.toContain(TuiLayout.StartupNotice.waiting)
+  })
+
+  test("a key read long after the leader is typed, and one read by the next screen in time is not", () => {
+    const clock = spyOn(Date, "now").mockReturnValue(1_000)
+    try {
+      const session = create()
+      session.input(bytes("\x18"))
+      expect(session.pendingLeader).toMatchObject({ name: "x", ctrl: true })
+      const next = create(session.state())
+      clock.mockReturnValue(2_999)
+      next.input(bytes("m"))
+      expect([next.action, next.editor.text]).toEqual(["model.list", ""])
+      clock.mockReturnValue(3_000)
+      expect(session.pendingLeader).toBeUndefined()
+      session.input(bytes("m"))
+      expect([session.action, session.editor.text]).toEqual([undefined, "m"])
+    } finally {
+      clock.mockRestore()
+    }
+  })
+
+  test("a leader key two commands share runs the one of the screen shown", () => {
+    const run = (session: ReturnType<typeof create>) => {
+      session.input(bytes("\x18h"))
+      return session.action
+    }
+    expect([run(create()), run(createSession())]).toEqual(["tips.toggle", "session.toggle.conceal"])
   })
 
   test("a press dragged off its cell queues nothing", () => {

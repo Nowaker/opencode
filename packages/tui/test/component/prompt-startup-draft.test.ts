@@ -4,6 +4,7 @@ import fs, { existsSync } from "node:fs"
 import { readFile, rename, rm, writeFile } from "node:fs/promises"
 import path from "node:path"
 import { InstantPrompt } from "../../src/instant"
+import { InstantKeys } from "../../src/instant/keys"
 import { TuiLayout } from "../../src/layout"
 import { transfer, type StartupDraft } from "../../src/instant/startup-draft"
 import { tmpdir } from "../fixture/fixture"
@@ -461,12 +462,12 @@ async function empty(rig: Rig) {
 
 // What the instant screen hands the real prompt, once: the text typed there and an Enter queued on `agent`.
 async function takenOver(
-  input: { text: string; width?: number; agent?: string; variants?: { shown?: string; pinned: string }; enter?: boolean; sessionID?: string; expired?: { sessionID: string | null | undefined }; session?: () => Promise<Response>; commands?: () => Promise<Response>; onCommand?: (body: string) => void },
+  input: { text: string; width?: number; agent?: string; variants?: { shown?: string; pinned: string }; enter?: boolean; action?: string; leader?: InstantKeys.Key; sessionID?: string; expired?: { sessionID: string | null | undefined }; session?: () => Promise<Response>; commands?: () => Promise<Response>; onCommand?: (body: string) => void },
   body: Parameters<typeof whileRunning>[1],
 ) {
   const selection = { agent: input.agent ?? "build", providerID: "test", modelID: "model", variant: undefined, defaultVariant: input.variants?.shown }
   const claims = [
-    { screen: true, text: input.text, caret: input.text.length, placeholder: 0, queued: input.enter === false ? undefined : { selection }, revision: 1, homeBottomRows: 3, expired: input.expired },
+    { screen: true, text: input.text, caret: input.text.length, placeholder: 0, queued: input.enter === false ? undefined : { selection }, action: input.action, leader: input.leader, revision: 1, homeBottomRows: 3, expired: input.expired },
   ]
   const claim = spyOn(InstantPrompt, "claim").mockImplementation((target) => (target ? claims.shift() : undefined))
   try {
@@ -590,9 +591,115 @@ test("a key typed after the TUI took over, before the session has loaded, cancel
   })
 })
 
+test("in a session a command from the instant screen waits for the Enter pressed there, then opens", async () => {
+  await takenOver({ text: "send it", sessionID, action: "model.list" }, async (rig) => {
+    const history = await rig.history()
+    await shows(rig, TuiLayout.StartupNotice.queued)
+    expect(await rig.show()).not.toContain("Select model")
+    await history.answer(Response.json([]))
+    expect(typed((await rig.post()).sent)?.text).toBe("send it")
+    await shows(rig, "Select model")
+    expect([rig.api.prompt.read().input, rig.prompts.length]).toEqual(["", 1])
+  })
+})
+
+test("a command from the instant screen opens after an Enter that is refused, and the text stays", async () => {
+  await takenOver({ text: "typed for another agent", agent: "plan", sessionID, action: "model.list" }, async (rig) => {
+    const history = await rig.history()
+    await shows(rig, TuiLayout.StartupNotice.queued)
+    await history.answer(Response.json([]))
+    await shows(rig, "Select model")
+    expect([rig.api.prompt.read().input, rig.prompts]).toEqual(["typed for another agent", []])
+    rig.input.pressKey(ESCAPE)
+    await hides(rig, "Select model")
+    await shows(rig, TuiLayout.StartupNotice.changed)
+  })
+})
+
+test("on the home screen an Enter that starts a session takes a waiting command along", async () => {
+  await takenOver({ text: "start it", action: "model.list" }, async (rig) => {
+    expect(typed((await rig.post()).sent)?.text).toBe("start it")
+    for (let turns = 0; turns < 40; turns++) await rig.advance(10)
+    expect(await rig.show()).not.toContain("Select model")
+  })
+})
+
+test.each([
+  { ends: "Escape", act: async (rig: Rig) => rig.input.pressKey(ESCAPE), text: "a text" },
+  { ends: "an edit", act: async (rig: Rig) => rig.input.pressKey("x"), text: "a textx" },
+  { ends: "an Enter", act: async (rig: Rig) => rig.input.pressEnter(), text: "" },
+  { ends: "a history that fails to load", act: async () => {}, text: "a text", failed: true },
+])("a command from the instant screen that still waits ends with $ends", async ({ act, text, failed }) => {
+  await takenOver({ text: "a text", enter: false, sessionID, action: "model.list" }, async (rig) => {
+    const history = await rig.history()
+    await act(rig)
+    await reaches(rig, "the text", () => rig.api.prompt.read().input === text)
+    await history.answer(failed ? Response.json({ name: "UnknownError", data: { message: "gone" } }, { status: 500 }) : Response.json([]))
+    for (let turns = 0; turns < 40; turns++) await rig.advance(0)
+    if (failed) {
+      rig.api.keymap.dispatchCommand("session.history.retry")
+      await (await rig.history()).answer(Response.json([]))
+      for (let turns = 0; turns < 40; turns++) await rig.advance(0)
+    }
+    expect(await rig.show()).not.toContain("Select model")
+    expect([rig.api.prompt.read().input, rig.prompts.length]).toEqual([text, text ? 0 : 1])
+  })
+})
+
+test.each([true, false])("a command from the instant screen waits for the final text of a handed-over draft, then opens (with its Enter: %p)", async (submit) => {
+  await handedOver({ draft: drafted("an older text"), instant: true, action: "model.list" }, async (rig, commit) => {
+    for (let turns = 0; turns < 20; turns++) await rig.advance(250)
+    await shows(rig, TuiLayout.StartupNotice.waiting)
+    expect(await rig.show()).not.toContain("Select model")
+    const text = "an older text, finished"
+    expect(await commit(submit, { text, caret: text.length })).toBe("accepted")
+    if (submit) expect(typed((await rig.post()).sent)?.text).toBe(text)
+    await rig.advance(250)
+    await shows(rig, "Select model")
+    expect([rig.api.prompt.read().input, rig.prompts.length]).toEqual(submit ? ["", 1] : [text, 0])
+    rig.input.pressKey(ESCAPE)
+    await hides(rig, "Select model")
+  })
+})
+
+test("a switch from the instant screen waits neither for the final text of a handed-over draft nor for the history", async () => {
+  await handedOver({ draft: drafted("an older text"), instant: true, hydrate: true, action: "session.toggle.timestamps" }, async (rig, commit) => {
+    const history = await rig.history()
+    await reaches(rig, "the switch", () => rig.api.kv.get("timestamps") === "show")
+    expect(await rig.show()).not.toContain(TuiLayout.StartupNotice.waiting)
+    await history.answer(Response.json([]))
+    expect(await commit(false)).toBe("accepted")
+    for (let turns = 0; turns < 20; turns++) await rig.advance(250)
+    expect(rig.api.kv.get<string>("timestamps")).toBe("show")
+  })
+})
+
+test("an Enter on a handed-over draft drops a command from the instant screen that still waits", async () => {
+  await handedOver({ draft: drafted("a text"), instant: true, hydrate: true, action: "model.list" }, async (rig, commit) => {
+    const history = await rig.history()
+    expect(await commit(false)).toBe("accepted")
+    rig.input.pressEnter()
+    await shows(rig, TuiLayout.StartupNotice.queued)
+    await history.answer(Response.json([]))
+    expect(typed((await rig.post()).sent)?.text).toBe("a text")
+    for (let turns = 0; turns < 20; turns++) await rig.advance(250)
+    expect(await rig.show()).not.toContain("Select model")
+  })
+})
+
+test("a leader key read last by the instant screen counts for the first key after it", async () => {
+  await takenOver({ text: "a text", enter: false, leader: InstantKeys.key("x", { ctrl: true }) }, async (rig) => {
+    rig.input.pressKey("m")
+    await shows(rig, "Select model")
+    expect(rig.api.prompt.read().input).toBe("a text")
+    rig.input.pressKey(ESCAPE)
+    await hides(rig, "Select model")
+  })
+})
+
 // Vibeterm hands over a draft in two messages: the text first, then, once its own input has settled, whether to send it.
 async function handedOver(
-  input: { draft: StartupDraft; instant?: boolean; hydrate?: boolean; secondAgent?: boolean; session?: () => Promise<Response>; commands?: () => Response | Promise<Response>; onCommand?: (body: string) => void },
+  input: { draft: StartupDraft; instant?: boolean; action?: string; hydrate?: boolean; secondAgent?: boolean; session?: () => Promise<Response>; commands?: () => Response | Promise<Response>; onCommand?: (body: string) => void },
   body: (rig: Rig, commit: (submit: boolean, last?: Partial<StartupDraft>) => Promise<unknown>, handover: { directory: string; ended: () => boolean }) => Promise<void>,
 ) {
   await using tmp = await tmpdir()
@@ -601,7 +708,7 @@ async function handedOver(
   const receipt = { version: 1, handoffID: draft.handoffID, phase: "offer", revision: draft.revision, status: "accepted" } as const
   if (state && input.instant) Object.assign(state, { offer: { receipt, fingerprint: "" }, offerAcknowledged: true })
   const claims = input.instant
-    ? [{ screen: true, text: draft.text, caret: draft.caret, placeholder: 0, revision: 0, homeBottomRows: 3, draft: { draft, revision: 0 } }]
+    ? [{ screen: true, text: draft.text, caret: draft.caret, placeholder: 0, revision: 0, homeBottomRows: 3, action: input.action, draft: { draft, revision: 0 } }]
     : []
   const claim = spyOn(InstantPrompt, "claim").mockImplementation((target) => (target ? claims.shift() : undefined))
   const transfers = [state]

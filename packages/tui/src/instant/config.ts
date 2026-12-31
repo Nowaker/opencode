@@ -29,6 +29,7 @@ export type Settings = {
   // path_display.roots: directories shown by their path below one of these.
   pathRoots?: string[]
   keybinds: Record<string, unknown>
+  leaderTimeout?: number
   // prompt.options_summary: whether the agent/model line ends with Advanced; unset is "changed".
   optionsSummary?: "always" | "changed" | "never"
   lineDiscard?: LineDiscard
@@ -113,6 +114,10 @@ export function read(env: NodeJS.ProcessEnv = process.env): Settings {
         ? raw.path_display.roots.filter((root): root is string => typeof root === "string")
         : undefined,
     keybinds: isRecord(raw.keybinds) ? raw.keybinds : {},
+    leaderTimeout:
+      typeof raw.leader_timeout === "number" && Number.isInteger(raw.leader_timeout) && raw.leader_timeout > 0
+        ? raw.leader_timeout
+        : undefined,
     optionsSummary:
       prompt.options_summary === "always" || prompt.options_summary === "never" ? prompt.options_summary : undefined,
     lineDiscard: isRecord(raw.input) && raw.input.line_discard === "zsh" ? "zsh" : undefined,

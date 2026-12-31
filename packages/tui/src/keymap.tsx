@@ -1,4 +1,4 @@
-import { InputRenderable, TextareaRenderable, type CliRenderer, type KeyEvent, type Renderable } from "@opentui/core"
+import { InputRenderable, KeyEvent, TextareaRenderable, type CliRenderer, type Renderable } from "@opentui/core"
 import {
   registerBackspacePopsPendingSequence,
   registerBaseLayoutFallback,
@@ -18,6 +18,7 @@ import { useTuiConfig } from "./config"
 import { TuiKeybind } from "./config/keybind"
 import { gotoLineEdge } from "./util/line-edge"
 import { discardLine, type LineDiscard } from "./util/line-discard"
+import type { InstantKeys } from "./instant/keys"
 
 export const LEADER_TOKEN = "leader"
 export const OPENCODE_BASE_MODE = "base"
@@ -360,6 +361,28 @@ export function registerOpencodeKeymap(keymap: OpenTuiKeymap, renderer: CliRende
     offCommaBindings()
     modeStack.dispose()
   }
+}
+
+/** Presses a key the instant screen read, as if it had come from the terminal now. */
+export function pressKey(renderer: CliRenderer, key: InstantKeys.Key) {
+  const char = key.name === "space" ? " " : key.shift ? key.name.toUpperCase() : key.name
+  const sequence = key.ctrl || key.alt || key.super || char.length > 1 ? "" : char
+  renderer.keyInput.emit(
+    "keypress",
+    new KeyEvent({
+      name: key.name,
+      ctrl: key.ctrl,
+      meta: key.alt,
+      option: key.alt,
+      shift: key.shift,
+      super: key.super,
+      sequence,
+      raw: sequence,
+      number: /^\d$/.test(key.name),
+      eventType: "press",
+      source: "raw",
+    }),
+  )
 }
 
 export function useLeaderActive(): Accessor<boolean> {

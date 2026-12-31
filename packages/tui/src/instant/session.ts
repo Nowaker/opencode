@@ -1,7 +1,7 @@
 export * as InstantSession from "./session"
 
 import { TuiLayout } from "../layout"
-import { Definitions } from "../config/keybind-definitions"
+import { Definitions, LeaderTimeoutDefault } from "../config/keybind-definitions"
 import { InstantCache } from "./cache"
 import type { Save } from "./checkpoint"
 import type { InstantConfig } from "./config"
@@ -31,7 +31,7 @@ export type Init = {
 // screen showed then (undefined when it showed none).
 export type Queued = { selection?: InstantCache.Selection; inherited?: true }
 // Why an Enter on a handed-over draft was not taken; see TuiLayout.StartupNotice.
-export type Notice = "unconfirmed" | "interrupted"
+export type Notice = "unconfirmed" | "interrupted" | "commandFirst"
 export type AdoptedDraft = { readonly draft: StartupDraft; readonly revision: number }
 
 export type State = {
@@ -44,7 +44,9 @@ export type State = {
   notice?: Notice
   revision: number
   draft?: AdoptedDraft
-  // The TUI command a click on the screen asked for, run once the TUI loads.
+  // Until when a key counts as one after the leader.
+  leaderUntil?: number
+  // The TUI command a click on the screen or a leader key asked for, run once the TUI loads.
   action?: string
 }
 
@@ -85,6 +87,15 @@ export function create(init: Init, state?: State, host: Host = {}) {
   const advancedKeys = InstantEditor.parseBinding(
     "prompt_options" in init.config.keybinds ? init.config.keybinds.prompt_options : Definitions.prompt_options.default,
   ).filter((key) => key.ctrl || key.alt || key.super)
+  // As the loaded TUI, which knows only the first of several.
+  const leaderKey = init.screen
+    ? InstantEditor.parseBinding("leader" in init.config.keybinds ? init.config.keybinds.leader : Definitions.leader.default)[0]
+    : undefined
+  const leaderBindings = InstantEditor.leaderBindings(init.config.keybinds)
+  // Until when a key counts as one after the leader.
+  let leaderUntil = state?.leaderUntil
+  // Until when the line says that a command was not run.
+  let notRunUntil: number | undefined
   let parser = InstantKeys.createParser()
   let scroll = state?.scroll ?? 0
   let spinner = state?.spinner ?? 0
@@ -130,7 +141,7 @@ export function create(init: Init, state?: State, host: Host = {}) {
       return frame
     }
     dirty = false
-    const next = InstantFrame.render({
+    const render = (waiting: boolean) => InstantFrame.render({
       width,
       height,
       config: init.config,
@@ -151,11 +162,16 @@ export function create(init: Init, state?: State, host: Host = {}) {
       scroll,
       queued: !!queued,
       notice,
+      notRun: notRunUntil !== undefined,
+      waiting,
       action: clicked,
       mark: mark && !samePoint(mark.from, mark.to) ? mark : undefined,
       spinner,
       startupProgress,
     })
+    const painted = render(false)
+    // A command with nothing on the screen to highlight says in words that it was taken.
+    const next = clicked && !painted.targets.some((target) => target.command === clicked) ? render(true) : painted
     const caretRow = next.cursor.y - next.text.y
     if (caretRow >= 0 && caretRow < next.text.rows) return (frame = next)
     scroll = Math.max(0, next.text.scroll + caretRow - (caretRow < 0 ? 0 : next.text.rows - 1))
@@ -165,15 +181,72 @@ export function create(init: Init, state?: State, host: Host = {}) {
 
   const cursorTo = (output: InstantFrame.Output) => `\x1b[${output.cursor.y + 1};${output.cursor.x + 1}H`
 
+  // Whether a key counts as one after the leader; it is the only one that does.
+  function takeLeader() {
+    const pending = leaderPending()
+    leaderUntil = undefined
+    return pending
+  }
+
+  const leaderPending = () => leaderUntil !== undefined && Date.now() < leaderUntil
+
+  function startsLeader(key: InstantKeys.Key) {
+    if (!leaderKey || !InstantEditor.sameKey(leaderKey, key)) return false
+    leaderUntil = Date.now() + (init.config.leaderTimeout ?? LeaderTimeoutDefault)
+    return true
+  }
+
+  // Carries out a key pressed after the leader; undefined when it means nothing there and is a key like any other. Two
+  // commands can share a key where only one of them can run: one of the session's screen and one that is not.
+  function afterLeader(key: InstantKeys.Key): "quit" | "done" | undefined {
+    const commands = leaderBindings.filter((binding) => InstantEditor.sameKey(binding.key, key)).map((binding) => binding.command)
+    if (!commands.length) return
+    if (commands.includes("app.exit") && !editor.text) return "quit"
+    const command = commands.find((command) => command.startsWith("session.") === !!init.session) ?? commands[0]
+    if ((WAITING_COMMANDS.has(command) || (init.session && SESSION_COMMANDS.has(command))) && !commands.includes("app.exit")) {
+      clicked = command
+      return "done"
+    }
+    notRunUntil = Date.now() + NOT_RUN_MS
+    return "done"
+  }
+
+  // Letters read together arrive as one text, and any of them can be the leader or the key after it.
+  function type(text: string): "quit" | undefined {
+    if (!leaderKey || (leaderUntil === undefined && (leaderKey.ctrl || leaderKey.alt || leaderKey.super))) return void editor.insert(text)
+    let typed = ""
+    for (const { segment } of InstantEditor.graphemes(text)) {
+      const key = InstantKeys.key(segment === " " ? "space" : segment.toLowerCase(), { shift: segment !== segment.toLowerCase() })
+      if (takeLeader()) {
+        editor.insert(typed)
+        typed = ""
+        const done = afterLeader(key)
+        if (done === "quit") return "quit"
+        if (done) continue
+      } else if (startsLeader(key)) continue
+      typed += segment
+    }
+    editor.insert(typed)
+  }
+
   // Returns "quit" when the key asks to leave opencode.
   function handle(event: InstantKeys.Event, backlog: boolean): "quit" | undefined {
     dirty = true
     const width = frame?.text.width ?? 80
-    if (event.type !== "mouse") mark = undefined
-    if (event.type === "text") return void editor.insert(event.text)
-    if (event.type === "paste") return void editor.insert(event.text.replace(/\r\n?/g, "\n"))
+    if (event.type !== "mouse") mark = notRunUntil = undefined
+    if (event.type === "text") return type(event.text)
+    if (event.type === "paste") {
+      leaderUntil = undefined
+      return void editor.insert(event.text.replace(/\r\n?/g, "\n"))
+    }
     if (event.type === "mouse") return void pointer(event)
     const key = event.key
+    if (takeLeader()) {
+      // They take the leader back, and do nothing else.
+      if (key.name === "escape" || key.name === "backspace") return
+      const done = afterLeader(key)
+      if (done) return done === "quit" ? "quit" : undefined
+    } else if (startsLeader(key)) return
     // The tty turns an Enter typed before raw mode into a line feed (ICRNL),
     // while raw mode delivers Enter as a carriage return. A line feed in the
     // first read is therefore that early Enter, and it is dropped rather than
@@ -195,6 +268,8 @@ export function create(init: Init, state?: State, host: Host = {}) {
     if (action === "submit") {
       if (!(init.screen || draft) || !editor.text.trim()) return
       if (draft && host.awaitsCommit?.()) return void (notice = "unconfirmed")
+      // The command comes first and may change what the prompt is sent on, so an Enter after it is for the loaded prompt.
+      if (clicked) return void (notice = "commandFirst")
       notice = undefined
       queued = { selection: selection() }
       return
@@ -315,7 +390,7 @@ export function create(init: Init, state?: State, host: Host = {}) {
         { lineDiscard: init.config.lineDiscard },
       )
       draft = { draft: request, revision }
-      if (request.phase === "commit") notice = request.text.trim() ? "interrupted" : undefined
+      if (request.phase === "commit") notice = !request.text.trim() ? undefined : clicked ? "commandFirst" : "interrupted"
       dirty = true
       saveDraft()
       return "accepted" as const
@@ -338,6 +413,10 @@ export function create(init: Init, state?: State, host: Host = {}) {
     flushEscape() {
       for (const event of parser.flush()) if (inputEvent(event, false) === "quit") return "quit" as const
     },
+      // The leader key, while the next key still counts as one after it.
+    get pendingLeader() {
+      return leaderPending() ? leaderKey : undefined
+    },
     // Input read but not yet turned into keys; the parser starts over.
     takePending() {
       const pending = parser.pending()
@@ -358,12 +437,56 @@ export function create(init: Init, state?: State, host: Host = {}) {
     tick() {
       spinner++
       if (!frame) return ""
+      if (notRunUntil !== undefined && Date.now() >= notRunUntil) {
+        notRunUntil = undefined
+        dirty = true
+        return this.paint(frame.grid[0].length, frame.grid.length)
+      }
       return "\x1b[?2026h" + InstantFrame.spinnerFrame(frame, spinner) + cursorTo(frame) + "\x1b[?2026l"
     },
     state(): State {
-      return { text: editor.text, caret: editor.caret, anchor: editor.anchor, scroll, spinner, queued, notice, revision, draft, action: clicked }
+      return { text: editor.text, caret: editor.caret, anchor: editor.anchor, scroll, spinner, queued, notice, revision, draft, leaderUntil, action: clicked }
     },
   }
 }
+
+// What may wait for the TUI after the leader: commands that open a list or change what is shown. One that sends, stops,
+// undoes or copies something meant what was there when the key was pressed.
+const WAITING_COMMANDS = new Set([
+  "agent.list",
+  "command.palette.show",
+  "help.show",
+  "mcp.list",
+  "model.list",
+  "opencode.status",
+  "prompt.options",
+  "prompt.skills",
+  "prompt.stash.list",
+  "session.list",
+  "theme.switch",
+  "tips.toggle",
+  "variant.list",
+])
+// The same, of commands that only a session has.
+const SESSION_COMMANDS = new Set([
+  "background.activity",
+  "session.queued_prompts",
+  "session.sidebar.toggle",
+  "session.timeline",
+  "session.toggle.actions",
+  "session.toggle.conceal",
+  "session.toggle.generic_tool_output",
+  "session.toggle.machine_messages",
+  "session.toggle.provenance",
+  "session.toggle.scrollbar",
+  "session.toggle.thinking",
+  "session.toggle.timestamps",
+  "session.toggle.turn_duration",
+  "session.toggle.turn_time",
+  "session.transcript_filter",
+])
+// Those of them that switch what is shown, and open nothing.
+export const switchesView = (command: string) => command.endsWith(".toggle") || command.startsWith("session.toggle.")
+const NOT_RUN_MS = 3_000
 
 export type Session = ReturnType<typeof create>

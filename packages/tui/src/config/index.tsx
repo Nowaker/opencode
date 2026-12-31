@@ -4,6 +4,7 @@ import { createBindingLookup } from "@opentui/keymap/extras"
 import { Schema } from "effect"
 import { createContext, type JSX, useContext } from "solid-js"
 import { TuiKeybind } from "./keybind"
+import { LeaderTimeoutDefault } from "./keybind-definitions"
 
 export const AttentionSoundName = Schema.Literals([
   "default",
@@ -18,7 +19,7 @@ export type AttentionSoundName = Schema.Schema.Type<typeof AttentionSoundName>
 export const PluginOptions = Schema.Record(Schema.String, Schema.Unknown)
 export const PluginSpec = Schema.Union([Schema.String, Schema.mutable(Schema.Tuple([Schema.String, PluginOptions]))])
 
-export const LeaderTimeoutDefault = 2000
+export { LeaderTimeoutDefault }
 export const LeaderTimeout = Schema.Int.check(Schema.isGreaterThan(0)).annotate({
   description: "Leader key timeout in milliseconds",
 })
