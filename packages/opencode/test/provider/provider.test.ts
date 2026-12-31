@@ -1402,6 +1402,36 @@ it.instance(
 )
 
 it.instance(
+  "a config that names no price keeps the catalog's rates for long prompts, and one that does replaces them",
+  Effect.gen(function* () {
+    yield* set("OPENAI_API_KEY", "test-api-key")
+    const models = (yield* list)[ProviderV2.ID.openai].models
+    const cost = (id: string, inputTokens: number) =>
+      Session.getUsage({ model: models[id], usage: new Usage({ inputTokens, outputTokens: 0 }) }).cost
+    expect(cost("gpt-5.4", 250_000)).toBe(0.625)
+    expect(cost("gpt-5.4", 300_000)).toBe(1.5)
+    expect(cost("renamed", 300_000)).toBe(1.5)
+    expect(cost("flat", 300_000)).toBe(0.3)
+    expect(cost("long", 200_000)).toBe(0.2)
+    expect(cost("long", 300_000)).toBe(0.9)
+  }),
+  {
+    config: {
+      provider: {
+        openai: {
+          models: {
+            "gpt-5.4": { name: "Named here" },
+            renamed: { id: "gpt-5.4" },
+            flat: { id: "gpt-5.4", cost: { input: 1, output: 2 } },
+            long: { id: "gpt-5.4", cost: { input: 1, output: 2, context_over_200k: { input: 3, output: 4 } } },
+          },
+        },
+      },
+    },
+  },
+)
+
+it.instance(
   "completely new provider not in database can be configured",
   Effect.gen(function* () {
     const providers = yield* list
@@ -1872,16 +1902,54 @@ test("mode options and cost are derived from the base model", () => {
   // Its answers carry no Claude `usage.speed`, so it keeps its own name and price whatever they say.
   expect(model.standard).toBeUndefined()
   const spent = Session.getUsage({ model, usage: new Usage({ inputTokens: 1_000_000, outputTokens: 0 }) })
-  expect(spent.cost).toEqual(5)
+  expect(spent.cost).toEqual(10)
   expect(spent).not.toHaveProperty("effectiveModelID")
   const pro = Provider.fromModelsDevProvider(provider).models["gpt-5.6-sol-pro"]
   expect(pro.api.id).toEqual("gpt-5.6-sol")
   expect(pro.options).toEqual({ reasoningMode: "pro", serviceTier: "priority" })
   expect(model.cost.experimentalOver200K).toEqual({
-    input: 5,
-    output: 22.5,
-    cache: { read: 0.5, write: 0 },
+    input: 10,
+    output: 45,
+    cache: { read: 1, write: 0 },
   })
+})
+
+test("a mode's long prompts cost as much more than the model's as its short ones", () => {
+  const provider = {
+    id: "openai",
+    name: "OpenAI",
+    env: [],
+    npm: "@ai-sdk/openai",
+    models: {
+      "gpt-6.2-sol": {
+        id: "gpt-6.2-sol",
+        name: "GPT-6.2 Sol",
+        cost: {
+          input: 2,
+          output: 10,
+          cache_read: 0.1,
+          cache_write: 2.5,
+          tiers: [{ input: 4, output: 15, cache_read: 0.2, cache_write: 5, tier: { type: "context", size: 272_000 } }],
+          context_over_200k: { input: 4, output: 15, cache_read: 0.2, cache_write: 5 },
+        },
+        limit: { context: 1_050_000, input: 922_000, output: 128_000 },
+        experimental: { modes: { fast: { cost: { input: 4, output: 20, cache_read: 0.2, cache_write: 5 } } } },
+      },
+    },
+  } as unknown as ModelsDev.Provider
+  const models = Provider.fromModelsDevProvider(provider).models
+  const spent = (model: string, inputTokens: number) =>
+    Session.getUsage({
+      model: models[model],
+      usage: new Usage({ inputTokens, outputTokens: 10_000, cacheReadInputTokens: 100_000, cacheWriteInputTokens: 50_000 }),
+    }).cost
+
+  // OpenAI's list of 2026-12-30: above 272,000 input tokens double for input and cache and 1.5 times for output,
+  // and twice that for fast. Nothing changes at 200,000.
+  expect(spent("gpt-6.2-sol", 250_000)).toBeCloseTo(0.2 + 0.1 + 0.01 + 0.125, 10)
+  expect(spent("gpt-6.2-sol-fast", 250_000)).toBeCloseTo(2 * (0.2 + 0.1 + 0.01 + 0.125), 10)
+  expect(spent("gpt-6.2-sol", 300_000)).toBeCloseTo(0.6 + 0.15 + 0.02 + 0.25, 10)
+  expect(spent("gpt-6.2-sol-fast", 300_000)).toBeCloseTo(2 * (0.6 + 0.15 + 0.02 + 0.25), 10)
 })
 
 test("models.dev normalization fills required response fields", () => {

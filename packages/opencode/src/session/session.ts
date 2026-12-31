@@ -527,11 +527,13 @@ export const getUsage = (input: { model: Provider.Model; usage: Usage; metadata?
   const effectiveModelID =
     standard && (speed === "fast" ? input.model.id : speed === "standard" ? ModelV2.ID.make(standard.id) : undefined)
   const contextTokens = inputTokens
+  // The catalog repeats a model's own tier as `experimentalOver200K`, whatever size that one starts at, so those
+  // rates count only for a model without tiers.
   const costInfo =
     cost?.tiers
       ?.filter((item) => item.tier.type === "context" && contextTokens > item.tier.size)
       .sort((a, b) => b.tier.size - a.tier.size)[0] ??
-    (cost?.experimentalOver200K && contextTokens > 200_000 ? cost.experimentalOver200K : cost)
+    (!cost?.tiers?.length && cost?.experimentalOver200K && contextTokens > 200_000 ? cost.experimentalOver200K : cost)
   const totalNanoAiu = input.metadata?.["copilot"]?.["totalNanoAiu"]
   return {
     cost:
