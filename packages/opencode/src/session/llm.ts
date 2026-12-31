@@ -51,6 +51,7 @@ export type PreparedRequest = {
 }
 
 export type StreamInput = {
+  onDispatch?: (longRunningHostedWorkPossible: boolean) => void
   user: SessionV1.User
   sessionID: string
   parentSessionID?: string
@@ -160,7 +161,7 @@ const live: Layer.Layer<
         [
           beforeDispatch
             ? Effect.void
-            : provider.getLanguage(input.model, { transport: source, attribution, cybersecPreservation }),
+            : provider.getLanguage(input.model, { transport: source, attribution, cybersecPreservation, onDispatch: input.onDispatch }),
           config.get(),
           auth.get(input.model.providerID),
         ],
@@ -216,7 +217,7 @@ const live: Layer.Layer<
         return MeridianRouting.transportFor(trust, input.model, fence, item.options.baseURL)
       })()
       const language = fenced
-        ? yield* provider.getLanguage(input.model, { transport: fenced, attribution, cybersecPreservation })
+        ? yield* provider.getLanguage(input.model, { transport: fenced, attribution, cybersecPreservation, onDispatch: input.onDispatch })
         : standardLanguage
       if (!language || (beforeDispatch && !fenced) || (!fenced && validateRequest && !(yield* validate()))) {
         return yield* Effect.fail(new MeridianRouting.DispatchBlocked())
@@ -349,6 +350,7 @@ const live: Layer.Layer<
           messages,
           tools: prepared.tools,
           toolChoice: input.toolChoice,
+          onDispatch: input.onDispatch,
           temperature: prepared.params.temperature,
           topP: prepared.params.topP,
           topK: prepared.params.topK,

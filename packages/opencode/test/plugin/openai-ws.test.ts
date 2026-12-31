@@ -5,6 +5,7 @@ import net, { type AddressInfo, type Socket } from "node:net"
 import WebSocket, { WebSocketServer } from "ws"
 import { APICallError } from "ai"
 import { ProviderError } from "../../src/provider/error"
+import { observeFetch } from "../../src/provider/wire-dispatch"
 import { OpenAIWebSocket } from "../../src/plugin/openai/ws"
 import { OpenAIWebSocketPool, TITLE_HEADER } from "../../src/plugin/openai/ws-pool"
 
@@ -715,9 +716,12 @@ describe("plugin.openai.ws-pool", () => {
 
   test("retries unexpected closes before first event then falls back to HTTP", async () => {
     let connections = 0
+    const frames: unknown[] = []
+    const dispatches: boolean[] = []
     await using server = await createWebSocketServer((socket) => {
       connections += 1
-      socket.once("message", () => {
+      socket.once("message", (data) => {
+        frames.push(JSON.parse(data.toString()))
         socket.close(1001, "server shutdown")
       })
     })
@@ -725,17 +729,32 @@ describe("plugin.openai.ws-pool", () => {
       url: server.url,
       streamRetries: 1,
     })
+    const observed = observeFetch(fetch, {
+      adapter: "@ai-sdk/openai",
+      custom: true,
+      observer: (possible) => dispatches.push(possible),
+    })
+    const local = { model: "gpt-test", input: "hi", stream: true }
+    const hosted = { ...local, tools: [{ type: "web_search" }] }
 
-    const first = await fetch(server.url, streamRequest())
+    const first = await observed(server.url, { ...streamRequest(), body: JSON.stringify(local) })
     expect((await readTextError(first.text())).message).toContain("WebSocket closed before response.completed")
-    const second = await fetch(server.url, streamRequest())
-    const third = await fetch(server.url, streamRequest())
+    try {
+      const second = await observed(server.url, { ...streamRequest(), body: JSON.stringify(hosted) })
+      const third = await observed(server.url, { ...streamRequest(), body: JSON.stringify(local) })
 
-    expect(await second.text()).toBe("http")
-    expect(await third.text()).toBe("http")
-    expect(connections).toBe(2)
-    expect(server.httpRequests).toHaveLength(2)
-    fetch.close()
+      expect(await second.text()).toBe("http")
+      expect(await third.text()).toBe("http")
+      expect(connections).toBe(2)
+      expect(frames).toEqual([
+        { type: "response.create", model: local.model, input: local.input },
+        { type: "response.create", model: hosted.model, input: hosted.input, tools: hosted.tools },
+      ])
+      expect(server.httpRequests).toHaveLength(2)
+      expect(dispatches).toEqual([false, true, true, false])
+    } finally {
+      fetch.close()
+    }
   })
 
   test("does not keep HTTP fallback active after aborting a websocket response", async () => {
