@@ -89,7 +89,7 @@ import { useDialog } from "../../ui/dialog"
 import { DialogAlert } from "../../ui/dialog-alert"
 import { TodoItem, todoMark } from "../../component/todo-item"
 import { DialogMessage } from "./dialog-message"
-import { applyRevertSession, revertSession, unrevertSession } from "./revert"
+import { applyRevertSession, pendingRevert, revertSession, unrevertSession } from "./revert"
 import { createRevertComposer } from "./revert-composer"
 import { AutomaticInput } from "./automatic-input"
 import { mergeFailedPrompt } from "../../prompt/merge"
@@ -1322,29 +1322,34 @@ export function Session(props: {
       slash: {
         name: "redo",
       },
-      run: () => {
+      run: async () => {
         dialog.clear()
-        const revert = session()?.revert
-        if (!revert) return
-        const message = messages().find(
-          (x): x is UserMessage => x.role === "user" && x.id > revert.messageID && !revert.kept?.includes(x.id),
-        )
-        const reverted = messages().find((x) => x.id === revert.messageID)
+        const sessionID = route.sessionID
         const press = revertComposer.press()
-        const confirmed = () => press.redone(reverted, message)
-        if (!message) {
-          void unrevertSession({ sync, sdk, toast, sessionID: route.sessionID, confirmed }).finally(press.release)
-          return
+        try {
+          for (let pending = pendingRevert(sync, sessionID); pending; pending = pendingRevert(sync, sessionID))
+            await pending
+          const revert = sync.session.get(sessionID)?.revert
+          if (!revert) return
+          const history = sync.data.message[sessionID] ?? []
+          const at = history.findIndex((item) => item.id === revert.messageID)
+          const gap = sync.session.hidden(sessionID)
+          if (at < 0 || (gap && gap.count > 0 && at < gap.head)) {
+            toast.show({ variant: "warning", message: "Load the hidden messages before redoing this undo." })
+            return
+          }
+          const message = history.slice(at + 1).find(
+            (item): item is UserMessage => item.role === "user" && !revert.kept?.includes(item.id),
+          )
+          const confirmed = () => press.redone(history[at], message)
+          if (!message) {
+            await unrevertSession({ sync, sdk, toast, sessionID, confirmed })
+            return
+          }
+          await revertSession({ sync, sdk, toast, sessionID, messageID: message.id, files: !!revert.snapshot, confirmed })
+        } finally {
+          press.release()
         }
-        void revertSession({
-          sync,
-          sdk,
-          toast,
-          sessionID: route.sessionID,
-          messageID: message.id,
-          files: !!revert.snapshot,
-          confirmed,
-        }).finally(press.release)
       },
     },
     {

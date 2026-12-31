@@ -15,6 +15,10 @@ type SDK = ReturnType<typeof useSDK>
 type Toast = ReturnType<typeof useToast>
 const pendingReverts = new WeakMap<Sync, Map<string, Promise<boolean>>>()
 
+export function pendingRevert(sync: Sync, sessionID: string) {
+  return pendingReverts.get(sync)?.get(sessionID)
+}
+
 /** The two revert actions, the configured default first. */
 export function revertChoices(filesByDefault: boolean) {
   const messages = {
@@ -101,7 +105,7 @@ export function revertSession(input: {
   const wasKept = kept?.includes(input.messageID)
   const reverted = (revert: Session["revert"]) =>
     revert?.messageID === input.messageID || (wasKept && revert && !revert.kept?.includes(input.messageID))
-  const rollback = showRevert(input.sync, input.sessionID, { messageID: input.messageID })
+  const update = showRevert(input.sync, input.sessionID, { messageID: input.messageID })
   const request = async () => {
     const result = await input.sdk.client.session.revert({
       sessionID: input.sessionID,
@@ -109,7 +113,10 @@ export function revertSession(input: {
       files: input.files,
       ...(input.exact ? { exact: true } : {}),
     })
-    if (reverted(result.data?.revert)) input.confirmed?.()
+    if (result.data && !result.error) {
+      update(result.data)
+      if (reverted(result.data.revert)) input.confirmed?.()
+    }
     return result
   }
   return trackRevert(
@@ -117,7 +124,7 @@ export function revertSession(input: {
     input.sessionID,
     settle(
       input.exact ? requireMessageCut(input.sdk.client).then(request) : request(),
-      rollback,
+      update,
       input.toast,
       "Failed to revert",
     ),
@@ -135,21 +142,24 @@ export function unrevertSession(input: {
   sessionID: string
   confirmed?: () => void
 }) {
-  const rollback = showRevert(input.sync, input.sessionID, undefined)
+  const update = showRevert(input.sync, input.sessionID, undefined)
   const request = async () => {
     const result = await input.sdk.client.session.unrevert({ sessionID: input.sessionID })
-    if (result.data && !result.data.revert) input.confirmed?.()
+    if (result.data && !result.error) {
+      update(result.data)
+      if (!result.data.revert) input.confirmed?.()
+    }
     return result
   }
   return trackRevert(
     input.sync,
     input.sessionID,
-    settle(request(), rollback, input.toast, "Failed to redo"),
+    settle(request(), update, input.toast, "Failed to redo"),
   )
 }
 
 export async function applyRevertSession(input: { sync: Sync; sdk: SDK; toast: Toast; sessionID: string }) {
-  const staged = pendingReverts.get(input.sync)?.get(input.sessionID)
+  const staged = pendingRevert(input.sync, input.sessionID)
   if (staged && !(await staged)) return false
   if (!input.sync.data.session.find((session) => session.id === input.sessionID)?.revert) return false
   if ((input.sync.data.session_status[input.sessionID]?.type ?? "idle") !== "idle") {
@@ -188,7 +198,7 @@ function showRevert(sync: Sync, sessionID: string, revert: Session["revert"]) {
     previous && at >= 0
       ? { ...previous, kept: previous.kept?.slice(0, at) }
       : revert && { ...revert, kept: previous?.kept }
-  const shown = next?.messageID
+  const updated = sync.data.session[index].time.updated
   const assign = (at: number, value: Session["revert"]) =>
     sync.set(
       "session",
@@ -198,10 +208,14 @@ function showRevert(sync: Sync, sessionID: string, revert: Session["revert"]) {
       }),
     )
   assign(index, next)
-  return () => {
+  const shown = sync.data.session[index].revert
+  return (confirmed?: Session) => {
     const at = find()
-    if (at === -1 || sync.data.session[at].revert?.messageID !== shown) return
-    assign(at, previous)
+    if (at === -1) return
+    const current = sync.data.session[at]
+    if (current.revert !== shown || current.time.updated !== updated) return
+    if (confirmed && confirmed.id !== sessionID) return
+    assign(at, confirmed ? confirmed.revert : previous)
   }
 }
 
