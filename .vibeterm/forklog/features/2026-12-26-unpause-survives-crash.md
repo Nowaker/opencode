@@ -34,7 +34,9 @@ This forklog entry covers the follow-up in the `crash-safe-unpause` worktree. It
 
 ## Contract
 
-When an unpause needs to start or resume work, the engine keeps the pause on disk until the resumed work makes its first durable write. An additive, engine-only lift ID ties the pending release to that unpause without changing any public API or event fields. A compatible engine treats the live lift as unpaused. If the engine dies before the first write, the retained pause lets an explicit unpause try again. Behavior after the first write and plain unpause of an archived session are unchanged.
+When an unpause needs to start or resume work, the engine keeps the pause on disk until the resumed work makes its first durable write. A compatible engine treats the live lift as unpaused. If the engine dies before the first write, the retained pause lets an explicit unpause try again. Behavior after the first write and plain unpause of an archived session are unchanged.
+
+A Stop also ends a lift of the same pause that came in while it waited for the write lock; a Stop never does nothing without saying so.
 
 ## Mixed versions and downgrade
 
