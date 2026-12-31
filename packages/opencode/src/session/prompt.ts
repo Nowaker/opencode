@@ -1155,6 +1155,7 @@ const layer = Layer.effect(
       readonly entry: Marking
       readonly pause: SessionPause.Info | undefined
       readonly runLift: SessionPause.Info | undefined
+      readonly durable: SessionPause.Info | undefined
       readonly starts: number
       /** The starts it found, also those that are over by the time its marks are stored. */
       readonly found: readonly Starting[]
@@ -1164,12 +1165,13 @@ const layer = Layer.effect(
 
     // Notes what a cancel ends. Nothing in it waits, so no later run can begin before it is done.
     // What a lifted pause or a selection left belongs to a run that `waits` behind this one, if there is one.
-    const beginCancel = (sessionID: SessionID, options: SessionAbort.CancelOptions | undefined, { done, found, starts, free, paused, waits = false }: {
+    const beginCancel = (sessionID: SessionID, options: SessionAbort.CancelOptions | undefined, { done, found, starts, free, paused, durable, waits = false }: {
       readonly done: Deferred.Deferred<void>
       readonly found: readonly Starting[]
       readonly starts: number
       readonly free: boolean
       readonly paused: boolean
+      readonly durable: SessionPause.Info | undefined
       readonly waits?: boolean
     }): Canceling => {
       // The run this ends may not have taken its entry yet, and whoever started it may be gone.
@@ -1195,7 +1197,7 @@ const layer = Layer.effect(
         stops.add(entry)
         ToolBackground.stopTurn(sessionID)
       }
-      return { entry, pause, runLift: run?.lifted, starts, found, options, waits }
+      return { entry, pause, runLift: run?.lifted, durable: waits ? undefined : durable, starts, found, options, waits }
     }
 
     const endCancel = ({ entry }: Canceling) =>
@@ -1220,10 +1222,12 @@ const layer = Layer.effect(
       const idle = yield* state.assertNotBusy(sessionID).pipe(Effect.isSuccess)
       const paused = (yield* status.get(sessionID)).paused !== undefined
       reachAll()
+      const durable = yield* pauses.getLifted(sessionID)
+      reachAll()
       const all = [...found].filter((start) => starting.has(start))
       const starts = all.filter((start) => !start.shell && !start.lifting).length
       const free = idle && !all.some((start) => start.shell)
-      const begun = beginCancel(sessionID, options, { done, found: [...found], starts, free, paused })
+      const begun = beginCancel(sessionID, options, { done, found: [...found], starts, free, paused, durable })
       yield* Effect.all([
         state.cancel(sessionID, options, Effect.andThen(reached, markCanceled(sessionID, begun))).pipe(
           Effect.ensuring(reached), Effect.ensuring(endCancel(begun))),
@@ -1249,6 +1253,7 @@ const layer = Layer.effect(
       yield* Effect.logInfo("cancel", { "session.id": sessionID, run })
       const done = yield* Deferred.make<void>()
       const paused = (yield* status.get(sessionID)).paused !== undefined
+      const durable = yield* pauses.getLifted(sessionID)
       let begun: Canceling | undefined
       let reached: Effect.Effect<unknown> = Effect.void
       return yield* state.cancelRun(sessionID, run, {
@@ -1260,7 +1265,7 @@ const layer = Layer.effect(
           reached = stoppingNow(sessionID)
           const timer = waitTimers.get(sessionID)
           if (timer && !waits) timer.stopped = true
-          begun = beginCancel(sessionID, options, { done, found, starts: 0, free: false, paused, waits })
+          begun = beginCancel(sessionID, options, { done, found, starts: 0, free: false, paused, durable, waits })
         },
         stopped: Effect.suspend(() => (begun ? Effect.andThen(reached, markCanceled(sessionID, begun)) : Effect.void)),
       }).pipe(
@@ -1278,12 +1283,12 @@ const layer = Layer.effect(
       })
 
     // As soon as the session's own run has stopped: neither the marks nor the next prompt wait for its subagents to end.
-    const markCanceled = (sessionID: SessionID, { entry, pause, runLift, starts, found, options, waits }: Canceling) =>
+    const markCanceled = (sessionID: SessionID, { entry, pause, runLift, durable, starts, found, options, waits }: Canceling) =>
       Effect.gen(function* () {
-        yield* endWait(sessionID, options, () => runLift ?? (waits ? undefined :
-          (pause && durableLifts.has(pause) ? pause : undefined) ??
+        yield* endWait(sessionID, options, () => (SessionPause.waitsOutFailure(runLift) ? runLift : undefined) ?? (waits ? undefined :
+          (pause && durableLifts.has(pause) && SessionPause.waitsOutFailure(pause) ? pause : undefined) ??
             [...found, ...starting].find((start) => start.sessionID === sessionID && start.lifted && !start.stepped)?.lifted),
-          !waits)
+          SessionPause.waitsOutFailure(durable) ? durable : undefined)
         if (!waits) yield* pauses.supersede(sessionID)
         yield* dropTakingUp(sessionID, pause)
         if (entry.run && outranksRun(entry)) {
@@ -1295,11 +1300,11 @@ const layer = Layer.effect(
         // A run stores what the cancel ended as it stops. Before one began, nobody else does, nor for a turn that rests in a
         // pause: what it left would go on with the unpause, or with a prompt that has lifted the pause since.
         else if (entry.run && !entry.run.drained) return
-        else if (!pause && !starts && !(entry.resting && ((yield* pauses.get(sessionID)) || takingUp.has(sessionID)))) return
+        else if (!pause && !durable && !starts && !(entry.resting && ((yield* pauses.get(sessionID)) || takingUp.has(sessionID)))) return
         // One that was still waiting to be recorded has tried. With a stuck writer, a second try is another minute.
         if (entry.tried) return
         // Its writes share a minute, as the closing writes of a run do. It has logged what it could not store.
-        yield* storeCanceled(sessionID, entry, undefined, !waits).pipe(
+        yield* storeCanceled(sessionID, entry, undefined, !waits, durable).pipe(
           Effect.provideService(DatabaseTransaction.Deadline, SessionRunState.runDeadline(() => true)),
           Effect.catchCause(() => Effect.void),
         )
@@ -2664,6 +2669,7 @@ const layer = Layer.effect(
       /** What the run had stored to go on with and no step has read yet. */
       continuation: SessionV1.TextPart | undefined,
       retireLift = false,
+      durable?: SessionPause.Info,
     ) {
       for (const entry of marking) if (coveredBy(sessionID, canceled)(entry)) entry.tried = true
       const stored = yield* MessageV2.filterCompactedEffect(sessionID).pipe(Effect.provideService(Database.Service, database))
@@ -2690,7 +2696,8 @@ const layer = Layer.effect(
         const msg = debt.waits ? history.find(({ info }) => info.id === debt.info.id) : undefined
         return msg && continuationPart(msg)
       })].flatMap((part) => (part ? [[part.id, part] as const] : [])))
-      if (!cut && !due.length && !deferred.length && !debts.length && !waiting.size && !retireLift) return
+      if (!cut && !due.length && !deferred.length && !debts.length && !waiting.size &&
+        !(retireLift && canceled.endsTurn && (durable || (yield* pauses.owed(sessionID))))) return
       yield* live.guard(sessionID, DatabaseTransaction.boundedBatch(db, Effect.gen(function* () {
         // Moved to another machine while this waited for the writer: the marks would only change the copy left here.
         if (Option.isNone(yield* sessions.requireExecutionHome(sessionID).pipe(Effect.option))) return
@@ -2712,6 +2719,14 @@ const layer = Layer.effect(
             : kept.held?.length ? SessionPause.withoutTurn(kept, step?.info.role === "assistant" ? step.info.parentID : kept.error?.retryMessageID ?? "")
             : undefined
           yield* pauses.write(sessionID, left, { replaceLifted: true })
+        }
+        if (retireLift && canceled.endsTurn && durable && !SessionPause.waitsOutFailure(durable)) {
+          const active = yield* pauses.getLifted(sessionID)
+          if (active && SessionPause.samePause(active, durable)) {
+            const kept = withoutWithdrawn(sessionID, active)
+            yield* pauses.write(sessionID, kept.held?.length ? SessionPause.withoutTurn(kept, kept.error?.retryMessageID ?? "") : undefined,
+              { replaceLifted: true })
+          }
         }
         for (const { info } of deferred)
           for (const part of yield* MessageV2.parts(info.id).pipe(Effect.provideService(Database.Service, database)))
@@ -3440,12 +3455,11 @@ const layer = Layer.effect(
     // A Stop ends a wait for good: the step is not tried again, and its turn is over. Prompts held in it stay held. An unpause may have ended the wait
     // just before (`lifted`), also while this waits for the write lock.
     const endWait: (sessionID: SessionID, options: SessionAbort.CancelOptions | undefined,
-      lifted: () => SessionPause.Info | undefined, includeDurable: boolean) => Effect.Effect<void> = Effect.fnUntraced(function* (sessionID, options, lifted, includeDurable) {
+      lifted: () => SessionPause.Info | undefined, durable: SessionPause.Info | undefined) => Effect.Effect<void> = Effect.fnUntraced(function* (sessionID, options, lifted, durable) {
       const attempt = Effect.gen(function* () {
         const resting = yield* pauses.get(sessionID)
         const local = lifted()
-        const durable = includeDurable || local ? yield* pauses.getLifted(sessionID) : undefined
-        const ended = SessionPause.waitsOutFailure(resting) ? resting : local ?? (includeDurable ? durable : undefined)
+        const ended = SessionPause.waitsOutFailure(resting) ? resting : local ?? durable
         if (!ended) return true
         const messageID = ended.error?.retryMessageID
         const line = messageID && (yield* failureLine(sessionID, messageID))
@@ -3453,7 +3467,7 @@ const layer = Layer.effect(
         // One write: with the wait gone and no reply stored, the next prompt would take the stopped input up again.
         const written = yield* pauses.mutate({ sessionID, ...expected }, (current) => Effect.gen(function* () {
           if (Option.isNone(yield* sessions.requireExecutionHome(sessionID).pipe(Effect.option))) return true
-          const liveLift = includeDurable || local ? yield* pauses.getLifted(sessionID) : undefined
+          const liveLift = durable || local ? yield* pauses.getLifted(sessionID) : undefined
           if (ended === durable && (!liveLift || !SessionPause.samePause(liveLift, ended))) return true
           if (liveLift && !SessionPause.samePause(liveLift, ended)) return true
           if (!resting && current) return false
