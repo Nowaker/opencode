@@ -4,7 +4,7 @@
 
 - Status: active
 - Integration branch: `dev-nowaker`
-- Development branch(es): `carry-on` (on `c3d5302847`, `linked-resubmission-next`), `carry-on-on-eight` (merged onto `0e35059fd7`, `after-build-eight`)
+- Development branch(es): `carry-on` (on `c3d5302847`, `linked-resubmission-next`), `carry-on-on-eight` (merged onto `0e35059fd7` and then `de8c800ac8`, `after-build-eight`)
 - First local commit: `79f2833699`
 - Current local commit(s): see Changes
 - Upstream base when introduced: `f5019b302d`
@@ -65,6 +65,7 @@ Damian, passed on by the forks coordinator `ses_d63d4bd4cffe1wuhnRs1HsBQAu`:
 | `e3e3d4ba53` | 2026-12-31 | A wait in another engine is made due, not ended | `leaveToWaiter`, `liftPause`, `waitForUnpause`, `answerHeld`, `createUserMessage`, `retryMoved` in `prompt.ts` |
 | `39afc4413f` | 2026-12-31 | A plugin's wait stands against an automatic switch | `waitsOut` in `prompt.ts` |
 | `667c41ba5c` | 2026-12-31 | OpenAPI snapshot | `packages/sdk/openapi.json` |
+| `a5c0308fed` | 2026-12-31 | An unpause or an undo cannot take a wait from under another engine | `clearPause`, `leaveToWaiter` in `prompt.ts`; `waitsElsewhere` in `parked-child-recovery.ts`; `revert` in `revert.ts` |
 
 ## Verification
 
@@ -74,6 +75,7 @@ Damian, passed on by the forks coordinator `ses_d63d4bd4cffe1wuhnRs1HsBQAu`:
 - What waiting costs, measured before `10c25c7535` had subagents look every five seconds, on hania-arch under strace, 60 seconds each: ten waiting sessions, five of them subagents, took no database lock and 480 ms CPU. The same server with those ten deleted took 490 and 450 ms. Five subagents under a person's pause, which still polls, took 895 locks.
 - On `35c96fc36f`, 2026-12-30 on the NAS: the 17 test files around the change, 1,064 pass, 2 skip, none fail. Everything in the table but the two test-only commits is in it.
 - On `8ac068a987`, 2026-12-30: the whole suite on [GitHub](https://github.com/Nowaker/opencode/actions/runs/52655321982). The type check of all packages is green. Red are the files that are red on the base `c3d5302847` too, and two known unstable ones: `prompt-origin.test.ts` (60 s after 19 checks, as without the branch) and `auto-switch.test.tsx` (once, green when repeated).
+- On `a5c0308fed`, 2026-12-31 on the desktop: types of all packages green, and 15 test files around the change, 947 pass, none fail.
 - `bun check` reports `core/src/plugin/internal.ts(105)` with and without the branch; `tsgo`, which the fork uses, does not.
 - Meridian's `error.recovery` was read from a real refusal by opencode-tools only, on 2026-12-29. opencode itself has seen it from test servers alone.
 
