@@ -352,9 +352,12 @@ export type StepFailure = {
   readonly route: AutoSwitchRoute
   /** Set while an automatic switch moved the step to `route`. Such a step can wait, but not go on with another model. */
   readonly autoSwitch?: AutoSwitchContext
-  /** The error as the message would store it. */
+  /** The error as the message would store it, in a copy. */
   readonly error: { readonly name: string; readonly data?: unknown }
-  /** Whether the step called a tool. It is then kept, and the turn goes on from its results. */
+  /**
+   * Whether the step called a tool. It is then kept, and the turn goes on from its results. One that the provider runs
+   * itself does not count.
+   */
   readonly toolCalled: boolean
   /** When the newest step of the session that did not break off was over. */
   readonly lastStepAt?: number

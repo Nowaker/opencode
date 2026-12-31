@@ -257,6 +257,22 @@ it.instance("a decision of a plugin that breaks afterwards does not count", () =
     expect(replies(yield* ctx.sessions.messages({ sessionID: ctx.sessionID }))[0]?.info.error?.name).toBe("APIError")
   }), { git: true }, 30_000)
 
+it.instance("a plugin that changes what it was told changes neither the error nor the route", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    plugin.decide = (failure) => {
+      Object.assign(failure.error.data as object, { message: "changed", statusCode: 200 })
+      Object.assign(failure.route, { modelID: "changed" })
+      return undefined
+    }
+    yield* ctx.llm.push(broken())
+    yield* ctx.prompt.prompt(ask(ctx.sessionID))
+    expect(plugin.asked).toMatchObject([{ route: { modelID: "changed" }, error: { data: { message: "changed" } } }])
+    expect(replies(yield* ctx.sessions.messages({ sessionID: ctx.sessionID }))).toMatchObject([
+      { info: { modelID: ref.modelID, error: { name: "APIError", data: { statusCode: 400 } } } },
+    ])
+  }), { git: true }, 30_000)
+
 it.instance("a wait drops the step without telling anybody of an error, and tries the same request at its time", () =>
   Effect.gen(function* () {
     const ctx = yield* setup()

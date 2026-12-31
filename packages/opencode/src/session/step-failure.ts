@@ -32,7 +32,8 @@ export type Answer = Effect.Success<ReturnType<typeof ask>>
 /** The plugin's decision, or none: also when it throws, hangs or answers with something else than a decision. */
 export const ask = Effect.fn("StepFailure.ask")(function* (plugin: Plugin.Interface, failure: Failure) {
   const output: { decision?: Decision } = {}
-  const answered = yield* plugin.trigger("experimental.session.step.failed", failure, output).pipe(
+  // A copy: the same error is stored and published if the plugin decides nothing.
+  const answered = yield* Effect.suspend(() => plugin.trigger("experimental.session.step.failed", structuredClone(failure), output)).pipe(
     Effect.timeout(ANSWER_LIMIT),
     Effect.as(true),
     Effect.catchCause((cause) =>
