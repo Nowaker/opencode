@@ -606,21 +606,29 @@ const undoneAfterWait = Effect.fnUntraced(function* (ctx: Context, lift: (sessio
   return { lifting, ready }
 })
 
-it.instance("a prompt that joins a run which leaves an undo open is answered", () =>
+// Sends a prompt that joins the run held by `ready` once that has decided to leave the undo open. Answers what the prompt got.
+const joinLeaving = Effect.fnUntraced(function* (ctx: Context, sessionID: SessionID, ready: Deferred.Deferred<void>) {
+  const [left, joined] = [yield* Deferred.make<void>(), yield* Deferred.make<void>()]
+  // The run looks for the answer it returns.
+  history.look = Deferred.succeed(left, undefined).pipe(Effect.andThen(Deferred.await(joined)))
+  yield* Deferred.succeed(ready, undefined)
+  yield* awaitWithTimeout(Deferred.await(left), "the run never left the undo", "10 seconds")
+  // Shortly after the prompt has asked for its run. Were it later than that, it would get a run of its own, and an answer too.
+  runner.ready = Effect.asVoid(Deferred.succeed(joined, undefined).pipe(Effect.delay("50 millis"), Effect.forkIn(yield* Effect.scope)))
+  yield* ctx.llm.push(reply().text("the next answer").stop())
+  const next = ask(sessionID, "something else")
+  expect(replies([yield* awaitWithTimeout(ctx.prompt.prompt(next), "the prompt never came back", "10 seconds")])).toMatchObject([
+    { text: "the next answer", info: { parentID: next.messageID } }])
+})
+
+it.instance("a prompt that joins a run which leaves an undo open is answered, and the one that run was for gets no answer of its", () =>
   Effect.gen(function* () {
     const ctx = yield* setup()
-    const { sessionID } = ctx
-    const { ready } = yield* undoneAfterWait(ctx, (id) => ctx.prompt.unpause({ sessionID: id, source: { kind: "tui" } }))
-    const [left, joined] = [yield* Deferred.make<void>(), yield* Deferred.make<void>()]
-    // The run has decided to leave the undo, and looks for the answer it returns.
-    history.look = Deferred.succeed(left, undefined).pipe(Effect.andThen(Deferred.await(joined)))
-    yield* Deferred.succeed(ready, undefined)
-    yield* awaitWithTimeout(Deferred.await(left), "the run never left the undo", "10 seconds")
-    runner.ready = Effect.asVoid(Deferred.succeed(joined, undefined).pipe(Effect.delay("50 millis"), Effect.forkIn(yield* Effect.scope)))
-    yield* ctx.llm.push(reply().text("the next answer").stop())
-    const next = ask(sessionID, "something else")
-    expect(replies([yield* awaitWithTimeout(ctx.prompt.prompt(next), "the prompt never came back", "10 seconds")])).toMatchObject([
-      { text: "the next answer", info: { parentID: next.messageID } }])
+    const prompt = ask(ctx.sessionID, "go on", { unpause: true })
+    const { lifting, ready } = yield* undoneAfterWait(ctx, () => ctx.prompt.prompt(prompt))
+    yield* joinLeaving(ctx, ctx.sessionID, ready)
+    expect(yield* awaitWithTimeout(Fiber.join(lifting), "the first prompt never came back", "10 seconds")).toMatchObject({
+      info: { id: prompt.messageID, role: "user" }, parts: [{ type: "text", text: "go on" }] })
   }), { git: true }, 30_000)
 
 it.instance("a prompt that ended a wait and was undone before its run comes back itself, not an older answer", () =>
@@ -812,10 +820,12 @@ it.instance("a prompt that ends an undo of what a wait in another engine was abo
     expect(yield* steps(ctx.llm)).toHaveLength(1)
   }), { git: true }, 30_000)
 
-for (const [redone, joined, stopped, also] of [
-  [false, false, false, ""], [true, false, false, ", also when a redo follows at once"], [false, true, false, ", also when another run comes first"],
-  [true, true, false, ", also when a redo follows another run"], [false, false, true, ", also when its turn before was stopped"],
-] as const) it.instance(`an undo just as a subagent of an engine that is gone goes on here stays open, and its parent hears that nothing comes${also}`, () =>
+for (const { redone, joined, stopped, prompted, also } of [
+  { also: "" }, { redone: true, also: ", also when a redo follows at once" }, { joined: true, also: ", also when another run comes first" },
+  { redone: true, joined: true, also: ", also when a redo follows another run" }, { stopped: true, also: ", also when its turn before was stopped" },
+  { prompted: true, also: ", also when a prompt joins its run" },
+  { joined: true, prompted: true, also: ", also when a prompt joins its run after another one" },
+] as { redone?: true; joined?: true; stopped?: true; prompted?: true; also: string }[]) it.instance(`an undo just as a subagent of an engine that is gone goes on here stays open, and its parent hears that nothing comes${also}`, () =>
   Effect.gen(function* () {
     const ctx = yield* setup()
     const sessionID = yield* child(ctx)
@@ -840,6 +850,7 @@ for (const [redone, joined, stopped, also] of [
     const redo = undo.unrevert({ sessionID }).pipe(Effect.orDie, Effect.asVoid)
     if (redone && joined) yield* redo
     else if (redone) runner.over = redo
+    if (prompted) yield* joinLeaving(ctx, sessionID, ready)
     yield* Deferred.succeed(ready, undefined)
     const told = yield* pollWithTimeout(ctx.sessions.messages({ sessionID: ctx.sessionID }).pipe(Effect.map((messages) =>
       messages.flatMap(({ parts }) => parts.flatMap((part) => part.type === "text" && part.text.includes("Background task") ? [part.text] : []))[0])),
@@ -847,6 +858,9 @@ for (const [redone, joined, stopped, also] of [
     expect(told).toContain("Background task failed: the work")
     expect(told).toContain("Undone before it was finished")
     expect(told).not.toContain("an older answer")
+    expect(told).not.toContain("the next answer")
+    // Its prompt ended the undo.
+    if (prompted) return
     // The parent, told by now, may have asked the model itself.
     const own = (yield* steps(ctx.llm)).filter((request) => !JSON.stringify(request).includes("Background task failed"))
     expect(own).toHaveLength(2)

@@ -5211,7 +5211,7 @@ const layer = Layer.effect(
           yield* Deferred.succeed(admission, undefined)
           return message
         }
-        const driven = yield* runAdmitted(input.sessionID, info, { admission, cleared: prepared.cleared })
+        const driven = yield* runAdmitted(input.sessionID, { ...message, info }, { admission, cleared: prepared.cleared })
         if (driven.info.role === "assistant" && driven.info.parentID === info.id) return driven
         return Option.getOrElse(yield* answerTo(input.sessionID, info.id), () => message)
       }
@@ -5258,13 +5258,13 @@ const layer = Layer.effect(
           yield* Deferred.succeed(admission, undefined)
           return message
         }
-        return yield* runAdmitted(input.sessionID, message.info, { admission, cleared, origin })
+        return yield* runAdmitted(input.sessionID, { ...message, info: message.info }, { admission, cleared, origin })
       }
     })
 
     const runAdmitted = Effect.fnUntraced(function* (
       sessionID: SessionID,
-      info: SessionV1.User,
+      message: SessionV1.WithParts & { readonly info: SessionV1.User },
       { admission, cleared, origin }: {
         readonly admission: Deferred.Deferred<void, AdmissionError>
         readonly cleared: SessionPause.Info | undefined
@@ -5272,6 +5272,7 @@ const layer = Layer.effect(
         readonly origin?: SessionPauseEvent.NoticeSource["origin"]
       },
     ) {
+      const { info } = message
       let driven = false
       // A caller that went away leaves its run going, which takes the entry itself.
       const dropUnlessLeft = <A, E>(exit: Exit.Exit<A, E>) =>
@@ -5294,10 +5295,7 @@ const layer = Layer.effect(
           compareMessageTime(linked.value.info, info) > 0) return linked.value
         const answer = yield* drive(sessionID, info.id, undefined, false, start)
         // Undone before its run, it was not answered. As for a prompt that is held, its sender gets the prompt itself.
-        return start.undone && !(answer.info.role === "assistant" && answer.info.parentID === info.id)
-          ? yield* MessageV2.get({ sessionID, messageID: info.id }).pipe(
-              Effect.provideService(Database.Service, database), Effect.orElseSucceed(() => answer))
-          : answer
+        return start.undone && !(answer.info.role === "assistant" && answer.info.parentID === info.id) ? message : answer
       }).pipe(
         Effect.mapError(MachineProvenance.afterAdmission),
         Effect.onExit((exit) => driven ? dropUnlessLeft(exit) : dropTakingUp(sessionID, cleared)),
@@ -5673,6 +5671,8 @@ const layer = Layer.effect(
           const ended = endedWhole.get(sessionID)
           if (!requested.has(sessionID) && (ended || (!session.parentID && (yield* keptOnly(sessionID, session.revert, takesUp))))) {
             for (const start of starting) if (ended && start.lifted === ended) start.undone = true
+            // Whoever joins now gets a pass of their own, whose answer is not for the callers of this one.
+            if (ended) input?.finishBeforeRerun(false)
             releasedInput.delete(sessionID)
             return yield* lastAssistant(sessionID)
           }
@@ -7661,27 +7661,31 @@ const layer = Layer.effect(
       if (start?.stopped || start?.undone) return yield* lastAssistant(sessionID)
       const unanswered = again ?? (messageID ? unread(sessionID, messageID) : undefined)
       let checked = false
-      let begun = false
+      let passes = 0
       return yield* state.ensureRunning(
         sessionID,
         lastAssistant(sessionID),
-        tracked(sessionID, (run) => marksStored(sessionID).pipe(
-          Effect.andThen(onRequest ? requestsMet(sessionID) : Effect.succeed(false)),
-          Effect.flatMap((met) => (met ? lastAssistant(sessionID) : runLoop(sessionID, run))),
+        // Any pass but the first is for a caller that joined, whatever became of what this start was for.
+        tracked(sessionID, (run) => Effect.suspend(() => passes === 1 && start?.undone
+          ? Effect.flatMap(Runner.CurrentInput, (input) => {
+              input?.finishBeforeRerun(false)
+              return lastAssistant(sessionID)
+            })
+          : marksStored(sessionID).pipe(
+              Effect.andThen(onRequest ? requestsMet(sessionID) : Effect.succeed(false)),
+              Effect.flatMap((met) => (met ? lastAssistant(sessionID) : runLoop(sessionID, run))),
+            )).pipe(
           Effect.provideService(AutoSwitch.Providers, provider),
           Busy.track("session.turn", { session: sessionID, root: true }),
         )),
         unanswered && (() => !start?.stopped && !start?.undone && unanswered()),
         executionRecorded,
         () => {
+          passes++
           if (start?.stopped) {
             start.stopped = false
             return true
           }
-          // Any later pass is for a caller that joined this one.
-          const own = !begun
-          begun = true
-          if (own && start?.undone) return true
           if (checked || !asked.length || !asked.every((id) => withdrawn(sessionID).has(id))) return false
           checked = true
           return true
