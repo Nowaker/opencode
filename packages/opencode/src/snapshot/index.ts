@@ -14,7 +14,7 @@ import { Global } from "@opencode-ai/core/global"
 import { Info } from "@opencode-ai/schema/file-diff"
 import { makeSnapshotStore, type CohortStats } from "./cohort"
 import { expireRemoved, keepRemoved, parents, type Item, type Undo } from "./removed"
-import { kind as kindOf, restoreFiles, revertFiles, type Earlier, type Kept, type Unfinished } from "./revert"
+import { kind as kindOf, missingSnapshots, restoreFiles, revertFiles, type Earlier, type Kept, type Unfinished } from "./revert"
 import { snapshotWriters } from "./writers"
 
 export const Patch = Schema.Struct({
@@ -114,6 +114,8 @@ export interface Interface {
   readonly track: (sessionID?: string) => Effect.Effect<string | undefined>
   readonly stepEnd: (from: string, sessionID?: string) => Effect.Effect<StepEnd | "" | undefined>
   readonly patch: (hash: string, sessionID?: string) => Effect.Effect<Patch>
+  /** Those of `snapshots` that are not here, or only in part. */
+  readonly missing: (snapshots: readonly string[]) => Effect.Effect<string[]>
   /** Writes a snapshot back. `patches` are those undone since, so that only later edits are saved as overwritten. */
   readonly restore: (snapshot: string, patches?: Patch[], session?: Undo["session"]) => Effect.Effect<Undone>
   /**
@@ -1455,7 +1457,9 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
           Effect.forkScoped,
         )
 
-        return { cleanup, track, patch, restore, revert, diff, diffFull }
+        const missing = (snapshots: readonly string[]) => missingSnapshots({ git: inStore }, snapshots)
+
+        return { cleanup, track, patch, missing, restore, revert, diff, diffFull }
       }),
     )
 
@@ -1477,6 +1481,9 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
       patch: Effect.fn("Snapshot.patch")(function* (hash: string, sessionID?: string) {
         return yield* InstanceState.useEffect(state, (s) => s.patch(hash, sessionID))
       }, (work, _hash, sessionID) => work.pipe(Busy.track("snapshot.patch", { session: sessionID, background: true }))),
+      missing: Effect.fn("Snapshot.missing")(function* (snapshots: readonly string[]) {
+        return yield* InstanceState.useEffect(state, (s) => s.missing(snapshots))
+      }),
       restore: Effect.fn("Snapshot.restore")(function* (snapshot: string, patches?: Patch[], session?: Undo["session"]) {
         return yield* InstanceState.useEffect(state, (s) => s.restore(snapshot, patches, session))
       }),

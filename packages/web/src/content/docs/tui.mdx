@@ -498,6 +498,8 @@ Undo last message and the file changes it made.
 
 Files that the undone messages created are removed and others are changed back, after a copy of each was saved. [`opencode recover`](/docs/cli#recover) brings them back within 30 days.
 
+A session that came from another machine can lack the snapshots this needs, because their files are still on the way. The undo then changes nothing, names the machine that has them and has them fetched. Try again a moment later, or use `/undo-messages` to keep the files. `/redo` waits in the same way, and the undo stays open until then.
+
 ```bash frame="none"
 /undo-files
 ```

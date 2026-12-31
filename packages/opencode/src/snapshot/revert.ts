@@ -486,11 +486,23 @@ export const revertFiles = Effect.fnUntraced(function* (input: Input) {
  */
 export type Unfinished = "open" | "gone"
 
-const snapshotGone = Effect.fnUntraced(function* (input: Pick<Input, "git">, snapshot: string) {
-  const root = yield* input.git([], ["cat-file", "--batch-check"], `${snapshot}\n`)
-  if (root.code !== 0) return root.stderr.includes("not a git repository")
-  if (root.text.trimEnd().endsWith(" missing")) return true
-  return (yield* input.git([], ["ls-tree", "-r", "-z", "--name-only", snapshot])).code !== 0
+/** Those of `snapshots` that the store lacks or has only a part of. The content of files is not looked for. */
+export const missingSnapshots = Effect.fnUntraced(function* (input: Pick<Input, "git">, snapshots: readonly string[]) {
+  if (!snapshots.length) return []
+  const roots = yield* input.git([], ["cat-file", "--batch-check"], snapshots.map((snapshot) => `${snapshot}\n`).join(""))
+  if (roots.code !== 0) return roots.stderr.includes("not a git repository") ? [...snapshots] : []
+  const lines = roots.text.split("\n")
+  const missing = yield* Effect.forEach(
+    snapshots,
+    (snapshot, index) =>
+      lines[index]?.endsWith(" missing")
+        ? Effect.succeed(true)
+        : input
+            .git([], ["ls-tree", "-r", "-z", "--name-only", snapshot])
+            .pipe(Effect.map((result) => result.code !== 0)),
+    { concurrency: 8 },
+  )
+  return snapshots.filter((_, index) => missing[index])
 })
 
 /**
@@ -521,7 +533,7 @@ export const restoreFiles = Effect.fnUntraced(function* (
     })
   const failed = Effect.fnUntraced(function* (step: string, result: Result) {
     yield* report(step, result)
-    const unfinished: Unfinished = (yield* snapshotGone(input, input.snapshot)) ? "gone" : "open"
+    const unfinished: Unfinished = (yield* missingSnapshots(input, [input.snapshot])).length ? "gone" : "open"
     return { kept, used, unfinished }
   })
   // What the store lacks, no other try brings back either, and an edit elsewhere is not to be overwritten.

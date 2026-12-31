@@ -1,5 +1,6 @@
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
-import { Effect, Layer, Context, Option, Schema } from "effect"
+import type { Hooks } from "@opencode-ai/plugin"
+import { Effect, Fiber, Layer, Context, Option, Schema, Scope } from "effect"
 import { Database } from "@opencode-ai/core/database/database"
 import { DatabaseTransaction } from "@opencode-ai/core/database/transaction"
 import { MessageTable, SessionTable } from "@opencode-ai/core/session/sql"
@@ -7,6 +8,7 @@ import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { and, eq, or, sql } from "drizzle-orm"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { OwnerQuiescence } from "@/owner/quiescence"
+import { Plugin } from "@/plugin"
 import { MessageHistoryState } from "@/session/message-history-state"
 import { Snapshot } from "../snapshot"
 import { recoverDays } from "../snapshot/removed"
@@ -27,6 +29,7 @@ import { ToolBackground } from "@/tool/background"
 import { ToolTimeout } from "@/tool/timeout"
 import { skippedSnapshot } from "./snapshot-gap"
 import { InstanceState } from "@/effect/instance-state"
+import { isRecord } from "@/util/record"
 import { NamedError } from "@opencode-ai/core/util/error"
 import path from "path"
 
@@ -76,6 +79,9 @@ export interface Interface {
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/SessionRevert") {}
 
+/** How long a plugin may take to say where missing snapshots are, in milliseconds. */
+export const FetchWait = Context.Reference<number>("@opencode/SessionRevert/FetchWait", { defaultValue: () => 10_000 })
+
 const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
@@ -88,6 +94,8 @@ const layer = Layer.effect(
     const database = yield* Database.Service
     const jobs = yield* BackgroundJob.Service
     const live = yield* LiveEvents.Service
+    const plugin = yield* Plugin.Service
+    const scope = yield* Scope.Scope
 
     const withWritableHistory = <A, E, R>(sessionID: SessionID, work: Effect.Effect<A, E, R>) =>
       OwnerQuiescence.activity(Effect.gen(function* () {
@@ -135,6 +143,35 @@ const layer = Layer.effect(
       const message = [reason, background].filter(Boolean).join("\n")
       yield* report(sessionID, message)
       return yield* new UndoRefused({ message })
+    })
+
+    /**
+     * What to say when another machine still has snapshots that an undo or a redo needs, which also has them fetched.
+     * Undefined when they are all here, or when no machine has them: then it does what it can without them.
+     */
+    const filesElsewhere = Effect.fnUntraced(function* (
+      session: Session.Info,
+      action: "undo" | "redo",
+      snapshots: readonly string[],
+    ) {
+      const machines = machinesWithFiles(session)
+      if (!machines.length) return
+      const missing = yield* snap.missing([...new Set(snapshots.filter(Boolean))])
+      if (!missing.length) return
+      const unanswered: FetchAnswer = {}
+      // The fetch goes on when its answer comes too late.
+      const asked = yield* plugin
+        .trigger("snapshot.fetch", { sessionID: session.id, machines, snapshots: missing }, unanswered)
+        .pipe(
+          Effect.catchCause((cause) =>
+            Effect.logWarning("missing snapshots could not be asked for", { sessionID: session.id, cause }).pipe(Effect.as<FetchAnswer>({})),
+          ),
+          Effect.forkIn(scope, { startImmediately: true }),
+        )
+      const answer = yield* Fiber.join(asked).pipe(Effect.timeoutOption(yield* FetchWait))
+      const found = Option.isSome(answer) ? answer.value.machines : undefined
+      if (found && !found.length) return
+      return stillElsewhere(action, found ?? machines.map((name) => ({ name })))
     })
 
     const revert = Effect.fn("SessionRevert.revert")(function* (input: RevertInput) {
@@ -242,6 +279,19 @@ const layer = Layer.effect(
           input.sessionID,
           `No file was changed, because ${working.join(", ")} still runs and may change files. Undo again once it has ended, or use Revert messages to keep file changes.`,
         )
+      const elsewhere = yield* filesElsewhere(session, "undo", [
+        session.revert?.snapshot ?? "",
+        ...(patches.some((patch) => patch.files.length)
+          ? [
+              first?.snapshot ?? "",
+              ...starts.map((start) => start.hash),
+              ...patches.map((patch) => patch.hash),
+              ...steps.flatMap((step) => [step.start, step.end ?? ""]),
+            ]
+          : []),
+      ])
+      if (elsewhere)
+        return yield* refuse(input.sessionID, `${elsewhere} Or use Revert messages to keep file changes.`)
       // Before the files are read: a command that goes on would write over what this puts back.
       const calls = jobsIn(all, rev)
       const changing = [
@@ -394,6 +444,11 @@ const layer = Layer.effect(
           )
           return yield* stays
         }
+        const elsewhere = yield* filesElsewhere(session, "redo", [session.revert.snapshot])
+        if (elsewhere) {
+          yield* report(input.sessionID, elsewhere)
+          return yield* stays
+        }
         const target = yield* MessageV2.get({ sessionID: input.sessionID, messageID: session.revert.messageID }).pipe(
           Effect.provideService(Database.Service, database),
           Effect.option,
@@ -533,6 +588,37 @@ function jobsIn(messages: SessionV1.WithParts[], rev: NonNullable<Session.Info["
   )
 }
 
+type FetchAnswer = Parameters<NonNullable<Hooks["snapshot.fetch"]>>[1]
+
+/** The machines that still have files of this copy of the session. An entry that came with a copy of another one names none. */
+function machinesWithFiles(session: Session.Info): string[] {
+  const vibeterm = session.metadata?.vibeterm
+  const waiting = isRecord(vibeterm) ? vibeterm.filesWaiting : undefined
+  if (!isRecord(waiting) || waiting.sessionId !== session.id || !isRecord(waiting.machines)) return []
+  return Object.keys(waiting.machines)
+}
+
+function stillElsewhere(
+  action: "undo" | "redo",
+  machines: readonly { readonly name: string; readonly state?: "fetching" | "unreachable" }[],
+) {
+  const states = new Set(machines.map((machine) => machine.state))
+  const files = `The files for this ${action} are still on`
+  if (states.size > 1) {
+    const each = machines.map(
+      ({ name, state }) =>
+        `${name}, which ${state === "unreachable" ? "cannot be reached now" : "they are being fetched from now"}`,
+    )
+    return `${files} ${each.join(", and on ")}. Nothing was changed. Try again later.`
+  }
+  const names = machines.map((machine) => machine.name).join(" and ")
+  if (states.has("fetching"))
+    return `${files} ${names}. Nothing was changed. They are being fetched now; try again in a moment.`
+  if (states.has("unreachable"))
+    return `${files} ${names}, which cannot be reached now. Nothing was changed. Try again once it is back.`
+  return `${files} ${names}. Nothing was changed. Try again once they have arrived.`
+}
+
 type Named = Pick<ToolBackground.Running, "tool" | "command">
 
 const named = (calls: readonly Named[]) =>
@@ -589,6 +675,7 @@ export const node = LayerNode.make({
     SessionRunState.node,
     BackgroundJob.node,
     LiveEvents.node,
+    Plugin.node,
   ],
 })
 

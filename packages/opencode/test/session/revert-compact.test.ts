@@ -5,7 +5,10 @@ import { SessionProjector } from "@opencode-ai/core/session/projector"
 import fs from "fs/promises"
 import path from "path"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
-import { Effect, Option, Schema } from "effect"
+import { Effect, Layer, Option, Schema } from "effect"
+import type { Hooks } from "@opencode-ai/plugin"
+import { BackgroundJob } from "@/background/job"
+import { Plugin } from "@/plugin"
 import { Session } from "@/session/session"
 import { SessionSummary } from "@/session/summary"
 
@@ -25,6 +28,10 @@ import { testEffect } from "../lib/effect"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
 
+type Fetch = NonNullable<Hooks["snapshot.fetch"]>
+/** What a plugin does when an undo lacks snapshots that another machine has. Set by a test, which also puts it back. */
+let fetch: Fetch | undefined
+
 const it = testEffect(
   LayerNode.compile(
     LayerNode.group([
@@ -35,7 +42,20 @@ const it = testEffect(
       SessionProjector.node,
       CrossSpawnSpawner.node,
       EventV2Bridge.node,
+      BackgroundJob.node,
     ]),
+    [
+      [
+        Plugin.node,
+        Layer.mock(Plugin.Service, {
+          trigger: ((name: string, input: Parameters<Fetch>[0], output: Parameters<Fetch>[1]) =>
+            Effect.promise(async () => {
+              if (name === "snapshot.fetch") await fetch?.(input, output)
+              return output
+            })) as Plugin.Interface["trigger"],
+        }),
+      ],
+    ],
   ),
 )
 
@@ -2568,4 +2588,257 @@ describe("revert + compact workflow", () => {
       { git: true },
     ),
   )
+
+  describe("when files of the session are still on another machine", () => {
+    /** One undone prompt that changed main.ts from 0 to 1. `lose` takes an object out of the store, `arrive` brings all back. */
+    const copied = Effect.fnUntraced(function* (dir: string, waiting: Record<string, number> | undefined = { nas: 1 }) {
+      const session = yield* Session.Service
+      const snapshot = yield* Snapshot.Service
+      const events = yield* EventV2Bridge.Service
+      const errors: string[] = []
+      const off = yield* events.listen((evt) => {
+        if (evt.type === Session.Event.Error.type)
+          errors.push((evt.data as { error: { data: { message: string } } }).error.data.message)
+        return Effect.void
+      })
+      const asked: Parameters<Fetch>[0][] = []
+      const answers = (output: Parameters<Fetch>[1]) => {
+        fetch = async (input, result) => {
+          asked.push(input)
+          Object.assign(result, output)
+        }
+      }
+      answers({ machines: [{ name: "nas", state: "fetching" }] })
+      yield* Effect.addFinalizer(() => off.pipe(Effect.andThen(Effect.sync(() => (fetch = undefined)))))
+      const file = path.join(dir, "main.ts")
+      yield* write(file, "0")
+      const sid = (yield* session.create({})).id
+      const mark = (machines: Record<string, number>, sessionId: string = sid) =>
+        session.setMetadata({ sessionID: sid, metadata: { vibeterm: { filesWaiting: { sessionId, machines } } } })
+      if (waiting) yield* mark(waiting)
+      const one = yield* prompt(sid, dir)
+      const before = (yield* snapshot.track())!
+      yield* fileStep(one.a, file, { next: "1" })
+      const store = yield* storeOf(dir)
+      const lost: string[] = []
+      const lose = (id: string) =>
+        Effect.promise(async () => {
+          const object = path.join(store, "objects", id.slice(0, 2), id.slice(2))
+          await fs.rename(object, `${object}-aside`)
+          lost.push(object)
+        })
+      const arrive = Effect.promise(async () => {
+        for (const object of lost.splice(0)) await fs.rename(`${object}-aside`, object)
+      })
+      return { sid, one, file, before, store, errors, asked, answers, mark, lose, arrive }
+    })
+    const refusal = (sid: SessionID, messageID: MessageID) =>
+      Effect.gen(function* () {
+        const revert = yield* SessionRevert.Service
+        return yield* revert.revert({ sessionID: sid, messageID }).pipe(
+          Effect.as(undefined),
+          Effect.catchTag("UndoRefused", (error) => Effect.succeed(error.message)),
+        )
+      })
+    const later = " Or use Revert messages to keep file changes."
+
+    it.live(
+      "an undo changes nothing, has the files fetched, and works once they are here",
+      provideTmpdirInstance(
+        (dir) =>
+          Effect.gen(function* () {
+            const session = yield* Session.Service
+            const { sid, one, file, before, errors, asked, lose, arrive } = yield* copied(dir)
+            yield* lose(before)
+
+            const message =
+              "The files for this undo are still on nas. Nothing was changed. They are being fetched now; try again in a moment." + later
+            expect(yield* refusal(sid, one.u.id)).toBe(message)
+
+            expect(errors).toEqual([message])
+            expect(asked).toEqual([{ sessionID: sid, machines: ["nas"], snapshots: [before] }])
+            expect(yield* read(file)).toBe("1")
+            expect((yield* session.get(sid)).revert).toBeUndefined()
+            expect(yield* undosOf(sid)).toEqual([])
+
+            yield* arrive
+            expect(yield* refusal(sid, one.u.id)).toBeUndefined()
+            expect(yield* read(file)).toBe("0")
+            expect((yield* session.get(sid)).revert?.messageID).toBe(one.u.id)
+            expect(asked).toHaveLength(1)
+          }),
+        { git: true },
+      ),
+    )
+
+    it.live(
+      "an undo is refused before it stops a background command",
+      provideTmpdirInstance(
+        (dir) =>
+          Effect.gen(function* () {
+            const jobs = yield* BackgroundJob.Service
+            const { sid, one, before, lose } = yield* copied(dir)
+            yield* jobs.start({ id: "job_1", type: "bash", title: "sleep", metadata: { parentSessionId: sid, background: true }, run: Effect.never })
+            yield* tool(sid, one.a.id, { background: true, jobId: "job_1" })
+            yield* lose(before)
+
+            expect(yield* refusal(sid, one.u.id)).toContain("still on nas")
+
+            expect((yield* jobs.get("job_1"))?.status).toBe("running")
+            yield* jobs.cancel("job_1")
+          }),
+        { git: true },
+      ),
+    )
+
+    it.live(
+      "an undo is refused when only a folder of the snapshot is missing",
+      provideTmpdirInstance(
+        (dir) =>
+          Effect.gen(function* () {
+            yield* Effect.promise(() => fs.mkdir(path.join(dir, "src")))
+            yield* write(path.join(dir, "src", "a.ts"), "A")
+            const { sid, one, file, before, store, asked, lose } = yield* copied(dir)
+            const folder = (yield* Effect.promise(() => $`git --git-dir ${store} rev-parse ${before}:src`.text())).trim()
+            yield* lose(folder)
+
+            expect(yield* refusal(sid, one.u.id)).toContain("still on nas")
+
+            expect(asked[0]!.snapshots).toContain(before)
+            expect(yield* read(file)).toBe("1")
+          }),
+        { git: true },
+      ),
+    )
+
+    for (const [name, output, message] of [
+      [
+        "says that the machine cannot be reached",
+        { machines: [{ name: "nas", state: "unreachable" }] },
+        "The files for this undo are still on nas, which cannot be reached now. Nothing was changed. Try again once it is back.",
+      ],
+      [
+        "names each of several machines",
+        { machines: [{ name: "desktop", state: "fetching" }, { name: "nas", state: "unreachable" }] },
+        "The files for this undo are still on desktop, which they are being fetched from now, and on nas, which cannot be reached now. Nothing was changed. Try again later.",
+      ],
+      [
+        "names the machine when no plugin fetches anything",
+        {},
+        "The files for this undo are still on nas. Nothing was changed. Try again once they have arrived.",
+      ],
+    ] as const)
+      it.live(
+        `the refusal ${name}`,
+        provideTmpdirInstance(
+          (dir) =>
+            Effect.gen(function* () {
+              const { sid, one, before, lose, answers } = yield* copied(dir)
+              answers(output as Parameters<Fetch>[1])
+              yield* lose(before)
+              expect(yield* refusal(sid, one.u.id)).toBe(message + later)
+            }),
+          { git: true },
+        ),
+      )
+
+    for (const [name, broken] of [
+      ["never answers", () => new Promise<void>(() => {})],
+      ["fails", () => Promise.reject(new Error("no such table"))],
+    ] as const)
+      it.live(
+        `the undo is refused also when the plugin ${name}`,
+        provideTmpdirInstance(
+          (dir) =>
+            Effect.gen(function* () {
+              const { sid, one, before, lose } = yield* copied(dir)
+              fetch = broken
+              yield* lose(before)
+              expect(yield* refusal(sid, one.u.id).pipe(Effect.provideService(SessionRevert.FetchWait, 50))).toBe(
+                "The files for this undo are still on nas. Nothing was changed. Try again once they have arrived." + later,
+              )
+            }),
+          { git: true },
+        ),
+      )
+
+    for (const name of ["no machine is named", "the entry came with a copy of another session", "no machine has them any more"])
+      it.live(
+        `an undo without its snapshot goes on as before when ${name}`,
+        provideTmpdirInstance(
+          (dir) =>
+            Effect.gen(function* () {
+              const session = yield* Session.Service
+              const { sid, one, file, before, lose, mark, asked, answers } = yield* copied(dir, {})
+              if (name.startsWith("the entry")) yield* mark({ nas: 1 }, "ses_another")
+              if (name.startsWith("no machine has")) {
+                yield* mark({ nas: 1 })
+                answers({ machines: [] })
+              }
+              yield* lose(before)
+
+              expect(yield* refusal(sid, one.u.id)).toBeUndefined()
+
+              expect(asked).toHaveLength(name.startsWith("no machine has") ? 1 : 0)
+              expect(yield* read(file)).toBe("1")
+              expect((yield* session.get(sid)).revert?.messageID).toBe(one.u.id)
+            }),
+          { git: true },
+        ),
+      )
+
+    it.live(
+      "an entry blocks nothing while the snapshots are here, nor an undo of messages only",
+      provideTmpdirInstance(
+        (dir) =>
+          Effect.gen(function* () {
+            const revert = yield* SessionRevert.Service
+            const { sid, one, file, before, asked, lose } = yield* copied(dir)
+            expect(yield* refusal(sid, one.u.id)).toBeUndefined()
+            expect(yield* read(file)).toBe("0")
+            yield* revert.unrevert({ sessionID: sid })
+            expect(yield* read(file)).toBe("1")
+
+            yield* lose(before)
+            const undone = yield* revert.revert({ sessionID: sid, messageID: one.u.id, files: false })
+
+            expect(undone.revert?.messageID).toBe(one.u.id)
+            expect(asked).toEqual([])
+          }),
+        { git: true },
+      ),
+    )
+
+    it.live(
+      "a redo and a further undo keep the open undo until the snapshot from before it is here",
+      provideTmpdirInstance(
+        (dir) =>
+          Effect.gen(function* () {
+            const session = yield* Session.Service
+            const revert = yield* SessionRevert.Service
+            const { sid, one, file, errors, asked, lose, arrive } = yield* copied(dir)
+            const two = yield* prompt(sid, dir)
+            yield* fileStep(two.a, file, { next: "2" })
+            yield* write(file, "edited")
+            const { revert: open } = yield* revert.revert({ sessionID: sid, messageID: two.u.id })
+            expect(yield* read(file)).toBe("1")
+            yield* lose(open!.snapshot!)
+
+            expect((yield* revert.unrevert({ sessionID: sid })).revert).toEqual(open)
+            expect(errors).toEqual([
+              "The files for this redo are still on nas. Nothing was changed. They are being fetched now; try again in a moment.",
+            ])
+            expect(yield* refusal(sid, one.u.id)).toContain("still on nas")
+            expect((yield* session.get(sid)).revert).toEqual(open)
+            expect(yield* read(file)).toBe("1")
+            expect(asked.map((item) => item.snapshots)).toEqual([[open!.snapshot!], [open!.snapshot!]])
+
+            yield* arrive
+            expect((yield* revert.unrevert({ sessionID: sid })).revert).toBeUndefined()
+            expect(yield* read(file)).toBe("edited")
+          }),
+        { git: true },
+      ),
+    )
+  })
 })

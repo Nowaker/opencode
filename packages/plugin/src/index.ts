@@ -592,4 +592,17 @@ export interface Hooks {
    * already.
    */
   "background.stop"?: (input: { sessionID: string; id: string }, output: { ended?: boolean }) => Promise<void>
+  /**
+   * An undo or a redo needs these snapshots, the store here lacks them, and the
+   * session's `metadata.vibeterm.filesWaiting` names `machines` that still have
+   * files of it. The plugin that copies sessions starts to fetch exactly these
+   * and sets `machines` to those that have any of them. It answers soon and
+   * does not wait for the files. The undo then changes nothing and says where
+   * they are. An empty list means that no machine has them any more, and the
+   * undo goes on without them. Leave `output` alone when you don't know.
+   */
+  "snapshot.fetch"?: (
+    input: { sessionID: string; machines: string[]; snapshots: string[] },
+    output: { machines?: { name: string; state: "fetching" | "unreachable" }[] },
+  ) => Promise<void>
 }
