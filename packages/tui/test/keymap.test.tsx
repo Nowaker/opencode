@@ -325,8 +325,8 @@ test("leader then v runs the raw paste, and a terminal paste after the leader fi
 
 // `\x07` is ctrl+g and `\x18` ctrl+x, the default.
 test.each([
-  ["ctrl+g,ctrl+y", "\x07", "ctrl+g"],
-  [" , ctrl+g", "\x07", "ctrl+g"],
+  ["ctrl+g,ctrl+y", "\x07", "^g"],
+  [" , ctrl+g", "\x07", "^g"],
   ["nosuchmodifier+g", "\x18", undefined],
 ] as const)("the leader setting %j leaves one leader key and OpenCode starts", async (leader, bytes, shown) => {
   let ran = 0
