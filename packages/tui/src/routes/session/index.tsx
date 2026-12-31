@@ -91,6 +91,7 @@ import { TodoItem, todoMark } from "../../component/todo-item"
 import { DialogMessage } from "./dialog-message"
 import { applyRevertSession, revertSession, unrevertSession } from "./revert"
 import { queueRevert, revertQueued } from "./revert-queue"
+import { pressedTurn } from "./revert-turn"
 import { createRevertComposer } from "./revert-composer"
 import { AutomaticInput } from "./automatic-input"
 import { mergeFailedPrompt } from "../../prompt/merge"
@@ -877,6 +878,7 @@ export function Session(props: {
   const undo = (files: boolean) => {
     const sessionID = route.sessionID
     const press = revertComposer.press()
+    const turn = pressedTurn({ sync, event, sessionID })
     dialog.clear()
     void queueRevert({ sync, toast, sessionID }, async (lifetime) => {
       const undoHistory = () => {
@@ -891,10 +893,18 @@ export function Session(props: {
       }
       const beforeAbort = undoHistory()
       if (!beforeAbort) return false
-      const status = sync.data.session_status?.[sessionID]
-      if (status?.type !== "idle")
-        await lifetime.wait(sdk.client.session.abort({ sessionID, requester: "tui-revert" }).catch(() => {}))
-      const history = status?.type === "idle" ? beforeAbort : undoHistory()
+      const stopping = turn.state() === "pressed"
+      if (stopping) {
+        const answer = await lifetime.wait(
+          sdk.client.session.abort({ sessionID, requester: "tui-revert" }).catch((error: unknown) => ({ error })),
+        )
+        if (!answer.error) turn.stopped()
+      }
+      if (turn.state() === "another") {
+        toast.show({ variant: "warning", message: "Not undone: another turn is running now. Press again to stop it and undo." })
+        return false
+      }
+      const history = stopping ? undoHistory() : beforeAbort
       const message = history?.findLast((item) => item.role === "user")
       if (!message) return false
       const result = await revertSession({
