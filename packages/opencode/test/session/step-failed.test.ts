@@ -53,6 +53,7 @@ beforeEach(() => {
   runner.ready = Effect.void
   release.ready = Effect.void
   release.look = Effect.void
+  guarded.tries = 0
   plugin.decide = () => undefined
   plugin.ready = Effect.void
   plugin.after = Effect.void
@@ -88,6 +89,8 @@ const decidingPlugin = LayerNode.make({
 // `ready` runs between the end of a session's pause and the release of whoever waits in it, `look` once, as a pause is
 // read next: set as a run is asked for, that is the run's own first look, before it has a step.
 const release: { ready: Effect.Effect<void>; look: Effect.Effect<void> } = { ready: Effect.void, look: Effect.void }
+// Unpauses that may only end the very pause they name, as a wait's own timer does.
+const guarded: { tries: number } = { tries: 0 }
 const gatedPause = LayerNode.make({
   service: SessionPause.Service,
   layer: Layer.effect(SessionPause.Service, Effect.map(SessionPause.Service, (real) => SessionPause.Service.of({
@@ -97,6 +100,10 @@ const gatedPause = LayerNode.make({
       release.look = Effect.void
       return look
     }).pipe(Effect.andThen(real.get(sessionID))),
+    mutate: (input, change) => Effect.suspend(() => {
+      if (input.expectedPauseAt !== undefined) guarded.tries++
+      return real.mutate(input, change)
+    }),
     inherited: (...args) => Effect.suspend(() => release.ready).pipe(Effect.andThen(real.inherited(...args))),
   }))).pipe(Layer.provide(SessionPause.node.implementation as Layer.Layer<SessionPause.Service>)),
   deps: [Session.node, SessionStatus.node, LiveEvents.node, EventV2Bridge.node, Database.node],
@@ -483,6 +490,35 @@ for (const [who, source] of [
 const child = Effect.fnUntraced(function* (ctx: Context) {
   return (yield* ctx.sessions.create({ parentID: ctx.sessionID, title: "Child" })).id
 })
+
+for (const [when, change] of [
+  ["its session is archived", (ctx: Context) => ctx.sessions.setArchived({ sessionID: ctx.sessionID, time: Date.now() })],
+  ["its prompt is undone", (ctx: Context, messageID: MessageID) =>
+    ctx.sessions.setRevert({ sessionID: ctx.sessionID, revert: { messageID }, summary: { additions: 0, deletions: 0, files: 0 } })],
+] as const) {
+  it.instance(`a wait whose time comes while ${when} tries nothing`, () =>
+    Effect.gen(function* () {
+      const ctx = yield* setup()
+      const { sessionID } = ctx
+      plugin.decide = () => ({ kind: "wait", until: Date.now() + 1_500, reason: REASON })
+      yield* ctx.llm.push(broken(), reply().text("done").stop())
+      const input = ask(sessionID)
+      yield* ctx.prompt.prompt(input)
+      const pause = yield* ctx.pauses.get(sessionID)
+      if (!pause) throw new Error("the session does not wait")
+      yield* change(ctx, input.messageID)
+      const due = yield* Deferred.make<void>()
+      release.look = Effect.asVoid(Deferred.succeed(due, undefined))
+      guarded.tries = 0
+      yield* awaitWithTimeout(Deferred.await(due), "the wait's time never came", "10 seconds")
+      // Another session's whole turn, model and all, takes longer than the timer's try would.
+      const { id: another } = yield* ctx.sessions.create({ title: "Another" })
+      yield* ctx.prompt.prompt(ask(another))
+      expect(guarded.tries).toBe(0)
+      expect(yield* ctx.pauses.get(sessionID)).toMatchObject({ at: pause.at })
+      expect(yield* steps(ctx.llm)).toHaveLength(2)
+    }), { git: true }, 30_000)
+}
 
 it.instance("a subagent waits inside its turn, so its caller only ever sees the answer", () =>
   Effect.gen(function* () {

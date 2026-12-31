@@ -3335,8 +3335,11 @@ const layer = Layer.effect(
           if (left > 0) yield* Effect.sleep(Math.min(left, WAIT_LOOK_MS))
           if (!(yield* held) || timer.stopped) return
           if (Date.now() < resumeAt) continue
+          const session = yield* sessions.get(sessionID).pipe(Effect.orDie)
+          // Put away for good. Whoever takes it out again unpauses it.
+          if (session.time.archived !== undefined) return
           // Going on would end the undo for good, and nobody asked for that.
-          if ((yield* sessions.get(sessionID).pipe(Effect.orDie)).revert) {
+          if (session.revert) {
             yield* Effect.sleep(RESUME_AGAIN_MS)
             continue
           }
