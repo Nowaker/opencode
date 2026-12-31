@@ -4,7 +4,7 @@
 
 - Status: active
 - Integration branch: `dev-nowaker`
-- Development branch(es): `carry-on` (on `c3d5302847`, `linked-resubmission-next`)
+- Development branch(es): `carry-on` (on `c3d5302847`, `linked-resubmission-next`), `carry-on-on-eight` (merged onto `0e35059fd7`, `after-build-eight`)
 - First local commit: `79f2833699`
 - Current local commit(s): see Changes
 - Upstream base when introduced: `f5019b302d`
@@ -26,7 +26,7 @@ Damian, passed on by the forks coordinator `ses_d63d4bd4cffe1wuhnRs1HsBQAu`:
 
 - opencode only asks and carries out. What an error means, how long to wait and which model comes next is decided in opencode-tools (`_lib/carry-on`), through the plugin hook `experimental.session.step.failed`. Without a plugin, or without a usable answer, the turn ends with its error as before.
 - The hook comes after opencode's own retries and before the error is stored or published, so OMO's fallback, finish notices and waiting parents never see a failure that is being retried.
-- A wait is a session pause with the source client `step_failed` and an optional `resumeAt`. The engine that owns the session has one timer for it. A waiting subagent sleeps on a latch and no longer reads its pause every two seconds.
+- A wait is a session pause with the source client `step_failed` and an optional `resumeAt`. The engine that owns the session has one timer for it. A waiting subagent reads its pause every five seconds, any other paused one every two.
 - A step that called a tool is kept and the turn goes on from its results. Any other failed step is dropped and asked again.
 - A Stop ends the wait and its turn. Any other pause takes the wait over, which then no longer ends by itself. A prompt that does not unpause is held whatever model it names.
 - The step of a waited-out input is sent once per try (`waitedOut`): the five quick retries would have made six requests of each. After an engine restart one round of them can come again.
@@ -35,11 +35,13 @@ Damian, passed on by the forks coordinator `ses_d63d4bd4cffe1wuhnRs1HsBQAu`:
 - The agent and not the model stays when a session is still set to the other company's model (`ownModel`). A prompt names a model only when it differs from the session's own: every client sends the session's model along. Such a named model wins, and the agent changes, as since `aff13c832e`.
 - The dropped step and its wait are one write, and so are a Stop's end of the wait and the reply that marks the turn aborted. Between two writes a Stop left an input the next prompt took up again.
 - A prompt that comes again under its ID (the inbox sends one twice) still names the model it first came with. `correctedBefore` keeps the stored one.
-- A waiting session looks at its pause every 15 minutes, for an unpause another engine wrote. That is its only database read before its time.
-- A Stop between the end of a wait and the start of its run finds no pause and no run. Whoever ends a wait (its time, an unpause, a prompt) therefore names it in `starting` as its pause goes (`Start.lifted`), and the Stop stores the turn's end before it returns. A subagent that wakes from its pause waits for a Stop on its way to it (`stopping`).
+- A root session that waits has no run. Its timer looks at the pause every 15 minutes, which is its only database read before its time. It ends when the session is archived; whoever takes that one out again unpauses it. While a prompt is undone it tries nothing.
+- A Stop between the end of a wait and the start of its run finds no pause and no run. Whoever ends a wait (its time, an unpause, a prompt) therefore names it in `starting` as its pause goes (`Starting.lifted`), and the Stop stores the turn's end before it returns. A subagent that wakes from its pause waits for a Stop on its way to it (`stopping`).
 - Known: outside a wait, a prompt stopped before its first step gets no reply, as before this branch.
 - Known: a Stop whose write fails after the long wait for the database only logs that, as every Stop does. The session then still shows its wait.
-- A subagent whose run waits in another living engine is not run here when it is unpaused here: that engine takes the turn up at its next look, up to 15 minutes later. The pause names that engine from its first write.
+- A subagent whose run waits in another living engine is not run here when it is unpaused here: that engine takes the turn up at its next look, up to five seconds later. A Stop or a prompt sent here in between does not reach that run, as under any other pause. The pause names that engine from its first write.
+- A failure on the other provider after an automatic switch goes back to the session's own provider first. The plugin is asked only when the step fails there as well.
+- The announced start of an unpause (`Starting.lifting`) means nothing to a Stop until its pause is gone, because the Stop ends the turn that rests there. After that it is a start like any other; only one that ended a wait keeps the Stop that came before.
 - Rejected: ending the turn after six hours. A subagent's parent would take the failure for its answer.
 
 ## Changes
@@ -54,13 +56,18 @@ Damian, passed on by the forks coordinator `ses_d63d4bd4cffe1wuhnRs1HsBQAu`:
 | `b9715ce4b1` | 2026-12-26 | Second review: a Stop just as a wait ends, a wait in another engine, a wait begun during a release | `Start`, `cancel`, `startWait`, `endWait`, `finishRelease`, `unpause`, `reroute` in `prompt.ts`; `halt` in `processor.ts` |
 | `3e7bba12e7`, `f8cf404d6e`, `f80924765a`, `cc4af20af0`, `77058eb375`, `9c090d5657`, `e04e9b586b` | 2026-12-26 | Third to ninth review: a Stop against every way a wait ends, the waiting engine named with the pause | `Start`, `stopping`, `cancel`, `endWait`, `endPause`, `unpause`, `liftPause`, `admit`, `park`, `waitForUnpause` in `prompt.ts` |
 | `29c3e7a85c`, `8ac068a987` | 2026-12-30 | Exact types in a test | `stream-recovery.test.ts` |
+| `9aeba4268b` | 2026-12-31 | Merged onto the new Stop, the background calls and the two-way switch | `Starting`, `lifts`, `stoppingNow`, `beginCancel`, `markCanceled`, `cancelRun`, `liftPause`, `prepareResume` in `prompt.ts`; `away` in `processor.ts` |
+| `10c25c7535` | 2026-12-31 | A waiting subagent notices another engine within seconds | `waitForUnpause`, `startWait` in `prompt.ts` |
+| `ca25a6f1ee` | 2026-12-31 | A stopped wait is marked as ended by a person | `endWait`, `errorReply` in `prompt.ts` |
+| `a206f850d2` | 2026-12-31 | The timer ends with its session's archiving | `startWait` in `prompt.ts` |
+| `5e2a7590bc` | 2026-12-31 | The plugin gets a copy; the docs say what it never sees | `ask` in `step-failure.ts` |
 
 ## Verification
 
 - `step-failed.test.ts`, `own-company.test.ts`, `stream-recovery.test.ts` and `retry.test.ts`, on mini.
 - On `b9715ce4b1`: `parked-child-resubmission` 207, `processor-effect` 20, `pause` 143, `step-failed` with `own-company` 33 pass, on mini.
 - `pause` and `pause-refusal` 153 pass, `prompt` and `tier-park-wire` 347 pass and 1 skip, `gpt-primary` and `gpt-primary-http` 21 pass, on mini.
-- What waiting costs, on hania-arch under strace, 60 seconds each: ten waiting sessions, five of them subagents, took no database lock and 480 ms CPU. The same server with those ten deleted took 490 and 450 ms. Five subagents under a person's pause, which still polls, took 895 locks.
+- What waiting costs, measured before `10c25c7535` had subagents look every five seconds, on hania-arch under strace, 60 seconds each: ten waiting sessions, five of them subagents, took no database lock and 480 ms CPU. The same server with those ten deleted took 490 and 450 ms. Five subagents under a person's pause, which still polls, took 895 locks.
 - On `35c96fc36f`, 2026-12-30 on the NAS: the 17 test files around the change, 1,064 pass, 2 skip, none fail. Everything in the table but the two test-only commits is in it.
 - On `8ac068a987`, 2026-12-30: the whole suite on [GitHub](https://github.com/Nowaker/opencode/actions/runs/52655321982). The type check of all packages is green. Red are the files that are red on the base `c3d5302847` too, and two known unstable ones: `prompt-origin.test.ts` (60 s after 19 checks, as without the branch) and `auto-switch.test.tsx` (once, green when repeated).
 - `bun check` reports `core/src/plugin/internal.ts(105)` with and without the branch; `tsgo`, which the fork uses, does not.
@@ -70,6 +77,7 @@ Damian, passed on by the forks coordinator `ses_d63d4bd4cffe1wuhnRs1HsBQAu`:
 
 - 2026-12-26 `ses_d4efd2e0bffeWG20iHBbwPauwr` - written.
 - 2026-12-30 `ses_d4efd2e0bffeWG20iHBbwPauwr` - tested on the final code.
+- 2026-12-31 `ses_d4efd2e0bffeWG20iHBbwPauwr` - merged onto `after-build-eight`, with the follow-ups of the review.
 
 ## Current maintenance notes
 
