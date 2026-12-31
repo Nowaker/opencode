@@ -252,6 +252,8 @@ export function advancedRows(input: {
 const NoOption = new Set([
   "lastExecution", "continuationAuthority", "continuationApplied", "continuationOrder", "continuationCarry",
   "todoListVersion", "autoSwitchEpisode", "messageAliases", "worktrees",
+  // Its choices come with the auto-switch status. The record itself also changes when a turn moves to another route.
+  "autoSwitch",
 ])
 
 /** What a session's row says about its options, to compare: anything else on it may change without a reread. */
