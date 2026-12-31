@@ -1,7 +1,7 @@
 export * as InstantSession from "./session"
 
 import { TuiLayout } from "../layout"
-import { Definitions } from "../config/keybind-definitions"
+import { Definitions, LeaderTimeoutDefault } from "../config/keybind-definitions"
 import { InstantCache } from "./cache"
 import type { Save } from "./checkpoint"
 import type { InstantConfig } from "./config"
@@ -44,7 +44,7 @@ export type State = {
   notice?: Notice
   revision: number
   draft?: AdoptedDraft
-  // The TUI command a click on the screen asked for, run once the TUI loads.
+  // The TUI command a click on the screen or a leader key asked for, run once the TUI loads.
   action?: string
 }
 
@@ -85,6 +85,12 @@ export function create(init: Init, state?: State, host: Host = {}) {
   const advancedKeys = InstantEditor.parseBinding(
     "prompt_options" in init.config.keybinds ? init.config.keybinds.prompt_options : Definitions.prompt_options.default,
   ).filter((key) => key.ctrl || key.alt || key.super)
+  const leaderKeys = InstantEditor.parseBinding(
+    "leader" in init.config.keybinds ? init.config.keybinds.leader : Definitions.leader.default,
+  )
+  const leaderBindings = InstantEditor.leaderBindings(init.config.keybinds)
+  // Until when a key counts as one after the leader.
+  let leaderUntil: number | undefined
   let parser = InstantKeys.createParser()
   let scroll = state?.scroll ?? 0
   let spinner = state?.spinner ?? 0
@@ -165,9 +171,33 @@ export function create(init: Init, state?: State, host: Host = {}) {
 
   const cursorTo = (output: InstantFrame.Output) => `\x1b[${output.cursor.y + 1};${output.cursor.x + 1}H`
 
+  // The TUI's command on this key after the leader. Two can share a key where only one of them can run: one of the
+  // session's screen and one that is not.
+  function afterLeader(key: InstantKeys.Key) {
+    const commands = leaderBindings.filter((binding) => InstantEditor.sameKey(binding.key, key)).map((binding) => binding.command)
+    return commands.find((command) => command.startsWith("session.") === !!init.session) ?? commands[0]
+  }
+
   // Returns "quit" when the key asks to leave opencode.
   function handle(event: InstantKeys.Event, backlog: boolean): "quit" | undefined {
     dirty = true
+    if (init.screen && event.type !== "mouse") {
+      const armed = leaderUntil !== undefined && Date.now() < leaderUntil
+      leaderUntil = undefined
+      // Letters read together arrive as one text; the first of them is the one after the leader.
+      const char = event.type === "text" ? InstantEditor.graphemes(event.text)[0].segment : ""
+      const pressed = event.type === "key" ? event.key : InstantKeys.key(char === " " ? "space" : char.toLowerCase(), { shift: char !== char.toLowerCase() })
+      if (event.type === "key" && leaderKeys.some((binding) => InstantEditor.sameKey(binding, pressed))) {
+        leaderUntil = Date.now() + (init.config.leaderTimeout ?? LeaderTimeoutDefault)
+        return
+      }
+      const command = armed && event.type !== "paste" ? afterLeader(pressed) : undefined
+      if (command) {
+        clicked = command
+        if (event.type === "text") editor.insert(event.text.slice(char.length))
+        return
+      }
+    }
     const width = frame?.text.width ?? 80
     if (event.type !== "mouse") mark = undefined
     if (event.type === "text") return void editor.insert(event.text)

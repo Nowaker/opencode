@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test"
+import { describe, expect, spyOn, test } from "bun:test"
 import { InstantSession } from "../../src/instant/session"
 
 const create = (state?: InstantSession.State) =>
@@ -252,6 +252,52 @@ describe("instant session", () => {
     expect(session.action).toBe(defaultKey || Array.isArray(keybinds.prompt_options) ? "prompt.options" : undefined)
     expect(session.editor.text).toBe("hello")
     expect(session.queued).toBeUndefined()
+  })
+
+  test.each([
+    { keys: "\x18m", keybinds: {}, action: "model.list", text: "hello" },
+    { keys: "\x1b[120;5um", keybinds: {}, action: "model.list", text: "hello" },
+    { keys: "\x18m typed on", keybinds: {}, action: "model.list", text: "hello typed on" },
+    { keys: "\x18\x1b[B", keybinds: {}, action: "session.child.first", text: "hello" },
+    { keys: "\x18z", keybinds: {}, action: undefined, text: "helloz" },
+    { keys: "\x18\x1b[200~m\x1b[201~", keybinds: {}, action: undefined, text: "hellom" },
+    { keys: "\x18m", keybinds: { leader: "ctrl+g" }, action: undefined, text: "hellom" },
+    { keys: "\x07m", keybinds: { leader: "ctrl+g" }, action: "model.list", text: "hello" },
+    { keys: "\x18k", keybinds: { model_list: ["f2", { key: "<leader>k" }] }, action: "model.list", text: "hello" },
+    { keys: "\x18m", keybinds: { model_list: "none" }, action: undefined, text: "hellom" },
+  ])("a key after the leader queues its command and is not typed, any other is: $keys with $keybinds", ({ keys, keybinds, action, text }) => {
+    const init = create().init
+    const session = InstantSession.create({ ...init, config: { ...init.config, keybinds } })
+    session.input(bytes("hello"))
+    session.input(bytes(keys))
+    expect([session.action, session.editor.text]).toEqual([action, text])
+  })
+
+  test("a key read long after the leader is typed, and Escape cancels a queued command", () => {
+    const clock = spyOn(Date, "now").mockReturnValue(1_000)
+    try {
+      const session = create()
+      session.input(bytes("\x18"))
+      clock.mockReturnValue(3_000)
+      session.input(bytes("m"))
+      expect([session.action, session.editor.text]).toEqual([undefined, "m"])
+      session.input(bytes("\x18"))
+      clock.mockReturnValue(4_999)
+      session.input(bytes("m"))
+      expect([session.action, session.editor.text]).toEqual(["model.list", "m"])
+      session.input(bytes("\x1b[27u"))
+      expect(session.action).toBeUndefined()
+    } finally {
+      clock.mockRestore()
+    }
+  })
+
+  test("a leader key two commands share runs the one of the screen shown", () => {
+    const run = (session: ReturnType<typeof create>) => {
+      session.input(bytes("\x18h"))
+      return session.action
+    }
+    expect([run(create()), run(createSession())]).toEqual(["tips.toggle", "session.toggle.conceal"])
   })
 
   test("a press dragged off its cell queues nothing", () => {

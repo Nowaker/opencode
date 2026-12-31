@@ -1,6 +1,6 @@
 export * as InstantEditor from "./editor"
 
-import { Definitions } from "../config/keybind-definitions"
+import { CommandMap, Definitions } from "../config/keybind-definitions"
 import type { InstantKeys } from "./keys"
 import type { LineDiscard } from "../util/line-discard"
 
@@ -100,10 +100,11 @@ const MODIFIER_ALIASES: Record<string, "ctrl" | "alt" | "shift" | "super"> = {
   super: "super",
   cmd: "super",
 }
+const LEADER = "<leader>"
 const NAME_ALIASES: Record<string, string> = { enter: "return", esc: "escape", del: "delete" }
 
 // One binding spec, as keybind.ts accepts it, to the strokes it names. Leader
-// chords never apply to the text field and are skipped.
+// chords never apply to the text field and are skipped; see leaderBindings.
 export function parseBinding(value: unknown): InstantKeys.Key[] {
   if (value === false || value === "none" || value === undefined || value === null) return []
   if (Array.isArray(value)) return value.flatMap(parseBinding)
@@ -153,6 +154,29 @@ export function bindings(overrides: Record<string, unknown> = {}): Binding[] {
       (key) => ({ action, key }),
     ),
   )
+}
+
+export type LeaderBinding = { command: string; key: InstantKeys.Key }
+
+// The commands that run on a key pressed after the leader, with that key.
+export function leaderBindings(overrides: Record<string, unknown> = {}): LeaderBinding[] {
+  return Object.entries(Definitions).flatMap(([name, definition]) =>
+    afterLeader(name in overrides ? overrides[name] : definition.default).map((key) => ({
+      command: CommandMap[name as keyof typeof CommandMap] ?? name,
+      key,
+    })),
+  )
+}
+
+function afterLeader(value: unknown): InstantKeys.Key[] {
+  if (Array.isArray(value)) return value.flatMap(afterLeader)
+  if (typeof value === "object" && value !== null) return "key" in value ? afterLeader(value.key) : []
+  if (typeof value !== "string") return []
+  return value
+    .split(",")
+    .map((item) => item.trim().toLowerCase())
+    .filter((item) => item.startsWith(LEADER))
+    .flatMap((item) => parseBinding(item.slice(LEADER.length)))
 }
 
 export function sameKey(a: InstantKeys.Key, b: InstantKeys.Key) {
