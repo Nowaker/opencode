@@ -388,8 +388,8 @@ const layer = Layer.effect(
       // When the current attempt's request left for Meridian, and what Meridian said it spent on its own stages.
       let meridian: { sent: number; ms?: number; batches: { at: number; timing: MeridianTiming.Timing }[] } | undefined
       // Server-Timing carries durations only, and a batch ended when it arrived, unless it arrived together with the
-      // next one (a proxy holding the headers back until the first body chunk): then it ended where the next began.
-      // So the batches are laid out backward from the last, once the wait is over.
+      // next one (Bun.serve before 1.5.0 holds a stream's headers back until its first body chunk): then it ended
+      // where the next began. So a request's batches are laid out backward from the last, once it has them all.
       const layMeridian = (wait: Busy.Span | undefined) => {
         if (!meridian?.batches.length || !wait || wait.closed) return
         const ends: number[] = []
@@ -483,6 +483,8 @@ const layer = Layer.effect(
         }
         return {
           sent: () => {
+            // The SDK may resend within one attempt: what Meridian said about the earlier send is kept.
+            layMeridian(wait)
             own = meridian = { sent: Date.now(), batches: [] }
             // Said of each request anew: a second attempt may have reached the model whole.
             delete ctx.assistantMessage.historyOmitted
