@@ -5,7 +5,7 @@ import net, { type AddressInfo, type Socket } from "node:net"
 import WebSocket, { WebSocketServer } from "ws"
 import { APICallError } from "ai"
 import { ProviderError } from "../../src/provider/error"
-import { CODEX_API_ENDPOINT, observeFetch } from "../../src/provider/wire-dispatch"
+import { CODEX_API_ENDPOINT, observeFetch, ownedFetch } from "../../src/provider/wire-dispatch"
 import { OpenAIWebSocket } from "../../src/plugin/openai/ws"
 import { OpenAIWebSocketPool, TITLE_HEADER } from "../../src/plugin/openai/ws-pool"
 
@@ -712,6 +712,40 @@ describe("plugin.openai.ws-pool", () => {
     expect(server.connections()).toBe(1)
     expect(fallback.httpRequests).toHaveLength(2)
     fetch.close()
+  })
+
+  test.each([
+    ["wss://chatgpt.com/backend-api/codex/responses", [{ type: "function", name: "lookup", parameters: {} }], false],
+    ["wss://chatgpt.com/backend-api/codex/responses", [{ type: "web_search" }], true],
+    ["ws://chatgpt.com/backend-api/codex/responses", [{ type: "function", name: "lookup", parameters: {} }], true],
+    ["wss://chatgpt.com:8443/backend-api/codex/responses", [{ type: "function", name: "lookup", parameters: {} }], true],
+  ] as const)("observes the outbound Codex frame for %s with %j", async (url, tools, hosted) => {
+    const dispatches: boolean[] = []
+    const seen: { frame: unknown; dispatches: boolean[] }[] = []
+    await using server = await createWebSocketServer((peer) => {
+      peer.once("message", (data) => {
+        seen.push({ frame: JSON.parse(data.toString()), dispatches: dispatches.slice() })
+        peer.send(JSON.stringify({ type: "response.completed", response: { id: "resp_fixture" } }))
+      })
+    })
+    const socket = await OpenAIWebSocket.connectResponsesWebSocket({ url: server.wsUrl, headers: {} })
+    // Inject only the route identity; the production sender still writes to a real loopback socket.
+    Object.defineProperty(socket, "url", { value: url })
+    const body = { model: "gpt-test", input: "hi", tools }
+    const observed = observeFetch(
+      ownedFetch(async (_input: RequestInfo | URL) =>
+        OpenAIWebSocket.streamResponsesWebSocket({ socket, body: { ...body, stream: true } }),
+      ),
+      { custom: true, observer: (possible) => dispatches.push(possible) },
+    )
+
+    try {
+      expect(await (await observed(CODEX_API_ENDPOINT)).text()).toContain("data: [DONE]")
+      expect(seen).toEqual([{ frame: { type: "response.create", ...body }, dispatches: [hosted] }])
+      expect(dispatches).toEqual([hosted])
+    } finally {
+      socket.terminate()
+    }
   })
 
   test("retries unexpected closes before first event then falls back to HTTP", async () => {

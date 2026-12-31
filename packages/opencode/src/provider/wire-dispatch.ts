@@ -69,6 +69,14 @@ export function ownedFetch<F extends FetchCall>(fetch: F): F {
   return fetch
 }
 
+function revokeOnRedirect(pending: Promise<Response>, observer: DispatchObserver, possible: boolean) {
+  if (possible) return pending
+  return pending.then((response) => {
+    if (response.redirected) observer(true)
+    return response
+  })
+}
+
 export function observeFetch<F extends FetchCall>(fetch: F, input: { observer?: DispatchObserver; transport?: MeridianRouting.Transport; custom?: boolean }): F {
   if (!input.observer) return fetch
   const observer = input.observer
@@ -78,8 +86,9 @@ export function observeFetch<F extends FetchCall>(fetch: F, input: { observer?: 
     if (input.custom && owned.has(fetch)) return current.run(observer, () => fetch(url, init))
     const known = !input.custom && init?.method === "POST" ? protocol(url, init, input.transport) : undefined
     const body = decoded.getStore()
-    observer(!known || hostedWorkPossible(known, body && body.text === init?.body ? body.value : decodeWireBody(init?.body)))
-    return fetch(url, init)
+    const possible = !known || hostedWorkPossible(known, body && body.text === init?.body ? body.value : decodeWireBody(init?.body))
+    observer(possible)
+    return revokeOnRedirect(fetch(url, init), observer, possible)
   }, fetch)
 }
 
@@ -88,11 +97,11 @@ export function codexFetch(fetch: Fetch) {
     const observer = current.getStore()
     const signal = init?.signal ?? (url instanceof Request ? url.signal : undefined)
     if (signal?.aborted) return Promise.reject(signal.reason)
-    if (observer) {
-      const known = init?.method === "POST" ? protocol(url, init) : undefined
-      observer(!known || hostedWorkPossible(known, decoded ? decoded.value : decodeWireBody(init?.body)))
-    }
-    return fetch(url, init)
+    if (!observer) return fetch(url, init)
+    const known = init?.method === "POST" ? protocol(url, init) : undefined
+    const possible = !known || hostedWorkPossible(known, decoded ? decoded.value : decodeWireBody(init?.body))
+    observer(possible)
+    return revokeOnRedirect(fetch(url, init), observer, possible)
   }, fetch)
 }
 

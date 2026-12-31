@@ -1887,6 +1887,7 @@ const layer = Layer.effect(
             // No attempt follows one that ran a call. A compaction's next request can follow one that broke off in a call.
             executing.clear()
             handling = false
+            // An interrupted announcement belongs to the previous stream; it must not keep this attempt's limit watcher waiting.
             announcing = false
             callEnded.closeUnsafe()
             acceptedNarrative = false
