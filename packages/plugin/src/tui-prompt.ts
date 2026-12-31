@@ -114,11 +114,24 @@ export type TuiComposerTypingSubmit = {
   readonly timeMs: number
 }
 
+/** What goes out without a `beforeSubmit`, and the prompt it came from: the composer may hold another one by then. */
+export type TuiComposerTypingDispatch = TuiComposerTypingSubmit & {
+  readonly kind: "prompt" | "command" | "shell"
+  /** A frozen copy, attachments included. */
+  readonly draft: TuiPromptInfo
+}
+
 export type TuiComposerTypingObserver = {
   /** Runs on the input thread: enqueue only, with no disk or process I/O. No text is exposed. */
   event(event: TuiComposerTypingEvent): void
   /** Resolve only once the intent is durable. Rejection preserves the composer and prevents dispatch. */
   beforeSubmit(event: TuiComposerTypingSubmit): Promise<void>
+  /**
+   * Before a shell command, and before a prompt, command or shell command that an archived session refused goes out
+   * again under the same message ID once the person unarchives it. Resolve only once it is durable: a rejection
+   * prevents the dispatch and leaves the draft in the composer.
+   */
+  beforeDispatch?(event: TuiComposerTypingDispatch): Promise<void>
 }
 
 /**
@@ -297,7 +310,8 @@ export type TuiComposerApi = {
    * empty mounts, clears and sends do not start another record. A subscription receives active draft identity and focus;
    * earlier edits are not replayed. Programmatic writes and external editors do not count as typing.
    * beforeSubmit gates interactive prompt and server slash command dispatch with their exact message ID.
-   * Shell dispatch ends the draft with abandoned/sent_to_shell, since its user message is synthetic.
+   * Shell dispatch ends the draft with abandoned/sent_to_shell, since its user message is synthetic; beforeDispatch
+   * gates it, and whatever is sent again after an unarchive.
    * It records an intent, not admission: only a persisted user message proves acceptance.
    */
   observeTyping?(observer: TuiComposerTypingObserver): () => void
