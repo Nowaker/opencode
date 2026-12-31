@@ -101,6 +101,7 @@ import { DialogTimeline } from "./dialog-timeline"
 import { ResubmittedMessage } from "./resubmitted-message"
 import { DialogForkFromTimeline } from "./dialog-fork-from-timeline"
 import { useBackgroundFork } from "./fork-background"
+import { promptHistoryWarning, promptTarget } from "./prompt-target"
 import { takeDraft } from "../../component/prompt/draft-stash"
 import { DialogSessionRename } from "../../component/dialog-session-rename"
 import {
@@ -881,19 +882,23 @@ export function Session(props: {
     const turn = pressedTurn({ sync, event, sessionID })
     dialog.clear()
     void queueRevert({ sync, toast, sessionID }, async (lifetime) => {
-      const undoHistory = () => {
-        const history = sync.data.message[sessionID] ?? []
-        const cut = sync.session.get(sessionID)?.revert?.messageID
-        const at = history.findIndex((item) => item.id === cut)
-        const gap = sync.session.hidden(sessionID)
-        if (cut && gap && gap.count > 0 &&
-          (at < 0 || (at >= gap.head && !history.slice(gap.head, at).some((item) => item.role === "user")))) {
-          toast.show({ variant: "warning", message: "Load the hidden messages before undoing another message." })
+      const select = () => {
+        const warning = promptHistoryWarning(sync.session.resident(sessionID), sync.data.history_error[sessionID])
+        if (warning) {
+          toast.show({ variant: "warning", message: warning })
           return
         }
-        return at < 0 ? history : history.slice(0, at)
+        const target = promptTarget(
+          sync.data.message[sessionID] ?? [],
+          { cut: sync.session.get(sessionID)?.revert?.messageID, gap: sync.session.hidden(sessionID) },
+          (item) => item.role === "user",
+        )
+        if (typeof target !== "string") return target
+        toast.show({ variant: "warning", message: target === "hidden"
+          ? "Load all hidden messages before undoing another message."
+          : "The reverted message is missing." })
       }
-      const beforeAbort = undoHistory()
+      const beforeAbort = select()
       if (!beforeAbort) return false
       const stopping = turn.state() === "pressed"
       if (stopping) {
@@ -906,8 +911,7 @@ export function Session(props: {
         toast.show({ variant: "warning", message: "Not undone: another turn is running now. Press again to stop it and undo." })
         return false
       }
-      const history = stopping ? undoHistory() : beforeAbort
-      const message = history?.findLast((item) => item.role === "user")
+      const message = stopping ? select() : beforeAbort
       if (!message) return false
       const result = await revertSession({
         sync,

@@ -1,5 +1,5 @@
 import { Identifier } from "@opencode-ai/core/id/id"
-import type { UserMessage } from "@opencode-ai/sdk/v2"
+import type { Message, UserMessage } from "@opencode-ai/sdk/v2"
 import { useSDK } from "../../context/sdk"
 import { useSync } from "../../context/sync"
 import { useTuiPaths } from "../../context/runtime"
@@ -9,6 +9,7 @@ import { useToast } from "../../ui/toast"
 import { saveDraft } from "../../component/prompt/draft-stash"
 import { errorMessage } from "../../util/error"
 import { holdsPrompt, messagePrompt } from "./revert"
+import { promptHistoryWarning, promptTarget } from "./prompt-target"
 
 // Where a background fork cuts the session. "message" keeps an assistant message that is still streaming,
 // settled; "last-message" leaves it out; "last-prompt" stops before the newest prompt and hands it to the
@@ -42,12 +43,21 @@ export function useBackgroundFork() {
   }
 
   async function fork(sessionID: string, point: ForkPoint) {
+    const warning = promptHistoryWarning(sync.session.resident(sessionID), sync.data.history_error[sessionID])
+    if (warning) {
+      toast.show({ variant: "warning", message: warning })
+      return
+    }
     const messages = sync.data.message[sessionID] ?? []
-    const prompts = messages.filter(
-      (message): message is UserMessage =>
-        message.role === "user" && holdsPrompt(sync.data.part[message.id] ?? []),
-    )
-    const prompt = prompts.at(-1)
+    const eligible = (message: Message): message is UserMessage =>
+      message.role === "user" && holdsPrompt(sync.data.part[message.id] ?? [])
+    const prompt = point === "last-prompt"
+      ? promptTarget(messages, { gap: sync.session.hidden(sessionID) }, eligible)
+      : messages.findLast(eligible)
+    if (typeof prompt === "string") {
+      toast.show({ variant: "warning", message: "Load all hidden messages before forking from the last prompt." })
+      return
+    }
     if (point === "last-prompt" && !prompt) {
       toast.show({ variant: "warning", message: "No prompt to fork before", duration: 3000 })
       return
@@ -67,15 +77,15 @@ export function useBackgroundFork() {
         id,
         route: `tui:fork-in-background:${point}`,
         unsettled: point === "last-message" ? "exclude" : "settle",
-        ...(point === "last-prompt" && { messageID: prompt!.id }),
+        ...(point === "last-prompt" && prompt && { messageID: prompt.id }),
       })
       .catch((error: unknown) => ({ data: undefined, error }))
     if (!forked.data) {
       toast.show({ variant: "error", message: `Fork failed: ${errorMessage(forked.error)}`, duration: 6000 })
       return
     }
-    if (point === "last-prompt") {
-      const draft = messagePrompt(sync.data.part[prompt!.id] ?? [])
+    if (point === "last-prompt" && prompt) {
+      const draft = messagePrompt(sync.data.part[prompt.id] ?? [])
       await saveDraft(paths.state, id, { prompt: draft, cursor: draft.input.length }).catch((error: unknown) =>
         toast.show({ variant: "warning", message: `Prompt not kept for ${id}: ${errorMessage(error)}` }),
       )
