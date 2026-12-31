@@ -3386,7 +3386,7 @@ const layer = Layer.effect(
             providerID: model.providerID, aborted: true,
             abort: { cause: "cancel", ...(options?.requester && { requester: options.requester }) },
           })
-          yield* errorReply({ sessionID, parentID, agent, model, error,
+          yield* errorReply({ sessionID, parentID, agent, model, error, ended: options?.endsTurn ? "cancel" : undefined,
             created: yield* MessageV2.nextTime(sessionID).pipe(Effect.provideService(Database.Service, database)) })
         })).pipe(Effect.as(true), Effect.catchTag("PauseChangedError", () => Effect.succeed(false)))
         if (written && waitedOut.get(sessionID) === messageID) waitedOut.delete(sessionID)
@@ -5305,6 +5305,7 @@ const layer = Layer.effect(
       readonly agent: string
       readonly model: SessionV1.User["model"]
       readonly error: NonNullable<SessionV1.Assistant["error"]>
+      readonly ended?: SessionV1.Assistant["ended"]
       /** Behind the input it answers and all that is stored: `nextTime` or `timeAfter` of MessageV2. */
       readonly created: number
     }) {
@@ -5323,6 +5324,7 @@ const layer = Layer.effect(
         providerID: input.model.providerID,
         time: { created: input.created, completed: input.created },
         error: input.error,
+        ...(input.ended && { ended: input.ended }),
         finish: "error",
         sessionID: input.sessionID,
       })

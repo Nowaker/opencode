@@ -399,7 +399,7 @@ it.instance("a Stop ends the wait and its turn, and the next prompt is answered 
     yield* ctx.prompt.cancel(sessionID, { requester: "tui", endsTurn: true })
     expect(yield* ctx.pauses.get(sessionID)).toBeUndefined()
     const messages = yield* ctx.sessions.messages({ sessionID })
-    expect(replies(messages)).toMatchObject([{ info: { parentID: stopped.messageID, error: { name: "MessageAbortedError" } } }])
+    expect(replies(messages)).toMatchObject([{ info: { parentID: stopped.messageID, ended: "cancel", error: { name: "MessageAbortedError" } } }])
     expect(lines(messages)).toEqual(["Stopped. The failed step is not tried again."])
 
     const next = ask(sessionID, "something else")
