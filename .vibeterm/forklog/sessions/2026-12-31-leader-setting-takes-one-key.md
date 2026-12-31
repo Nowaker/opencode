@@ -37,4 +37,4 @@ None with a file of its own. The seam is `leaderKey` and `registerLeader` in `pa
 ## Verification
 
 - `packages/tui/test/keymap.test.tsx`, "the leader setting ... leaves one leader key and OpenCode starts": three cases, all fail on the old code. With `visibility-keymap.test.tsx` 25 tests pass; types of the changed files are clean.
-- Not run yet: the full `packages/tui` suite.
+- `a867fd78a1`, desktop: types of `plugin`, `tui` and `opencode` clean; the whole of `packages/tui` 2485 passed, 1 skipped, 0 failed.
