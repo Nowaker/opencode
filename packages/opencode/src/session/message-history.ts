@@ -22,6 +22,7 @@ import { isRecord } from "@/util/record"
 import type { LiveEvents } from "./live-events"
 import { MessageHistoryQuery } from "./message-history-query"
 import { MessageHistoryState } from "./message-history-state"
+import { SessionPause } from "./pause"
 import { SessionID } from "./schema"
 import { Session } from "./session"
 import type { SessionStatus } from "./status"
@@ -140,7 +141,11 @@ export function make(input: {
         const boundary = protectedBoundary ?? clear
         if (retired()) return unavailable(request, "owner-unavailable", boundary)
         const status = yield* input.status.get(sessionID)
-        if (row.metadata?.pause != null || status.paused || (yield* MessageHistoryQuery.deferred(db, sessionID)))
+        if (
+          (row.metadata?.pause != null && !SessionPause.isLifted(row.metadata)) ||
+          status.paused ||
+          (yield* MessageHistoryQuery.deferred(db, sessionID))
+        )
           return unavailable(request, "paused", boundary)
         const unavailableReason = blocked ?? (request.operation === "read" ? readBlock() : undefined)
         if (unavailableReason || status.type !== "idle") return unavailable(request, unavailableReason ?? "busy", boundary)

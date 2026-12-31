@@ -533,13 +533,7 @@ export const settleContinuation = Effect.fnUntraced(function* (input: Input) {
       // A continuation that waited is written again next to the prompt it waited for.
       if (boundary.kind === "canceled") for (const debt of boundary.owed.debts)
         if (debt.waits) yield* session.removeMessage({ sessionID, messageID: debt.info.id })
-      const pause = copies.size ? yield* pauses.get(sessionID) : undefined
-      if (pause?.held?.some((item) => copies.has(item.messageID))) {
-        yield* pauses.write(sessionID, {
-          ...pause,
-          held: pause.held.map((item) => ({ ...item, messageID: copies.get(item.messageID) ?? item.messageID })),
-        })
-      }
+      if (copies.size) yield* pauses.follow(sessionID, copies)
       return "written" as const
     })).pipe(Effect.catchTag("SqlError", Effect.die), Effect.uninterruptible)
   }))
