@@ -101,6 +101,8 @@ type OwnerQuiescenceAcquire =
 
 export type PluginInput = {
   readonly promptOrigin?: 1
+  /** This opencode can let a background bash command outlive it (`bash_background.keep_on_restart`), and follow it again. */
+  readonly shellJobs?: 1
   /** The v1 compacting hook can project stored prompts through the message transform chain. */
   readonly transformHistoricalPrompts?: 1
   /** Whether and for what this instance's `task` tool uses a session's saved model picks. */
@@ -315,6 +317,30 @@ export type AutoSwitchContext = {
   readonly effective: AutoSwitchRoute
 }
 
+/** Something that runs for a session outside its turn, as `background.list` lists it. */
+export type BackgroundItem = {
+  id: string
+  /** The tool that started it. */
+  tool: string
+  /** Its description or command. */
+  title: string
+  /** The session it runs in, for a subagent that has one. */
+  childSessionID?: string
+  startedAt: number
+  endedAt?: number
+  status: "running" | "paused" | "completed" | "failed" | "cancelled"
+  /** Why it is in this status, such as the reason of a pause. */
+  note?: string
+  /** Whether its result starts a turn or is read with the next message. Absent when nobody delivers it. */
+  wake?: "turn" | "queue"
+  /** Its result was handed over with this `wake`, which no longer changes. */
+  wakeFixed?: boolean
+  /** The message that carries its result, once that is stored in the session. */
+  resultMessageID?: string
+  /** A queued item whose failure starts a turn all the same. */
+  failureStartsTurn?: boolean
+}
+
 export interface Hooks {
   /** Supplies the model picked for a subtask, asked from inside a tool that opted in with `taskModelDefault`. */
   "experimental.task.modelPick.resolve"?: (
@@ -487,6 +513,23 @@ export interface Hooks {
     },
     output: { enabled: boolean },
   ) => Promise<void>
+  /**
+   * Called when a compaction is over: once it succeeded, or once it failed and none of its tries is left. A failure of the
+   * network, the provider or an account uses up no tries and is not announced here, nor is a compaction that was
+   * canceled, paused or put off. Nothing waits for the hook, so the session may go on before it returns.
+   *
+   * - `model`: The model that writes the summary
+   * - `attempts`: How many tries failed. Requests of different sizes within one try count once
+   * - `error`: The last error, word for word as the provider sent it
+   * - `firstFailedAt`, `failedAt`: When the first and the last try failed, in milliseconds
+   */
+  "experimental.compaction.settled"?: (
+    input: { sessionID: string; model: { providerID: string; modelID: string } } & (
+      | { outcome: "succeeded" }
+      | { outcome: "failed"; attempts: number; error: string; firstFailedAt: number; failedAt: number }
+    ),
+    output: {},
+  ) => Promise<void>
   "experimental.text.complete"?: (
     input: { sessionID: string; messageID: string; partID: string },
     output: { text: string },
@@ -513,4 +556,40 @@ export interface Hooks {
     input: { toolID: string; providerID: string; modelID: string; npm: string },
     output: { deferred: boolean },
   ) => Promise<void>
+  /**
+   * List what runs for a session outside its turn. `items` starts with the
+   * session's own background commands and other calls that moved there; add
+   * what this plugin runs, and set `wake` on a call whose result this plugin
+   * delivers. `leftByStop` has the IDs of calls that moved by themselves in a
+   * turn a person then stopped: until the next turn begins, their results are
+   * queued unless the person switched them. Keep listing an
+   * ended item, with `resultMessageID` once its result is stored: opencode
+   * leaves it out when the model has read that message. Call the
+   * `experimental.background.changed` route when the list changes.
+   */
+  "background.list"?: (input: { sessionID: string; leftByStop: string[] }, output: { items: BackgroundItem[] }) => Promise<void>
+  /**
+   * The person switched what an item's result does. The plugin that delivers
+   * it changes that and sets `wake` to what will really happen, with
+   * `late: true` when the result had already reached the session. Leave
+   * `output` alone for an item of someone else. Not called for a stored
+   * result: opencode starts the turn that reads it.
+   *
+   * With `stop` the person is about to stop the item by name, so its end is no
+   * news to them and starts no turn (`wake` is "queue"). That is no choice of
+   * theirs: an item they had switched before keeps what they chose.
+   */
+  "background.wake"?: (
+    input: { sessionID: string; id: string; wake: "turn" | "queue"; stop?: boolean },
+    output: { wake?: "turn" | "queue"; late?: boolean },
+  ) => Promise<void>
+  /**
+   * The person stops an item that opencode cannot stop itself. The plugin that
+   * runs it stops it and sets `ended`: true once nothing of it runs, false when
+   * it was only told to stop. For a subagent, true means that it was told to
+   * stop and counts as cancelled; for a command, that its process is gone.
+   * Leave `output` alone for an item of someone else, or one that has ended
+   * already.
+   */
+  "background.stop"?: (input: { sessionID: string; id: string }, output: { ended?: boolean }) => Promise<void>
 }

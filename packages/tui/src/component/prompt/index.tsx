@@ -8,6 +8,7 @@ import {
   CliRenderEvents,
   RenderableEvents,
   type KeyEvent,
+  type InputRenderable,
   type Renderable,
 } from "@opentui/core"
 import type { CommandContext } from "@opentui/keymap"
@@ -51,6 +52,7 @@ import { serverAnswer, usePromptAdmission, type FailedRun, type Refusal, type Se
 import { withoutFences, type SubmitKey } from "../../prompt/human-submission"
 import { mergeFailedPrompt, type FailedPromptPlace } from "../../prompt/merge"
 import { Identifier } from "@opencode-ai/core/id/id"
+import { DialogSessionTitleModel } from "../dialog-session-title-model"
 import { DialogStash } from "../dialog-stash"
 import { DialogPaste } from "../dialog-paste"
 import { DialogPasteOptions, type PasteOrigin, type PasteResult } from "../dialog-paste-options"
@@ -68,6 +70,7 @@ import type {
   SessionStatus,
 } from "@opencode-ai/sdk/v2"
 import { Locale } from "../../util/locale"
+import * as Model from "../../util/model"
 import { AgentDisplay } from "../../util/agent-display"
 import { displayPath } from "../../runtime"
 import { errorMessage } from "../../util/error"
@@ -98,6 +101,7 @@ import { OPENCODE_BASE_MODE, SLASH_COMMAND, useBindings, useCommandShortcut, use
 import { useTuiConfig } from "../../config"
 import { AdvancedLine } from "./advanced-line"
 import { StatusButton, StatusMessage } from "./status-message"
+import { createLeftRunning, escapesIn, leftRunningText, notEnded } from "./left-running"
 import { usePromptWorkspace } from "./workspace"
 import { usePromptMove } from "./move"
 import { autoSwitchTransport, createAutoSwitch, movedEarly } from "./auto-switch"
@@ -121,11 +125,12 @@ import { TuiLayout } from "../../layout"
 import { isDerivedInput, isMachineInput, isShellInput, sameStamp } from "@opencode-ai/core/v1/derived-input"
 import { AutomaticInput } from "../../routes/session/automatic-input"
 import { PromptFrame } from "./frame"
+import { createSessionTitle, SessionTitleField, type SessionTitleDraft } from "./session-title"
 import { InstantPrompt } from "../../instant"
 import { InstantCaret } from "../../instant/caret"
 import { InstantCache } from "../../instant/cache"
 import { InstantRecord } from "../../instant/record"
-import { sameDraft, watchStartupDraft, type StartupDraft } from "../../instant/startup-draft"
+import { awaitsCommit, sameDraft, watchStartupDraft, type StartupDraft, type Transfer } from "../../instant/startup-draft"
 import type { InstantSession } from "../../instant/session"
 import { createPromptProfile } from "../../plugin/prompt-profile"
 import { copyText, onClick } from "../../ui/click"
@@ -188,21 +193,26 @@ export type PromptRef = {
     readonly visible: boolean
     readonly disabled: boolean
     readonly ready: boolean
+    /** Everything is loaded, but the autocomplete is open. */
+    readonly popup?: boolean
     readonly busy?: boolean
-    submit?(expected: { input: string; parts: number }, typed?: boolean): void
+    /** False when nothing was sent, because a newer text may still replace this one. */
+    submit?(expected: { input: string; parts: number }, typed?: boolean): boolean | void
+    readonly acceptsTitle?: boolean
     presetPromptOptions?(take: TakePromptOptions): void
     caret?(): TuiComposerCaret
     place?(caret: TuiComposerCaret): void
   }
   focused: boolean
-  current: PromptInfo & { promptOptions?: TuiPromptOptions }
+  current: PromptInfo & { promptOptions?: TuiPromptOptions } & SessionTitleDraft
   /** With `holdEnter`, Enter does not send the text until another key is pressed or the text changes. */
-  set(prompt: PromptInfo & { promptOptions?: TuiPromptOptions }, options?: { holdEnter?: boolean }): void
+  set(prompt: PromptInfo & { promptOptions?: TuiPromptOptions } & SessionTitleDraft, options?: { holdEnter?: boolean }): void
   reset(): void
   blur(): void
   focus(): void
   holdSelection?(): (() => void) | undefined
-  submit(startup?: { readonly input: string; readonly title: string }): void
+  /** `startup`: send this text of the launch, if it is still what the prompt holds, whatever the popup makes of it. */
+  submit(startup?: { readonly input: string; readonly title?: string }): void
 }
 
 type ExpectedPrompt = { readonly input: string; readonly parts: number }
@@ -304,10 +314,18 @@ type StashedStartup = {
   notice?: StartupNotice
   taken?: InstantSession.Queued
   draft?: StartupDraft
+  // Set while Vibeterm may still have a newer text than the draft: the next prompt does not send it either, and takes the
+  // newer one if nobody has changed anything since the draft was handed over.
+  transfer?: Transfer
+  untouched?: boolean
+  // The agent, model and variant the draft was handed over on, once they were known.
+  selection?: InstantCache.Selection
 }
 type StartupNotice =
   | ({ type: "queued"; mountedEnter?: "early" | "settled" } & InstantSession.Queued)
-  | { type: "changed" | "unseen" | "options" | "commands" | "unknown" | "interrupted" | "elsewhere" | "unavailable" | "reading" | "unread" }
+  | { type: "changed" | "unseen" | "options" | "commands" | "unknown" | "elsewhere" | "unavailable" | "reading" | "unread" | "unconfirmed" }
+  // `final`: Vibeterm's last text came without its Enter; no Enter pressed here was given up.
+  | { type: "interrupted"; final?: true }
 let undoDepth = PromptUndoDepthDefault
 // Shared by every prompt so that undo survives the remount after a route change, which is what
 // lets undo after a submit bring back what was sent.
@@ -321,6 +339,7 @@ let lastPaste: { input: string; origin: PasteOrigin } | undefined
 
 export function Prompt(props: PromptProps) {
   const subagent = useContext(SubagentPlace)
+  const offered = useContext(PromptSpace)
   let input: PromptTextareaRenderable
   let anchor: BoxRenderable
   const [inputTarget, setInputTarget] = createSignal<TextareaRenderable | undefined>()
@@ -472,6 +491,31 @@ export function Prompt(props: PromptProps) {
   event.on("session.status", (evt) => {
     if (evt.properties.sessionID === props.sessionID && evt.properties.status.type === "idle") autoSwitch.refresh()
   })
+  const leftRunning = createLeftRunning({
+    sessionID: () => props.sessionID,
+    idle: () => status().type === "idle",
+    read: (sessionID) =>
+      sdk.client.experimental.session.running({ sessionID }, { throwOnError: true }).then((result) => result.data),
+    stop: async (sessionID, calls) => {
+      const { data } = await sdk.client.experimental.session.stopLeft({ sessionID, calls }, { throwOnError: true })
+      const { commands, told } = notEnded(data)
+      if (told) toast.show({ message: `Told to stop, but may still be finishing: ${told}`, variant: "info", duration: 5000 })
+      if (commands) throw new Error(`Told to stop, but still running after 10 seconds: ${commands}`)
+    },
+    failed: (error) =>
+      toast.show({ title: "Failed to stop background work", message: errorMessage(error), variant: "error" }),
+  })
+  for (const type of ["shell.background.started", "shell.background.exited"] as const)
+    event.on(type, (evt) => {
+      if (evt.properties.sessionID === props.sessionID) leftRunning.refresh()
+    })
+  // Before the keymap: a dialog, the find bar or a question takes an Escape without the prompt knowing.
+  const hearEscape = (key: KeyEvent) => {
+    const escapes = escapesIn(key)
+    if (escapes) leftRunning.heard(escapes === "several")
+  }
+  renderer.keyInput.prependListener("keypress", hearEscape)
+  onCleanup(() => renderer.keyInput.off("keypress", hearEscape))
   // Runs an auto-switch control, or says why it cannot run; it never touches the draft or sends a prompt.
   function autoSwitchAction(run: () => string | undefined) {
     const refusal = run()
@@ -869,6 +913,51 @@ export function Prompt(props: PromptProps) {
     interrupt: 0,
   })
 
+  // Rows the prompt takes around its text area, measured once it is laid out: the status row can
+  // wrap. Sizes change one renderable at a time during a layout pass, so it reads them after it. The
+  // text's rows wait as well: the editor counts them anew only once its own event is over.
+  const [chrome, setChrome] = createSignal(TuiLayout.promptChromeRows(1))
+  const measureChrome = () =>
+    queueMicrotask(() => {
+      if (!anchor || !input || anchor.isDestroyed || input.isDestroyed || props.visible === false) return
+      setChrome(anchor.height - input.height)
+      setTextLines(input.editorView.measureForDimensions(input.width, dimensions().height)?.lineCount ?? 1)
+    })
+  // The home prompt (no session) takes the home.prompt_* heights, falling back to prompt.*.
+  const rows = createMemo(() => {
+    const space = offered()
+    return TuiLayout.promptRows({
+      min: (props.sessionID ? undefined : tuiConfig.home?.prompt_min_height) ?? tuiConfig.prompt?.min_height,
+      max: (props.sessionID ? undefined : tuiConfig.home?.prompt_max_height) ?? tuiConfig.prompt?.max_height,
+      terminalHeight: dimensions().height,
+      space: space === undefined ? undefined : space - chrome(),
+      keep: props.sessionID ? TuiLayout.Session.transcriptMinRows : 0,
+    })
+  })
+
+  // The title of the session this prompt will start, a field above it on the home screen.
+  const sessionTitle = createSessionTitle({
+    enabled: () => !props.sessionID && tuiConfig.home?.session_title === true,
+    text: () => (store.prompt.input ? submittedText() : ""),
+    directory: newSessionDirectory,
+    closed: sealed,
+  })
+  const [titleField, setTitleField] = createSignal<InputRenderable>()
+  // Which of the two the keyboard goes back to after a dialog.
+  const [writingTitle, setWritingTitle] = createSignal(false)
+  // Rows the text wraps to, which the text area is as tall as within its bounds. The height it is drawn with says
+  // less: on a screen too short for the title and the prompt it is already squeezed.
+  const [textLines, setTextLines] = createSignal(1)
+  const titleShown = createMemo(() => {
+    if (props.sessionID || !tuiConfig.home?.session_title) return false
+    const text = Math.min(Math.max(textLines(), rows().min), rows().max)
+    return TuiLayout.sessionTitleFits({ space: offered(), prompt: chrome() + text })
+  })
+
+  createEffect(() => {
+    if (!titleShown()) setWritingTitle(false)
+  })
+
   function typingBuffer(): TypingBuffer {
     const text = input.plainText
     const offset = (cell: number) => input.getTextRange(0, cell).length
@@ -918,6 +1007,8 @@ export function Prompt(props: PromptProps) {
     const sessionID = props.sessionID
     if (!sessionID) return
     if (status().type === "idle") {
+      // Several Escapes read at once arrive here too, as alt+escape.
+      if (leftRunning.visible()) return leftRunning.quiet() ? leftRunning.stop() : undefined
       toast.show({ message: "Session is not running", variant: "info", duration: 2000 })
       return
     }
@@ -1062,7 +1153,7 @@ export function Prompt(props: PromptProps) {
     const adopted = local.adopted(sessionID)
     const identity = (pick?: SessionPick) =>
       pick && [pick.agent, pick.model?.providerID, pick.model?.modelID, pick.model?.variant].join("\0")
-    const chosen = local.chosen()
+    const byHand = local.byHand(adopted)
     const switched = !adopted.known
     const choice = identity(message)
     const keys = {
@@ -1072,7 +1163,7 @@ export function Prompt(props: PromptProps) {
     }
     const changed = switched || keys.row !== adopted.row || keys.message !== adopted.message
     // Back on the choice from before a pick made by hand, the change that pick kept out is due.
-    const due = !changed && chosen === adopted.pick ? adopted.missed : undefined
+    const due = !changed && !byHand ? adopted.missed : undefined
     const loaded = adopted.loaded || sync.data.hidden[sessionID] !== undefined
     if (!changed && !due) {
       adopted.loaded = loaded
@@ -1106,7 +1197,8 @@ export function Prompt(props: PromptProps) {
     })
     if (!next || (!due && (older || repeats))) return
     untrack(() => {
-      if (!switched && chosen !== adopted.pick && identity(next) !== currentPick()) {
+      // Also in a session that names its first choice only now.
+      if (byHand && identity(next) !== currentPick()) {
         adopted.missed = next
         return
       }
@@ -1165,6 +1257,35 @@ export function Prompt(props: PromptProps) {
           clearPrompt()
           dialog.clear()
         },
+      },
+      {
+        title: "Name the new session",
+        desc: "Go to the title field above the prompt",
+        name: "session.rename",
+        category: "Session",
+        enabled: titleShown(),
+        run: () => {
+          dialog.clear()
+          setWritingTitle(true)
+        },
+      },
+      {
+        title: "Generate the new session's title",
+        desc: "From the prompt's text so far",
+        name: "session.title.generate",
+        category: "Session",
+        enabled: titleShown() && sessionTitle.configured() !== undefined && !sessionTitle.empty(),
+        run: () => {
+          sessionTitle.generate()
+          dialog.clear()
+        },
+      },
+      {
+        title: "Model for the new session's title",
+        name: "session.title.model",
+        category: "Session",
+        enabled: titleShown() && sessionTitle.configured() !== undefined,
+        run: () => dialog.replace(() => <DialogSessionTitleModel state={sessionTitle} />),
       },
       {
         title: "Submit prompt",
@@ -1237,7 +1358,7 @@ export function Prompt(props: PromptProps) {
         name: "session.interrupt",
         category: "Session",
         hidden: true,
-        enabled: status().type !== "idle",
+        enabled: status().type !== "idle" || leftRunning.visible(),
         run: () => {
           if (auto()?.visible) return
           if (!input.focused) return
@@ -1247,6 +1368,7 @@ export function Prompt(props: PromptProps) {
             return
           }
           if (!props.sessionID) return
+          if (status().type === "idle") return leftRunning.press()
 
           setStore("interrupt", store.interrupt + 1)
 
@@ -1481,6 +1603,8 @@ export function Prompt(props: PromptProps) {
       "session.pause",
       "workspace.set",
       "session.move",
+      // The session's screen has its own command of this name for a session that exists.
+      ...(props.sessionID ? [] : ["session.rename"]),
     ]),
   }))
 
@@ -1526,6 +1650,8 @@ export function Prompt(props: PromptProps) {
   const handoffRevision = createMemo<number>((previous) => {
     trackPrompt(store.prompt)
     store.mode
+    sessionTitle.title()
+    sessionTitle.chosen()
     return previous + 1
   }, 0)
   // The edit buffer counts its caret in terminal cells, so a wide glyph or a tab
@@ -1574,6 +1700,7 @@ export function Prompt(props: PromptProps) {
           admission.entries().some((entry) => entry.state !== "readback-exhausted") ||
           startupNotice()?.type === "queued",
         submit(expected: ExpectedPrompt, typed = false) {
+          if (startupUnconfirmed()) return false
           auto()?.close()
           // A person's Enter handed over runs a command as if picked in the popup, once the server's commands are known,
           // and a name nothing has is not sent to the model: the same as for an Enter pressed while OpenCode loaded.
@@ -1583,6 +1710,7 @@ export function Prompt(props: PromptProps) {
           }
           void submit({ expected, skipDuplicateGuard: true })
         },
+        acceptsTitle: !props.sessionID && tuiConfig.home?.session_title === true,
         // A composer's preset fills the visible control, where later edits keep it and the person can change it.
         presetPromptOptions(take: TakePromptOptions) {
           const preset = take()
@@ -1603,6 +1731,7 @@ export function Prompt(props: PromptProps) {
         mode: store.mode,
         draftID: typing.draftID,
         ...(Object.keys(options).length > 0 && { promptOptions: options }),
+        ...(!props.sessionID && sessionTitle.draft()),
       }
     },
     focus() {
@@ -1618,7 +1747,8 @@ export function Prompt(props: PromptProps) {
       whileOpen(() => {
         typing.replace(prompt.draftID, prompt.draftID === typing.draftID ? undefined : "replaced")
         input.setText(prompt.input)
-        const { promptOptions, ...info } = prompt
+        const { promptOptions, title, titleModel, ...info } = prompt
+        sessionTitle.restore({ title, titleModel })
         setStore("prompt", info)
         if (prompt.mode !== undefined) setStore("mode", prompt.mode)
         if (promptOptions !== undefined) setPromptOptions(readPromptOptions(promptOptions))
@@ -1638,14 +1768,19 @@ export function Prompt(props: PromptProps) {
         })
         setStore("extmarkToPartIndex", new Map())
         setPromptOptions({})
+        sessionTitle.clear()
       })
     },
     submit(startup) {
-      whileOpen(() => void submit(startup && {
-        expected: { input: startup.input, parts: 0 },
-        initialSessionTitle: startup.title,
-        skipDuplicateGuard: true,
-      }))
+      whileOpen(() => {
+        if (startup) auto()?.close()
+        void submit(startup && {
+          expected: { input: startup.input, parts: 0 },
+          initialSessionTitle: startup.title,
+          // A new session holds nothing to repeat. In an existing one the same command may have been run before.
+          skipDuplicateGuard: !props.sessionID,
+        })
+      })
     },
   }
 
@@ -1661,8 +1796,15 @@ export function Prompt(props: PromptProps) {
 
   createEffect(() => {
     if (!input || input.isDestroyed) return
+    const field = writingTitle() ? titleField() : undefined
     if (props.visible === false || props.focusSuspended || dialog.stack.length > 0 || disabled()) {
       if (input.focused) input.blur()
+      if (field?.focused) field.blur()
+      typingFocus()
+      return
+    }
+    if (field) {
+      if (!field.focused) field.focus()
       typingFocus()
       return
     }
@@ -1952,11 +2094,37 @@ export function Prompt(props: PromptProps) {
     }} />)
   }
 
-  function recoverArchived(details: SessionArchive.Details, draft: PromptInfo, send: () => void, place: FailedPromptPlace) {
+  /** False, with the reason said, when an observer could not make it durable; the composer takes no keys meanwhile. */
+  async function recordDispatch(sent: Pick<SentKind, "messageID" | "sessionID" | "kind">, draft: PromptInfo) {
+    if (!typingObservers.gatesDispatch) return true
+    const { messageID, sessionID, kind } = sent
+    setRecordingSubmit(true)
+    try {
+      await typingObservers.beforeDispatch({
+        draftID: draft.draftID ?? typing.draftID, sessionID, messageID, kind, timeMs: Date.now(), draft: Object.freeze(structuredClone(draft)),
+      })
+      return true
+    } catch {
+      toast.show({ message: "Could not record draft submission. It was not sent; your draft is unchanged.", variant: "error" })
+      return false
+    } finally {
+      setRecordingSubmit(false)
+    }
+  }
+
+  function recoverArchived(
+    details: SessionArchive.Details,
+    draft: PromptInfo,
+    sent: Pick<SentKind, "messageID" | "sessionID" | "kind">,
+    send: () => void,
+    place: FailedPromptPlace,
+  ) {
     const newer = structuredClone(unwrap({ ...store.prompt, input: input.plainText, mode: store.mode, draftID: typing.draftID }))
     giveBack(draft, place)
     const restored = JSON.stringify({ input: input.plainText, parts: unwrap(store.prompt.parts) })
-    showArchived(details, () => {
+    showArchived(details, async () => {
+      if (!(await recordDispatch(sent, draft))) return
+      if (input.isDestroyed) return send()
       if (JSON.stringify({ input: input.plainText, parts: unwrap(store.prompt.parts) }) === restored) {
         typing.replace(newer.draftID)
         input.setText(newer.input)
@@ -1981,7 +2149,7 @@ export function Prompt(props: PromptProps) {
   function runFailed(run: FailedRun, place: FailedPromptPlace) {
     const answer = serverAnswer(run.error, run.status)
     const archive = answer && archiveError(run.error)
-    if (archive) return recoverArchived(archive, run.draft, run.unarchive, place)
+    if (archive) return recoverArchived(archive, run.draft, run, run.unarchive, place)
     const divergence = answer && executionHomeDivergence(run.error)
     if (divergence) return refuseDivergence(divergence, run.draft, run, answer, place)
     // The answer comes when the run is over, and no lookup follows it. So unless the server refused it beforehand it may
@@ -2331,6 +2499,8 @@ export function Prompt(props: PromptProps) {
   }))
 
   let submitting = false
+  // What the prompt held when a person pressed Enter while a submit was under way: that is what they want sent.
+  let enteredMeanwhile: ExpectedPrompt | undefined
   // `key` is the key press this call handles. It stays out of the options, which a dialog's retry submits again.
   async function submit(options: PromptSubmission = {}, key?: SubmitKey) {
     // Prevent overlapping invocations (e.g. a double-pressed Enter, or the
@@ -2339,8 +2509,13 @@ export function Prompt(props: PromptProps) {
     // clears `store.prompt.input`, then awaits its own `session.create` and
     // ultimately reads the now-empty store — sending a phantom empty prompt
     // to a freshly created session.
-    if (submitting) return false
+    if (submitting) {
+      if (options.typed) enteredMeanwhile = { input: input.plainText, parts: store.prompt.parts.length }
+      return false
+    }
+    if (startupUnconfirmed()) return false
     submitting = true
+    enteredMeanwhile = undefined
     const timeMs = Date.now()
     try {
       return await submitInner(options, timeMs, key)
@@ -2450,10 +2625,14 @@ export function Prompt(props: PromptProps) {
       if (move.pending() && !directory) return false
       finishMoveProgress = Boolean(move.progress())
 
+      // A title still being written is left to the engine, which writes one after the first prompt.
+      sessionTitle.cancel()
+      const named = sessionTitle.draft()
       const res = await sdk.client.session.create({
         directory,
         workspace: workspaceID,
-        title: initialSessionTitle,
+        title: named.title ?? initialSessionTitle,
+        titleModel: named.titleModel,
         agent: pick.agent,
         model: {
           providerID: pick.model.providerID,
@@ -2478,7 +2657,14 @@ export function Prompt(props: PromptProps) {
       if (bindOwner) await bindOwner(sessionID).catch(toast.error)
     }
 
-    if (expected && (store.prompt.input !== expected.input || store.prompt.parts.length !== expected.parts)) return false
+    // Emptied since, there is nothing to send. Edited since, only what was asked for or a later Enter meant goes out.
+    const holds = (wanted: ExpectedPrompt) => store.prompt.input === wanted.input && store.prompt.parts.length === wanted.parts
+    if (!store.prompt.input || (expected && !holds(expected) && !(enteredMeanwhile && holds(enteredMeanwhile)))) {
+      if (finishMoveProgress) move.finishSubmit()
+      if (store.prompt.input && enteredMeanwhile)
+        toast.show({ message: "Not sent: the text changed after Enter. Press Enter to send it.", variant: "warning" })
+      return false
+    }
     if (startupGuard && !startupGuard()) {
       if (finishMoveProgress) move.finishSubmit()
       return false
@@ -2547,6 +2733,19 @@ export function Prompt(props: PromptProps) {
       }
       if (input.isDestroyed || untrack(handoffRevision) !== revision || (startupGuard && !startupGuard())) {
         toast.show({ message: "Draft changed while recording submission. Prompt was not sent.", variant: "error" })
+        if (finishMoveProgress) move.finishSubmit()
+        return false
+      }
+    }
+
+    if (currentMode === "shell" && typingObservers.gatesDispatch) {
+      const revision = untrack(handoffRevision)
+      if (!(await recordDispatch({ messageID, sessionID, kind: "shell" }, draft))) {
+        if (finishMoveProgress) move.finishSubmit()
+        return false
+      }
+      if (input.isDestroyed || untrack(handoffRevision) !== revision || (startupGuard && !startupGuard())) {
+        toast.show({ message: "Draft changed while recording submission. Command was not run.", variant: "error" })
         if (finishMoveProgress) move.finishSubmit()
         return false
       }
@@ -2632,10 +2831,7 @@ export function Prompt(props: PromptProps) {
     // prompt with an agent, model or variant for its own turn leave the session's choice as it was.
     if (!props.sessionID) local.start(sessionID, pick, typing.draftID)
     else if (currentMode !== "shell" && !hasProfile(startupTurnOptions()) && !hasProfile(nextTurnState()?.pending)) {
-      const adopted = local.adopted(sessionID)
-      adopted.sent = { draftID: typing.draftID, as: pick.chosen, pick: adopted.pick, missed: adopted.missed }
-      adopted.pick = pick.chosen
-      adopted.missed = undefined
+      local.sending(sessionID, pick.chosen, typing.draftID)
     }
     setUnsent(undefined)
     history.append(
@@ -2653,6 +2849,7 @@ export function Prompt(props: PromptProps) {
     })
     setStore("extmarkToPartIndex", new Map())
     setPromptOptions({})
+    sessionTitle.clear()
     props.onSubmit?.()
 
     // temporary hack to make sure the message is sent
@@ -2980,6 +3177,9 @@ export function Prompt(props: PromptProps) {
   let importingStartup = false
   let lastText = ""
   let closeStartup: (() => void) | undefined
+  let startupTransfer: Transfer | undefined
+  // Whether the text, mode, options, agent and model are still those the draft was handed over with.
+  let startupUntouched: (() => boolean) | undefined
   let startupOwner = 0
   const startupTarget = () => props.sessionID ?? null
   const ownsStartup = (sessionID: string | null) => props.visible !== false && startupTarget() === sessionID &&
@@ -3004,6 +3204,7 @@ export function Prompt(props: PromptProps) {
       setStore("prompt", { input: text, parts: [] })
       InstantCaret.place(input, caret, selection)
       setPromptOptions(readPromptOptions(request.promptOptions))
+      if (!props.sessionID) sessionTitle.restore(request)
       setStartupDraft(request)
     } finally {
       importingStartup = false
@@ -3020,7 +3221,7 @@ export function Prompt(props: PromptProps) {
     const saved = occupied || passing ? undefined : (stashed ?? keptStartup.shift())
     if (!passing) stashed = undefined
     const instant = InstantPrompt.claim({ sessionID: target, occupied: occupied || passing || !!saved })
-    const transfer = InstantPrompt.claimDraft(target)
+    startupTransfer = InstantPrompt.claimDraft(target) ?? saved?.startup?.transfer
     startupFrom = target
     const pristine = !saved?.prompt.input && !store.prompt.input && !store.prompt.parts.length && edits() === 0 &&
       !Object.keys(promptOptions()).length
@@ -3051,18 +3252,31 @@ export function Prompt(props: PromptProps) {
     let offeredAt = restored && offered.revision === instant.revision ? edits() : undefined
     let initialOptions = promptOptions()
     let offeredCaret = restored ? readCaret().offset : undefined
-    closeStartup = watchStartupDraft(transfer, (request) => {
-      if (!ownsStartup(target) || store.mode !== "normal" || disabled() || input.isDestroyed || submitting ||
-          startupSubmission() !== undefined ||
-          dialog.stack.length > 0 || untrack(handoffRevision) !== baseline || promptOptions() !== initialOptions)
-        return "conflict"
+    // The draft comes back from a prompt that something else took the place of, such as a permission.
+    const returned = saved?.startup?.untouched && startupDraft() ? saved.startup.transfer : undefined
+    if (returned) {
+      offeredAt = edits()
+      offeredCaret = startupDraft()?.caret
+    }
+    // Not what the prompt shows now: that may have changed while the draft was in none.
+    const returnedSelection = returned && !startupDraft()?.profile ? saved?.startup?.selection ?? untrack(startupSelection) : undefined
+    startupUntouched = () => {
       const current = startupDraft()
-      if (current && resolvedProfile === current && appliedProfile && !sameStartupSelection(appliedProfile, startupSelection()))
-        return "conflict"
-      if (request.phase === "offer"
-        ? !pristine || edits() !== 0 || !!input.plainText || typing.draftID !== initialID
-        : !current || edits() !== offeredAt || typing.draftID !== current.draftID || input.plainText !== current.text ||
-          (startupNotice()?.type === "queued" && !sameDraft(current, request))) return "conflict"
+      return !!current && edits() === offeredAt && typing.draftID === current.draftID && input.plainText === current.text &&
+        store.mode === "normal" && untrack(handoffRevision) === baseline && promptOptions() === initialOptions &&
+        (resolvedProfile !== current || !appliedProfile || sameStartupSelection(appliedProfile, startupSelection())) &&
+        (!returnedSelection || sameStartupSelection(returnedSelection, startupSelection()))
+    }
+    let mounting = true
+    closeStartup = watchStartupDraft(startupTransfer, (request) => {
+      if (!ownsStartup(target) || disabled() || input.isDestroyed || submitting || startupSubmission() !== undefined ||
+          dialog.stack.length > 0) return "conflict"
+      // The final text came while the draft was in no prompt: what took its place may have changed what the person wants.
+      if (mounting && returned && request.phase === "commit") return "conflict"
+      const current = startupDraft()
+      if (request.phase === "commit" ? !startupUntouched?.()
+        : !pristine || edits() !== 0 || !!input.plainText || typing.draftID !== initialID || store.mode !== "normal" ||
+          untrack(handoffRevision) !== baseline || promptOptions() !== initialOptions) return "conflict"
       const caret = current && input.plainText === request.text ? readCaret() : undefined
       const moved = caret && (caret.offset !== offeredCaret || caret.selection)
       if (current && sameDraft(current, request) && resolvedProfile === current) resolvedProfile = request
@@ -3072,18 +3286,22 @@ export function Prompt(props: PromptProps) {
       baseline = untrack(handoffRevision)
       initialOptions = promptOptions()
       offeredCaret = readCaret().offset
+      if (request.phase === "commit" && startupNotice()?.type !== "unavailable")
+        setStartupNotice(request.text.trim() ? { type: "interrupted", final: true } : undefined)
       return "accepted"
     }, (request) => {
       if (request.phase === "commit" && request.submit && input.plainText.trim() && startupNotice()?.type !== "queued")
         setStartupNotice({ type: "queued", selection: instant?.cachedSelection, inherited: true })
-    }, () => {
-      // Vibeterm gave up before its last word arrived: if an Enter was pressed there, it is not coming.
+    }, (refused) => {
+      // Vibeterm gave up before its last word arrived, or that was refused: if an Enter was pressed there, it is not coming,
+      // and what was typed there last is only in Vibeterm's Drafts.
       const current = startupDraft()
       if (!current || !ownsStartup(target) || input.isDestroyed || submitting || startupSubmission() !== undefined ||
         startupNotice() || edits() !== offeredAt || typing.draftID !== current.draftID ||
         input.plainText !== current.text || !current.text.trim()) return
-      setStartupNotice({ type: "interrupted" })
+      setStartupNotice({ type: refused?.text === input.plainText ? "interrupted" : "unconfirmed" })
     })
+    mounting = false
   }
 
   function takeInstant(target: string | null, instant: InstantPrompt.Handoff) {
@@ -3101,9 +3319,11 @@ export function Prompt(props: PromptProps) {
     }
     if (!instant.text) return
     if (instant.expired) startupFrom = instant.expired.sessionID
+    const refused: StartupNotice | undefined =
+      instant.notice === "interrupted" ? { type: instant.notice, final: true } : instant.notice && { type: instant.notice }
     setStartupNotice(instant.expired
-      ? landedNotice(target, instant.queued && { type: "interrupted" })
-      : instant.queued && { type: "queued", ...instant.queued })
+      ? landedNotice(target, instant.queued ? { type: "interrupted" } : refused)
+      : instant.queued ? { type: "queued", ...instant.queued } : refused)
     startupEdits = edits()
   }
 
@@ -3120,6 +3340,7 @@ export function Prompt(props: PromptProps) {
     const target = startupTarget()
     if (!InstantPrompt.expectsStartupDraft(target)) {
       mountStartup()
+      onCleanup(() => closeStartup?.())
       return
     }
     let mounted = false
@@ -3164,7 +3385,7 @@ export function Prompt(props: PromptProps) {
     const draft = admission.release(entry.messageID)
     if (!draft) return
     if (claim) releaseAdmission({ sessionID: claim.sessionID, messageID: claim.messageID, reason: "rejected" })
-    if (archive) return recoverArchived(archive, draft, () => {
+    if (archive) return recoverArchived(archive, draft, { messageID, sessionID, kind: "prompt" }, () => {
       const verdict = claim ? askAdmissionGuard("claim", claim) : { status: "allow" as const }
       if (claim && verdict.status !== "allow") {
         if ("threw" in verdict) releaseAdmission({ sessionID: claim.sessionID, messageID: claim.messageID, reason: "not_dispatched" })
@@ -3224,6 +3445,9 @@ export function Prompt(props: PromptProps) {
         profile: resolvedProfile === draft && (profileConfirmed || refusalShown) ? undefined : draft.profile,
         promptOptions: { ...startupTurnOptions(), ...promptOptions() },
       },
+      transfer: draft && awaitsCommit(startupTransfer) ? startupTransfer : undefined,
+      untouched: startupUntouched?.(),
+      selection: resolvedProfile === draft ? appliedProfile : undefined,
     }
   }
 
@@ -3238,7 +3462,17 @@ export function Prompt(props: PromptProps) {
     return true
   }
 
+  // Every way of sending what the box holds asks this first: Vibeterm may still replace the text it handed over with what
+  // was typed there last. A prompt that brings its own text has another draft ID.
+  function startupUnconfirmed() {
+    const request = startupDraft()
+    if (!request || request.draftID !== typing.draftID || !input.plainText.trim() || !awaitsCommit(startupTransfer)) return false
+    setStartupNotice({ type: "unconfirmed" })
+    return true
+  }
+
   function queueStartupEnter() {
+    if (startupUnconfirmed()) return true
     const request = startupDraft()
     // Text the instant screen handed over with an Enter: until it is edited, every Enter is queued like the first while
     // OpenCode loads, so that none skips the agent and model check. Slash text never opened the popup, so there it holds
@@ -3261,6 +3495,7 @@ export function Prompt(props: PromptProps) {
   // TUI would run instead. The popup closes and the Enter waits, like one pressed while OpenCode loaded.
   function holdCommand(name: string, first: string | undefined) {
     if (store.mode !== "normal" || sync.data.command.length || sync.data.command_status === "ready") return false
+    if (startupUnconfirmed()) return true
     void whilePending(async () => {
       // The last keys reach the prompt a moment after they are typed, and would count as an edit.
       await Bun.sleep(0)
@@ -3383,7 +3618,12 @@ export function Prompt(props: PromptProps) {
         <Show
           when={notice().type === "queued" || notice().type === "reading"}
           fallback={
-            <StatusMessage title="Startup" text={TuiLayout.StartupNotice[notice().type]} fg={theme.error} />
+            <StatusMessage
+              title="Startup"
+              text={TuiLayout.StartupNotice[notice().type]}
+              short={TuiLayout.startupNoticeShort(TuiLayout.StartupNotice[notice().type])}
+              fg={theme.error}
+            />
           }
         >
           <box flexDirection="row" gap={1}>
@@ -3420,6 +3660,16 @@ export function Prompt(props: PromptProps) {
     const pick = sessionPick()
     return !pick || !local.agent.list().some((agent) => agent.name === pick.agent) || !local.model.valid(pick.model)
   }
+  // That a choice is not available is news about one draft and the agent and model it got instead. It ends with another
+  // text in the prompt, and once either is changed.
+  let refusedFor: { draftID: string; pick: string } | undefined
+  createEffect(() => {
+    if (startupNotice()?.type !== "unavailable") return void (refusedFor = undefined)
+    // Read for the effect: a draft's ID is no signal, but its text changes with it.
+    const now = { draftID: store.prompt.input ? typing.draftID : "", pick: local.chosen() }
+    refusedFor ??= now
+    if (now.draftID !== refusedFor.draftID || now.pick !== refusedFor.pick) setStartupNotice(undefined)
+  })
   let resolvedProfile: StartupDraft | undefined
   let appliedProfile: ReturnType<typeof startupSelection>
   let profileConfirmed = false
@@ -3430,7 +3680,11 @@ export function Prompt(props: PromptProps) {
     resolvedProfile = request
     refusalShown = false
     const profile = request.profile
-    if (!profile) return (profileConfirmed = true)
+    // A draft that chose nothing was handed over on what the prompt shows, and another choice since is the person's.
+    if (!profile) {
+      appliedProfile = untrack(startupSelection)
+      return (profileConfirmed = true)
+    }
     const result = untrack(() => startupProfile.setProfile({ sessionID: request.sessionID, ...profile }))
     appliedProfile = untrack(startupSelection)
     return (profileConfirmed = result.status === "applied" &&
@@ -3447,11 +3701,12 @@ export function Prompt(props: PromptProps) {
     const target = request ? request.sessionID : startupTarget()
     if (!startupReady() || !ownsStartup(target) || disabled() || dialog.stack.length > 0 ||
       workspace.creating() || move.creating() || auto()?.visible || !input || input.isDestroyed) return
-    if (request && (request.draftID !== typing.draftID || store.mode !== "normal")) return setStartupNotice(undefined)
+    if (request && (request.draftID !== typing.draftID || store.mode !== "normal"))
+      return notice?.type === "unconfirmed" ? undefined : setStartupNotice(undefined)
     const applying = request !== undefined && resolvedProfile !== request
     const profileReady = !request || resolveStartupProfile(request)
     // A waiting Enter says "Not submitted" below; without one, nothing else tells that the choice was not taken.
-    if (!profileReady && !refusalShown && !notice) {
+    if (!profileReady && !refusalShown && (!notice || (notice.type === "interrupted" && notice.final))) {
       refusalShown = true
       return setStartupNotice({ type: "unavailable" })
     }
@@ -3531,6 +3786,10 @@ export function Prompt(props: PromptProps) {
     keymap.dispatchCommand(command)
   })
 
+  const titleModelLabel = () => {
+    const model = sessionTitle.configured()
+    return model && Model.label(sync.data.provider, model.providerID, model.modelID, tuiConfig.model_label)
+  }
   createEffect(() => {
     const selection = startupSelection()
     const agent = local.agent.current()
@@ -3569,7 +3828,14 @@ export function Prompt(props: PromptProps) {
       },
       shortcuts: { agents: agentShortcut(), commands: paletteShortcut() },
       directory: paths.cwd,
-      entry: props.sessionID ? { branch: sync.data.vcs?.branch } : { ...selected, branch: sync.data.vcs?.branch },
+      entry: props.sessionID
+        ? { branch: sync.data.vcs?.branch }
+        : {
+            ...selected,
+            branch: sync.data.vcs?.branch,
+            // Until the engine has answered, the name from the last start stays.
+            ...(sessionTitle.answered() !== undefined && { titleModel: titleModelLabel() }),
+          },
       session:
         props.sessionID && session
           ? {
@@ -3617,26 +3883,6 @@ export function Prompt(props: PromptProps) {
         : local.agent.current()
     return busyIndicator(tuiConfig.busy_indicator, agent ? local.agent.color(agent.name) : theme.border)
   })
-  // Rows the prompt takes around its text area, measured once it is laid out: the status row can
-  // wrap. Sizes change one renderable at a time during a layout pass, so it reads them after it.
-  const [chrome, setChrome] = createSignal(TuiLayout.promptChromeRows(1))
-  const measureChrome = () =>
-    queueMicrotask(() => {
-      if (!anchor || !input || anchor.isDestroyed || input.isDestroyed || props.visible === false) return
-      setChrome(anchor.height - input.height)
-    })
-  // The home prompt (no session) takes the home.prompt_* heights, falling back to prompt.*.
-  const offered = useContext(PromptSpace)
-  const rows = createMemo(() => {
-    const space = offered()
-    return TuiLayout.promptRows({
-      min: (props.sessionID ? undefined : tuiConfig.home?.prompt_min_height) ?? tuiConfig.prompt?.min_height,
-      max: (props.sessionID ? undefined : tuiConfig.home?.prompt_max_height) ?? tuiConfig.prompt?.max_height,
-      terminalHeight: dimensions().height,
-      space: space === undefined ? undefined : space - chrome(),
-      keep: props.sessionID ? TuiLayout.Session.transcriptMinRows : 0,
-    })
-  })
   // A click on a paste placeholder opens its text; the press has already put the caret there.
   const pasteClick = onClick(() => {
     if (!disabled()) openPaste()
@@ -3645,10 +3891,24 @@ export function Prompt(props: PromptProps) {
 
   return (
     <>
+      {/* Hidden, not removed, where it does not fit: it keeps its place in the text and its undo. */}
+      <Show when={!props.sessionID && tuiConfig.home?.session_title}>
+        <SessionTitleField
+          state={sessionTitle}
+          visible={titleShown()}
+          disabled={disabled()}
+          suspended={dialog.stack.length > 0}
+          onFocus={() => setWritingTitle(true)}
+          onLeave={() => setWritingTitle(false)}
+          ref={setTitleField}
+        />
+      </Show>
       <box
         ref={(r: BoxRenderable) => (anchor = r)}
         visible={props.visible !== false}
         width="100%"
+        // Squeezed by the title above it, the prompt would measure too small to tell that the title has to go.
+        flexShrink={titleShown() ? 0 : 1}
         onSizeChange={measureChrome}
       >
         <PromptFrame color={borderHighlight()}>
@@ -3670,6 +3930,7 @@ export function Prompt(props: PromptProps) {
               if (edited || !(startupDraft() || startupTaken)) auto()?.onInput(value)
               syncExtmarksWithPromptParts()
               setCursorVersion((value) => value + 1)
+              measureChrome()
               observeUndo()
             }}
             onCursorChange={() => {
@@ -3770,6 +4031,7 @@ export function Prompt(props: PromptProps) {
                 r[method] = () => typing.capture(original)
               }
               r.on(RenderableEvents.FOCUSED, typingFocus)
+              r.on(RenderableEvents.FOCUSED, () => setWritingTitle(false))
               r.on(RenderableEvents.BLURRED, typingFocus)
               Object.assign(r, {
                 getClipboardText: (text: string) => expandPastedTextPlaceholders(text, store.prompt.parts),
@@ -4104,6 +4366,28 @@ export function Prompt(props: PromptProps) {
                 />
               </box>
             </Match>
+            <Match when={leftRunning.visible()}>
+              {/* Only the hint stops anything: a click on the text opens it whole. */}
+              <box flexDirection="row" gap={TuiLayout.Prompt.statusGap} paddingLeft={3} flexGrow={1} flexShrink={1}>
+                <StatusMessage
+                  title="Still running in the background"
+                  text={leftRunningText(leftRunning.calls())}
+                  fg={theme.warning}
+                />
+                <Show
+                  when={!leftRunning.stopping()}
+                  fallback={
+                    <text fg={theme.warning} flexShrink={0} wrapMode="none">
+                      stopping…
+                    </text>
+                  }
+                >
+                  <text fg={theme.text} flexShrink={0} wrapMode="none" {...onClick(() => leftRunning.stop())}>
+                    esc <span style={{ fg: theme.textMuted }}>once more stops {leftRunning.calls().length === 1 ? "it" : "them"}</span>
+                  </text>
+                </Show>
+              </box>
+            </Match>
             <Match when={approvedRunning()}>
               {/* No "esc interrupt": the model is idle, and this line only says the owner is running an action. */}
               <box flexDirection="row" paddingLeft={3} flexGrow={1} flexShrink={1}>
@@ -4116,7 +4400,13 @@ export function Prompt(props: PromptProps) {
               </box>
             </Match>
             <Match when={!props.sessionID && startupNotice()}>
-              <box flexDirection="row" flexShrink={1} marginLeft={TuiLayout.Prompt.statusInset}>
+              {/* A refused Enter keeps the cells its short form needs; the hints beside it give way. */}
+              <box
+                flexDirection="row"
+                flexShrink={1}
+                minWidth={startupNotice()?.type === "queued" || startupNotice()?.type === "reading" ? undefined : TuiLayout.startupNoticeShort(TuiLayout.StartupNotice.interrupted).length}
+                marginLeft={TuiLayout.Prompt.statusInset}
+              >
                 {startupNoticeView()}
               </box>
             </Match>
@@ -4263,6 +4553,12 @@ export function Prompt(props: PromptProps) {
             </box>
           </Show>
         </box>
+        {/* The retry error takes the whole row above, and what became of an Enter must not wait for it to end. */}
+        <Show when={props.sessionID && startupNotice() && status().type === "retry"}>
+          <box flexDirection="row" flexShrink={0} marginLeft={TuiLayout.Prompt.statusInset}>
+            {startupNoticeView()}
+          </box>
+        </Show>
       </box>
       <Autocomplete
         sessionID={props.sessionID}
@@ -4286,6 +4582,7 @@ export function Prompt(props: PromptProps) {
         agentStyleId={agentStyleId}
         promptPartTypeId={() => promptPartTypeId}
         holdCommand={holdCommand}
+        refusesCommand={startupUnconfirmed}
       />
     </>
   )

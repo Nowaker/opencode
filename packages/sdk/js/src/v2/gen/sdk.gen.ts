@@ -16,6 +16,7 @@ import type {
   AuthSetErrors,
   AuthSetResponses,
   AutoSwitchMutation,
+  BackgroundWake,
   CommandListErrors,
   CommandListResponses,
   Config as Config3,
@@ -33,6 +34,12 @@ import type {
   ExactAbortPayload,
   ExperimentalBackgroundCancelErrors,
   ExperimentalBackgroundCancelResponses,
+  ExperimentalBackgroundChangedErrors,
+  ExperimentalBackgroundChangedResponses,
+  ExperimentalBackgroundListErrors,
+  ExperimentalBackgroundListResponses,
+  ExperimentalBackgroundWakeErrors,
+  ExperimentalBackgroundWakeResponses,
   ExperimentalCapabilitiesGetErrors,
   ExperimentalCapabilitiesGetResponses,
   ExperimentalConsoleGetErrors,
@@ -50,6 +57,10 @@ import type {
   ExperimentalSessionBackgroundResponses,
   ExperimentalSessionListErrors,
   ExperimentalSessionListResponses,
+  ExperimentalSessionRunningErrors,
+  ExperimentalSessionRunningResponses,
+  ExperimentalSessionStopLeftErrors,
+  ExperimentalSessionStopLeftResponses,
   ExperimentalWorkspaceAdapterListErrors,
   ExperimentalWorkspaceAdapterListResponses,
   ExperimentalWorkspaceCreateErrors,
@@ -266,6 +277,10 @@ import type {
   SessionStatusResponses,
   SessionSummarizeErrors,
   SessionSummarizeResponses,
+  SessionTitleGenerateErrors,
+  SessionTitleGenerateResponses,
+  SessionTitleModelErrors,
+  SessionTitleModelResponses,
   SessionTodoErrors,
   SessionTodoResponses,
   SessionUnpauseErrors,
@@ -941,9 +956,211 @@ export class Session extends HeyApiClient {
       ...params,
     })
   }
+
+  /**
+   * List background work
+   *
+   * The bash commands and other tool calls a session runs in the background, oldest first, then the subagents that work for it in the background. What else plugins run comes last, such as monitors and subagents that wait in a queue. Ask after an abort what still runs.
+   */
+  public running<ThrowOnError extends boolean = false>(
+    parameters: {
+      sessionID: string
+      directory?: string
+      workspace?: string
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "path", key: "sessionID" },
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).get<
+      ExperimentalSessionRunningResponses,
+      ExperimentalSessionRunningErrors,
+      ThrowOnError
+    >({
+      url: "/experimental/session/{sessionID}/background/running",
+      ...options,
+      ...params,
+    })
+  }
+
+  /**
+   * Stop what a stopped turn left running
+   *
+   * Stop the calls that moved to the background by themselves during the turn a person then stopped (`leftByStop`). Work somebody put in the background on purpose goes on, and once another turn has begun nothing is stopped. With `calls`, stop exactly those instead, whoever put them in the background; a subagent stops together with those it launched, and what a plugin runs is stopped by that plugin.
+   */
+  public stopLeft<ThrowOnError extends boolean = false>(
+    parameters: {
+      sessionID: string
+      directory?: string
+      workspace?: string
+      calls?: Array<
+        | string
+        | {
+            id: string
+            run?: string
+          }
+      >
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "path", key: "sessionID" },
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+            { in: "body", key: "calls" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).post<
+      ExperimentalSessionStopLeftResponses,
+      ExperimentalSessionStopLeftErrors,
+      ThrowOnError
+    >({
+      url: "/experimental/session/{sessionID}/background/stop",
+      ...options,
+      ...params,
+      headers: {
+        "Content-Type": "application/json",
+        ...options?.headers,
+        ...params.headers,
+      },
+    })
+  }
 }
 
 export class Background extends HeyApiClient {
+  /**
+   * List background items
+   *
+   * List what runs for a session outside its turn: its own background commands and whatever plugins run, such as subagents and monitors. An ended item is listed until the model has read its result.
+   */
+  public list<ThrowOnError extends boolean = false>(
+    parameters: {
+      sessionID: string
+      directory?: string
+      workspace?: string
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "path", key: "sessionID" },
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).get<
+      ExperimentalBackgroundListResponses,
+      ExperimentalBackgroundListErrors,
+      ThrowOnError
+    >({
+      url: "/experimental/session/{sessionID}/background",
+      ...options,
+      ...params,
+    })
+  }
+
+  /**
+   * Report changed background items
+   *
+   * For the plugin that runs background items: publish session.background.changed, so viewers list the session's items again.
+   */
+  public changed<ThrowOnError extends boolean = false>(
+    parameters: {
+      sessionID: string
+      directory?: string
+      workspace?: string
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "path", key: "sessionID" },
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).post<
+      ExperimentalBackgroundChangedResponses,
+      ExperimentalBackgroundChangedErrors,
+      ThrowOnError
+    >({
+      url: "/experimental/session/{sessionID}/background/changed",
+      ...options,
+      ...params,
+    })
+  }
+
+  /**
+   * Switch what a background item's result does
+   *
+   * Choose whether an item's result starts a turn or is read with the next message. Answers with what will really happen; late is true when the result had already started a turn or been read. Switching a result that is already stored to start a turn starts it now. Fails with 404 when nobody delivers a result for the item, and with 409 when a stored result cannot start a turn because the session is paused or archived.
+   */
+  public wake<ThrowOnError extends boolean = false>(
+    parameters: {
+      sessionID: string
+      itemID: string
+      directory?: string
+      workspace?: string
+      wake?: BackgroundWake
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "path", key: "sessionID" },
+            { in: "path", key: "itemID" },
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+            { in: "body", key: "wake" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).post<
+      ExperimentalBackgroundWakeResponses,
+      ExperimentalBackgroundWakeErrors,
+      ThrowOnError
+    >({
+      url: "/experimental/session/{sessionID}/background/{itemID}/wake",
+      ...options,
+      ...params,
+      headers: {
+        "Content-Type": "application/json",
+        ...options?.headers,
+        ...params.headers,
+      },
+    })
+  }
+
   /**
    * Cancel a background job
    *
@@ -4035,6 +4252,10 @@ export class Session2 extends HeyApiClient {
       }
       permission?: PermissionRuleset
       workspaceID?: string
+      titleModel?: {
+        providerID: string
+        modelID: string
+      }
     },
     options?: Options<never, ThrowOnError>,
   ) {
@@ -4052,6 +4273,7 @@ export class Session2 extends HeyApiClient {
             { in: "body", key: "metadata" },
             { in: "body", key: "permission" },
             { in: "body", key: "workspaceID" },
+            { in: "body", key: "titleModel" },
           ],
         },
       ],
@@ -5260,7 +5482,7 @@ export class Session2 extends HeyApiClient {
   /**
    * Unpause session
    *
-   * Run the deferred tool calls in order through the normal permission path, then continue the turn with no new user message and answer the prompts held while paused. With expectedPauseAt or expectedPauseSource, the archive check, pause clear, and turn admission share one write transaction. A selection rewrite shares that transaction unless a step is still streaming; then the selection applies only to a continuation after commit. A changed or missing pause, stale history, or a session archived before admission returns 409 PauseChangedError without changing the pause or starting the turn. Without either expectation, unpause is unchanged.
+   * Run the deferred tool calls in order through the normal permission path, then continue the turn with no new user message and answer the prompts held while paused. With expectedPauseAt or expectedPauseSource, the archive check, pause clear, and turn admission share one write transaction. A selection rewrite shares that transaction unless a step is still streaming; then the selection applies only to a continuation after commit. A changed or missing pause, stale history, or a session archived before admission returns 409 PauseChangedError without changing the pause or starting the turn. Without either expectation, unpause returns 409 PauseChangedError only when it has a selection and the history kept changing while it was read; the pause then stays.
    */
   public unpause<ThrowOnError extends boolean = false>(
     parameters: {
@@ -5314,7 +5536,7 @@ export class Session2 extends HeyApiClient {
   /**
    * Discard deferred tool calls
    *
-   * Give every tool call a pause deferred the result 'not run: discarded by /discard' instead of running it. The session stays paused. Fails with 409 while the paused step is still running. Optional expectedPauseAt and expectedPauseSource are checked atomically before changes; a changed or missing pause returns 409 PauseChangedError without changing state or tool parts.
+   * Give every tool call a pause deferred the result 'not run: discarded by /discard' instead of running it. The session stays paused. Fails with 409 while the paused step is still running. Optional expectedPauseAt and expectedPauseSource are checked atomically before changes; a changed or missing pause, or a history that kept changing while it was read, returns 409 PauseChangedError without changing state or tool parts.
    */
   public discard<ThrowOnError extends boolean = false>(
     parameters: {
@@ -5438,6 +5660,93 @@ export class Part extends HeyApiClient {
     )
     return (options?.client ?? this.client).patch<PartUpdateResponses, PartUpdateErrors, ThrowOnError>({
       url: "/session/{sessionID}/message/{messageID}/part/{partID}",
+      ...options,
+      ...params,
+      headers: {
+        "Content-Type": "application/json",
+        ...options?.headers,
+        ...params.headers,
+      },
+    })
+  }
+}
+
+export class SessionTitle extends HeyApiClient {
+  /**
+   * Get the model that writes session titles
+   *
+   * The model that names a session whose first prompt goes to providerID/modelID (the default model when omitted). Null when titles are not generated because the title agent is disabled.
+   */
+  public model<ThrowOnError extends boolean = false>(
+    parameters?: {
+      directory?: string
+      workspace?: string
+      providerID?: string
+      modelID?: string
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+            { in: "query", key: "providerID" },
+            { in: "query", key: "modelID" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).get<SessionTitleModelResponses, SessionTitleModelErrors, ThrowOnError>({
+      url: "/session-title/model",
+      ...options,
+      ...params,
+    })
+  }
+
+  /**
+   * Generate a session title
+   *
+   * Generate a title from a prompt that has not been sent, without creating a session. Closing the request cancels it.
+   */
+  public generate<ThrowOnError extends boolean = false>(
+    parameters?: {
+      directory?: string
+      workspace?: string
+      text?: string
+      model?: {
+        providerID: string
+        modelID: string
+      }
+      titleModel?: {
+        providerID: string
+        modelID: string
+      }
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+            { in: "body", key: "text" },
+            { in: "body", key: "model" },
+            { in: "body", key: "titleModel" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).post<
+      SessionTitleGenerateResponses,
+      SessionTitleGenerateErrors,
+      ThrowOnError
+    >({
+      url: "/session-title/generate",
       ...options,
       ...params,
       headers: {
@@ -8245,6 +8554,11 @@ export class OpencodeClient extends HeyApiClient {
   private _part?: Part
   get part(): Part {
     return (this._part ??= new Part({ client: this.client }))
+  }
+
+  private _sessionTitle?: SessionTitle
+  get sessionTitle(): SessionTitle {
+    return (this._sessionTitle ??= new SessionTitle({ client: this.client }))
   }
 
   private _sync?: Sync

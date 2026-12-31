@@ -1,6 +1,6 @@
 import path from "path"
 import { describe, expect } from "bun:test"
-import { Effect, Layer } from "effect"
+import { Deferred, Effect, Layer } from "effect"
 import { Catalog } from "@opencode-ai/core/catalog"
 import { Integration } from "@opencode-ai/core/integration"
 import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
@@ -31,6 +31,9 @@ describe("ModelsDevPlugin", () => {
     Effect.gen(function* () {
       const integrations = yield* Integration.Service
       const catalog = yield* Catalog.Service
+      const events = yield* EventV2.Service
+      const refreshed = yield* Deferred.make<void>()
+      const source = { name: "GPT-5.4" }
       const models = ModelsDev.Service.of({
         get: () =>
           Effect.succeed({
@@ -43,7 +46,7 @@ describe("ModelsDevPlugin", () => {
               models: {
                 "gpt-5.4": {
                   id: "gpt-5.4",
-                  name: "GPT-5.4",
+                  name: source.name,
                   family: "gpt",
                   release_date: "2026-01-01",
                   attachment: false,
@@ -84,7 +87,10 @@ describe("ModelsDevPlugin", () => {
 
       yield* ModelsDevPlugin.effect(
         host({
-          catalog: catalogHost(catalog),
+          catalog: {
+            ...catalogHost(catalog),
+            reload: () => catalog.reload().pipe(Effect.andThen(Deferred.succeed(refreshed, undefined)), Effect.asVoid),
+          },
           integration: integrationHost(integrations),
         }),
       ).pipe(Effect.provideService(ModelsDev.Service, models))
@@ -110,17 +116,19 @@ describe("ModelsDevPlugin", () => {
         { input: 5, output: 30, cache: { read: 0.5, write: 0 } },
         {
           tier: { type: "context", size: 272_000 },
-          input: 3,
-          output: 18,
-          cache: { read: 0.25, write: 0 },
-        },
-        {
-          tier: { type: "context", size: 200_000 },
-          input: 5,
-          output: 22.5,
+          input: 6,
+          output: 36,
           cache: { read: 0.5, write: 0 },
         },
       ])
+      expect(base?.cost.map((item) => item.tier?.size)).toEqual([undefined, 272_000])
+
+      const original = yield* catalog.snapshot()
+      expect(original.models.map((model) => model.name)).toEqual(["GPT-5.4", "GPT-5.4 Fast"])
+      source.name = "Refreshed"
+      yield* events.publish(ModelsDev.Event.Refreshed, {})
+      yield* Deferred.await(refreshed)
+      expect((yield* catalog.snapshot()).models.map((model) => model.name)).toEqual(["Refreshed", "Refreshed Fast"])
     }),
   )
 

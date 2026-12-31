@@ -116,7 +116,7 @@ How is auth handled in @packages/functions/src/api/index.ts?
 
 The content of the file is added to the conversation automatically.
 
-Configured [references](/docs/references) also appear in `@` autocomplete. Type `@alias` to add the reference root as context, or type `@alias/` to autocomplete files inside that reference.
+Configured [references](/docs/references) also appear in `@` autocomplete. Type `@alias` to add the reference root as context, or type `@alias/` to autocomplete files inside that reference. They load the first time you type `@`; until then the menu says **Loading references…**.
 
 ```text "@docs/README.md"
 Compare our setup with @docs/README.md
@@ -391,10 +391,10 @@ Open or close the [delivery provenance](#delivery-provenance) of every prompt in
 
 ### redo
 
-Redo a previously undone message. Only available after using `/undo`.
+Redo a previously undone message. Only available after using `/undo`. It stays available until the next prompt starts a turn. A message that starts none, such as a notice of a background command that ended, changes nothing about it: it is shown below the revert card, and the model reads it with the next prompt. The same goes for what nobody typed, such as the result of a subagent or a message from another session: it waits below the card, and its turn starts after `/redo`, or the model reads it with your next prompt. In a subagent's own session such a message still starts a turn. Reverting that message takes only it and what came after it back. A command that runs a tool or shell lines itself ends the undo before it runs, because a redo could overwrite what it changed.
 
 :::tip
-If the undo reverted files, they are restored too, to how they were at the undo, overwriting any change made since. Such changes are saved first, and [`opencode recover`](/docs/cli#recover) brings them back. When a file cannot be brought back, the redo says so and the undo stays open, so you can fix the cause, such as a full disk, and redo again. An undo that kept the files restores only the messages.
+If the undo reverted files, they are restored too, to how they were at the undo, overwriting any change made since. Such changes are saved first, and [`opencode recover`](/docs/cli#recover) brings them back. When a file cannot be brought back, the redo says so and the undo stays open, so you can fix the cause, such as a full disk, and redo again. Do that before you write a new prompt, which deletes the undone messages for good. If the session is in another folder of the project by then, the redo also restores what the undo changed outside it, but leaves files there that were edited since and names them. An undo that kept the files restores only the messages.
 :::
 
 Internally, this uses Git to manage the file changes. So your project **needs to
@@ -700,8 +700,10 @@ No key is shared between the prompt and conversation scrolling, so each one does
 - `path_display.open_branch` - A click on the branch after the directory, in the sidebar and on the home screen, opens the branch on GitLab, GitHub or wherever its remote is, instead of copying the directory (default: `false`). A message says so when there is no page to open: the remote does not have the branch yet, its host looks like a name from your SSH config, or the checkout is on another branch by now. A host without an ending such as `.com` counts as such a name; an SSH alias that has one is taken for the web host.
 - `datetime_format` - How times and dates are written. See [Date and time format](#date-and-time-format).
 - `tool_output.collapse` - How much of a tool's output shows before **Click to expand**. See [Tool output](#tool-output).
+- `background_activity.show`, `background_activity.max_rows` - The lines between the chat and the prompt that list what runs in the background. See [Background activity](#background-activity).
 - `prompt.min_height`, `prompt.max_height`, `prompt.max_width` - How tall the prompt starts, how tall it grows before it scrolls, and how wide the home screen prompt is. See [Prompt size](#prompt-size).
 - `home.logo`, `home.tips`, `home.prompt_position`, `home.prompt_min_height`, `home.prompt_max_height` - Whether the home screen shows the logo and a tip, where its prompt sits, and how tall that prompt is. See [Home screen](#home-screen).
+- `home.session_title` - Show an optional title field for the new session above the home screen prompt (default: `false`). See [Session title](#session-title).
 - `prompt.paste_summary` - When a paste is replaced by a placeholder such as `[Pasted ~12 lines]`, and what the placeholder says. See [Paste summary](#paste-summary).
 - `prompt.paste_mode` - What pasting text does: `"direct"` (default) puts it in the prompt; `"dialog"` opens the paste dialog first. See [Paste dialog](#paste-dialog).
 - `prompt.undo_depth` - How many steps of prompt edits undo can take back. Defaults to `500`. See [Undo in the prompt](#undo-in-the-prompt).
@@ -929,7 +931,7 @@ The TUI keeps the last 20 of these boxes until it exits; they are not stored wit
 
 The subagent session footer takes the agent from the end of the session title, `(@<agent> subagent)`, so agent names with spaces or dashes show there too; a session without that ending shows `Subagent`.
 
-With `notices.name` set to `"none"`, a notice still reads as a whole sentence: a task card says `Subagent Task — ...`, the subagent footer says `Subagent`, an agent in the next-turn override shows as `Agent changed`, and an auto-switch route that differs only in its agent ends in `with another agent`. A prompt's footer names both agents in full when it would otherwise show the same text twice.
+With `notices.name` set to `"none"`, a notice still reads as a whole sentence: a task card says `Subagent Task — ...`, the subagent footer says `Subagent`, an agent in the next-turn override shows as `Agent changed` (`Another agent than the one asked for`, or `than the session's`, when the engine ran a different one), and an auto-switch route that differs only in its agent ends in `with another agent`. A prompt's footer names both agents in full when it would otherwise show the same text twice.
 
 A click on the agent's name or square in the prompt's row opens the agent list. With `prompt.name` `"none"` and `square` `false` nothing is drawn to click, and the agent list stays one key away: `agent_list` (<kbd>leader a</kbd> by default) opens it and <kbd>tab</kbd> / <kbd>shift+tab</kbd> cycle agents.
 
@@ -1240,6 +1242,33 @@ A heredoc's language comes from the command that consumes it:
 
 A command run through `sudo`, `env`, `timeout`, `ssh`, `docker exec` or `kubectl exec` counts as the command it runs, and `cat <<EOF | psql` counts as `psql`. Otherwise a `#!` line at the top of the body decides. A heredoc whose language is still unknown, or has no parser, keeps the shell's string color.
 
+### Background activity
+
+Between the chat and the prompt, a session lists what runs for it outside its turn: background commands, other tool calls that moved to the background, subagents, and what plugins run, such as monitors. Each takes one line, with its tool, its description or command, how long it has run and when it started. With nothing running, the list takes no space. A narrow terminal drops the start time first, then the description, then the label of the toggle.
+
+The toggle at the end of a line says what happens when the item has a result:
+
+- `● starts turn` - The result starts a turn, or joins the one that is running.
+- `○ queued` - The result starts no turn. The model reads it with your next message.
+
+Click the toggle to switch that item, or press <kbd>ctrl+x</kbd> <kbd>j</kbd> (`background_activity`, `/background`) for the whole list, where <kbd>enter</kbd> switches the selected item. You can switch an item until it finishes and its result is handed over. From then on the toggle is dim, and OpenCode answers a switch with "Too late". A queued result that has reached the session is the exception: set it to `● starts turn` and the turn starts at once. A monitor reports its output in batches, and a switch applies from the next batch on. A finished item stays listed until the model has read its result. A line that ends in `– not reported` has nothing to switch, because no plugin tells the session how that call ends. A subagent started by OpenCode's own `task` tool always starts a turn, so its toggle is dim.
+
+Interrupting a turn with <kbd>esc</kbd> changes the toggle only of calls that had moved to the background by themselves in that turn: they show `○ queued` until you switch them or the next turn begins. A command, subagent or monitor that was put in the background on purpose keeps its toggle.
+
+```json title="tui.json"
+{
+  "background_activity": {
+    "show": true,
+    "max_rows": 4
+  }
+}
+```
+
+- `show` - Show the list (default: `true`).
+- `max_rows` - Lines shown before the rest is counted as `+N more` (default: `4`). What still runs comes before what has finished.
+
+---
+
 ### Prompt size
 
 The prompt starts `prompt.min_height` rows tall, grows with what you type up to `prompt.max_height` rows, and scrolls after that. The home screen prompt uses `home.prompt_min_height` and `home.prompt_max_height` instead where they are set; see [Home screen](#home-screen). It never grows past the screen: on the home screen the logo keeps one row above it, and in a session, whatever `max_height` says, it keeps four rows of the chat where there is room, and always one row to type in. `prompt.max_width` caps the home screen prompt's width; the session prompt always spans the transcript.
@@ -1270,7 +1299,8 @@ The arrow keys and the mouse wheel scroll a prompt taller than its rows. The whe
     "logo": false,
     "tips": false,
     "prompt_position": "bottom",
-    "prompt_min_height": "35%"
+    "prompt_min_height": "35%",
+    "session_title": true
   }
 }
 ```
@@ -1279,6 +1309,18 @@ The arrow keys and the mouse wheel scroll a prompt taller than its rows. The whe
 - `tips` - Show a tip on the home screen. Defaults to `true`. Set here, it decides on every start, and the **Hide tips** / **Show tips** command lasts until OpenCode exits. Left unset, that command is remembered.
 - `prompt_min_height`, `prompt_max_height` - How tall the home screen prompt starts and how tall it grows, the same way `prompt.min_height` and `prompt.max_height` size the session prompt. Each defaults to its `prompt.*` counterpart, so set these to give the home screen a taller prompt than a session, such as `"prompt_min_height": "35%"`.
 - `prompt_position` - Where the prompt sits. `"middle"` (default) centers it. `"top"` puts it at the top, so it grows down as you type; `"bottom"` puts it on the footer, so it grows up. The logo stays directly above the prompt. The tip sits below the prompt, except with `"bottom"`, where it moves above the logo so nothing sits between the prompt and the footer.
+- `session_title` - Show a field for the new session's title above the prompt. Defaults to `false`. See [Session title](#session-title).
+
+### Session title
+
+With `home.session_title` set to `true`, the home screen has an optional title field above the prompt. A session you give a title there keeps it: OpenCode generates none for it, not after a compaction either, and a fork is named after it. Leave the field empty and OpenCode generates a title after the first prompt, as it does without the field.
+
+Click the field or press <kbd>ctrl+r</kbd> (`session_rename`) to type in it. <kbd>enter</kbd>, <kbd>down</kbd> and <kbd>esc</kbd> go back to the prompt and keep the title; <kbd>ctrl+c</kbd> clears it. <kbd>tab</kbd> steps to the model and to **Generate now**, and <kbd>enter</kbd> then opens or presses it.
+
+- The model at the right end is the one that writes the title, named per `model_label`: the `title` agent's model if you set one, else `small_model`, else a small model of the prompt's provider, else the prompt's own model. Click it to pick another one for this title only. **Make default** (<kbd>ctrl+g</kbd>, `model_title_default`) saves the highlighted model as `agent.title.model` in your global `opencode.json`, for every later title. That reloads the configuration, which would stop a running turn, so it does nothing while a session is working.
+- **Generate now** writes a title from the prompt as it is, before you send it. While it works, the button says **Cancel**, and <kbd>esc</kbd> in the field cancels too. If you type a title meanwhile, yours stays. If it fails, the field says why.
+
+The model and the button are missing when the `title` agent is disabled. The field takes two rows. On a small terminal the logo gives way first; where the field would still cost the prompt a row, it hides, and its text comes back with it.
 
 ### Subagent screen
 
@@ -1457,7 +1499,7 @@ OpenCode paints its home screen, with a working prompt, as soon as you run `open
 
 Opening an existing session with `--session` or `--continue` shows the session screen the same way: the prompt at the bottom, a loading line in the transcript, and the sidebar (when the terminal is wide enough) with the session's last known title, or its ID until it has one. With `--continue` the session is not known until OpenCode loads, so the title appears then.
 
-The agent, model, variant and colors come from the previous run in the same directory, or in the same session. If you press Enter before OpenCode has loaded, the line below the prompt reads "OpenCode still loading, will submit shortly" and the prompt is sent once loading finishes. If the agent, model or variant that loads differs from the one shown, the prompt is not sent and the line reads "Not submitted: agent/model/variant changed". On the first run in a directory there is no agent or model to show yet, so the line reads "Not submitted: check the agent and model". Press Enter again to send it. Escape takes back an Enter that is still waiting. If a permission or question takes the place of the prompt while an Enter is waiting, the text comes back afterwards and the line reads "Not submitted: press Enter to send it". Text that ends up in another prompt than the one it was typed for, for example because the session could not be loaded, is not sent either: the line reads "Typed for another session, not submitted", and Enter sends it where it is now. If Vibeterm hands over a draft with an agent, model or variant that is not available, the line reads "Agent/model you chose is not available here", and the prompt stays on the agent and model it shows. That line stays while you type, until the prompt is sent.
+The agent, model, variant and colors come from the previous run in the same directory, or in the same session. If you press Enter before OpenCode has loaded, the line below the prompt reads "OpenCode still loading, will submit shortly" and the prompt is sent once loading finishes. If the agent, model or variant that loads differs from the one shown, the prompt is not sent and the line reads "Not submitted: agent/model/variant changed". On the first run in a directory there is no agent or model to show yet, so the line reads "Not submitted: check the agent and model". Press Enter again to send it. Escape takes back an Enter that is still waiting. If a permission or question takes the place of the prompt while an Enter is waiting, the text comes back afterwards and the line reads "Not submitted: press Enter to send it". Text that ends up in another prompt than the one it was typed for, for example because the session could not be loaded, is not sent either: the line reads "Typed for another session, not submitted", and Enter sends it where it is now. If Vibeterm hands over a draft with an agent, model or variant that is not available, the line reads "Agent/model you chose is not available here", and the prompt stays on the agent and model it shows. That line stays while you type, until the prompt is sent. While Vibeterm may still hand over a newer text than the draft you see, Enter does not send it and the line reads "Not submitted: newer text may be in Drafts". When the last text arrives and Enter was not pressed for it, the line reads "Not submitted: press Enter to send it". Where the row is too narrow for the whole line, it reads "Not submitted". The line also reads "Not submitted: newer text may be in Drafts" if the last text does not come, or could not be put into the prompt. Enter then sends what you see, so look under Drafts in Vibeterm first: it keeps the full text there.
 
 A slash command typed before OpenCode has loaded runs once it has, without opening the command list. If the project's commands do not arrive, the line reads "Not submitted: commands did not load", and Enter tries again. A name that is no command there is not sent either: the line reads "Not run: no such command here" until you edit it. The same goes for Enter in the `/` list while the project's commands are still loading, unless what you typed is the full name of one of OpenCode's own commands or you moved to an entry yourself. Once they have loaded, the command that was highlighted when you pressed Enter is taken if it is still the best match, and as usual the name of a project command is filled in rather than run. A command name typed in full always wins over a closer-looking match. A draft that carries its own prompt options, such as a priority, does not run a command: the line reads "Not run: commands can't take prompt options" and the draft stays as it was.
 

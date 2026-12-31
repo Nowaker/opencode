@@ -7,11 +7,13 @@ import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { Global } from "@opencode-ai/core/global"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
 import { eq, sql } from "drizzle-orm"
+import { disposeInstance } from "@/effect/instance-registry"
 import { EventV2Bridge } from "@/event-v2-bridge"
+import { parseProvenanceBlock } from "@opencode-ai/tui/util/vibeterm-provenance"
 import { describe, expect, spyOn, test } from "bun:test"
 import { APICallError } from "ai"
 import { LLMEvent } from "@opencode-ai/llm"
-import { Cause, Clock, Deferred, Duration, Effect, Exit, Fiber, Layer, Schema, Stream } from "effect"
+import { Cause, Clock, Deferred, Duration, Effect, Exit, Fiber, Layer, Option, Schema, Stream } from "effect"
 import { TestClock } from "effect/testing"
 import type { ModelMessage } from "ai"
 import { ChildProcessSpawner } from "effect/unstable/process"
@@ -46,6 +48,8 @@ import { LLM } from "../../src/session/llm"
 import { MessageV2 } from "../../src/session/message-v2"
 import { FSUtil } from "@opencode-ai/core/fs-util"
 import { SessionCompaction } from "../../src/session/compaction"
+import { LiveEvents } from "../../src/session/live-events"
+import { MovedPromptAliases } from "../../src/session/moved-prompt-aliases"
 import { SessionPause } from "../../src/session/pause"
 import { pendingCompactions } from "../../src/session/compaction-continuation"
 import { SessionAbort } from "../../src/session/abort"
@@ -57,13 +61,17 @@ import { SessionRevert } from "../../src/session/revert"
 import { SessionRunState } from "../../src/session/run-state"
 import { MessageID, PartID, SessionID } from "../../src/session/schema"
 import { SessionStatus } from "../../src/session/status"
+import { ToolBackground } from "../../src/tool/background"
+import { TuiEvent } from "../../src/server/tui-event"
 import { SessionV2 } from "@opencode-ai/core/session"
+import { ShellBackgroundEvent } from "@opencode-ai/schema/shell-background-event"
 import { SessionExecution } from "@opencode-ai/core/session/execution"
 import { Skill } from "../../src/skill"
 import { SystemPrompt } from "../../src/session/system"
 import { Shell } from "@opencode-ai/core/shell"
 import { Snapshot } from "../../src/snapshot"
 import { ToolRegistry } from "@/tool/registry"
+import type { ToolContext, ToolResult } from "@opencode-ai/plugin/tool"
 import { Truncate } from "@/tool/truncate"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { Npm } from "@opencode-ai/core/npm"
@@ -188,6 +196,7 @@ const blockingProcessor = Layer.succeed(
   SessionProcessor.Service.of({
     create: () => Effect.sync(() => processorCreateStarted.shift()?.()).pipe(Effect.andThen(Effect.never)),
     settle: () => Effect.void,
+    discardSnapshots: () => Effect.void,
   }),
 )
 
@@ -216,6 +225,7 @@ const promptRoot = LayerNode.group([
   SessionPause.node,
   SessionStatus.node,
   SessionRunState.node,
+  LiveEvents.node,
   Database.node,
   EventV2Bridge.node,
   Question.node,
@@ -1894,10 +1904,11 @@ const heldTurn = Effect.fn("test.heldTurn")(function* (
   const turnID = MessageID.ascending()
   const turn = yield* prompt.prompt(queuedPrompt(chat.id, turnID, "work")).pipe(Effect.forkChild)
   yield* llm.wait(1)
-  const command = Effect.fn("test.command")(function* (model = ref) {
+  // One with a name also asks for a summary of its output, in a message of its own.
+  const command = Effect.fn("test.command")(function* (model = ref, name: string | undefined = "inspect") {
     const messageID = MessageID.ascending()
     const fiber = yield* prompt.prompt({ sessionID: chat.id, messageID, agent: "build", model: ref,
-      parts: [{ type: "subtask", agent: "general", description: "inspect", command: "inspect", prompt: "look into the cache key path", model }],
+      parts: [{ type: "subtask", agent: "general", description: "inspect", ...(name && { command: name }), prompt: "look into the cache key path", model }],
     }).pipe(Effect.forkChild)
     yield* pollWithTimeout(sessions.messages({ sessionID: chat.id }).pipe(Effect.map((messages) =>
       messages.some(({ info }) => info.id === messageID) ? true : undefined)), "the subtask command was never stored")
@@ -1942,7 +1953,7 @@ for (const order of [["subtask", "compact"], ["compact", "subtask"]] as const) {
 it.instance("a subtask command stored before a /compact whose summary fails still runs once, and neither is tried again", () =>
   Effect.gen(function* () {
     const { llm, turn, command, compact, release, messages } = yield* heldTurn()
-    yield* llm.pushMatch(isSummaryHit, httpError(400, { error: { message: "summary refused" } }))
+    for (let i = 0; i < 4; i++) yield* llm.pushMatch(isSummaryHit, httpError(400, { error: { message: "summary refused" } }))
     for (const n of [1, 2, 3, 4, 5]) yield* llm.textMatch(notSummaryHit, `reply ${n}`)
     const stored = yield* command()
     yield* compact
@@ -1951,7 +1962,9 @@ it.instance("a subtask command stored before a /compact whose summary fails stil
     const answer = yield* awaitWithTimeout(Fiber.join(stored.fiber), "the subtask command's caller got no answer", "20 seconds")
     const all = yield* messages
     expect(subtaskSteps(all).map((step) => step.parentID)).toEqual([stored.messageID])
-    expect((yield* llm.hits).filter(isSummaryHit)).toHaveLength(1)
+    // The two tries of one compaction.
+    expect((yield* llm.hits).filter(isSummaryHit)).toHaveLength(2)
+    expect(all.filter(({ info }) => info.role === "assistant" && info.summary)).toHaveLength(1)
     expect(answer.info.role).toBe("assistant")
     expect(MessageV2.isAfter(answer.info, subtaskSteps(all)[0])).toBe(true)
   }),
@@ -2127,7 +2140,7 @@ it.instance("a command stored during a step refused as too large runs once, and 
     const refuse = yield* Deferred.make<void>()
     yield* Effect.addFinalizer(() => Deferred.succeed(refuse, undefined))
     yield* llm.pushMatch(notSummaryHit, httpError(413, tooLarge, deferredAsPromise(refuse)))
-    yield* llm.pushMatch(isSummaryHit, httpError(413, tooLarge))
+    yield* llm.pushMatch(isSummaryHit, httpError(401, loggedOut))
     for (const n of [1, 2, 3, 4, 5]) yield* llm.textMatch(notSummaryHit, `reply ${n}`)
     yield* release
     yield* llm.wait(2)
@@ -2148,41 +2161,85 @@ it.instance("a command stored during a step refused as too large runs once, and 
   30_000,
 )
 
-// ESC before a stored command started: the command does what a prompt queued beside it does. Neither runs then, both callers
-// get the stopped run's result, and the next run takes both up: the command runs once, and the prompt is read.
-it.instance("a subtask command that had not started when ESC came waits like a queued prompt, and the next run runs it once", () =>
+it.instance("a command stored during a step refused as too large runs once, and the refused prompt waits for the unpause when no summary can be written", () =>
   Effect.gen(function* () {
-    const makeRunner = spyOn(Runner, "make")
-    const { llm, prompt, chat, turn, command, messages, runner } = yield* heldTurn().pipe(
-      Effect.map((held) => {
-        const made = makeRunner.mock.results[0]
-        if (made?.type !== "return") throw new Error("the held turn did not create a runner")
-        return { ...held, runner: made.value }
-      }),
-      Effect.ensuring(Effect.sync(() => makeRunner.mockRestore())),
-    )
-    const stored = yield* command()
-    const queued = yield* prompt.prompt(queuedPrompt(chat.id, MessageID.ascending(), "the queued prompt")).pipe(Effect.forkChild)
-    // A caller that joins only after the ESC would start a run of its own.
-    yield* pollWithTimeout(Effect.sync(() => runner.state._tag === "Running" && runner.state.run.again.length === 2 ? true : undefined),
-      "the command's and the queued prompt's callers never joined the held turn")
-    yield* prompt.cancel(chat.id, { requester: "tui", endsTurn: true })
-    yield* awaitWithTimeout(Fiber.await(turn), "the stopped turn never returned", "10 seconds")
-    const stopped = [
-      yield* awaitWithTimeout(Fiber.await(stored.fiber), "the command's caller never returned", "10 seconds"),
-      yield* awaitWithTimeout(Fiber.await(queued), "the queued prompt's caller never returned", "10 seconds"),
-    ]
-    expect(stopped.map((exit) => Exit.isSuccess(exit))).toEqual([true, true])
-    expect(subtaskSteps(yield* messages)).toHaveLength(0)
-    expect((yield* llm.hits).some((hit) => JSON.stringify(hit.body).includes("the queued prompt"))).toBe(false)
+    const { llm, prompt, chat, turn, turnID, command, release, messages } = yield* heldTurn()
+    const refuse = yield* Deferred.make<void>()
+    yield* Effect.addFinalizer(() => Deferred.succeed(refuse, undefined))
+    yield* llm.pushMatch(notSummaryHit, httpError(413, tooLarge, deferredAsPromise(refuse)))
+    for (let i = 0; i < 2; i++) yield* llm.pushMatch(isSummaryHit, httpError(413, tooLarge))
     for (const n of [1, 2, 3, 4, 5]) yield* llm.textMatch(notSummaryHit, `reply ${n}`)
-    yield* awaitWithTimeout(prompt.prompt(typedInput(chat.id, "the next prompt")), "the next prompt was never answered", "20 seconds")
-    expect(subtaskSteps(yield* messages).map((step) => step.parentID)).toEqual([stored.messageID])
-    expect((yield* llm.hits).some((hit) => JSON.stringify(hit.body).includes("the queued prompt"))).toBe(true)
+    yield* release
+    yield* llm.wait(2)
+    const stored = yield* command()
+    yield* Deferred.succeed(refuse, undefined)
+    yield* waitForPause(chat.id)
+    yield* awaitWithTimeout(Fiber.await(turn), "the paused turn's caller never returned", "20 seconds")
+    yield* awaitWithTimeout(Fiber.await(stored.fiber), "the command's caller never returned", "20 seconds")
+    expect((yield* llm.hits).filter(isSummaryHit)).toHaveLength(2)
+    const before = yield* llm.calls
+
+    yield* llm.pushMatch(isSummaryHit, reply().text("the summary").stop())
+    yield* prompt.unpause({ sessionID: chat.id })
+    yield* pollWithTimeout(messages.pipe(Effect.map((all) => {
+      const summary = all.find(({ info }) => info.role === "assistant" && info.summary && info.finish === "stop")
+      return summary && all.some(({ info }) => info.role === "assistant" && !info.summary && info.finish === "stop" && MessageV2.isAfter(info, summary.info)) || undefined
+    })), "the turn was never answered after the unpause", "20 seconds")
+    const all = yield* messages
+    expect(subtaskSteps(all).map((step) => step.parentID)).toEqual([stored.messageID])
+    expect(all.some(({ info }) => info.id === turnID)).toBe(true)
+    // The summary that failed says why it did. The refused prompt has no error.
+    expect(all.flatMap(({ info }) => (info.role === "assistant" && info.error ? [info.summary] : []))).toEqual([true])
+    const sent = (yield* llm.hits).slice(before)
+    expect(sent.map(isSummaryHit)).toEqual([true, false])
+    // The first reply was the command's result, which the turn goes on with.
+    expect(JSON.stringify(sent[1]?.body)).toContain("reply 1")
+    expect(occurrences(JSON.stringify(sent[1]?.body), goOn)).toBe(1)
   }),
   { git: true },
   30_000,
 )
+
+// ESC before a stored command started: the command does what a prompt queued beside it does. Neither runs then, both callers
+// get the stopped run's result, and the next run takes both up: the command runs once, and the prompt is read. A wake is such a run too.
+for (const [name, next] of [
+  ["a person's prompt", "the next prompt"],
+  ["a machine wake", "the next prompt <!-- OMO_INTERNAL_INITIATOR -->"],
+] as const) {
+  it.instance(`a subtask command that had not started when ESC came waits like a queued prompt, and the run ${name} starts runs it once`, () =>
+    Effect.gen(function* () {
+      const makeRunner = spyOn(Runner, "make")
+      const { llm, prompt, chat, turn, command, messages, runner } = yield* heldTurn().pipe(
+        Effect.map((held) => {
+          const made = makeRunner.mock.results[0]
+          if (made?.type !== "return") throw new Error("the held turn did not create a runner")
+          return { ...held, runner: made.value }
+        }),
+        Effect.ensuring(Effect.sync(() => makeRunner.mockRestore())),
+      )
+      const stored = yield* command()
+      const queued = yield* prompt.prompt(queuedPrompt(chat.id, MessageID.ascending(), "the queued prompt")).pipe(Effect.forkChild)
+      // A caller that joins only after the ESC would start a run of its own.
+      yield* pollWithTimeout(Effect.sync(() => runner.state._tag === "Running" && runner.state.run.again.length === 2 ? true : undefined),
+        "the command's and the queued prompt's callers never joined the held turn")
+      yield* prompt.cancel(chat.id, { requester: "tui", endsTurn: true })
+      yield* awaitWithTimeout(Fiber.await(turn), "the stopped turn never returned", "10 seconds")
+      const stopped = [
+        yield* awaitWithTimeout(Fiber.await(stored.fiber), "the command's caller never returned", "10 seconds"),
+        yield* awaitWithTimeout(Fiber.await(queued), "the queued prompt's caller never returned", "10 seconds"),
+      ]
+      expect(stopped.map((exit) => Exit.isSuccess(exit))).toEqual([true, true])
+      expect(subtaskSteps(yield* messages)).toHaveLength(0)
+      expect((yield* llm.hits).some((hit) => JSON.stringify(hit.body).includes("the queued prompt"))).toBe(false)
+      for (const n of [1, 2, 3, 4, 5]) yield* llm.textMatch(notSummaryHit, `reply ${n}`)
+      yield* awaitWithTimeout(prompt.prompt(typedInput(chat.id, next)), "the next prompt was never answered", "20 seconds")
+      expect(subtaskSteps(yield* messages).map((step) => step.parentID)).toEqual([stored.messageID])
+      expect((yield* llm.hits).some((hit) => JSON.stringify(hit.body).includes("the queued prompt"))).toBe(true)
+    }),
+    { git: true },
+    30_000,
+  )
+}
 
 /** A turn whose command a person stopped with ESC while its subtask streamed. */
 const escDuringCommand = Effect.fn("test.escDuringCommand")(function* (
@@ -2285,13 +2342,14 @@ for (const compacted of ["fails", "cuts the history at the command"] as const) {
       const { llm, prompt, chat, stored, hitsSince } = yield* escDuringCommand()
       const compaction = yield* SessionCompaction.Service
       // A summary without a finish reason would be stored as "unknown", which the loop never takes for an ended turn.
-      yield* llm.pushMatch(isSummaryHit, compacted === "fails"
-        ? httpError(400, { error: { message: "summary refused" } }) : reply().text("the summary").stop())
+      if (compacted === "fails")
+        for (let i = 0; i < 4; i++) yield* llm.pushMatch(isSummaryHit, httpError(400, { error: { message: "summary refused" } }))
+      else yield* llm.pushMatch(isSummaryHit, reply().text("the summary").stop())
       for (const n of [1, 2, 3]) yield* llm.textMatch(notSummaryHit, `reply ${n}`)
       yield* compaction.create({ sessionID: chat.id, agent: "build", model: ref, auto: false,
         ...(compacted !== "fails" && { cut: stored.messageID }) })
       yield* awaitWithTimeout(prompt.loop({ sessionID: chat.id }), "the /compact never ended", "20 seconds")
-      expect((yield* hitsSince).map(isSummaryHit)).toEqual([true])
+      expect(new Set((yield* hitsSince).map(isSummaryHit))).toEqual(new Set([true]))
     }),
     { git: true },
     30_000,
@@ -2338,7 +2396,8 @@ const leftRows = Effect.fn("test.leftRows")(function* (sessionID: SessionID) {
 for (const [how, ended] of [
   ["an ESC between two steps", { ended: "cancel" }],
   ["a rejected tool", { ended: "reject" }],
-  ["an ESC during a step", { finish: undefined, error: new SessionV1.AbortedError({ message: "Aborted", cause: "cancel" }).toObject() }],
+  ["an ESC during a step", { finish: undefined, ended: "cancel", error: new SessionV1.AbortedError({ message: "Aborted", cause: "cancel" }).toObject() }],
+  ["an ESC during a step of an older engine", { finish: undefined, error: new SessionV1.AbortedError({ message: "Aborted", cause: "cancel" }).toObject() }],
 ] as const) {
   it.instance(`a turn ended by ${how} does not come back when a waiting command runs before a /compact`, () =>
     Effect.gen(function* () {
@@ -2362,6 +2421,29 @@ for (const [how, ended] of [
       expect(occurrences(last, goOn)).toBe(0)
       expect(last).toContain("the command's result")
       expect(last).toContain("Summarize the task tool output above")
+    }),
+    { git: true },
+    30_000,
+  )
+}
+
+for (const [how, ended] of [["a person's Stop", "cancel"], ["an abort nobody asked for", undefined]] as const) {
+  it.instance(`an automatic compaction after ${how} in the middle of a step ${ended ? "does not go on with the turn" : "goes on with the turn"}`, () =>
+    Effect.gen(function* () {
+      const { llm } = yield* useServerConfig(twoModelCfg)
+      const prompt = yield* SessionPrompt.Service
+      const { id: sessionID } = yield* (yield* Session.Service).create({ title: "Pinned", permission: allowAll })
+      const rows = yield* leftRows(sessionID)
+      yield* rows.step(yield* rows.prompt("the work"), {
+        finish: undefined, ended, error: new SessionV1.AbortedError({ message: "Aborted", cause: "cancel" }).toObject(),
+      })
+      yield* rows.compact({ auto: true })
+      yield* llm.pushMatch(isSummaryHit, reply().text("the summary").stop())
+      yield* llm.textMatch(notSummaryHit, "reply")
+      yield* awaitWithTimeout(prompt.loop({ sessionID }), "the run never ended", "20 seconds")
+      const hits = yield* llm.hits
+      expect(hits.map(isSummaryHit)).toEqual(ended ? [true] : [true, false])
+      if (!ended) expect(occurrences(JSON.stringify(hits[1]?.body), goOn)).toBe(1)
     }),
     { git: true },
     30_000,
@@ -2718,8 +2800,8 @@ for (const kept of [false, true]) it.instance(`a /compact typed while a command 
     const running = yield* Deferred.make<void>()
     yield* Effect.addFinalizer(() => Deferred.succeed(running, undefined))
     yield* llm.pushMatch((hit) => notSummaryHit(hit) && hit.body.model === other.modelID, reply().wait(deferredAsPromise(running)).text("the subtask's answer").stop())
-    yield* llm.pushMatch(isSummaryHit, reply().text("the summary"))
-    yield* llm.pushMatch(isSummaryHit, reply().text("the second summary"))
+    yield* llm.pushMatch(isSummaryHit, reply().text("the summary").stop())
+    yield* llm.pushMatch(isSummaryHit, reply().text("the second summary").stop())
     for (const n of [1, 2, 3, 4, 5, 6]) yield* llm.textMatch(notSummaryHit, `reply ${n}`)
     const stored = yield* command(other)
     yield* release
@@ -2746,6 +2828,8 @@ for (const kept of [false, true]) it.instance(`a /compact typed while a command 
     const hits = yield* llm.hits
     const after = hits.slice(hits.findLastIndex(isSummaryHit) + 1)
     expect(after.length).toBeGreaterThan(1)
+    // The automatic one's continuation is newer than the /compact and stays behind its summary: it is not written again.
+    expect(occurrences(JSON.stringify(after[0]?.body), goOn)).toBe(1)
     for (const hit of after) {
       const [first, second, asked, result] = readAt(hit, "the summary", "the second summary", commandText, "the subtask's answer")
       expect(first).toBe(-1)
@@ -3017,6 +3101,34 @@ for (const requester of [undefined, "tui", "api"] as const) {
   )
 }
 
+for (const [name, options, ended] of [
+  ["a person's Stop in the TUI", { requester: "tui", endsTurn: true }, "cancel"],
+  ["a person's Stop in Portal", { requester: "api", endsTurn: true }, "cancel"],
+  ["an abort that does not say a person asked", { requester: "api" }, undefined],
+] as const) {
+  it.instance(`${name} in the middle of a step ${ended ? "marks that step" : "leaves the step unmarked"}, and the next prompt is answered alone`, () =>
+    Effect.gen(function* () {
+      const { llm } = yield* useServerConfig(providerCfg)
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const { id: sessionID } = yield* sessions.create({ title: "Pinned" })
+      yield* llm.hang
+      const turn = yield* prompt.prompt(typedInput(sessionID, "canceled work")).pipe(Effect.forkChild)
+      yield* llm.wait(1)
+      yield* prompt.cancel(sessionID, options)
+      yield* Fiber.await(turn)
+      for (const words of ["the answer", "unexpected"]) yield* llm.text(words)
+      const answer = yield* prompt.prompt(typedInput(sessionID, "do this instead"))
+      const steps = (yield* sessions.messages({ sessionID })).flatMap(({ info }) => (info.role === "assistant" ? [info] : []))
+      expect(steps.map((step) => [step.error?.name, step.ended])).toEqual([["MessageAbortedError", ended], [undefined, undefined]])
+      expect(steps[0]?.error?.data).toEqual({ message: "Aborted", cause: "cancel", ...options })
+      expect(answer.info.id).toBe(steps[1]!.id)
+      expect(yield* llm.calls).toBe(2)
+    }),
+    30_000,
+  )
+}
+
 raceNoLLMServer.instance(
   "finalizes assistant when cancelled before processor creation completes",
   () =>
@@ -3044,7 +3156,7 @@ raceNoLLMServer.instance(
       const first = yield* prompt.loop({ sessionID: chat.id }).pipe(Effect.forkChild)
       yield* Effect.promise(() => firstCreate.promise)
 
-      yield* prompt.cancel(chat.id, { requester: "tui-revert" })
+      yield* prompt.cancel(chat.id, { requester: "tui-revert", endsTurn: true })
       const firstExit = yield* Fiber.await(first)
       expect(Exit.isSuccess(firstExit)).toBe(true)
 
@@ -3057,8 +3169,9 @@ raceNoLLMServer.instance(
         expect(firstInterrupted.info.time.completed).toBeNumber()
         expect(firstInterrupted.info.error).toEqual({
           name: "MessageAbortedError",
-          data: { message: "Aborted", cause: "cancel", requester: "tui-revert" },
+          data: { message: "Aborted", cause: "cancel", requester: "tui-revert", endsTurn: true },
         })
+        expect(firstInterrupted.info.ended).toBe("cancel")
       }
 
       yield* prompt.prompt({
@@ -3563,14 +3676,18 @@ for (const timing of ["before summary", "before summary with turn_end", "during 
         system: "Selected prompt instructions", promptOrigin: { ...takeoverOrigin, purpose: "review" },
         parts: [{ type: "text", text: "selected queued prompt", metadata: { testAnnotation: "preserved" } }],
       })
-      yield* prompt.prompt({
-        sessionID, agent: "build", model: ref, noReply: true,
+      const laterID = MessageID.ascending()
+      // A prompt, not a note: a note left at the turn's end waits for the next turn.
+      const later = yield* prompt.prompt({
+        sessionID, messageID: laterID, agent: "build", model: ref, noReply: paused,
         parts: [{ type: "text", text: "later profile cohort" }],
-      })
+      }).pipe(Effect.forkChild)
+      yield* stored(sessionID, laterID)
       if (!paused) yield* Deferred.succeed(step, undefined)
       yield* llm.wait(2)
       yield* Deferred.succeed(summary, undefined)
       yield* Fiber.join(turn)
+      yield* Fiber.join(later)
       if (paused) {
         expect(yield* llm.calls).toBe(2)
         yield* prompt.unpause({ sessionID })
@@ -3761,6 +3878,15 @@ for (const phase of ["pending", "streaming"] as const) {
  * `usage` over the limit the compaction is the engine's own and the next step needs another; without, it is made by
  * hand and the conversation stays small.
  */
+/** A person ends the turn, with Stop or by the name of its run. */
+const stopRun = Effect.fnUntraced(function* (prompt: SessionPrompt.Interface, sessionID: SessionID, byName: boolean) {
+  const how = { requester: "tui", endsTurn: true } as const
+  if (!byName) return yield* prompt.cancel(sessionID, how)
+  const run = yield* (yield* SessionRunState.Service).current(sessionID)
+  if (!run) return yield* Effect.die(new Error("no run to stop"))
+  expect(yield* prompt.cancelRun(sessionID, run, how)).toBe(true)
+})
+
 const canceledCompaction = Effect.fn("test.canceledCompaction")(function* (input: {
   queued_prompts?: ConfigV1.Info["queued_prompts"]
   usage?: number
@@ -3770,6 +3896,10 @@ const canceledCompaction = Effect.fn("test.canceledCompaction")(function* (input
   failedOnce?: boolean
   /** Prompts answered before the canceled work, each with its answer. */
   history?: readonly (readonly [string, string])[]
+  /** A person cancels it to end the turn. */
+  endsTurn?: boolean
+  /** They stop the run by its name instead. */
+  byName?: boolean
 }) {
   const { llm } = yield* useServerConfig((url) => takeoverConfig(url, input.queued_prompts ?? "next_step"))
   const sessions = yield* Session.Service
@@ -3807,7 +3937,8 @@ const canceledCompaction = Effect.fn("test.canceledCompaction")(function* (input
     }
     yield* Deferred.succeed(gate, undefined)
     yield* llm.wait(calls + 1)
-    yield* prompt.cancel(sessionID, { requester: "tui" })
+    if (input.byName) yield* stopRun(prompt, sessionID, true)
+    else yield* prompt.cancel(sessionID, { requester: "tui", endsTurn: input.endsTurn })
     yield* Fiber.await(turn)
   })
   const step = (gate: Deferred.Deferred<void>) =>
@@ -3990,6 +4121,31 @@ it.instance("a delivery for another model after a canceled compaction is answere
   30_000,
 )
 
+for (const [name, route] of [["the canceled turn's", { agent: "build", model: ref }], ["another", otherProfile]] as const) {
+  it.instance(`OMO's continuation of a background task on ${name} route runs there and does not bring canceled work back`, () =>
+    Effect.gen(function* () {
+      const { llm, ask, requests, continuations } = yield* canceledCompaction({})
+      yield* llm.text("task continued")
+      yield* llm.text("the answer")
+      const text = "go on with the task"
+      yield* ask(text, {
+        promptOptions: route, promptOrigin: { ...takeoverOrigin, purpose: "subagent" },
+        parts: [{ type: "text", text, metadata: { omoInternal: true } }],
+      })
+
+      expect(yield* requests).toHaveLength(1)
+      expect((yield* llm.hits).at(-1)?.body.model).toBe(route.model.modelID)
+      expect((yield* requests)[0]).toContain(text)
+      expect((yield* requests)[0]).not.toContain(goOn)
+      expect(yield* continuations).toHaveLength(0)
+
+      yield* ask("the person's prompt")
+      expect(occurrences((yield* requests)[1]!, goOn)).toBe(1)
+    }),
+    30_000,
+  )
+}
+
 it.instance("a command runs while canceled work is owed, and the work still waits for the next prompt", () =>
   Effect.gen(function* () {
     const { llm, sessions, prompt, compaction, sessionID, ask, requests, continuations } = yield* canceledCompaction({})
@@ -4063,8 +4219,425 @@ it.instance("two compactions a full conversation needed, canceled in a row, are 
   30_000,
 )
 
-for (const auto of [true, false]) {
-  it.instance(`a cancel between two steps, with ${auto ? "an automatic compaction" : "/compact"} pending, leaves the work to a person's next prompt`, () =>
+for (const failed of [false, true]) it.instance(`canceled work whose step is too long to be kept is asked for once ${failed ? "when the summary fails" : "behind the summary"}`, () =>
+  Effect.gen(function* () {
+    const { llm, sessions, sessionID, ask, requests, continuations } = yield* canceledCompaction({ usage: 95_000 })
+    const step = (yield* sessions.messages({ sessionID })).findLast(({ info }) => info.role === "assistant" && !info.summary)
+    if (!step) return yield* Effect.die(new Error("no step was stored"))
+    yield* sessions.updatePart({
+      id: PartID.ascending(), messageID: step.info.id, sessionID, type: "text", text: "a long answer ".repeat(8_000),
+    })
+    if (failed) yield* llm.error(400, { error: { message: "no summary now" } })
+    if (!failed) yield* llm.text("summary of everything")
+    yield* llm.text("the answer")
+
+    yield* ask("the person's prompt")
+
+    const last = (yield* requests).at(-1)!
+    expect(last.includes("summary of everything")).toBe(!failed)
+    expect(last).toContain("the person's prompt")
+    expect(occurrences(last, goOn)).toBe(1)
+    const [stored, ...others] = yield* continuations
+    expect(others).toEqual([])
+    // What the canceled compaction left stays settled, whichever request to go on is there now.
+    expect(stored?.type === "text" && stored.metadata?.compaction_recovered).toHaveLength(1)
+  }),
+  30_000,
+)
+
+it.instance("a /compact before any step has read that a person ended the work tells the summary so", () =>
+  Effect.gen(function* () {
+    const { llm, sessions, prompt, compaction, sessionID, requests } = yield* canceledCompaction({ usage: 95_000, endsTurn: true })
+    // It cannot move behind the summary, so the turn goes on for it, and is told what a person ended.
+    yield* receipt(sessionID)
+    for (const text of ["the summary", "the outcome's answer"]) yield* llm.text(text)
+    yield* prompt.loop({ sessionID })
+    expect((yield* requests).at(-1)).toContain("Do not take that work up again")
+    // As after a restart that came before the first step behind the summary.
+    const steps = (yield* sessions.messages({ sessionID })).filter(({ info }) => info.role === "assistant" && !info.summary)
+    yield* sessions.removeMessage({ sessionID, messageID: steps.at(-1)!.info.id })
+
+    for (const text of ["the second summary", "the answer"]) yield* llm.text(text)
+    yield* compaction.create({ sessionID, agent: "build", model: ref, auto: false })
+    yield* prompt.loop({ sessionID })
+
+    const [summarized, last] = (yield* requests).slice(-2)
+    expect(summarized).toContain("Do not take that work up again")
+    expect(last).toContain("the second summary")
+  }),
+  30_000,
+)
+
+/*
+ * A person's ESC, in contrast to a cancel that only stops the turn, ends the work: their next prompt is answered without
+ * a request to go on with it, whether the conversation needs the compaction again or not.
+ */
+for (const usage of [undefined, 95_000]) for (const [who, override] of [["the same model", {}], ["another model", otherProfile]] as const) {
+  it.instance(`after a person's ESC in an automatic compaction ${usage ? "a full conversation needed" : "requested by hand"}, their prompt on ${who} is answered without the ended work`, () =>
+    Effect.gen(function* () {
+      const { llm, ask, requests, continuations } = yield* canceledCompaction({ usage, endsTurn: true })
+      if (usage) yield* llm.text("the summary")
+      yield* llm.text("the answer")
+      yield* llm.text("unexpected extra response")
+      yield* ask("the person's question", override)
+
+      const sent = yield* requests
+      expect(sent).toHaveLength(usage ? 2 : 1)
+      expect(sent.at(-1)).toContain("the person's question")
+      if (usage) expect(sent.at(-1)).toContain("the summary")
+      for (const body of sent) expect(body).not.toContain(goOn)
+      expect(yield* continuations).toEqual([])
+
+      yield* llm.text("the later answer")
+      yield* ask("a later question", override)
+      expect((yield* requests).at(-1)).not.toContain(goOn)
+    }),
+    30_000,
+  )
+}
+
+for (const byName of [false, true]) for (const asked of [false, true]) {
+  it.instance(`a note that comes after a person ${byName ? "stopped an automatic compaction by name" : "pressed ESC in an automatic compaction"} ${asked ? "is answered when they ask for it" : "waits for their next prompt"}, without the ended work`, () =>
+    Effect.gen(function* () {
+      const { llm, prompt, sessionID, ask, requests, continuations } = yield* canceledCompaction({ endsTurn: true, byName })
+      for (const text of ["the answer", "unexpected extra response"]) yield* llm.text(text)
+      // As the end of a call is told that the stop left running.
+      const messageID = MessageID.ascending()
+      yield* ask("the background result", { messageID, noReply: true })
+      expect(yield* requests).toEqual([])
+
+      if (asked) {
+        expect(yield* prompt.sendNow(sessionID, messageID)).toEqual([messageID])
+        yield* awaitWithTimeout(llm.wait(3), "the note was never answered", "10 seconds")
+        const status = yield* SessionStatus.Service
+        yield* pollWithTimeout(
+          Effect.map(status.get(sessionID), ({ type }) => type === "idle" || undefined), "the session never became idle", "10 seconds")
+      } else yield* ask("the person's question")
+
+      const sent = yield* requests
+      expect(sent).toHaveLength(1)
+      expect(occurrences(sent[0]!, "the background result")).toBe(1)
+      expect(sent[0]).not.toContain(goOn)
+      expect(yield* continuations).toEqual([])
+    }),
+    30_000,
+  )
+}
+
+for (const usage of [undefined, 95_000]) {
+  it.instance(`a background result that waits when a person's ESC ends ${usage ? "a needed" : "an"} automatic compaction is answered, and does not bring the ended work back`, () =>
+    Effect.gen(function* () {
+      const { llm, ask, wake, requests, continuations } = yield* canceledCompaction({ usage, endsTurn: true, wakeBefore: "background result" })
+      for (const text of [...(usage ? ["the summary"] : []), "the wake's answer", "the answer", "unexpected extra response"]) yield* llm.text(text)
+      yield* wake("another result")
+      const woken = yield* requests
+      expect(woken).toHaveLength(usage ? 2 : 1)
+      for (const text of ["background result", "another result"]) expect(woken.at(-1)).toContain(text)
+      yield* ask("the person's question")
+
+      const sent = yield* requests
+      expect(sent).toHaveLength(usage ? 3 : 2)
+      expect(sent.at(-1)).toContain("the person's question")
+      for (const body of sent) expect(body).not.toContain(goOn)
+      expect(yield* continuations).toEqual([])
+    }),
+    30_000,
+  )
+}
+
+it.instance("a person's ESC in the compaction behind a finished answer leaves their next prompt without a request to go on", () =>
+  Effect.gen(function* () {
+    const { llm, ask, chat } = yield* startLargeTurn()
+    const prompt = yield* SessionPrompt.Service
+    yield* llm.text("first answer", { usage: { input: 95_000, output: 10 } })
+    yield* llm.push(reply().hang())
+    const first = yield* ask("first question").pipe(Effect.forkChild)
+    yield* llm.wait(2)
+    yield* prompt.cancel(chat.id, { requester: "tui", endsTurn: true })
+    yield* Fiber.await(first)
+    for (const text of ["the summary", "the answer", "unexpected extra response"]) yield* llm.text(text)
+    yield* ask("second question")
+
+    const sent = (yield* llm.hits).slice(2).map((hit) => JSON.stringify(hit.body))
+    expect(sent).toHaveLength(2)
+    expect(sent[0]).not.toContain("second question")
+    for (const text of ["the summary", "second question"]) expect(sent[1]).toContain(text)
+    expect(sent[1]).not.toContain(goOn)
+  }),
+  30_000,
+)
+
+it.instance("a prompt whose compaction a person ended before its first step is read with their next one, without a request to go on", () =>
+  Effect.gen(function* () {
+    const { llm, chat, ask } = yield* startLargeTurn()
+    const prompt = yield* SessionPrompt.Service
+    const compaction = yield* SessionCompaction.Service
+    yield* prompt.prompt({ sessionID: chat.id, agent: "build", model: ref, noReply: true, parts: [{ type: "text", text: "first question" }] })
+    yield* compaction.create({ sessionID: chat.id, agent: "build", model: ref, auto: true })
+    yield* llm.push(reply().hang())
+    const run = yield* prompt.loop({ sessionID: chat.id }).pipe(Effect.forkChild)
+    yield* llm.wait(1)
+    yield* prompt.cancel(chat.id, { requester: "tui", endsTurn: true })
+    yield* Fiber.await(run)
+    for (const text of ["the answer", "unexpected extra response"]) yield* llm.text(text)
+    yield* ask("second question")
+
+    const sent = (yield* llm.hits).slice(1).map((hit) => JSON.stringify(hit.body))
+    expect(sent).toHaveLength(1)
+    for (const text of ["first question", "second question"]) expect(sent[0]).toContain(text)
+    expect(sent[0]).not.toContain(goOn)
+  }),
+  30_000,
+)
+
+it.instance("a person's ESC in the compaction behind a wake's answer also ends work that an earlier cancel only stopped", () =>
+  Effect.gen(function* () {
+    const { llm, prompt, sessionID, ask, wake, requests } = yield* canceledCompaction({})
+    yield* llm.text("the wake's answer", { usage: { input: 95_000, output: 10 } })
+    yield* llm.push(reply().hang())
+    const woken = yield* wake("machine wake").pipe(Effect.forkChild)
+    yield* llm.wait(4)
+    yield* prompt.cancel(sessionID, { requester: "tui", endsTurn: true })
+    yield* Fiber.await(woken)
+    for (const text of ["the summary", "the answer", "unexpected extra response"]) yield* llm.text(text)
+    yield* ask("the person's prompt")
+
+    const sent = (yield* requests).slice(2)
+    expect(sent).toHaveLength(2)
+    expect(sent[1]).toContain("the person's prompt")
+    expect(sent[1]).not.toContain(goOn)
+  }),
+  30_000,
+)
+
+/** What a run finds that begins before a person's end of a compaction has reached the step in front of it, or after a crash there. */
+const loseStepMark = Effect.fn("test.loseStepMark")(function* (sessionID: SessionID) {
+  const sessions = yield* Session.Service
+  const step = (yield* sessions.messages({ sessionID })).find(({ info }) => info.role === "assistant" && !info.summary)?.info
+  if (step?.role !== "assistant" || step.ended !== "cancel") throw new Error("expected a step the person had ended")
+  const { ended: _, ...unmarked } = step
+  yield* sessions.updateMessage(unmarked)
+})
+
+for (const [name, queued_prompts, text, override] of [
+  ["a prompt on another model", "next_step", "the next input", otherProfile],
+  ["a prompt on another model, with turn_end,", "turn_end", "the next input", otherProfile],
+  ["a prompt on the same model, with turn_end,", "turn_end", "the next input", {}],
+  ["a wake, with turn_end,", "turn_end", "the next input <!-- OMO_INTERNAL_INITIATOR -->", {}],
+] as const) {
+  it.instance(`${name} is answered at once when only the compaction a person ended says so`, () =>
+    Effect.gen(function* () {
+      const { llm, sessionID, ask, requests } = yield* canceledCompaction({ queued_prompts, endsTurn: true })
+      yield* loseStepMark(sessionID)
+      for (const text of ["the answer", "unexpected extra response"]) yield* llm.text(text)
+      yield* ask(text, override)
+
+      const sent = yield* requests
+      expect(sent).toHaveLength(1)
+      expect(sent[0]).toContain("the next input")
+      expect(sent[0]).not.toContain(goOn)
+      expect((yield* llm.hits).at(-1)?.body.model).toBe(override === otherProfile ? takeover.modelID : ref.modelID)
+    }),
+    30_000,
+  )
+}
+
+// The command was stored before the compaction, so it ran first, and its step is behind the compaction's request.
+it.instance("a prompt on another model is answered at once when a command ran before the compaction a person ended, and only that says so", () =>
+  Effect.gen(function* () {
+    const { llm, prompt, sessions, chat, turn, command, release, messages } = yield* heldTurn(undefined, (url) => takeoverConfig(url, "next_step"))
+    const compaction = yield* SessionCompaction.Service
+    yield* llm.pushMatch(isSummaryHit, reply().hang())
+    for (const n of [1, 2, 3]) yield* llm.textMatch(notSummaryHit, `reply ${n}`)
+    const stored = yield* command(ref, "")
+    yield* compaction.create({ sessionID: chat.id, agent: "build", model: ref, auto: true })
+    yield* release
+    yield* pollWithTimeout(llm.hits.pipe(Effect.map((hits) => hits.some(isSummaryHit) || undefined)), "the summary was never asked for", "20 seconds")
+    yield* prompt.cancel(chat.id, { requester: "tui", endsTurn: true })
+    yield* Effect.all([Fiber.await(turn), Fiber.await(stored.fiber)])
+    const [step] = subtaskSteps(yield* messages)
+    if (step?.ended !== "cancel") throw new Error("expected the command's step to say that the person ended the turn")
+    const { ended: _, ...unmarked } = step
+    yield* sessions.updateMessage(unmarked)
+
+    const before = yield* llm.calls
+    yield* prompt.prompt(typedInput(chat.id, "the person's question", otherProfile))
+    const sent = (yield* llm.hits).slice(before)
+    expect(sent.map((hit) => hit.body.model)).toEqual([takeover.modelID])
+    expect(JSON.stringify(sent[0]?.body)).toContain("the person's question")
+    expect(JSON.stringify(sent[0]?.body)).not.toContain(goOn)
+  }),
+  { git: true },
+  30_000,
+)
+
+it.instance("a loop without new input does not go on with work when only the compaction a person ended says so", () =>
+  Effect.gen(function* () {
+    const { llm, prompt, sessionID, requests } = yield* canceledCompaction({ endsTurn: true })
+    yield* loseStepMark(sessionID)
+    yield* llm.text("unexpected extra response")
+    yield* prompt.loop({ sessionID })
+    expect(yield* requests).toEqual([])
+  }),
+  30_000,
+)
+
+for (const first of [true, false]) {
+  it.instance(`a person's end of a compaction counts though a run left another mark ${first ? "before" : "behind"} it`, () =>
+    Effect.gen(function* () {
+      const { llm, sessions, sessionID, ask, requests } = yield* canceledCompaction({ endsTurn: true })
+      yield* loseStepMark(sessionID)
+      const request = (yield* sessions.messages({ sessionID })).find((msg) => msg.parts.some((part) => part.type === "compaction"))
+      const end = request?.parts.find((part) => part.type === "text" && part.metadata?.compaction_canceled === "end")
+      if (end?.type !== "text") throw new Error("expected the compaction a person had ended")
+      yield* sessions.updatePart({ ...end, metadata: { compaction_canceled: first ? "resume" : "end" } })
+      yield* sessions.updatePart({ ...end, id: PartID.ascending(), metadata: { compaction_canceled: first ? "end" : "resume" } })
+      for (const text of ["the answer", "unexpected extra response"]) yield* llm.text(text)
+      yield* ask("the person's question")
+
+      const sent = yield* requests
+      expect(sent).toHaveLength(1)
+      expect(sent[0]).toContain("the person's question")
+      expect(sent[0]).not.toContain(goOn)
+    }),
+    30_000,
+  )
+}
+
+for (const lost of [false, true]) it.instance(`a cancel that only stops a later compaction does not bring back the work a person had ended${lost ? ", though its step does not say so" : ""}`, () =>
+  Effect.gen(function* () {
+    const { llm, prompt, sessionID, ask, requests } = yield* canceledCompaction({ usage: 95_000, endsTurn: true })
+    if (lost) yield* loseStepMark(sessionID)
+    yield* llm.push(reply().hang())
+    const second = yield* ask("the second prompt").pipe(Effect.forkChild)
+    yield* llm.wait(3)
+    yield* prompt.cancel(sessionID, { requester: "api" })
+    yield* Fiber.await(second)
+    for (const text of ["the summary", "the answer", "unexpected extra response"]) yield* llm.text(text)
+    yield* ask("the third prompt")
+
+    const sent = (yield* requests).slice(1)
+    expect(sent).toHaveLength(2)
+    for (const text of ["the second prompt", "the third prompt"]) expect(sent[1]).toContain(text)
+    expect(sent[1]).not.toContain(goOn)
+  }),
+  30_000,
+)
+
+for (const ends of [true, false]) for (const auto of [true, false]) {
+  it.instance(`${ends ? "a person's ESC" : "a cancel"} in a step behind which ${auto ? "an automatic compaction" : "/compact"} waits ${ends ? "ends the work" : "leaves the work to their next prompt"}`, () =>
+    Effect.gen(function* () {
+      const { llm } = yield* useServerConfig((url) => takeoverConfig(url, "next_step"))
+      const compaction = yield* SessionCompaction.Service
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const { id: sessionID } = yield* sessions.create({ title: "Pinned", permission: allowAll })
+      yield* llm.push(reply().hang())
+      const turn = yield* prompt.prompt(typedInput(sessionID, "the work")).pipe(Effect.forkChild)
+      yield* llm.wait(1)
+      yield* compaction.create({ sessionID, agent: "build", model: ref, auto })
+      yield* prompt.cancel(sessionID, { requester: "tui", endsTurn: ends })
+      yield* Fiber.await(turn)
+      for (const text of ["the answer", "unexpected extra response"]) yield* llm.text(text)
+      yield* prompt.prompt(typedInput(sessionID, "the person's question"))
+
+      const sent = (yield* llm.hits).slice(1).map((hit) => JSON.stringify(hit.body))
+      expect(sent).toHaveLength(1)
+      expect(sent[0]).toContain("the person's question")
+      expect(occurrences(sent[0]!, goOn)).toBe(ends ? 0 : 1)
+    }),
+    30_000,
+  )
+}
+
+it.instance("a person's ESC also ends work that an earlier cancel only stopped", () =>
+  Effect.gen(function* () {
+    const { llm, prompt, sessionID, ask, wake, requests } = yield* canceledCompaction({ usage: 95_000 })
+    yield* llm.push(reply().hang())
+    const second = yield* wake("machine wake").pipe(Effect.forkChild)
+    yield* llm.wait(3)
+    yield* prompt.cancel(sessionID, { requester: "tui", endsTurn: true })
+    yield* Fiber.await(second)
+    for (const text of ["the summary", "the answer", "unexpected extra response"]) yield* llm.text(text)
+    yield* ask("the person's prompt")
+
+    const sent = yield* requests
+    expect(sent).toHaveLength(3)
+    expect(sent[2]).toContain("the person's prompt")
+    expect(sent[2]).not.toContain(goOn)
+  }),
+  30_000,
+)
+
+for (const ends of [true, false]) for (const usage of [undefined, 95_000]) {
+  it.instance(`${ends ? "a person's ESC" : "a cancel"} in a wake's step ${ends ? "also ends" : "keeps"} the work that an earlier cancel left waiting${usage ? " and a summary since then carried over" : ""}`, () =>
+    Effect.gen(function* () {
+      const { llm, prompt, sessionID, ask, wake, requests } = yield* canceledCompaction({ usage })
+      if (usage) yield* llm.text("the summary")
+      yield* llm.push(reply().hang())
+      const woken = yield* wake("machine wake").pipe(Effect.forkChild)
+      const before = usage ? 2 : 1
+      yield* llm.wait(2 + before)
+      yield* prompt.cancel(sessionID, { requester: "tui", endsTurn: ends })
+      yield* Fiber.await(woken)
+      for (const text of ["the answer", "unexpected extra response"]) yield* llm.text(text)
+      yield* ask("the person's prompt")
+
+      const sent = (yield* requests).slice(before)
+      expect(sent).toHaveLength(1)
+      expect(sent[0]).toContain("the person's prompt")
+      expect(occurrences(sent[0]!, goOn)).toBe(ends ? 0 : 1)
+    }),
+    30_000,
+  )
+}
+
+/** A subagent is stopped through its parent, and the parent's next task call goes to the same subagent. */
+for (const ends of [true, false]) for (const which of ["a subagent", "a subagent's own subagent", "a background subagent"] as const) {
+  it.instance(`${ends ? "a person's ESC in" : "a plain abort of"} the parent ${ends ? "ends" : "only stops"} the work of ${which} that is being compacted`, () =>
+    Effect.gen(function* () {
+      const { llm } = yield* useServerConfig((url) => ({
+        ...providerCfg(url), subagent_depth: 2, agent: { general: { permission: { task: "allow" as const } } },
+      }))
+      const jobs = yield* BackgroundJob.Service
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const { id: sessionID } = yield* sessions.create({ title: "Pinned", permission: allowAll })
+      const nested = which === "a subagent's own subagent"
+      const task = { description: "look", prompt: "the first task", subagent_type: "general" }
+      yield* llm.tool("task", task)
+      if (nested) yield* llm.tool("task", task)
+      yield* llm.push(reply().tool("first", { value: "first" }).usage({ input: 95_000, output: 10 }))
+      yield* llm.push(reply().hang())
+      const turn = yield* prompt.prompt(typedInput(sessionID, "the work")).pipe(Effect.forkChild)
+      yield* llm.wait(nested ? 4 : 3)
+      const child = (yield* sessions.children(sessionID))[0]!
+      const stopped = nested ? (yield* sessions.children(child.id))[0]! : child
+      if (which === "a background subagent") {
+        yield* llm.text("the parent's answer")
+        yield* jobs.promote(stopped.id)
+        yield* Fiber.join(turn)
+      }
+      yield* prompt.cancel(sessionID, { requester: ends ? "tui" : "api", endsTurn: ends })
+      yield* Fiber.await(turn)
+      const calls = yield* llm.calls
+
+      yield* llm.tool("task", { ...task, prompt: "the next task", task_id: stopped.id })
+      for (const text of ["the summary", "the subagent's answer", "done", "unexpected extra response"]) yield* llm.text(text)
+      yield* prompt.prompt(typedInput(sessionID, "go on"))
+
+      const sent = (yield* llm.hits).slice(calls).map((hit) => JSON.stringify(hit.body))
+      expect(sent).toHaveLength(4)
+      expect(sent[2]).toContain("the summary")
+      expect(sent[2]).toContain("the next task")
+      expect(occurrences(sent[2]!, goOn)).toBe(ends ? 0 : 1)
+    }),
+    30_000,
+  )
+}
+
+for (const ends of [true, false]) for (const auto of [true, false]) {
+  it.instance(`${ends ? "a person's ESC" : "a cancel"} between two steps, with ${auto ? "an automatic compaction" : "/compact"} pending, ${ends ? "ends the work" : "leaves the work to a person's next prompt"}`, () =>
     Effect.gen(function* () {
       const { llm } = yield* useServerConfig((url) => takeoverConfig(url, "next_step"))
       const compaction = yield* SessionCompaction.Service
@@ -4089,7 +4662,7 @@ for (const auto of [true, false]) {
       yield* compaction.create({ sessionID, agent: "build", model: ref, auto })
       yield* Deferred.succeed(requested, undefined)
       yield* awaitWithTimeout(Deferred.await(between), "the second step never began", "20 seconds")
-      yield* cancelHeld(sessionID, release)
+      yield* cancelHeld(sessionID, release, { requester: "tui", endsTurn: ends })
       yield* Fiber.await(turn)
       const stopped = (yield* sessions.messages({ sessionID })).filter((msg) => msg.info.role === "assistant")
       expect(stopped.map(({ info }) => info.role === "assistant" && [info.finish, info.error])).toEqual([["tool-calls", undefined]])
@@ -4107,8 +4680,9 @@ for (const auto of [true, false]) {
       yield* prompt.prompt(typedInput(sessionID, "the person's prompt"))
       const last = JSON.stringify((yield* llm.inputs).at(-1))
       expect(yield* llm.calls).toBe(3)
-      expect(occurrences(last, goOn)).toBe(1)
-      expect(last.indexOf(goOn)).toBeLessThan(last.indexOf("the person's prompt"))
+      expect(occurrences(last, goOn)).toBe(ends ? 0 : 1)
+      if (ends) expect(last).toContain("the person's prompt")
+      if (!ends) expect(last.indexOf(goOn)).toBeLessThan(last.indexOf("the person's prompt"))
     }),
     30_000,
   )
@@ -4320,23 +4894,29 @@ it.instance("an approved action's outcome that arrives when the conversation is 
   30_000,
 )
 
-it.instance("an approved action's outcome brings canceled work that is still owed back, also when a later turn was ended", () =>
+for (const ended of [false, true]) it.instance(`an approved action's outcome ${ended ? "does not bring canceled work back once a person ended the turn" : "brings canceled work that is still owed back"}`, () =>
   Effect.gen(function* () {
     const { llm, prompt, sessionID, requests } = yield* canceledCompaction({ usage: 95_000 })
     const sessions = yield* Session.Service
     const step = (yield* sessions.messages({ sessionID })).findLast(({ info }) => info.role === "assistant" && !info.summary)?.info
     if (step?.role !== "assistant") return yield* Effect.die(new Error("no step was stored"))
-    yield* sessions.updateMessage({ ...step, ended: "cancel" })
+    if (ended) yield* sessions.updateMessage({ ...step, ended: "cancel" })
     yield* receipt(sessionID)
     yield* llm.text("summary of everything")
     yield* llm.text("the answer")
 
-    yield* prompt.loop({ sessionID })
+    const result = yield* prompt.loop({ sessionID })
 
+    // The outcome itself stays, reaches the model and is answered.
+    expect(result.parts.some((part) => part.type === "text" && part.text === "the answer")).toBe(true)
+    expect((yield* requests).some((request) => request.includes("approved action outcome"))).toBe(true)
+    const stored = (yield* sessions.messages({ sessionID })).filter(({ parts }) =>
+      parts.some((part) => part.type === "text" && part.text === "approved action outcome" && !part.ignored && !part.synthetic))
+    expect(stored).toHaveLength(1)
     const last = (yield* requests).at(-1)!
     expect(last).toContain("summary of everything")
-    expect(occurrences(last, goOn)).toBe(1)
-    expect(last).not.toContain("Do not take that work up again")
+    expect(occurrences(last, goOn)).toBe(ended ? 0 : 1)
+    expect(occurrences(last, "Do not take that work up again")).toBe(ended ? 1 : 0)
   }),
   30_000,
 )
@@ -4548,13 +5128,26 @@ it.instance("a prompt behind a compaction that ended aborted, though nobody canc
   30_000,
 )
 
-it.instance("a prompt queued behind a refused machine step still gets its answer and the canceled work", () =>
+for (const compacted of ["cannot be compacted", "is compacted at the second try", "is compacted while a plugin declines to go on after summaries"] as const) it.instance(`a prompt queued behind a refused machine step that ${compacted} still gets its answer and the canceled work`, () =>
   Effect.gen(function* () {
     const { llm, sessionID, ask, wake, requests } = yield* canceledCompaction({})
     const gate = yield* Deferred.make<void>()
     const refused = { error: { message: JSON.stringify({ type: "error", error: { code: "context_length_exceeded" } }) } }
     yield* llm.push(raw({ wait: deferredAsPromise(gate), tail: [refused] }))
-    yield* llm.error(413, tooLarge)
+    const plugin = yield* Plugin.Service
+    const trigger = plugin.trigger
+    yield* Effect.acquireRelease(
+      Effect.sync(() => spyOn(plugin, "trigger").mockImplementation((name, input, output) =>
+        trigger(name, input, output).pipe(Effect.tap(() => Effect.sync(() => {
+          if (compacted.includes("declines") && name === "experimental.compaction.autocontinue") Object.assign(output as object, { enabled: false })
+        }))))),
+      (spy) => Effect.sync(() => spy.mockRestore()),
+    )
+    if (compacted === "cannot be compacted") yield* llm.error(401, loggedOut)
+    else {
+      yield* llm.error(413, tooLarge)
+      yield* llm.text("the summary")
+    }
     yield* llm.text("the answer")
     const machine = yield* wake("machine wake").pipe(Effect.forkChild)
     yield* llm.wait(3)
@@ -4651,6 +5244,152 @@ for (const oneTurn of [false, true]) {
   )
 }
 
+it.instance("a person's ESC between a summary and the step after it ends the work", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig((url) => takeoverConfig(url, "next_step"))
+    const sessions = yield* Session.Service
+    const prompt = yield* SessionPrompt.Service
+    const compaction = yield* SessionCompaction.Service
+    const events = yield* EventV2Bridge.Service
+    const { id: sessionID } = yield* sessions.create({ title: "Pinned", permission: allowAll })
+    const ready = yield* Deferred.make<void>()
+    const publication = yield* Deferred.make<void>()
+    const off = yield* events.listen((evt) => evt.type === SessionCompaction.Event.Compacted.type
+      ? Deferred.succeed(ready, undefined).pipe(Effect.andThen(Deferred.await(publication)))
+      : Effect.void)
+    yield* Effect.addFinalizer(() => off)
+    const gate = yield* Deferred.make<void>()
+    yield* llm.push(reply().tool("first", { value: "a" }).wait(deferredAsPromise(gate)))
+    yield* llm.text("completed summary")
+    const turn = yield* prompt.prompt(typedInput(sessionID, "the work")).pipe(Effect.forkChild)
+    yield* llm.wait(1)
+    yield* compaction.create({ sessionID, agent: "build", model: ref, auto: true })
+    yield* Deferred.succeed(gate, undefined)
+    yield* awaitWithTimeout(Deferred.await(ready), "compaction did not publish its summary", "20 seconds")
+    yield* cancelHeld(sessionID, publication)
+    yield* Fiber.await(turn)
+
+    for (const text of ["wake answered", "the answer", "unexpected extra response"]) yield* llm.text(text)
+    yield* prompt.prompt(typedInput(sessionID, "machine wake <!-- OMO_INTERNAL_INITIATOR -->"))
+    yield* prompt.prompt(typedInput(sessionID, "the person's question"))
+    const sent = (yield* llm.hits).slice(2).map((hit) => JSON.stringify(hit.body))
+    expect(sent).toHaveLength(2)
+    expect(sent[1]).toContain("completed summary")
+    expect(sent[1]).toContain("the person's question")
+    for (const body of sent) expect(body).not.toContain(goOn)
+  }),
+  30_000,
+)
+
+it.instance("a later summary that keeps a request to go on from ended work in its tail does not bring it back", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig((url) => takeoverConfig(url, "next_step"))
+    const sessions = yield* Session.Service
+    const prompt = yield* SessionPrompt.Service
+    const compaction = yield* SessionCompaction.Service
+    const events = yield* EventV2Bridge.Service
+    const { id: sessionID } = yield* sessions.create({ title: "Pinned", permission: allowAll })
+    const [ready, publication, gate] = yield* Effect.all(Array.from({ length: 3 }, () => Deferred.make<void>()))
+    let first = true
+    const off = yield* events.listen((evt) => {
+      if (evt.type !== SessionCompaction.Event.Compacted.type || !first) return Effect.void
+      first = false
+      return Deferred.succeed(ready, undefined).pipe(Effect.andThen(Deferred.await(publication)))
+    })
+    yield* Effect.addFinalizer(() => off)
+    yield* llm.push(reply().tool("first", { value: "a" }).wait(deferredAsPromise(gate)))
+    for (const text of ["first summary", "the answer", "second summary", "the later answer"]) yield* llm.text(text)
+    const turn = yield* prompt.prompt(typedInput(sessionID, "the work")).pipe(Effect.forkChild)
+    yield* llm.wait(1)
+    yield* compaction.create({ sessionID, agent: "build", model: ref, auto: true })
+    yield* Deferred.succeed(gate, undefined)
+    yield* awaitWithTimeout(Deferred.await(ready), "compaction did not publish its summary", "20 seconds")
+    yield* cancelHeld(sessionID, publication)
+    yield* Fiber.await(turn)
+    yield* prompt.prompt(typedInput(sessionID, "the person's question"))
+
+    yield* compaction.create({ sessionID, agent: "build", model: ref, auto: false })
+    yield* prompt.loop({ sessionID })
+    const parts = (yield* sessions.messages({ sessionID })).flatMap((msg) => msg.parts)
+    const ended = parts.find((part) => part.type === "text" && part.metadata?.compaction_ended === true)
+    const request = parts.findLast((part) => part.type === "compaction")
+    if (!ended || request?.type !== "compaction") throw new Error("expected the ended request to go on and a second compaction")
+    yield* sessions.updatePart({ ...request, tail_start_id: ended.messageID })
+    yield* prompt.prompt(typedInput(sessionID, "a later question"))
+
+    const sent = JSON.stringify((yield* llm.hits).at(-1)?.body)
+    for (const text of ["second summary", "the person's question", "a later question"]) expect(sent).toContain(text)
+    expect(sent).not.toContain(goOn)
+  }),
+  30_000,
+)
+
+it.instance("a prompt sent while a person's ESC behind a summary stores its marks does not read the request to go on", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig((url) => takeoverConfig(url, "next_step"))
+    const sessions = yield* Session.Service
+    const prompt = yield* SessionPrompt.Service
+    const compaction = yield* SessionCompaction.Service
+    const events = yield* EventV2Bridge.Service
+    const { db } = yield* Database.Service
+    const { id: sessionID } = yield* sessions.create({ title: "Pinned", permission: allowAll })
+    const [ready, publication, reading, read, gate] = yield* Effect.all(Array.from({ length: 5 }, () => Deferred.make<void>()))
+    const off = yield* events.listen((evt) => evt.type === SessionCompaction.Event.Compacted.type
+      ? Deferred.succeed(ready, undefined).pipe(Effect.andThen(Deferred.await(publication)))
+      : Effect.void)
+    yield* Effect.addFinalizer(() => off)
+    yield* llm.push(reply().tool("first", { value: "a" }).wait(deferredAsPromise(gate)))
+    yield* llm.text("completed summary")
+    const turn = yield* prompt.prompt(typedInput(sessionID, "the work")).pipe(Effect.forkChild)
+    yield* llm.wait(1)
+    yield* compaction.create({ sessionID, agent: "build", model: ref, auto: true })
+    yield* Deferred.succeed(gate, undefined)
+    yield* awaitWithTimeout(Deferred.await(ready), "compaction did not publish its summary", "20 seconds")
+    const continuation = (yield* sessions.messages({ sessionID })).flatMap(({ parts }) => parts)
+      .find((part) => part.type === "text" && part.metadata?.compaction_continue)
+    if (!continuation) throw new Error("expected the summary's request to go on")
+
+    // The canceled run's next read is the one for its marks.
+    const original = MessageV2.filterCompactedEffect
+    yield* Effect.acquireRelease(
+      Effect.sync(() => spyOn(MessageV2, "filterCompactedEffect").mockImplementationOnce((id) =>
+        Deferred.succeed(reading, undefined).pipe(Effect.andThen(Deferred.await(read)), Effect.andThen(original(id))))),
+      (spy) => Effect.sync(() => spy.mockRestore()),
+    )
+    // A mark stored apart from the others comes only after the next model call here, as it can when the disk is slow.
+    const getPart = sessions.getPart
+    yield* Effect.acquireRelease(
+      Effect.sync(() => spyOn(sessions, "getPart").mockImplementation((input) => Effect.gen(function* () {
+        if (input.partID === continuation.id && Option.isNone(yield* Effect.serviceOption(db.$client.transactionService)))
+          yield* llm.wait(3)
+        return yield* getPart(input)
+      }))),
+      (spy) => Effect.sync(() => spy.mockRestore()),
+    )
+    const marked = yield* Effect.acquireRelease(
+      Effect.sync(() => spyOn(SessionAbort, "markCanceled")),
+      (spy) => Effect.sync(() => spy.mockRestore()),
+    )
+    const cancel = yield* prompt.cancel(sessionID, { requester: "tui", endsTurn: true }).pipe(Effect.forkChild)
+    yield* pollWithTimeout(Effect.sync(() => marked.mock.calls.length > 0 || undefined), "the cancel never reached the run")
+    yield* Deferred.succeed(publication, undefined)
+    yield* awaitWithTimeout(Deferred.await(reading), "the canceled run never read its history", "10 seconds")
+    yield* llm.text("the answer")
+    yield* llm.text("unexpected extra response")
+    const next = yield* prompt.prompt(typedInput(sessionID, "the person's question")).pipe(Effect.forkChild)
+    yield* pollWithTimeout(
+      Effect.sync(() => Busy.stage(sessionID)?.path.some((node) => node.name === "cancel.wait") || undefined),
+      "the next run never waited for the marks", "10 seconds")
+    yield* Deferred.succeed(read, undefined)
+    yield* awaitWithTimeout(Effect.all([Fiber.join(next), Fiber.join(cancel), Fiber.await(turn)]), "the prompt was never answered", "20 seconds")
+    const sent = (yield* llm.hits).slice(2).map((hit) => JSON.stringify(hit.body))
+    expect(sent).toHaveLength(1)
+    for (const text of ["completed summary", "the person's question"]) expect(sent[0]).toContain(text)
+    expect(sent[0]).not.toContain(goOn)
+  }),
+  30_000,
+)
+
 it.instance("canceling at summary publication keeps one continuation for the next human prompt and still answers machine input", () =>
   Effect.gen(function* () {
     const { llm } = yield* useServerConfig((url) => takeoverConfig(url, "next_step"))
@@ -4717,6 +5456,11 @@ it.instance("/compact during a turn continues that turn after the summary", () =
 
 // The test model's limit is 100k with 10k of output, so a step over 90k asks for a compaction.
 const tooLarge = { error: { message: "request entity too large" } }
+const loggedOut = { error: { message: "invalid api key" } }
+/** Refuses that many tries at a summary. A short turn has two: without an earlier prompt there is nowhere to cut it. */
+const failTries = Effect.fnUntraced(function* (llm: TestLLMServer["Service"], tries: number) {
+  for (let i = 0; i < tries; i++) yield* llm.error(413, tooLarge)
+})
 
 const startLargeTurn = Effect.fn("test.startLargeTurn")(function* () {
   const { llm } = yield* useServerConfig(providerCfg)
@@ -4732,7 +5476,7 @@ it.instance("a turn goes on when its automatic compaction fails", () =>
   Effect.gen(function* () {
     const { llm, ask, messages } = yield* startLargeTurn()
     yield* llm.push(reply().tool("first", { value: "first" }).usage({ input: 95_000, output: 10 }))
-    yield* llm.error(413, tooLarge)
+    yield* failTries(llm, 2)
     yield* llm.push(reply().tool("second", { value: "second" }).usage({ input: 96_000, output: 10 }))
     yield* llm.text("the answer", { usage: { input: 97_000, output: 10 } })
 
@@ -4742,9 +5486,9 @@ it.instance("a turn goes on when its automatic compaction fails", () =>
     const question = stored.find((msg) => msg.info.role === "user")
     expect(result.parts.some((part) => part.type === "text" && part.text === "the answer")).toBe(true)
     expect(result.info).toMatchObject({ role: "assistant", finish: "stop", parentID: question?.info.id })
-    // One try only: the conversation did not grow halfway to the limit before the turn ended.
+    // One compaction only: the conversation did not grow halfway to the limit before the turn ended.
     expect(stored.filter((msg) => msg.info.role === "assistant" && msg.info.summary)).toHaveLength(1)
-    expect(yield* llm.hits).toHaveLength(4)
+    expect(yield* llm.hits).toHaveLength(5)
   }),
   30_000,
 )
@@ -4773,6 +5517,90 @@ it.instance("a conversation is compacted once its summary would need too large a
   30_000,
 )
 
+const omitted = { messages: 2_460, of: 2_770, tokens: 1_890_000 }
+const markOmitted = Effect.fn("test.markOmitted")(function* (sessionID: SessionID) {
+  const sessions = yield* Session.Service
+  const step = (yield* sessions.messages({ sessionID })).findLast((msg) => msg.info.role === "assistant" && !msg.info.summary)!
+  if (step.info.role !== "assistant") throw new Error("expected a step")
+  yield* sessions.updateMessage({ ...step.info, historyOmitted: omitted })
+})
+const finishedSummaries = (messages: SessionV1.WithParts[]) =>
+  messages.filter((msg) => msg.info.role === "assistant" && msg.info.summary && !msg.info.error).length
+
+it.instance("a step that did not get the whole history is followed by a compaction, once", () =>
+  Effect.gen(function* () {
+    const { llm, chat, ask, messages } = yield* startLargeTurn()
+    yield* llm.text("first answer", { usage: { input: 5_000, output: 10 } })
+    yield* ask("first")
+    yield* markOmitted(chat.id)
+    yield* llm.text("summary of the work", { usage: { input: 5_000, output: 10 } })
+    yield* llm.text("the answer", { usage: { input: 5_000, output: 10 } })
+    yield* ask("second")
+    expect(finishedSummaries(yield* messages)).toBe(1)
+
+    // The first step behind the summary lost history again: compacting does not help, so it is not repeated.
+    yield* markOmitted(chat.id)
+    yield* llm.text("third answer", { usage: { input: 5_000, output: 10 } })
+    yield* ask("third")
+    expect(finishedSummaries(yield* messages)).toBe(1)
+
+    // That one was sent whole. What a later step loses is new.
+    yield* llm.text("fourth answer", { usage: { input: 5_000, output: 10 } })
+    yield* ask("fourth")
+    yield* markOmitted(chat.id)
+    yield* llm.text("second summary", { usage: { input: 5_000, output: 10 } })
+    yield* llm.text("fifth answer", { usage: { input: 5_000, output: 10 } })
+    yield* ask("fifth")
+    expect(finishedSummaries(yield* messages)).toBe(2)
+
+    // The first summary is kept behind the second one here, and so read after it. The second is still the newest.
+    const sessions = yield* Session.Service
+    const requests = (yield* messages).flatMap((msg) => msg.parts.filter((part) => part.type === "compaction"))
+      .sort((left, right) => (left.id < right.id ? -1 : 1))
+    yield* sessions.updatePart({ ...requests[1]!, tail_start_id: requests[0]!.messageID })
+    yield* markOmitted(chat.id)
+    yield* llm.text("sixth answer", { usage: { input: 5_000, output: 10 } })
+    yield* ask("sixth")
+    expect(finishedSummaries(yield* messages)).toBe(2)
+  }),
+  30_000,
+)
+
+it.instance("history left out for another provider does not compact the session for this one", () =>
+  Effect.gen(function* () {
+    const { llm, chat, ask, messages } = yield* startLargeTurn()
+    const sessions = yield* Session.Service
+    yield* llm.text("first answer", { usage: { input: 5_000, output: 10 } })
+    yield* ask("first")
+    yield* markOmitted(chat.id)
+    const step = (yield* messages).findLast((msg) => msg.info.role === "assistant")!.info
+    if (step.role !== "assistant") throw new Error("expected a step")
+    yield* sessions.updateMessage({ ...step, providerID: ProviderV2.ID.make("another") })
+    yield* llm.text("second answer", { usage: { input: 5_000, output: 10 } })
+    yield* ask("second")
+    expect((yield* messages).filter((msg) => msg.info.role === "assistant" && msg.info.summary)).toEqual([])
+  }),
+  30_000,
+)
+
+it.instance("a failed compaction is not tried again for the same step that did not get the whole history", () =>
+  Effect.gen(function* () {
+    const { llm, chat, ask, messages } = yield* startLargeTurn()
+    yield* llm.text("first answer", { usage: { input: 5_000, output: 10 } })
+    yield* ask("first")
+    yield* markOmitted(chat.id)
+    yield* llm.error(400, { error: { message: "invalid request" } })
+    yield* llm.push(reply().tool("first", { value: "first" }).usage({ input: 5_000, output: 10 }))
+    yield* llm.text("the answer", { usage: { input: 5_000, output: 10 } })
+
+    const result = yield* ask("second")
+
+    expect(result.parts.some((part) => part.type === "text" && part.text === "the answer")).toBe(true)
+    expect((yield* messages).filter((msg) => msg.info.role === "assistant" && msg.info.summary)).toHaveLength(1)
+  }),
+  30_000,
+)
+
 it.instance("a summary that is itself large does not start the next compaction", () =>
   Effect.gen(function* () {
     const { llm, ask, messages } = yield* startLargeTurn()
@@ -4793,7 +5621,7 @@ it.instance("a conversation too large for its summary goes on when that compacti
   Effect.gen(function* () {
     const { llm, ask, messages } = yield* startLargeTurn()
     yield* llm.push(reply().text(longText(summaryLimit + 20_000)).tool("first", { value: "first" }).usage({ input: 5_000, output: 10 }))
-    yield* llm.error(400, { error: { message: "invalid request" } })
+    for (let i = 0; i < 2; i++) yield* llm.error(400, { error: { message: "invalid request" } })
     yield* llm.push(reply().tool("second", { value: "second" }).usage({ input: 5_000, output: 10 }))
     yield* llm.text("the answer", { usage: { input: 5_000, output: 10 } })
 
@@ -4809,7 +5637,7 @@ it.instance("the next prompt does not try a compaction again that failed before 
   Effect.gen(function* () {
     const { llm, ask, messages } = yield* startLargeTurn()
     yield* llm.push(reply().tool("first", { value: "first" }).usage({ input: 95_000, output: 10 }))
-    yield* llm.error(413, tooLarge)
+    yield* failTries(llm, 2)
     yield* llm.text("the first answer", { usage: { input: 95_500, output: 10 } })
     yield* ask("do the work")
     yield* llm.text("the second answer", { usage: { input: 96_000, output: 10 } })
@@ -4818,7 +5646,7 @@ it.instance("the next prompt does not try a compaction again that failed before 
     const attempts = messages.pipe(Effect.map((all) =>
       all.flatMap(({ info }) => (info.role === "assistant" && info.summary ? [!!info.error] : []))))
     expect(yield* attempts).toEqual([true])
-    expect(yield* llm.hits).toHaveLength(4)
+    expect(yield* llm.hits).toHaveLength(5)
 
     yield* llm.push(reply().tool("second", { value: "second" }).usage({ input: 98_000, output: 10 }))
     yield* llm.text("summary of the work")
@@ -4829,11 +5657,42 @@ it.instance("the next prompt does not try a compaction again that failed before 
   30_000,
 )
 
-it.instance("the next prompt tries a compaction again that failed for another reason than its size", () =>
+it.instance("a compaction that failed counts for the model it ran on, not for the one it was requested on", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig(twoModelCfg)
+    const compaction = yield* SessionCompaction.Service
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const { id: sessionID } = yield* sessions.create({ title: "Pinned", permission: allowAll })
+    const ask = (text: string, model: typeof ref) => prompt.prompt(typedInput(sessionID, text, { model }))
+    const attempts = sessions.messages({ sessionID }).pipe(Effect.map((all) =>
+      all.flatMap(({ info }) => (info.role === "assistant" && info.summary ? [[info.modelID, !!info.error]] : []))))
+    // 90,000 is the limit. From 89,000 on, a failed one is tried again at 94,500.
+    yield* llm.text("the first answer", { usage: { input: 89_000, output: 10 } })
+    yield* ask("the work", ref)
+    yield* compaction.create({ sessionID, agent: "build", model: ref, auto: true })
+    yield* failTries(llm, 2)
+    yield* llm.text("the second answer", { usage: { input: 91_000, output: 10 } })
+    yield* ask("on another model", other)
+    expect(yield* attempts).toEqual([[other.modelID, true]])
+
+    yield* llm.text("the third answer", { usage: { input: 91_500, output: 10 } })
+    yield* ask("there again", other)
+    expect(yield* attempts).toEqual([[other.modelID, true]])
+
+    yield* llm.text("the summary")
+    yield* llm.text("the fourth answer")
+    yield* ask("back on the first one", ref)
+    expect(yield* attempts).toEqual([[other.modelID, true], [ref.modelID, false]])
+  }),
+  30_000,
+)
+
+it.instance("the next prompt tries a compaction again that an account kept from being written", () =>
   Effect.gen(function* () {
     const { llm, ask, messages } = yield* startLargeTurn()
     yield* llm.push(reply().tool("first", { value: "first" }).usage({ input: 95_000, output: 10 }))
-    yield* llm.error(400, { error: { message: "invalid request" } })
+    yield* llm.error(401, loggedOut)
     yield* llm.text("the first answer", { usage: { input: 95_500, output: 10 } })
     yield* ask("do the work")
     yield* llm.text("summary of the work")
@@ -4850,7 +5709,7 @@ it.instance("a failed automatic compaction is tried again once the conversation 
   Effect.gen(function* () {
     const { llm, ask, messages } = yield* startLargeTurn()
     yield* llm.push(reply().tool("first", { value: "first" }).usage({ input: 95_000, output: 10 }))
-    yield* llm.error(413, tooLarge)
+    yield* failTries(llm, 2)
     yield* llm.push(reply().tool("second", { value: "second" }).usage({ input: 98_000, output: 10 }))
     yield* llm.text("summary of the work")
     yield* llm.text("the answer")
@@ -4878,14 +5737,14 @@ it.instance("a queued prompt on a smaller model compacts on that model's own lim
     const gate = yield* Deferred.make<void>()
     const chat = yield* sessions.create({ title: "Pinned", permission: allowAll })
     yield* llm.push(reply().tool("first", { value: "first" }).usage({ input: 95_000, output: 10 }))
-    yield* llm.error(413, tooLarge)
+    yield* failTries(llm, 2)
     // Under the 97,500 at which the larger model would compact again, and over what the smaller one can take.
     yield* llm.push(reply().text("first answer").usage({ input: 96_000, output: 10 }).stop().wait(deferredAsPromise(gate)))
     yield* llm.text("summary of the work")
     yield* llm.text("second answer")
 
     const first = yield* prompt.prompt(queuedPrompt(chat.id, MessageID.ascending(), "do the work")).pipe(Effect.forkChild)
-    yield* llm.wait(3)
+    yield* llm.wait(4)
     const queuedID = MessageID.ascending()
     const second = yield* prompt
       .prompt({ ...queuedPrompt(chat.id, queuedID, "and this"), model: other })
@@ -4912,7 +5771,7 @@ it.instance("a failed compaction of a conversation past the model's limit is not
   Effect.gen(function* () {
     const { llm, ask, messages } = yield* startLargeTurn()
     yield* llm.push(reply().tool("first", { value: "first" }).usage({ input: 105_000, output: 10 }))
-    yield* llm.error(413, tooLarge)
+    yield* failTries(llm, 2)
     yield* llm.text("the answer", { usage: { input: 106_000, output: 10 } })
     yield* llm.error(413, tooLarge)
 
@@ -4920,7 +5779,7 @@ it.instance("a failed compaction of a conversation past the model's limit is not
 
     expect(result.parts.some((part) => part.type === "text" && part.text === "the answer")).toBe(true)
     expect((yield* messages).filter((msg) => msg.info.role === "assistant" && msg.info.summary)).toHaveLength(1)
-    expect(yield* llm.hits).toHaveLength(3)
+    expect(yield* llm.hits).toHaveLength(4)
   }),
   30_000,
 )
@@ -4930,15 +5789,14 @@ it.instance("a prompt sent after a manual compaction failed is answered when com
     const { llm, chat, ask } = yield* startLargeTurn()
     const prompt = yield* SessionPrompt.Service
     const compaction = yield* SessionCompaction.Service
-    const broken = { error: { message: "invalid request" } }
     yield* llm.text("worked")
     yield* ask("do the work")
     yield* compaction.create({ sessionID: chat.id, agent: "build", model: ref, auto: false })
-    yield* llm.error(400, broken)
+    yield* llm.error(401, loggedOut)
     yield* prompt.loop({ sessionID: chat.id })
     // Nothing waits behind it, so the failed request ends there.
     expect(yield* llm.calls).toBe(2)
-    yield* llm.error(400, broken)
+    yield* llm.error(401, loggedOut)
     yield* llm.text("the answer")
 
     const result = yield* ask("please answer")
@@ -4957,7 +5815,7 @@ for (const [side, count] of [["after", 1], ["before", 0]] as const) {
       yield* llm.text("ready")
       yield* ask("get ready")
       yield* llm.push(reply().tool("first", { value: "first" }).usage({ input: 95_000, output: 10 }))
-      yield* llm.error(413, tooLarge)
+      yield* failTries(llm, 3)
       yield* llm.text("the answer", { usage: { input: 50_000, output: 10 } })
       yield* ask("do the work")
       yield* llm.text("the last answer", { usage: { input: 50_000, output: 10 } })
@@ -5361,7 +6219,7 @@ it.instance("a turn whose summary a killed process left unwritten goes on when c
     const request = (yield* messages).findLast((msg) => msg.info.role === "user")
     if (!request) throw new Error("no compaction request")
     yield* sessions.createMessage({ ...row(request.info.id), agent: "compaction", mode: "compaction", summary: true })
-    yield* llm.error(413, tooLarge)
+    yield* failTries(llm, 2)
     yield* llm.text("the answer")
 
     const result = yield* prompt.loop({ sessionID: chat.id })
@@ -5371,7 +6229,7 @@ it.instance("a turn whose summary a killed process left unwritten goes on when c
   30_000,
 )
 
-it.instance("an overflow compaction left pending says the refused prompt was not answered when it fails", () =>
+it.instance("an overflow compaction left pending says the refused prompt was not answered when an account keeps it from being written", () =>
   Effect.gen(function* () {
     const { llm, sessions, chat, messages } = yield* startLargeTurn()
     const prompt = yield* SessionPrompt.Service
@@ -5396,7 +6254,7 @@ it.instance("an overflow compaction left pending says the refused prompt was not
       time: { created: Date.now(), completed: Date.now() },
     })
     yield* compaction.create({ sessionID: chat.id, agent: "build", model: ref, auto: true, overflow: true })
-    yield* llm.error(413, tooLarge)
+    yield* llm.error(401, loggedOut)
 
     yield* prompt.loop({ sessionID: chat.id })
 
@@ -5704,7 +6562,7 @@ for (const tools of [true, false]) {
       yield* prompt.prompt(typedInput(sessionID, "an earlier prompt"))
       if (tools) yield* llm.push(reply().tool("bash", { command: "echo sent", description: "send" }))
       yield* llm.error(413, tooLarge)
-      yield* llm.error(413, tooLarge)
+      yield* llm.error(401, loggedOut)
       const { info } = yield* prompt.prompt(typedInput(sessionID, "send it"))
       const text = info.role === "assistant" && info.error?.name === "ContextOverflowError" ? info.error.data.message : ""
       expect(text).toStartWith("This prompt was not answered")
@@ -5864,17 +6722,18 @@ for (const summary of ["succeeds", "fails"] as const) {
       yield* prompt.prompt(typedInput(sessionID, "an earlier prompt"))
       yield* llm.push(reply().wait(deferredAsPromise(gate)).text("the result").stop())
       if (summary === "succeeds") yield* llm.text("the summary")
-      else yield* llm.error(400, { error: { message: "invalid request" } })
+      else for (let i = 0; i < 3; i++) yield* llm.error(400, { error: { message: "invalid request" } })
+      const calls = summary === "succeeds" ? 3 : 5
       const turn = yield* prompt.prompt(typedInput(sessionID, "send it")).pipe(Effect.forkChild)
       yield* llm.wait(2)
       yield* compaction.create({ sessionID, agent: "build", model: ref, auto: false })
       yield* Deferred.succeed(gate, undefined)
       const last = yield* Fiber.join(turn)
-      expect(yield* llm.calls).toBe(3)
+      expect(yield* llm.calls).toBe(calls)
       expect(BackgroundTask.outcome(last)).toEqual({ state: "completed", text: "the result" })
       // A run with nothing left to do names the same message, by which its parent knows it has the result already.
       expect((yield* prompt.loop({ sessionID })).info.id).toBe(last.info.id)
-      expect(yield* llm.calls).toBe(3)
+      expect(yield* llm.calls).toBe(calls)
     }),
     { git: true },
     30_000,
@@ -5974,9 +6833,9 @@ for (const [name, status, body] of [
   ["is too large", 413, tooLarge],
   ["is refused", 400, { error: { message: "invalid request" } }],
 ] as const) {
-  for (const selection of [undefined, planSelection]) {
+  for (const [selection, guarded] of [[undefined, false], [planSelection, false], [planSelection, true]] as const) {
     it.instance(
-      `a turn paused while its compaction ${name} is answered after unpause${selection ? " on the chosen agent" : ""}`,
+      `a turn paused while its compaction ${name} is answered after ${guarded ? "a guarded " : ""}unpause${selection ? " on the chosen agent" : ""}`,
       () =>
         Effect.gen(function* () {
           const { llm, chat, ask, messages } = yield* startLargeTurn()
@@ -5990,11 +6849,14 @@ for (const [name, status, body] of [
           yield* Deferred.succeed(gate, void 0)
           yield* waitForPause(chat.id)
           yield* Fiber.await(turn)
-          // The new run tries once more before it goes on without the summary.
-          yield* llm.error(status, body)
+          // The new run takes the compaction up from its first try before it goes on without the summary.
+          for (let i = 0; i < 2; i++) yield* llm.error(status, body)
           yield* llm.text("the answer", { usage: { input: 96_000, output: 10 } })
 
-          yield* prompt.unpause({ sessionID: chat.id, ...(selection ? { selection } : {}) })
+          const paused = yield* (yield* SessionPause.Service).get(chat.id)
+          yield* prompt.unpause({
+            sessionID: chat.id, ...(selection ? { selection } : {}), ...(guarded && { expectedPauseAt: paused?.at }),
+          })
 
           const question = (yield* messages).find((msg) => msg.info.role === "user")
           expect(yield* finalAnswer(messages, "the answer")).toMatchObject({
@@ -6029,19 +6891,335 @@ it.instance("a prompt that a running compaction moves is answered on the agent a
   30_000,
 )
 
+it.instance("a compaction that failed is tried again at once, before the turn takes another step", () =>
+  Effect.gen(function* () {
+    const { llm, ask, messages } = yield* startLargeTurn()
+    yield* llm.push(reply().tool("first", { value: "first" }).usage({ input: 95_000, output: 10 }))
+    yield* llm.error(400, { error: { message: "invalid request" } })
+    yield* llm.text("the summary")
+    yield* llm.text("the answer")
+
+    const result = yield* ask("do the work")
+
+    expect(result.parts.some((part) => part.type === "text" && part.text === "the answer")).toBe(true)
+    expect((yield* llm.hits).map(isSummaryHit)).toEqual([false, true, true, false])
+    const summaries = (yield* messages).flatMap(({ info }) => (info.role === "assistant" && info.summary ? [!!info.error] : []))
+    expect(summaries).toEqual([false])
+  }),
+  30_000,
+)
+
+it.instance("a compaction asked for right behind a summary goes on with the turn, also when its tail keeps the unread continuation", () =>
+  Effect.gen(function* () {
+    const { llm, chat, ask, messages } = yield* startLargeTurn()
+    const compaction = yield* SessionCompaction.Service
+    const events = yield* EventV2Bridge.Service
+    const continuations = messages.pipe(Effect.map((all) => all.flatMap(({ info, parts }) =>
+      parts.some((part) => part.type === "text" && part.metadata?.compaction_continue === true) ? [info.id] : [])))
+    let unread: MessageID | undefined
+    // The first summary and its continuation are stored by then, and no step has started since.
+    const off = yield* events.listen((event) =>
+      event.type === SessionCompaction.Event.Compacted.type && !unread
+        ? Effect.gen(function* () {
+            unread = (yield* continuations)[0]
+            yield* compaction.create({ sessionID: chat.id, agent: "build", model: ref, auto: false, ...(unread && { cut: unread }) })
+          }).pipe(Effect.orDie)
+        : Effect.void)
+    yield* Effect.addFinalizer(() => off)
+    // Too large for a tail, so the first summary keeps the turn at hand and the second has something to cut.
+    yield* llm.push(reply().text(largeStep).stop())
+    yield* ask("the first prompt")
+    yield* llm.push(reply().tool("first", { value: "first" }).usage({ input: 95_000, output: 10 }))
+    yield* llm.push(reply().text("the first summary").stop())
+    yield* llm.push(reply().text("the second summary").stop())
+    yield* llm.text("the answer")
+
+    const result = yield* ask("do the work")
+
+    expect(result.parts.some((part) => part.type === "text" && part.text === "the answer")).toBe(true)
+    expect((yield* llm.hits).map(isSummaryHit)).toEqual([false, false, true, true, false])
+    const tails = (yield* messages).flatMap(({ parts }) => parts).flatMap((part) => (part.type === "compaction" ? [part.tail_start_id] : []))
+    expect(unread).toBeString()
+    expect(tails.at(-1)).toBe(unread)
+    expect(yield* continuations).toHaveLength(2)
+  }),
+  30_000,
+)
+
+it.instance("a /compact at rest starts no step, also when the provider gave no reason for the end of its summary", () =>
+  Effect.gen(function* () {
+    const { llm, chat, ask, messages } = yield* startLargeTurn()
+    const prompt = yield* SessionPrompt.Service
+    const compaction = yield* SessionCompaction.Service
+    yield* llm.text("worked")
+    yield* ask("do the work")
+    yield* compaction.create({ sessionID: chat.id, agent: "build", model: ref, auto: false })
+    yield* llm.push(reply().text("the summary"))
+    yield* llm.text("nobody asked for this")
+
+    yield* prompt.loop({ sessionID: chat.id })
+
+    expect((yield* messages).at(-1)?.info).toMatchObject({ role: "assistant", summary: true, finish: "unknown" })
+    expect(yield* llm.calls).toBe(2)
+  }),
+  30_000,
+)
+
+it.instance("an unpause with a chosen agent leaves an answered prompt as it was, behind a /compact paused at rest", () =>
+  Effect.gen(function* () {
+    const { llm, chat, ask, messages } = yield* startLargeTurn()
+    const prompt = yield* SessionPrompt.Service
+    const compaction = yield* SessionCompaction.Service
+    const compact = compaction.create({ sessionID: chat.id, agent: "build", model: ref, auto: false })
+    // Too large for a tail, so the first summary keeps the second prompt with its answer.
+    yield* llm.push(reply().text(largeStep).stop())
+    yield* ask("the first prompt")
+    yield* llm.text("the second answer")
+    yield* ask("the second prompt")
+    yield* compact
+    yield* llm.push(reply().text("the first summary").stop())
+    yield* prompt.loop({ sessionID: chat.id })
+    const [first] = (yield* messages).flatMap(({ parts }) => parts).filter((part) => part.type === "compaction")
+    const answered = (yield* messages).find(({ parts }) => parts.some((part) => part.type === "text" && part.text === "the second prompt"))!
+    expect(first?.tail_start_id).toBe(answered.info.id)
+
+    yield* compact
+    yield* llm.error(400, { error: { message: "invalid request" } })
+    yield* llm.push(reply().hang())
+    const run = yield* prompt.loop({ sessionID: chat.id }).pipe(Effect.forkChild)
+    const calls = yield* llm.calls
+    yield* llm.wait(calls + 2)
+    yield* prompt.pause({ sessionID: chat.id })
+    yield* waitForPause(chat.id)
+    yield* Fiber.await(run)
+    yield* llm.push(reply().text("the second summary").stop())
+    yield* prompt.unpause({ sessionID: chat.id, selection: planSelection })
+    yield* pollWithTimeout(messages.pipe(Effect.map((all) =>
+      all.some(({ info, parts }) => info.role === "assistant" && info.finish && parts.some((part) => part.type === "text" && part.text === "the second summary")) || undefined)),
+      "the second summary was never written", "20 seconds")
+
+    expect((yield* messages).find(({ info }) => info.id === answered.info.id)?.info).toMatchObject({ role: "user", agent: "build" })
+  }),
+  30_000,
+)
+
+it.instance("two /compacts at rest write two summaries and start no step", () =>
+  Effect.gen(function* () {
+    const { llm, chat, ask } = yield* startLargeTurn()
+    const prompt = yield* SessionPrompt.Service
+    const compaction = yield* SessionCompaction.Service
+    yield* llm.text("worked")
+    yield* ask("do the work")
+    for (let i = 0; i < 2; i++) yield* compaction.create({ sessionID: chat.id, agent: "build", model: ref, auto: false })
+    yield* llm.push(reply().text("the first summary"))
+    yield* llm.push(reply().text("the second summary"))
+    yield* llm.text("nobody asked for this")
+
+    yield* prompt.loop({ sessionID: chat.id })
+
+    expect((yield* llm.hits).map(isSummaryHit)).toEqual([false, true, true])
+  }),
+  30_000,
+)
+
+for (const beaten of [false, true]) it.instance(`plugins hear ${beaten ? "nothing" : "that a compaction worked"} when a cancel comes while its summary is being stored${beaten ? " and another engine was first" : ""}`, () =>
+  Effect.gen(function* () {
+    const { llm, sessions, chat, ask, messages } = yield* startLargeTurn()
+    const prompt = yield* SessionPrompt.Service
+    const plugin = yield* Plugin.Service
+    const trigger = plugin.trigger
+    const asked = yield* Deferred.make<void>()
+    const told: unknown[] = []
+    yield* Effect.acquireRelease(
+      Effect.sync(() => spyOn(plugin, "trigger").mockImplementation((name, input, output) => {
+        if (name === "experimental.compaction.autocontinue") return Deferred.succeed(asked, undefined).pipe(Effect.andThen(Effect.never))
+        if (name !== "experimental.compaction.settled") return trigger(name, input, output)
+        // One that never answers holds up nobody.
+        told.push(input)
+        return Effect.never
+      })),
+      (spy) => Effect.sync(() => spy.mockRestore()),
+    )
+    yield* llm.push(reply().tool("first", { value: "first" }).usage({ input: 95_000, output: 10 }))
+    yield* llm.text("the summary")
+    yield* llm.text("nobody asked for this")
+    const turn = yield* ask("do the work").pipe(Effect.forkChild)
+    yield* awaitWithTimeout(Deferred.await(asked), "the summary was never written", "20 seconds")
+    const own = (yield* messages).map(({ info }) => info).find((info) => info.role === "assistant" && info.summary)
+    if (own?.role !== "assistant") return yield* Effect.die(new Error("no summary"))
+    if (beaten) yield* sessions.updateMessage({ ...own, id: MessageID.ascending(), finish: "stop" })
+    yield* awaitWithTimeout(prompt.cancel(chat.id, { requester: "tui", endsTurn: true }), "the cancel never returned", "10 seconds")
+    yield* awaitWithTimeout(Fiber.await(turn), "the canceled turn's caller never returned", "10 seconds")
+
+    expect(told).toEqual(beaten ? [] : [{ sessionID: chat.id, model: { providerID: ref.providerID, modelID: ref.modelID }, outcome: "succeeded" }])
+    const summary = (yield* messages).find(({ info }) => info.id === own.id)
+    expect(summary?.info).toMatchObject(beaten ? { error: { name: "MessageAbortedError" } } : { finish: "stop" })
+    expect(yield* llm.calls).toBe(2)
+  }),
+  30_000,
+)
+
+it.instance("a compaction whose tries all failed is not started again by the next prompt, whatever the reason was", () =>
+  Effect.gen(function* () {
+    const { llm, ask } = yield* startLargeTurn()
+    yield* llm.push(reply().tool("first", { value: "first" }).usage({ input: 95_000, output: 10 }))
+    for (let i = 0; i < 2; i++) yield* llm.error(400, { error: { message: "invalid request" } })
+    yield* llm.text("the first answer", { usage: { input: 95_500, output: 10 } })
+    yield* ask("do the work")
+    yield* llm.text("the second answer", { usage: { input: 96_000, output: 10 } })
+    yield* ask("and this")
+
+    expect((yield* llm.hits).map(isSummaryHit)).toEqual([false, true, true, false, false])
+  }),
+  30_000,
+)
+
+/** Two answered prompts, then one the provider refuses as too large. */
+const refusedTurn = Effect.fn("test.refusedTurn")(function* () {
+  const large = yield* startLargeTurn()
+  yield* large.llm.text("the first answer")
+  yield* large.ask("the first prompt")
+  yield* large.llm.text("the second answer")
+  yield* large.ask("the second prompt")
+  yield* large.llm.error(413, tooLarge)
+  return { ...large, requests: large.llm.hits.pipe(Effect.map((hits) => hits.slice(3).map((hit) => JSON.stringify(hit.body)))) }
+})
+
+for (const declined of [false, true]) it.instance(`a prompt too large for the model is answered once only the older part could be compacted${declined ? ", also when a plugin declines to go on after summaries" : ""}`, () =>
+  Effect.gen(function* () {
+    const { llm, ask, requests } = yield* refusedTurn()
+    const plugin = yield* Plugin.Service
+    const trigger = plugin.trigger
+    yield* Effect.acquireRelease(
+      Effect.sync(() => spyOn(plugin, "trigger").mockImplementation((name, input, output) =>
+        trigger(name, input, output).pipe(Effect.tap(() => Effect.sync(() => {
+          if (declined && name === "experimental.compaction.autocontinue") Object.assign(output as object, { enabled: false })
+        }))))),
+      (spy) => Effect.sync(() => spy.mockRestore()),
+    )
+    yield* failTries(llm, 2)
+    yield* llm.text("the older part in short")
+    yield* llm.text("the answer")
+
+    const result = yield* ask("the third prompt")
+
+    expect(result.parts.some((part) => part.type === "text" && part.text === "the answer")).toBe(true)
+    const sent = yield* requests
+    expect(sent).toHaveLength(4)
+    expect(sent[2]).toContain("the first prompt")
+    expect(sent[2]).not.toContain("the second prompt")
+    for (const text of ["the older part in short", "the second prompt", "the second answer", "the third prompt"]) expect(occurrences(sent[3]!, text)).toBe(1)
+    expect(sent[3]).not.toContain("the first prompt")
+  }),
+  30_000,
+)
+
+it.instance("a session that fits neither the model nor a compaction waits with its prompts, and answers them after unpause", () =>
+  Effect.gen(function* () {
+    const { llm, chat, ask, messages, requests } = yield* refusedTurn()
+    const prompt = yield* SessionPrompt.Service
+    // A plugin that never answers the news holds up neither the pause nor the turn after it.
+    const plugin = yield* Plugin.Service
+    const trigger = plugin.trigger
+    const told: unknown[] = []
+    yield* Effect.acquireRelease(
+      Effect.sync(() => spyOn(plugin, "trigger").mockImplementation((name, input, output) =>
+        trigger(name, input, output).pipe(Effect.tap(() => {
+          if (name !== "experimental.compaction.settled") return Effect.void
+          told.push(input)
+          return Effect.never
+        })))),
+      (spy) => Effect.sync(() => spy.mockRestore()),
+    )
+    yield* failTries(llm, 3)
+    yield* ask("the third prompt")
+    yield* waitForPause(chat.id)
+    const paused = yield* (yield* SessionPause.Service).get(chat.id)
+    expect(paused).toMatchObject({ state: "paused", source: { kind: "api", client: "compaction" }, reason: SessionPause.COMPACTION_PARK_REASON })
+    const calls = yield* llm.calls
+
+    // One sent meanwhile is held, and nothing tells the person that their prompt was dropped.
+    yield* ask("the fourth prompt")
+    expect(yield* llm.calls).toBe(calls)
+    expect((yield* messages).filter(({ info }) => info.role === "assistant" && !info.summary && info.error)).toEqual([])
+
+    yield* llm.text("the summary")
+    yield* llm.text("the answer")
+    yield* prompt.unpause({ sessionID: chat.id })
+    yield* finalAnswer(messages, "the answer")
+    const last = (yield* requests).at(-1)!
+    expect(told).toMatchObject([{ outcome: "failed", attempts: 3 }, { outcome: "succeeded" }])
+    expect(last).toContain("the summary")
+    for (const text of ["the third prompt", "the fourth prompt"]) expect(occurrences(last, text)).toBe(1)
+  }),
+  30_000,
+)
+
+for (const [name, endsTurn] of [["ESC", true], ["a program's cancel", false]] as const)
+  it.instance(`${name} during the second try at a compaction ends the tries`, () =>
+    Effect.gen(function* () {
+      const { llm, chat, ask, messages } = yield* startLargeTurn()
+      const prompt = yield* SessionPrompt.Service
+      yield* llm.push(reply().tool("first", { value: "first" }).usage({ input: 95_000, output: 10 }))
+      yield* llm.error(400, { error: { message: "invalid request" } })
+      yield* llm.push(reply().hang())
+      yield* llm.text("nobody asked for this")
+      const turn = yield* ask("do the work").pipe(Effect.forkChild)
+      yield* llm.wait(3)
+      yield* prompt.cancel(chat.id, { requester: "tui", endsTurn })
+      yield* Fiber.await(turn)
+
+      expect(yield* llm.calls).toBe(3)
+      const canceled = (yield* messages).flatMap(({ parts }) => parts).filter((part) => part.type === "text" && part.metadata?.compaction_canceled)
+      expect(canceled).toHaveLength(1)
+    }),
+    30_000,
+  )
+
+for (const manual of [false, true])
+  it.instance(`a pause during the second try at ${manual ? "a /compact" : "an automatic compaction"} ends the tries, and the turn goes on after the unpause`, () =>
+    Effect.gen(function* () {
+      const { llm, chat, ask, messages } = yield* startLargeTurn()
+      const prompt = yield* SessionPrompt.Service
+      const compaction = yield* SessionCompaction.Service
+      const gate = yield* Deferred.make<void>()
+      yield* llm.push(reply().tool("first", { value: "first" }).usage({ input: manual ? 100 : 95_000, output: 10 }).wait(deferredAsPromise(gate)))
+      yield* llm.error(400, { error: { message: "invalid request" } })
+      yield* llm.push(reply().hang())
+      const turn = yield* ask("do the work").pipe(Effect.forkChild)
+      yield* llm.wait(1)
+      if (manual) yield* compaction.create({ sessionID: chat.id, agent: "build", model: ref, auto: false })
+      yield* Deferred.succeed(gate, undefined)
+      yield* llm.wait(3)
+      yield* prompt.pause({ sessionID: chat.id })
+      yield* waitForPause(chat.id)
+      yield* Fiber.await(turn)
+      expect(yield* llm.calls).toBe(3)
+
+      yield* llm.text("the summary")
+      yield* llm.text("the answer")
+      yield* prompt.unpause({ sessionID: chat.id })
+      yield* finalAnswer(messages, "the answer")
+      const sent = (yield* llm.hits).slice(3)
+      expect(sent.map(isSummaryHit)).toEqual([true, false])
+      expect(occurrences(JSON.stringify(sent[1]?.body), goOn)).toBe(1)
+    }),
+    30_000,
+  )
+
 it.instance("a turn parked for want of an account after its compaction failed is answered after unpause", () =>
   Effect.gen(function* () {
     const { llm, chat, ask, messages } = yield* startLargeTurn()
     const prompt = yield* SessionPrompt.Service
     yield* llm.push(reply().tool("first", { value: "first" }).usage({ input: 95_000, output: 10 }))
-    yield* llm.error(413, tooLarge)
+    yield* failTries(llm, 2)
     yield* llm.error(429, {
       type: "error",
       error: { type: "rate_limit_error", code: "no_routable_account", message: "No routable Claude account", profiles: [] },
     })
     yield* ask("do the work")
     yield* waitForPause(chat.id)
-    yield* llm.error(413, tooLarge)
+    yield* failTries(llm, 2)
     yield* llm.text("the answer", { usage: { input: 96_000, output: 10 } })
 
     yield* prompt.unpause({ sessionID: chat.id })
@@ -6165,7 +7343,7 @@ it.instance("a loop with nothing new to read stays finished after a turn that we
     const { llm, chat, ask } = yield* startLargeTurn()
     const prompt = yield* SessionPrompt.Service
     yield* llm.push(reply().tool("first", { value: "first" }).usage({ input: 95_000, output: 10 }))
-    yield* llm.error(400, { error: { message: "invalid request" } })
+    yield* failTries(llm, 2)
     yield* llm.text("the answer", { usage: { input: 96_000, output: 10 } })
     yield* ask("do the work")
     const calls = yield* llm.calls
@@ -6177,7 +7355,7 @@ it.instance("a loop with nothing new to read stays finished after a turn that we
   30_000,
 )
 
-it.instance("a prompt that fits neither the model nor a compaction says it was not answered, and the next one runs", () =>
+it.instance("a prompt that does not fit the model and an account keeps from being compacted says it was not answered, and the next one runs", () =>
   Effect.gen(function* () {
     const { llm, sessions, chat, ask, messages } = yield* startLargeTurn()
     const gate = yield* Deferred.make<void>()
@@ -6185,7 +7363,7 @@ it.instance("a prompt that fits neither the model nor a compaction says it was n
     yield* llm.push(
       raw({
         wait: deferredAsPromise(gate),
-        tail: [{ error: { message: JSON.stringify({ type: "error", error: { code: "context_length_exceeded" } }) } }],
+        tail: [{ error: { message: JSON.stringify({ type: "error", error: { type: "authentication_error", message: "No routable Claude account: 3 accounts spent" } }) } }],
       }),
     )
     yield* llm.text("the answer")
@@ -6712,6 +7890,255 @@ it.instance("send now refuses when nothing is queued, or only notices the model 
     expect(Exit.isFailure(exit) && Cause.squash(exit.cause)).toBeInstanceOf(SessionPrompt.SendNowRefusedError)
     expect(yield* llm.calls).toBe(1)
   }),
+)
+
+// A session with one answered prompt and a note after it. `at` acts within the step of `sendNow` that publishes the event,
+// the first time only unless `each` is set.
+const withNote = Effect.fnUntraced(function* (at?: {
+  readonly each?: boolean
+  readonly event: (event: { type: string; data: unknown }, noteID: MessageID) => boolean
+  readonly act: (sessionID: SessionID, noteID: MessageID) => Effect.Effect<void>
+}) {
+  const { llm } = yield* useServerConfig(providerCfg)
+  const events = yield* EventV2Bridge.Service
+  const prompt = yield* SessionPrompt.Service
+  const sessions = yield* Session.Service
+  const { id: sessionID } = yield* sessions.create({ title: "Notes" })
+  yield* llm.text("first answer")
+  yield* prompt.prompt(queuedPrompt(sessionID, MessageID.ascending(), "first"))
+  const noteID = MessageID.ascending()
+  yield* prompt.prompt({ ...queuedPrompt(sessionID, noteID, "the note"), noReply: true })
+  let acted = 0
+  if (at) {
+    const unsubscribe = yield* events.listen((event) =>
+      Effect.suspend(() => {
+        if ((acted > 0 && !at.each) || !at.event(event, noteID)) return Effect.void
+        acted++
+        return at.act(sessionID, noteID)
+      }),
+    )
+    yield* Effect.addFinalizer(() => unsubscribe)
+  }
+  const note = MessageV2.get({ sessionID, messageID: noteID }).pipe(Effect.map(({ info }) => info))
+  return { llm, prompt, sessions, sessionID, noteID, note, acted: () => acted > 0 }
+})
+
+const replyTo = Effect.fnUntraced(function* (sessionID: SessionID, parentID: MessageID) {
+  const sessions = yield* Session.Service
+  return yield* sessions.createMessage({
+    id: MessageID.ascending(), sessionID, role: "assistant", parentID, finish: "stop",
+    mode: "build", agent: "build", modelID: ref.modelID, providerID: ref.providerID, cost: 0,
+    path: { cwd: "/", root: "/" }, tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+    time: { created: Date.now(), completed: Date.now() },
+  })
+})
+
+const recorded = (event: { type: string }) => event.type === "session.updated"
+
+it.instance("a note asked for as the session is paused stays a note, and the answer says why", () =>
+  Effect.gen(function* () {
+    const pauses = yield* SessionPause.Service
+    const run = yield* withNote({
+      event: recorded,
+      act: (sessionID) => pauses.write(sessionID, { at: Date.now(), mode: "soft", state: "paused", source: { kind: "api" } }),
+    })
+    expect(sendNowReason(yield* run.prompt.sendNow(run.sessionID, run.noteID).pipe(Effect.exit))).toBe("paused")
+    expect(run.acted()).toBe(true)
+    expect(yield* run.note).toHaveProperty("noReply", true)
+    expect(yield* run.llm.calls).toBe(1)
+  }),
+)
+
+it.instance("a note asked for as another turn reads it stays as it is", () =>
+  Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const run = yield* withNote({
+      event: recorded,
+      act: (sessionID, noteID) => replyTo(sessionID, noteID).pipe(Effect.provideService(Session.Service, sessions), Effect.orDie),
+    })
+    expect(sendNowReason(yield* run.prompt.sendNow(run.sessionID, run.noteID).pipe(Effect.exit))).toBe("empty")
+    expect(run.acted()).toBe(true)
+    expect(yield* run.note).toHaveProperty("noReply", true)
+    expect(yield* run.llm.calls).toBe(1)
+  }),
+)
+
+it.instance("a note asked for as the summary that took it is finished stays as it is", () =>
+  Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    let summary: SessionV1.Assistant | undefined
+    const run = yield* withNote({
+      event: (event) => summary !== undefined && recorded(event),
+      act: () => sessions.updateMessage({ ...summary!, finish: "stop" }).pipe(Effect.asVoid),
+    })
+    summary = { ...(yield* replyTo(run.sessionID, run.noteID)), summary: true, finish: undefined }
+    yield* sessions.updateMessage(summary)
+    expect(sendNowReason(yield* run.prompt.sendNow(run.sessionID, run.noteID).pipe(Effect.exit))).toBe("empty")
+    expect(run.acted()).toBe(true)
+    expect(yield* run.note).toHaveProperty("noReply", true)
+  }),
+)
+
+const laterNote = (sessions: Session.Interface, sessionID: SessionID) =>
+  sessions.updateMessage({
+    id: MessageID.ascending(), sessionID, role: "user", agent: "build", model: ref, noReply: true, time: { created: Date.now() + 1 },
+  }).pipe(Effect.asVoid)
+
+it.instance("a note asked for as the session gets another one is answered", () =>
+  Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const run = yield* withNote({ event: recorded, act: (sessionID) => laterNote(sessions, sessionID) })
+    yield* run.llm.text("answer to the notes")
+    expect(yield* run.prompt.sendNow(run.sessionID, run.noteID)).toEqual([run.noteID])
+    expect(run.acted()).toBe(true)
+    yield* run.llm.wait(2)
+    expect(yield* run.note).toHaveProperty("noReply", false)
+  }),
+)
+
+it.instance("a note asked for while the session does not stop changing stays a note, and the answer is to try again", () =>
+  Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const run = yield* withNote({ each: true, event: recorded, act: (sessionID) => laterNote(sessions, sessionID) })
+    expect(sendNowReason(yield* run.prompt.sendNow(run.sessionID, run.noteID).pipe(Effect.exit))).toBe("busy")
+    expect(yield* run.note).toHaveProperty("noReply", true)
+    expect(yield* run.llm.calls).toBe(1)
+  }),
+)
+
+unix("a note asked for while a shell command has the session is answered after it, and is unread until then", () =>
+  Effect.gen(function* () {
+    const { directory } = yield* TestInstance
+    const run = yield* withNote()
+    const read = MessageV2.filterCompactedEffect(run.sessionID).pipe(
+      Effect.map((history) => MessageV2.isRead(history, run.noteID)),
+    )
+    const gate = path.join(directory, "gate")
+    const shell = yield* run.prompt
+      .shell({ sessionID: run.sessionID, agent: "build", command: `until [ -e '${gate}' ]; do sleep 0.05; done` })
+      .pipe(Effect.forkChild)
+    yield* pollWithTimeout(
+      run.sessions.messages({ sessionID: run.sessionID }).pipe(
+        Effect.map((msgs) => (msgs.at(-1)?.parts.some((part) => part.type === "tool") ? true : undefined)),
+      ),
+      "the shell command never began",
+    )
+    expect(yield* read).toBe(false)
+    yield* run.llm.text("answer to the note")
+    expect(yield* run.prompt.sendNow(run.sessionID, run.noteID)).toEqual([run.noteID])
+    expect(yield* run.llm.calls).toBe(1)
+    expect(yield* read).toBe(false)
+    yield* Effect.promise(() => Bun.write(gate, ""))
+    yield* Fiber.join(shell)
+    yield* run.llm.wait(2)
+    expect(JSON.stringify((yield* run.llm.inputs)[1])).toContain("the note")
+    yield* pollWithTimeout(read.pipe(Effect.map((done) => done || undefined)), "the note stayed unread")
+  }),
+  30_000,
+)
+
+unix("a note before a shell command a person ran can be sent now, and the command alone cannot", () =>
+  Effect.gen(function* () {
+    const run = yield* withNote()
+    const shell = run.prompt.shell({ sessionID: run.sessionID, agent: "build", command: "echo from-the-shell" })
+    yield* shell
+    yield* run.llm.text("answer to the note")
+    expect(yield* run.prompt.sendNow(run.sessionID)).toEqual([run.noteID])
+    yield* run.llm.wait(2)
+    const asked = JSON.stringify((yield* run.llm.inputs)[1])
+    expect(asked).toContain("the note")
+    expect(asked).toContain("from-the-shell")
+    const answer = yield* pollWithTimeout(
+      run.sessions.messages({ sessionID: run.sessionID }).pipe(
+        Effect.map((msgs) => msgs.find((msg) => msg.parts.some((part) => part.type === "text" && part.text === "answer to the note"))),
+      ),
+      "the note was not answered",
+    )
+    expect(answer.info.role).toBe("assistant")
+
+    const status = yield* SessionStatus.Service
+    yield* pollWithTimeout(
+      status.get(run.sessionID).pipe(Effect.map(({ type }) => (type === "idle" ? true : undefined))),
+      "the turn never ended",
+    )
+    yield* shell
+    expect(sendNowReason(yield* run.prompt.sendNow(run.sessionID).pipe(Effect.exit))).toBe("empty")
+    expect(yield* run.llm.calls).toBe(2)
+  }),
+  30_000,
+)
+
+it.instance("queued notes sent now as another turn reads them get no second turn", () =>
+  Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const events = yield* EventV2Bridge.Service
+    const run = yield* withNote({
+      event: recorded,
+      act: (sessionID, noteID) => replyTo(sessionID, noteID).pipe(Effect.provideService(Session.Service, sessions), Effect.orDie),
+    })
+    yield* run.llm.text("unexpected second turn")
+    const idle = yield* Deferred.make<void>()
+    const unsubscribe = yield* events.listen((event) =>
+      event.type === "session.idle" ? Deferred.succeed(idle, undefined).pipe(Effect.asVoid) : Effect.void)
+    yield* Effect.addFinalizer(() => unsubscribe)
+    expect(yield* run.prompt.sendNow(run.sessionID)).toEqual([run.noteID])
+    expect(run.acted()).toBe(true)
+    yield* awaitWithTimeout(Deferred.await(idle), "the run never ended")
+    expect(yield* run.llm.calls).toBe(1)
+  }),
+)
+
+it.instance("a turn that answers the note before its own run begins leaves no second turn, also with a later note waiting", () =>
+  Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const status = yield* SessionStatus.Service
+    const run = yield* withNote({
+      event: (event, noteID) =>
+        event.type === "message.updated" && (event.data as { info: { id: string } }).info.id === noteID,
+      act: (sessionID, noteID) =>
+        Effect.gen(function* () {
+          yield* replyTo(sessionID, noteID)
+          yield* sessions.updateMessage({
+            id: MessageID.ascending(), sessionID, role: "user", agent: "build", model: ref, noReply: true, time: { created: Date.now() + 1 },
+          })
+        }).pipe(Effect.provideService(Session.Service, sessions), Effect.orDie),
+    })
+    yield* run.llm.text("unexpected second turn")
+    const idles: unknown[] = []
+    const events = yield* EventV2Bridge.Service
+    const unsubscribe = yield* events.listen((event) =>
+      Effect.sync(() => { if (event.type === "session.idle") idles.push(event.data) }))
+    yield* Effect.addFinalizer(() => unsubscribe)
+    yield* run.prompt.sendNow(run.sessionID, run.noteID)
+    expect(run.acted()).toBe(true)
+    yield* pollWithTimeout(Effect.sync(() => (idles.length > 0 ? true : undefined)), "the run never ended")
+    expect((yield* status.get(run.sessionID)).type).toBe("idle")
+    expect(yield* run.llm.calls).toBe(1)
+  }),
+)
+
+it.instance("a note asked for while a summary that then fails is written is answered", () =>
+  Effect.gen(function* () {
+    const compaction = yield* SessionCompaction.Service
+    const run = yield* withNote()
+    const gate = yield* Deferred.make<void>()
+    yield* run.llm.push(reply().wait(deferredAsPromise(gate)).streamError("the summary broke"))
+    yield* run.llm.text("answer to the note")
+    yield* compaction.create({ sessionID: run.sessionID, agent: "build", model: ref, auto: false })
+    const compact = yield* run.prompt.loop({ sessionID: run.sessionID }).pipe(Effect.forkChild)
+    yield* run.llm.wait(2)
+    expect(yield* run.prompt.sendNow(run.sessionID, run.noteID)).toEqual([run.noteID])
+    yield* Deferred.succeed(gate, void 0)
+    yield* Fiber.await(compact)
+    yield* pollWithTimeout(
+      run.sessions.messages({ sessionID: run.sessionID }).pipe(
+        Effect.map((msgs) =>
+          msgs.some((msg) => msg.parts.some((part) => part.type === "text" && part.text === "answer to the note")) ? true : undefined),
+      ),
+      "the note was never answered",
+    )
+  }),
+  30_000,
 )
 
 it.instance("send now refuses while a turn is running, which reads the notes itself", () =>
@@ -7482,6 +8909,53 @@ for (const scenario of ["post-hook gap", "early abort", "retry ID reuse", "late 
       expect(attempts).toBe(scenario === "normal reused result" ? 3 : retry ? 2 : 1)
     }), 30_000)
 }
+
+it.instance(
+  "prompts that waited behind a shell are not sent again after the run that read them all failed",
+  () =>
+    Effect.gen(function* () {
+      const { directory } = yield* TestInstance
+      const { llm } = yield* useServerConfig(providerCfg)
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const { id: sessionID } = yield* sessions.create({
+        title: "Pinned",
+        permission: [{ permission: "*", pattern: "*", action: "allow" }],
+      })
+      yield* llm.error(400, { error: { message: "invalid request" } })
+      yield* llm.text("sent again")
+
+      let joined = () => false
+      const make = Runner.make
+      yield* Effect.acquireRelease(
+        Effect.sync(() => spyOn(Runner, "make").mockImplementation((scope, options) => {
+          const runner = make(scope, options)
+          joined = () => runner.state._tag === "ShellThenRun" && runner.state.run.again.length > 0
+          return runner
+        })),
+        (spy) => Effect.sync(() => spy.mockRestore()),
+      )
+      const marker = path.join(directory, "release")
+      const sh = yield* prompt
+        .shell({ sessionID, agent: "build", command: `while [ ! -f '${marker}' ]; do sleep 0.05; done` })
+        .pipe(Effect.forkChild)
+      yield* waitForBusy(sessionID)
+      const sent = yield* Effect.forEach(["first", "second"], (words) =>
+        prompt.prompt(typedInput(sessionID, words)).pipe(Effect.forkChild))
+      yield* pollWithTimeout(Effect.sync(() => joined() || undefined), "no prompt joined the run of the other", "10 seconds")
+      expect(yield* llm.calls).toBe(0)
+      yield* writeText(marker, "")
+      yield* Fiber.join(sh)
+      yield* Effect.forEach(sent, (fiber) => Fiber.await(fiber))
+
+      const [request] = yield* llm.inputs
+      expect(JSON.stringify(request)).toContain("first")
+      expect(JSON.stringify(request)).toContain("second")
+      expect(yield* llm.calls).toBe(1)
+    }),
+  { git: true },
+  30_000,
+)
 
 unixNoLLMServer(
   "cancel interrupts loop queued behind shell",
@@ -9139,7 +10613,8 @@ for (const scenario of ["alone", "after OMO", "after native continuation", "afte
         yield* store.reload({ directory: dir })
       }
       const before = yield* llm.calls
-      if (scenario === "with a failed summary") yield* llm.error(400, { error: { message: "the summarizer refused" } })
+      const refused = scenario === "with a failed summary" ? 2 : 0
+      for (let i = 0; i < refused; i++) yield* llm.error(400, { error: { message: "the summarizer refused" } })
       if (scenario !== "with a failed summary") yield* llm.text("summary of earlier work")
       if (!answered && !note) yield* llm.text(answer)
       yield* llm.text("unexpected extra response")
@@ -9148,7 +10623,7 @@ for (const scenario of ["alone", "after OMO", "after native continuation", "afte
 
       const sent = (yield* llm.inputs).slice(before).map((body) => JSON.stringify(body))
       expect(sent.map((body) => [body.includes("[Assistant]: first answer") ? "summary" : "work", occurrences(body, question)]))
-        .toEqual(answered || note ? [["summary", 1]] : [["summary", 0], ["work", 1]])
+        .toEqual(answered || note ? [["summary", 1]] : [...Array.from({ length: refused || 1 }, () => ["summary", 0]), ["work", 1]])
       const messages = yield* sessions.messages({ sessionID })
       const replies = messages.filter(({ info, parts }) =>
         info.role === "assistant" && !info.summary && !info.error && info.finish === "stop" &&
@@ -9614,7 +11089,14 @@ for (const [name, options, ended] of [
   )
 }
 
-for (const unread of [false, true]) it.instance(`a cancel that is still ending its run${unread ? ", which had read nothing ahead of the clock," : ""} leaves the turn started since alone`, () =>
+for (const [name, mode, unread = false, byName = false] of [
+  ["a prompt sent while a cancel still stores its marks waits for them, and its turn is not marked", "wait"],
+  ["a prompt sent while a stop by name still stores its marks waits for them, and its turn is not marked", "wait", false, true],
+  ["a prompt sent while a cancel still stores its marks goes on after a minute, and its turn is not marked", "expired"],
+  ["a prompt sent while a cancel still stores its marks waits a minute at most, though the clock was set back", "set back"],
+  ["a prompt that waited a minute for the marks of a run which had read nothing ahead of the clock is not marked", "expired", true],
+  ["Stop ends a prompt that waits for the marks of the cancel before it", "stop"],
+] as const) it.instance(name, () =>
   Effect.gen(function* () {
     const { llm, prompt, sessions, sessionID, release, turn } = yield* heldBetweenSteps({}, unread)
     const reading = yield* Deferred.make<void>()
@@ -9630,7 +11112,7 @@ for (const unread of [false, true]) it.instance(`a cancel that is still ending i
       Effect.sync(() => spyOn(SessionAbort, "markCanceled")),
       (spy) => Effect.sync(() => spy.mockRestore()),
     )
-    const cancel = yield* prompt.cancel(sessionID, { requester: "tui", endsTurn: true }).pipe(Effect.forkChild)
+    const cancel = yield* stopRun(prompt, sessionID, byName).pipe(Effect.forkChild)
     yield* pollWithTimeout(Effect.sync(() => marked.mock.calls.length > 0 || undefined), "the cancel never reached the run")
     yield* Deferred.succeed(release, undefined)
     yield* awaitWithTimeout(Deferred.await(reading), "the canceled run never read its history", "10 seconds")
@@ -9638,18 +11120,228 @@ for (const unread of [false, true]) it.instance(`a cancel that is still ending i
     const gate = yield* Deferred.make<void>()
     yield* llm.push(reply().tool("first", { value: "b" }))
     yield* llm.push(reply().text("the answer").wait(deferredAsPromise(gate)).stop())
-    const next = yield* prompt.prompt(typedInput(sessionID, "do this instead")).pipe(Effect.forkChild)
-    yield* llm.wait(3)
-    yield* Deferred.succeed(read, undefined)
-    yield* Fiber.join(cancel)
-    yield* Fiber.await(turn)
-    yield* Deferred.succeed(gate, undefined)
-    yield* Fiber.join(next)
+    const clock = yield* Clock.Clock
+    const now = () => clock.currentTimeMillisUnsafe() + (mode === "expired" ? 61_000 : mode === "set back" ? -3_600_000 : 0)
+    const next = yield* prompt.prompt(typedInput(sessionID, "do this instead")).pipe(
+      Effect.provideService(Clock.Clock, {
+        currentTimeMillis: Effect.sync(now),
+        currentTimeNanos: Effect.sync(() => BigInt(now()) * 1_000_000n),
+        currentTimeMillisUnsafe: now,
+        currentTimeNanosUnsafe: () => BigInt(now()) * 1_000_000n,
+        // With the clock set back, the minute of that wait passes at once. Any longer one does not.
+        sleep: (duration) =>
+          mode === "set back" && Duration.toMillis(duration) === 60_000 ? Effect.void : clock.sleep(duration),
+      }),
+      Effect.forkChild,
+    )
+    yield* Effect.gen(function* () {
+      if (mode === "wait" || mode === "stop") {
+        yield* pollWithTimeout(
+          Effect.sync(() => Busy.stage(sessionID)?.path.some((node) => node.name === "cancel.wait") || undefined),
+          "the next run never waited for the marks",
+          "10 seconds",
+        )
+        expect(JSON.stringify(yield* sessions.messages({ sessionID }))).toContain("do this instead")
+        expect(yield* llm.calls).toBe(1)
+      }
+      if (mode === "stop") {
+        yield* awaitWithTimeout(prompt.cancel(sessionID, { requester: "tui", endsTurn: true }), "Stop waited for the marks", "10 seconds")
+        yield* awaitWithTimeout(Fiber.await(next), "the stopped prompt never returned", "10 seconds")
+        yield* Deferred.succeed(read, undefined)
+        yield* Fiber.join(cancel)
+        yield* Fiber.await(turn)
+        expect(yield* llm.calls).toBe(1)
+        return
+      }
+      // One that waited goes on only once the marks are stored; one whose wait expired goes on without them.
+      if (mode === "wait") yield* Deferred.succeed(read, undefined)
+      yield* awaitWithTimeout(llm.wait(3), "the next run waited on for the marks", "10 seconds")
+      yield* Deferred.succeed(read, undefined)
+      yield* Fiber.join(cancel)
+      yield* Fiber.await(turn)
+      yield* Deferred.succeed(gate, undefined)
+      yield* Fiber.join(next)
 
+      const steps = (yield* sessions.messages({ sessionID })).flatMap(({ info }) => (info.role === "assistant" ? [info] : []))
+      expect(steps.map((step) => [step.finish, step.ended])).toEqual([
+        unread ? ["stop", undefined] : ["tool-calls", "cancel"], ["tool-calls", undefined], ["stop", undefined],
+      ])
+      // Released before the test ends: the cancel waits for this, and the end of the test waits for the cancel.
+    }).pipe(Effect.ensuring(Deferred.succeed(read, undefined).pipe(Effect.andThen(Deferred.succeed(gate, undefined)))))
+  }),
+  30_000,
+)
+
+it.instance("a person's Stop right after a program's abort still marks the turn as ended, before the next one runs", () =>
+  Effect.gen(function* () {
+    const { llm, prompt, sessions, sessionID, release, turn } = yield* heldBetweenSteps()
+    const background = yield* BackgroundJob.Service
+    const listed = yield* Effect.acquireRelease(
+      Effect.sync(() => spyOn(background, "list")),
+      (spy) => Effect.sync(() => spy.mockRestore()),
+    )
+    // The run reads its history for the marks of the abort, then the Stop reads it for its own.
+    const reads = yield* Effect.forEach(["abort", "Stop"], (by) =>
+      Effect.all({ by: Effect.succeed(by), reached: Deferred.make<void>(), go: Deferred.make<void>() }))
+    const original = MessageV2.filterCompactedEffect
+    const held = ({ reached, go }: (typeof reads)[number]) => (id: SessionID) =>
+      Deferred.succeed(reached, undefined).pipe(Effect.andThen(Deferred.await(go)), Effect.andThen(original(id)))
+    const reached = (read: (typeof reads)[number]) =>
+      awaitWithTimeout(Deferred.await(read.reached), `the marks of the ${read.by} were never stored`, "10 seconds")
+    yield* Effect.acquireRelease(
+      Effect.sync(() => spyOn(MessageV2, "filterCompactedEffect")
+        .mockImplementationOnce(held(reads[0])).mockImplementationOnce(held(reads[1]))),
+      (spy) => Effect.sync(() => spy.mockRestore()),
+    )
+    yield* Effect.gen(function* () {
+      const abort = yield* prompt.cancel(sessionID, { requester: "api" }).pipe(Effect.forkChild)
+      yield* reached(reads[0])
+      yield* Deferred.succeed(release, undefined)
+      // A cancel looks for the jobs of its session once it has taken note of the run.
+      const before = listed.mock.calls.length
+      const stop = yield* prompt.cancel(sessionID, { requester: "tui", endsTurn: true }).pipe(Effect.forkChild)
+      yield* pollWithTimeout(Effect.sync(() => listed.mock.calls.length > before || undefined), "the Stop never began")
+      yield* Deferred.succeed(reads[0].go, undefined)
+      yield* reached(reads[1])
+
+      yield* llm.text("the answer")
+      const next = yield* prompt.prompt(typedInput(sessionID, "do this instead")).pipe(Effect.forkChild)
+      yield* pollWithTimeout(
+        Effect.sync(() => Busy.stage(sessionID)?.path.some((node) => node.name === "cancel.wait") || undefined),
+        "the next run never waited for the marks",
+        "10 seconds",
+      )
+      yield* Deferred.succeed(reads[1].go, undefined)
+      yield* Effect.all([Fiber.join(abort), Fiber.join(stop), Fiber.await(turn), Fiber.join(next)])
+    }).pipe(Effect.ensuring(Effect.forEach(reads, ({ go }) => Deferred.succeed(go, undefined))))
     const steps = (yield* sessions.messages({ sessionID })).flatMap(({ info }) => (info.role === "assistant" ? [info] : []))
-    expect(steps.map((step) => [step.finish, step.ended])).toEqual([
-      unread ? ["stop", undefined] : ["tool-calls", "cancel"], ["tool-calls", undefined], ["stop", undefined],
-    ])
+    expect(steps.map((step) => [step.finish, step.ended])).toEqual([["tool-calls", "cancel"], ["stop", undefined]])
+  }),
+  30_000,
+)
+
+it.instance("a /compact sent after a person's Stop is not marked with it, though the clock was set back and the Stop still stores its marks", () =>
+  Effect.gen(function* () {
+    const { prompt, compaction, sessions, sessionID, release, turn } = yield* heldBetweenSteps({}, true)
+    const background = yield* BackgroundJob.Service
+    const listed = yield* Effect.acquireRelease(
+      Effect.sync(() => spyOn(background, "list")),
+      (spy) => Effect.sync(() => spy.mockRestore()),
+    )
+    // The run reads its history for the marks of the abort, then the Stop reads it for its own.
+    const [abortReads, abortGoes, stopReads, stopGoes] = yield* Effect.all(Array.from({ length: 4 }, () => Deferred.make<void>()))
+    const original = MessageV2.filterCompactedEffect
+    const held = (reads: Deferred.Deferred<void>, goes: Deferred.Deferred<void>) => (id: SessionID) =>
+      Deferred.succeed(reads, undefined).pipe(Effect.andThen(Deferred.await(goes)), Effect.andThen(original(id)))
+    yield* Effect.acquireRelease(
+      Effect.sync(() => spyOn(MessageV2, "filterCompactedEffect")
+        .mockImplementationOnce(held(abortReads, abortGoes)).mockImplementationOnce(held(stopReads, stopGoes))),
+      (spy) => Effect.sync(() => spy.mockRestore()),
+    )
+    const abort = yield* prompt.cancel(sessionID, { requester: "api" }).pipe(Effect.forkChild)
+    yield* pollWithTimeout(Effect.sync(() => listed.mock.calls.length > 0 || undefined), "the abort never began")
+    yield* Deferred.succeed(release, undefined)
+    yield* Effect.gen(function* () {
+      yield* awaitWithTimeout(Deferred.await(abortReads), "the abort never stored its marks", "10 seconds")
+      const before = listed.mock.calls.length
+      const stop = yield* prompt.cancel(sessionID, { requester: "tui", endsTurn: true }).pipe(Effect.forkChild)
+      yield* pollWithTimeout(Effect.sync(() => listed.mock.calls.length > before || undefined), "the Stop never began")
+      yield* Deferred.succeed(abortGoes, undefined)
+      yield* awaitWithTimeout(Deferred.await(stopReads), "the Stop never stored its marks", "10 seconds")
+      yield* compaction.create({ sessionID, agent: "build", model: ref, auto: false })
+      yield* Deferred.succeed(stopGoes, undefined)
+      yield* Effect.all([Fiber.join(abort), Fiber.join(stop), Fiber.await(turn)])
+    }).pipe(Effect.ensuring(Effect.forEach([abortGoes, stopGoes], (go) => Deferred.succeed(go, undefined))))
+    const request = (yield* sessions.messages({ sessionID })).find(({ parts }) => parts.some((part) => part.type === "compaction"))
+    expect(request?.parts.map((part) => part.type)).toEqual(["compaction"])
+  }),
+  30_000,
+)
+
+// Stop, a new prompt, and Stop again while the first run still closes its step: the marks of the second Stop are for that
+// step too, and what the first run stored can land between their read and their write.
+for (const [name, change] of [
+  ["keeps the error of a step that another run closed after the marks were read", "closed"],
+  ["does not bring back a step that was removed after the marks were read", "removed"],
+  ["marks the step as it is by then", "counted"],
+  ["does not mark a step that another run finished after the marks were read", "finished"],
+  ["keeps the mark of a step that a rejection ended after the marks were read", "rejected"],
+] as const) it.instance(`a Stop ${name}`, () =>
+  Effect.gen(function* () {
+    const { sessions, sessionID, cancel, lastStep } = yield* heldBetweenSteps()
+    const step = yield* lastStep
+    const aborted = new SessionV1.AbortedError({ message: "Aborted" }).toObject()
+    const changed = {
+      closed: { error: aborted }, counted: { cost: 7 }, finished: { finish: "stop" }, rejected: { ended: "reject" as const }, removed: {},
+    }[change]
+    const store = Effect.gen(function* () {
+      if (change === "removed") return yield* sessions.removeMessage({ sessionID, messageID: step.id })
+      yield* sessions.updateMessage({ ...step, ...changed, time: { ...step.time, completed: 1 } })
+      if (change !== "finished") return
+      // A finished step has no tool call whose result nobody read.
+      for (const { info, parts } of yield* sessions.messages({ sessionID }))
+        for (const part of parts)
+          if (info.id === step.id && part.type === "tool") yield* sessions.removePart({ sessionID, messageID: step.id, partID: part.id })
+    }).pipe(Effect.orDie)
+    const original = MessageV2.filterCompactedEffect
+    const read = yield* Effect.acquireRelease(
+      Effect.sync(() => spyOn(MessageV2, "filterCompactedEffect").mockImplementationOnce((id) =>
+        original(id).pipe(Effect.tap(() => store)))),
+      (spy) => Effect.sync(() => spy.mockRestore()),
+    )
+    yield* cancel({ requester: "tui", endsTurn: true })
+    expect(read).toHaveBeenCalled()
+    const stored = (yield* sessions.messages({ sessionID })).find(({ info }) => info.id === step.id)?.info
+    if (change === "removed") return expect(stored).toBeUndefined()
+    expect(stored).toMatchObject({ time: { completed: 1 }, ...changed })
+    expect(stored?.role === "assistant" && stored.ended).toBe(
+      change === "counted" ? "cancel" : change === "rejected" ? "reject" : undefined)
+  }),
+  30_000,
+)
+
+it.instance("a person's Stop returns within a minute though a run aborted before never ends", () =>
+  Effect.gen(function* () {
+    const { prompt, sessionID, lastStep, release, turn } = yield* heldBetweenSteps()
+    const [ending, end] = yield* Effect.all([Deferred.make<void>(), Deferred.make<void>()])
+    // Stands for a cleanup that never ends: the aborted run stays in the read for its own marks.
+    const original = MessageV2.filterCompactedEffect
+    yield* Effect.acquireRelease(
+      Effect.sync(() => spyOn(MessageV2, "filterCompactedEffect").mockImplementationOnce((id) =>
+        Deferred.succeed(ending, undefined).pipe(Effect.andThen(Deferred.await(end)), Effect.andThen(original(id))))),
+      (spy) => Effect.sync(() => spy.mockRestore()),
+    )
+    const marked = yield* Effect.acquireRelease(
+      Effect.sync(() => spyOn(SessionAbort, "markCanceled")),
+      (spy) => Effect.sync(() => spy.mockRestore()),
+    )
+    const abort = yield* prompt.cancel(sessionID, { requester: "api" }).pipe(Effect.forkChild)
+    yield* pollWithTimeout(Effect.sync(() => marked.mock.calls.length > 0 || undefined), "the abort never came")
+    yield* Deferred.succeed(release, undefined)
+    yield* Effect.gen(function* () {
+      yield* awaitWithTimeout(Deferred.await(ending), "the abort never reached the run", "10 seconds")
+      const clock = yield* Clock.Clock
+      const waits: number[] = []
+      yield* awaitWithTimeout(
+        prompt.cancel(sessionID, { requester: "tui", endsTurn: true }).pipe(Effect.provideService(Clock.Clock, {
+          currentTimeMillis: clock.currentTimeMillis,
+          currentTimeNanos: clock.currentTimeNanos,
+          currentTimeMillisUnsafe: () => clock.currentTimeMillisUnsafe(),
+          currentTimeNanosUnsafe: () => clock.currentTimeNanosUnsafe(),
+          // The minute passes at once.
+          sleep: (duration) => Effect.suspend(() => {
+            waits.push(Duration.toMillis(duration))
+            return Duration.toMillis(duration) === 60_000 ? Effect.void : clock.sleep(duration)
+          }),
+        })),
+        "the Stop waited for the run that never ends",
+        "10 seconds",
+      )
+      expect(waits).toContain(60_000)
+      expect(abort.pollUnsafe()).toBeUndefined()
+      expect((yield* lastStep).ended).toBeUndefined()
+    }).pipe(Effect.ensuring(Deferred.succeed(end, undefined)))
+    yield* Effect.all([Fiber.join(abort), Fiber.await(turn)])
   }),
   30_000,
 )
@@ -9667,11 +11359,11 @@ it.instance("a turn that ended by itself is not marked by a cancel that comes to
   30_000,
 )
 
-test("a cancel covers the compactions requested before it that no aborted step accounts for", () => {
+test("a cancel covers the compactions requested before it, and leaves one to the aborted step that accounts for it unless a person ended the turn", () => {
   const model = { providerID: ref.providerID, modelID: ref.modelID }
-  const user = (id: string, created: number, part: object) => ({
+  const user = (id: string, created: number, ...parts: object[]) => ({
     info: { id, sessionID: "ses_1", role: "user", agent: "build", model, time: { created } },
-    parts: [{ id: `prt_${id}`, sessionID: "ses_1", messageID: id, ...part }],
+    parts: parts.map((part, index) => ({ id: `prt_${id}_${index}`, sessionID: "ses_1", messageID: id, ...part })),
   }) as unknown as SessionV1.WithParts
   const step = (created: number, completed: number, aborted: boolean) => ({
     info: {
@@ -9681,16 +11373,23 @@ test("a cancel covers the compactions requested before it that no aborted step a
     parts: [],
   }) as unknown as SessionV1.WithParts
   const compaction = { type: "compaction", auto: true }
-  const pending = (aborted: boolean) => pendingCompactions([
+  const canceled = (how: string) => ({ type: "text", text: "", ignored: true, synthetic: true, metadata: { compaction_canceled: how } })
+  // Another run can have marked it as canceled meanwhile. Only a person's end is final.
+  for (const [how, endsTurn, expected] of [["resume", true, ["msg_3"]], ["resume", false, []], ["end", true, []]] as const)
+    expect(pendingCompactions([
+      user("msg_1", 1, { type: "text", text: "work" }), step(2, 5, true), user("msg_3", 4, compaction, canceled(how)),
+    ], { at: 7, endsTurn }).map((msg) => String(msg.info.id))).toEqual([...expected])
+  const pending = (aborted: boolean, endsTurn = false) => pendingCompactions([
     user("msg_1", 1, { type: "text", text: "work" }),
     step(2, 5, aborted),
     user("msg_3", 4, compaction),
     user("msg_4", 6, compaction),
     // A person's /compact, sent once the cancel had freed the session.
     user("msg_5", 8, compaction),
-  ], 7).map((msg) => String(msg.info.id))
+  ], { at: 7, endsTurn }).map((msg) => String(msg.info.id))
   expect(pending(false)).toEqual(["msg_3", "msg_4"])
   expect(pending(true)).toEqual(["msg_4"])
+  expect(pending(true, true)).toEqual(["msg_3", "msg_4"])
 })
 
 /** A turn whose step asked for a permission that a person rejected. */
@@ -10208,7 +11907,7 @@ it.instance("a compaction that fails after a broken step waits for growth from t
     const retries = yield* watchRetries(true)
     yield* breakSteps([undefined, send("a")])
     yield* llm.push(reply().tool("first", { value: "first" }).usage({ input: 88_000, output: 10 }))
-    yield* llm.error(413, tooLarge)
+    yield* failTries(llm, 3)
     yield* llm.push(reply().tool("second", { value: "second" }).usage({ input: 91_000, output: 10 }))
     yield* llm.text("the answer", { usage: { input: 91_500, output: 10 } })
     const turn = yield* prompt.prompt(typedInput(sessionID, "do the work")).pipe(Effect.forkChild)
@@ -11037,15 +12736,15 @@ for (const failed of [false, true]) {
           Effect.tap(() => prompt.pause({ sessionID })), Effect.as([])),
         then: [],
       })
-      if (failed) yield* llm.error(400, { error: { message: "refused" } })
+      if (failed) yield* failTries(llm, 2)
       else yield* llm.text("the summary")
       for (const text of ["the work goes on", "unexpected extra response"]) yield* llm.text(text)
       yield* prompt.unpause({ sessionID })
       yield* prompt.loop({ sessionID })
 
       const sent = (yield* llm.inputs).slice(1).map((body) => JSON.stringify(body))
-      expect(sent).toHaveLength(2)
-      if (failed) expect(sent[1]).toContain('"role":"tool"')
+      expect(sent).toHaveLength(failed ? 3 : 2)
+      if (failed) expect(sent[2]).toContain('"role":"tool"')
       else expect(occurrences(sent[1]!, goOn)).toBe(1)
     }),
     { git: true },
@@ -11292,6 +12991,58 @@ it.instance(
   30_000,
 )
 
+const note = (sessionID: SessionID, text = "note words") =>
+  SessionPrompt.Service.use((prompt) =>
+    prompt.prompt({ ...queuedPrompt(sessionID, MessageID.ascending(), text), noReply: true }))
+
+it.instance(
+  "a note sent without a reply during a turn's last step adds no answer, and the next turn reads it",
+  () =>
+    Effect.gen(function* () {
+      const run = yield* sendDuringStep({
+        first: reply().text("done").stop(),
+        then: [reply().text("answer").stop()],
+        send: (sessionID) => note(sessionID).pipe(Effect.as([])),
+      })
+      expect(run.inputs).toHaveLength(1)
+
+      yield* (yield* SessionPrompt.Service).prompt(queuedPrompt(run.sessionID, MessageID.ascending(), "question words"))
+      const inputs = yield* run.llm.inputs
+      expect(inputs).toHaveLength(2)
+      expect(lastMessages(JSON.stringify(inputs[1]), 3)).toEqual([
+        { role: "assistant", content: "done" },
+        { role: "user", content: "note words" },
+        { role: "user", content: "question words" },
+      ])
+    }),
+  { git: true },
+  30_000,
+)
+
+for (const order of ["before", "after"] as const)
+  it.instance(
+    `a note stored ${order} a prompt during a turn's last step is answered with it`,
+    () =>
+      Effect.gen(function* () {
+        const run = yield* sendDuringStep({
+          first: reply().text("done").stop(),
+          then: [reply().text("answer").stop()],
+          send: (sessionID) =>
+            Effect.gen(function* () {
+              if (order === "before") yield* note(sessionID)
+              const sent = yield* queuePrompt(sessionID, "question words")
+              if (order === "after") yield* note(sessionID)
+              return [sent]
+            }),
+        })
+        expect(run.inputs).toHaveLength(2)
+        expect(run.inputs[1]).toContain("note words")
+        expect(run.inputs[1]).toContain("question words")
+      }),
+    { git: true },
+    30_000,
+  )
+
 it.instance("a note sent without a reply to an idle session starts no turn, and the next turn reads it", () =>
   Effect.gen(function* () {
     const { llm } = yield* useServerConfig(providerCfg)
@@ -11526,6 +13277,2248 @@ it.instance(
   { git: true },
   30_000,
 )
+
+describe.skipIf(process.platform === "win32")("tool_background", () => {
+  type Settings = NonNullable<ConfigV1.Info["tool_background"]>
+  type OnMessage = NonNullable<Settings["on_message"]>
+  type Kind = keyof OnMessage
+  type Started = typeof ShellBackgroundEvent.Started.data.Type
+  type Exited = typeof ShellBackgroundEvent.Exited.data.Type
+  const words = "words sent during bash"
+  const only = (kind: Kind, on: boolean) => ({
+    ...{ prompt: false, wake_now: false, wake_later: false, wake_never: false },
+    [kind]: on,
+  })
+
+  /*
+   * Runs a turn whose first step is `commands` foreground bash calls that run until `release`, and calls `send` once
+   * they all run. `moved` completes when every one of them went to the background, for whatever reason: a command no
+   * message moves goes there at its own `timeout`, so a test that expects no move waits for an event too.
+   */
+  const sendDuringBash = <R>(input: {
+    send: (sessionID: SessionID) => Effect.Effect<unknown, unknown, R>
+    on_message?: OnMessage
+    times?: Pick<Settings, "after_message" | "after">
+    on_timeout?: "kill"
+    /** The longest a command may run in the background. */
+    limit?: number
+    /** What the commands do before they wait for `release`. */
+    first?: string
+    config?: Partial<ConfigV1.Info>
+    commands?: number
+    timeout?: number
+    subagent?: boolean
+    /** Holds the second answer, so the turn is still running after the command moved. */
+    second?: PromiseLike<unknown>
+  }) =>
+    Effect.gen(function* () {
+      const { dir, llm } = yield* useServerConfig((url) => ({
+        ...twoModelCfg(url),
+        ...input.config,
+        bash_background: { on_timeout: input.on_timeout, timeout: input.limit },
+        tool_background: { after_message: 0, after: false, ...input.times, on_message: input.on_message },
+      }))
+      const count = input.commands ?? 1
+      const started: Started[] = []
+      const exited: Exited[] = []
+      const allStarted = yield* Deferred.make<Started[]>()
+      const allExited = yield* Deferred.make<Exited[]>()
+      const events = yield* EventV2Bridge.Service
+      const off = yield* events.listen((event) =>
+        Effect.gen(function* () {
+          if (event.type === ShellBackgroundEvent.Started.type) {
+            started.push(event.data as Started)
+            if (started.length === count) yield* Deferred.succeed(allStarted, started)
+          }
+          if (event.type === ShellBackgroundEvent.Exited.type) {
+            exited.push(event.data as Exited)
+            if (exited.length === count) yield* Deferred.succeed(allExited, exited)
+          }
+        }),
+      )
+      yield* Effect.addFinalizer(() => off)
+
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const parent = input.subagent ? yield* sessions.create({ title: "Parent" }) : undefined
+      const chat = yield* sessions.create({ title: "Pinned", permission: allowAll, parentID: parent?.id })
+      const running = Array.from({ length: count }, (_, index) => path.join(dir, `running-${index}`))
+      yield* llm.push(
+        running.reduce(
+          (step, file) =>
+            step.tool("bash", {
+              command: `${input.first ?? ""}: > '${file}'; while [ -e '${file}' ] && [ ! -e release ] && [ $((n+=1)) -lt 1200 ]; do sleep 0.1; done; echo finished`,
+              timeout: input.timeout ?? 30_000,
+              workdir: dir,
+            }),
+          reply(),
+        ),
+        input.second ? reply().wait(input.second).text("first answer").stop() : reply().text("first answer").stop(),
+        reply().text("second answer").stop(),
+      )
+      const turn = yield* prompt
+        .prompt(queuedPrompt(chat.id, MessageID.ascending(), "do the work"))
+        .pipe(Effect.forkChild)
+      yield* Effect.forEach(running, (file) =>
+        pollWithTimeout(
+          Effect.promise(() => Bun.file(file).exists()).pipe(Effect.map((exists) => (exists ? true : undefined))),
+          "bash never started",
+          "20 seconds",
+        ),
+      )
+      yield* input.send(chat.id)
+      return {
+        llm,
+        sessionID: chat.id,
+        moved: awaitWithTimeout(Deferred.await(allStarted), "bash was not moved to the background", "10 seconds"),
+        release: Effect.promise(() => Bun.write(path.join(dir, "release"), "")),
+        exited: awaitWithTimeout(Deferred.await(allExited), "background bash did not report its exit", "10 seconds"),
+        turn: awaitWithTimeout(Fiber.join(turn), "the turn did not end", "10 seconds"),
+        tools: sessions
+          .messages({ sessionID: chat.id })
+          .pipe(Effect.map((msgs) => msgs.flatMap((msg) => msg.parts.filter((part) => part.type === "tool")))),
+      }
+    })
+
+  const provenance = (call: string) => ({
+    vibeterm: {
+      schema: 1,
+      provenance: { modelText: words, entries: [{ key: "call", value: { kind: "scalar", value: call } }] },
+    },
+  })
+  const receipt = { vibetermInboxReceipt: { version: 1, partIds: ["prt_words"] } }
+  const delivery = (arrival?: Kind | "bash_notice", call = "vibeterm_prompt_session"): SessionPrompt.PromptInput["parts"] => [
+    { type: "text", text: words, metadata: provenance(call) },
+    {
+      type: "text",
+      text: "",
+      ignored: true,
+      synthetic: true,
+      metadata: { ...receipt, ...(arrival && { vibetermInboxArrival: arrival }) },
+    },
+  ]
+  const typed: SessionPrompt.PromptInput["parts"] = [{ type: "text", text: words }]
+  // The engine drops a receipt a caller sends. Vibeterm's plugin adds its own in this hook, and so do these tests.
+  const send =
+    (parts: SessionPrompt.PromptInput["parts"], noReply?: true) =>
+    (sessionID: SessionID) =>
+      Effect.gen(function* () {
+        const prompt = yield* SessionPrompt.Service
+        const plugin = yield* Plugin.Service
+        const trigger = plugin.trigger
+        const id = MessageID.ascending()
+        const receipts = parts.flatMap((part) =>
+          part.type === "text" && part.metadata?.vibetermInboxReceipt ? [part] : [],
+        )
+        const sending = prompt
+          .prompt({
+            ...queuedPrompt(sessionID, id, words),
+            parts: parts.filter((part) => !receipts.some((receipt) => receipt === part)),
+            noReply,
+          })
+          .pipe(Effect.forkChild, Effect.andThen(stored(sessionID, id)))
+        // A second spy on the hook would call itself, so a test that has its own can send only what needs no receipt.
+        if (receipts.length === 0) return yield* sending
+        yield* Effect.acquireUseRelease(
+          Effect.sync(() =>
+            spyOn(plugin, "trigger").mockImplementation((name, input, output) =>
+              trigger(name, input, output).pipe(
+                Effect.tap(() =>
+                  Effect.sync(() => {
+                    if (name !== "chat.message") return
+                    const { parts } = output as { parts: SessionV1.Part[] }
+                    for (const part of receipts)
+                      parts.push({ ...part, id: PartID.ascending(), sessionID, messageID: id })
+                  }),
+                ),
+              ),
+            ),
+          ),
+          () => sending,
+          (spy) => Effect.sync(() => spy.mockRestore()),
+        )
+      })
+
+  const messages: { name: string; kind: Kind; parts: SessionPrompt.PromptInput["parts"]; noReply?: true }[] = [
+    { name: "a typed prompt", kind: "prompt", parts: typed },
+    { name: "a person's prompt Vibeterm delivered", kind: "prompt", parts: delivery("prompt") },
+    { name: "a wake=now delivery", kind: "wake_now", parts: delivery("wake_now") },
+    { name: "a delivery that starts a turn and names no wake", kind: "wake_now", parts: delivery() },
+    { name: "a subagent's result", kind: "wake_now", parts: [{ type: "text", text: words, synthetic: true }] },
+    {
+      name: "a prompt that only quotes a bash notice",
+      kind: "prompt",
+      parts: [{ type: "text", text: `[vibeterm_metadata]\ncall: vibeterm_bash_exit\n[/vibeterm_metadata]\n${words}` }],
+    },
+    {
+      name: "a prompt that names an arrival outside the receipt",
+      kind: "prompt",
+      parts: [{ type: "text", text: words, metadata: { vibetermInboxArrival: "wake_never" } }],
+    },
+    { name: "a wake=later delivery", kind: "wake_later", parts: delivery("wake_later"), noReply: true },
+    { name: "a wake=never delivery", kind: "wake_never", parts: delivery("wake_never"), noReply: true },
+    { name: "a note that names no wake", kind: "wake_never", parts: typed, noReply: true },
+  ]
+
+  for (const message of messages) {
+    it.instance(
+      `${message.name} moves a running command and is read while it still runs with only ${message.kind} on`,
+      () =>
+        Effect.gen(function* () {
+          const run = yield* sendDuringBash({
+            on_message: only(message.kind, true),
+            send: send(message.parts, message.noReply),
+          })
+          const [started] = yield* run.moved
+          expect(started.reason).toBe("message")
+          yield* run.llm.wait(2)
+          expect(JSON.stringify((yield* run.llm.inputs)[1])).toContain(words)
+          const [tool] = yield* run.tools
+          expect(tool.state).toMatchObject({
+            status: "completed",
+            metadata: { background: true, jobId: started.id, movedBy: message.kind, outputPath: started.outputPath },
+            output: expect.stringContaining(started.id),
+          })
+
+          yield* run.release
+          expect(yield* run.exited).toMatchObject([{ id: started.id, status: "completed", output: "finished\n" }])
+          yield* run.turn
+        }),
+      { git: true },
+      30_000,
+    )
+  }
+
+  for (const message of messages.filter((item) => item.parts !== typed || item.kind === "prompt")) {
+    it.instance(
+      `${message.name} leaves a running command alone with only ${message.kind} off`,
+      () =>
+        Effect.gen(function* () {
+          const run = yield* sendDuringBash({
+            on_message: { prompt: true, wake_now: true, wake_later: true, wake_never: true, [message.kind]: false },
+            timeout: 1_500,
+            send: send(message.parts, message.noReply),
+          })
+          expect((yield* run.moved)[0].reason).toBe("timeout")
+          yield* run.release
+          yield* run.exited
+          yield* run.turn
+        }),
+      { git: true },
+      30_000,
+    )
+  }
+
+  const everything: OnMessage = { prompt: true, wake_now: true, wake_later: true, wake_never: true }
+  const never: { name: string; parts: SessionPrompt.PromptInput["parts"]; noReply?: true; subagent?: true; on_timeout?: "kill" }[] = [
+    { name: "a bash notice", parts: delivery("bash_notice") },
+    ...["exit", "lines", "stopped"].map((kind) => ({
+      name: `a bash ${kind} notice from a Vibeterm that does not name it`,
+      parts: delivery(undefined, `vibeterm_bash_${kind}`),
+    })),
+    { name: "a prompt to a subagent", parts: typed, subagent: true },
+    { name: 'a prompt with on_timeout "kill"', parts: typed, on_timeout: "kill" },
+  ]
+  for (const { name, parts, noReply, subagent, on_timeout } of never) {
+    it.instance(
+      `${name} moves nothing with every switch on`,
+      () =>
+        Effect.gen(function* () {
+          const run = yield* sendDuringBash({
+            on_message: everything,
+            timeout: 1_500,
+            subagent,
+            on_timeout,
+            send: send(parts, noReply),
+          })
+          if (on_timeout) {
+            yield* run.llm.wait(2)
+            const [tool] = yield* run.tools
+            expect(tool.state.status === "completed" && tool.state.output).toContain("terminated command after exceeding timeout")
+          } else {
+            expect((yield* run.moved)[0].reason).toBe("timeout")
+            yield* run.release
+            yield* run.exited
+          }
+          yield* run.turn
+        }),
+      { git: true },
+      30_000,
+    )
+  }
+
+  const left: { name: string; reason: "timeout" | "message"; cancel: SessionAbort.CancelOptions }[] = [
+    {
+      name: "ending the turn leaves a command a message moved running",
+      reason: "message",
+      cancel: { requester: "tui", endsTurn: true },
+    },
+    {
+      name: "ending the turn leaves a command that moved at its timeout running",
+      reason: "timeout",
+      cancel: { requester: "tui", endsTurn: true },
+    },
+    {
+      name: "a cancel that goes on with the turn leaves a command a message moved running",
+      reason: "message",
+      cancel: { requester: "api" },
+    },
+  ]
+  for (const { name, reason, cancel } of left) {
+    it.instance(
+      name,
+      () =>
+        Effect.gen(function* () {
+          const answer = yield* Deferred.make<void>()
+          const run = yield* sendDuringBash({
+            ...(reason === "timeout" && { timeout: 1_500 }),
+            send: reason === "timeout" ? () => Effect.void : send(typed),
+            second: deferredAsPromise(answer),
+          })
+          expect((yield* run.moved)[0].reason).toBe(reason)
+          yield* run.llm.wait(2)
+          yield* (yield* SessionPrompt.Service).cancel(run.sessionID, cancel)
+          yield* run.turn
+          yield* run.release
+          expect(yield* run.exited).toMatchObject([{ status: "completed", output: "finished\n" }])
+          yield* Deferred.succeed(answer, undefined)
+        }),
+      { git: true },
+      30_000,
+    )
+  }
+
+  it.instance(
+    "a stream that breaks before a moved command's call returned says that it still runs",
+    () =>
+      Effect.gen(function* () {
+        const { dir, llm } = yield* useServerConfig((url) => ({
+          ...twoModelCfg(url),
+          tool_background: { after_message: 0 },
+        }))
+        const plugin = yield* Plugin.Service
+        const trigger = plugin.trigger
+        const entered = yield* Deferred.make<void>()
+        const leave = yield* Deferred.make<void>()
+        yield* Effect.acquireRelease(
+          Effect.sync(() =>
+            spyOn(plugin, "trigger").mockImplementation((name, input, output) =>
+              trigger(name, input, output).pipe(
+                Effect.tap(() =>
+                  name === "tool.execute.after"
+                    ? Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(leave)))
+                    : Effect.void,
+                ),
+              ),
+            ),
+          ),
+          (spy) => Deferred.succeed(leave, undefined).pipe(Effect.andThen(Effect.sync(() => spy.mockRestore()))),
+        )
+        const prompt = yield* SessionPrompt.Service
+        const sessions = yield* Session.Service
+        const chat = yield* sessions.create({ title: "Pinned", permission: allowAll })
+        const step = reply()
+          .tool("bash", {
+            command: ": > running; while [ -e running ] && [ ! -e release ] && [ $((n+=1)) -lt 1200 ]; do sleep 0.1; done",
+            timeout: 30_000,
+            workdir: dir,
+          })
+          .item()
+        if (step.type !== "sse") throw new Error("expected a streamed step")
+        yield* llm.push({
+          ...step,
+          head: [...step.head, ...step.tail.slice(0, 2)],
+          wait: deferredAsPromise(entered),
+          tail: [{ error: { message: "server had an error", type: "server_error", code: "server_error" } }],
+        })
+        yield* llm.text("the answer")
+        const turn = yield* prompt
+          .prompt(queuedPrompt(chat.id, MessageID.ascending(), "do the work"))
+          .pipe(Effect.forkChild)
+        yield* pollWithTimeout(
+          Effect.promise(() => Bun.file(path.join(dir, "running")).exists()).pipe(
+            Effect.map((exists) => (exists ? true : undefined)),
+          ),
+          "bash never started",
+          "20 seconds",
+        )
+        yield* send(typed)(chat.id)
+
+        yield* llm.wait(2)
+        const request = JSON.stringify((yield* llm.inputs)[1])
+        expect(request).toContain("its work is still running in the background as bash_")
+        expect(request).not.toContain("It may have run")
+        yield* Effect.promise(() => Bun.write(path.join(dir, "release"), ""))
+        yield* awaitWithTimeout(Fiber.join(turn), "the turn did not end", "10 seconds")
+      }),
+    { git: true },
+    30_000,
+  )
+
+  for (const pinned of [false, true]) {
+    it.instance(
+      `a message during a deferred call ${pinned ? "moves nothing while the next request is held to an older prompt" : "moves it"}`,
+      () =>
+        Effect.gen(function* () {
+          const { dir, llm } = yield* useServerConfig((url) => ({
+            ...twoModelCfg(url),
+            tool_background: { after_message: 0 },
+          }))
+          const events = yield* EventV2Bridge.Service
+          const moved = yield* Deferred.make<Started["reason"]>()
+          const off = yield* events.listen((event) =>
+            event.type === ShellBackgroundEvent.Started.type
+              ? Deferred.succeed(moved, (event.data as Started).reason)
+              : Effect.void,
+          )
+          yield* Effect.addFinalizer(() => off)
+          const prompt = yield* SessionPrompt.Service
+          const sessions = yield* Session.Service
+          const chat = yield* sessions.create({ title: "Pinned", permission: allowAll })
+          const streamed = yield* Deferred.make<void>()
+          yield* llm.push(
+            reply()
+              .wait(deferredAsPromise(streamed))
+              .tool("bash", {
+                command: ": > running; while [ -e running ] && [ ! -e release ] && [ $((n+=1)) -lt 1200 ]; do sleep 0.1; done",
+                timeout: pinned ? 1_500 : 30_000,
+                workdir: dir,
+              }),
+            reply().text("first answer").stop(),
+            reply().text("second answer").stop(),
+          )
+          const input = queuedPrompt(chat.id, MessageID.ascending(), "do the work")
+          const turn = yield* prompt.prompt(input).pipe(Effect.forkChild)
+          yield* llm.wait(1)
+          yield* prompt.pause({ sessionID: chat.id })
+          yield* Deferred.succeed(streamed, undefined)
+          yield* awaitWithTimeout(Fiber.join(turn), "the paused turn did not end", "20 seconds")
+          yield* prompt.unpause({
+            sessionID: chat.id,
+            ...(pinned && { selection: { agent: "build", model: ref } }),
+          })
+          yield* pollWithTimeout(
+            Effect.promise(() => Bun.file(path.join(dir, "running")).exists()).pipe(
+              Effect.map((exists) => (exists ? true : undefined)),
+            ),
+            "the deferred bash never started",
+            "20 seconds",
+          )
+          yield* send(typed)(chat.id)
+          expect(yield* awaitWithTimeout(Deferred.await(moved), "bash was not moved", "10 seconds")).toBe(
+            pinned ? "timeout" : "message",
+          )
+          yield* llm.wait(2)
+          expect(JSON.stringify((yield* llm.inputs)[1]).includes(words)).toBe(!pinned)
+          yield* Effect.promise(() => Bun.write(path.join(dir, "release"), ""))
+        }),
+      { git: true },
+      60_000,
+    )
+  }
+
+  it.instance(
+    "by default a prompt and a wake=now delivery move a command, wake=later and wake=never do not",
+    () =>
+      Effect.gen(function* () {
+        const run = yield* sendDuringBash({
+          send: (sessionID) =>
+            Effect.gen(function* () {
+              yield* send(delivery("wake_later"), true)(sessionID)
+              yield* send(delivery("wake_never"), true)(sessionID)
+              yield* send(delivery("wake_now"))(sessionID)
+            }),
+        })
+        expect((yield* run.moved)[0].reason).toBe("message")
+        yield* run.llm.wait(2)
+        expect((yield* run.tools)[0].state).toMatchObject({ metadata: { movedBy: "wake_now" } })
+        yield* run.release
+        yield* run.turn
+      }),
+    { git: true },
+    30_000,
+  )
+
+  it.instance(
+    "moves every foreground command of the step",
+    () =>
+      Effect.gen(function* () {
+        const run = yield* sendDuringBash({ commands: 2, send: send(typed) })
+        expect((yield* run.moved).map((started) => started.reason)).toEqual(["message", "message"])
+        yield* run.llm.wait(2)
+        expect((yield* run.tools).map((tool) => tool.state.status === "completed" && tool.state.metadata.movedBy)).toEqual([
+          "prompt",
+          "prompt",
+        ])
+        yield* run.release
+        expect((yield* run.exited).map((exited) => exited.status)).toEqual(["completed", "completed"])
+        yield* run.turn
+      }),
+    { git: true },
+    30_000,
+  )
+
+  it.instance(
+    "moves a command younger than after_message once it reaches that age",
+    () =>
+      Effect.gen(function* () {
+        const jobs = yield* BackgroundJob.Service
+        const run = yield* sendDuringBash({ times: { after_message: 1_000 }, send: send(typed) })
+        const [started] = yield* run.moved
+        const age = Date.now() - ((yield* jobs.get(started.id))?.started_at ?? Infinity)
+        expect(started.reason).toBe("message")
+        expect(age).toBeGreaterThanOrEqual(1_000)
+        yield* run.release
+        yield* run.exited
+        yield* run.turn
+      }),
+    { git: true },
+    30_000,
+  )
+
+  it.instance(
+    "keeps a command that exits before after_message in the foreground",
+    () =>
+      Effect.gen(function* () {
+        const run = yield* sendDuringBash({ times: { after_message: 60_000 }, send: send(typed) })
+        yield* run.release
+        yield* run.turn
+        const [tool] = yield* run.tools
+        expect(tool.state).toMatchObject({ status: "completed", output: "finished\n", metadata: { exit: 0 } })
+        expect(tool.state.status === "completed" && tool.state.metadata.background).toBeUndefined()
+        expect(JSON.stringify((yield* run.llm.inputs)[1])).toContain(words)
+      }),
+    { git: true },
+    30_000,
+  )
+
+  it.instance(
+    "moves a command that starts after the message was stored",
+    () =>
+      Effect.gen(function* () {
+        const { dir, llm } = yield* useServerConfig((url) => ({
+          ...providerCfg(url),
+          tool_background: { after_message: 0 },
+        }))
+        const streamed = yield* Deferred.make<void>()
+        const prompt = yield* SessionPrompt.Service
+        const sessions = yield* Session.Service
+        const chat = yield* sessions.create({ title: "Pinned", permission: allowAll })
+        yield* llm.push(
+          reply()
+            .tool("bash", {
+              command: ": > running; while [ -e running ] && [ ! -e release ] && [ $((n+=1)) -lt 1200 ]; do sleep 0.1; done",
+              timeout: 30_000,
+              workdir: dir,
+            })
+            .wait(deferredAsPromise(streamed)),
+          reply().text("answer").stop(),
+        )
+        const turn = yield* prompt
+          .prompt(queuedPrompt(chat.id, MessageID.ascending(), "do the work"))
+          .pipe(Effect.forkChild)
+        yield* llm.wait(1)
+        yield* send(typed)(chat.id)
+        yield* Deferred.succeed(streamed, undefined)
+
+        yield* llm.wait(2)
+        expect(JSON.stringify((yield* llm.inputs)[1])).toContain(words)
+        yield* Effect.promise(() => Bun.write(path.join(dir, "release"), ""))
+        yield* Fiber.join(turn)
+      }),
+    { git: true },
+    30_000,
+  )
+
+  it.instance(
+    "queued_prompts turn_end moves nothing",
+    () =>
+      Effect.gen(function* () {
+        const run = yield* sendDuringBash({
+          config: { queued_prompts: "turn_end" },
+          timeout: 1_500,
+          send: send(typed),
+        })
+        expect((yield* run.moved)[0].reason).toBe("timeout")
+        yield* run.release
+        yield* run.turn
+      }),
+    { git: true },
+    30_000,
+  )
+
+  const selections: {
+    name: string
+    selection: Pick<SessionPrompt.PromptInput, "agent" | "model">
+    match?: ConfigV1.Info["queued_prompts_match"]
+    reason: Started["reason"]
+  }[] = [
+    { name: "another agent on the turn's model moves a command", selection: { agent: "plan" }, reason: "message" },
+    {
+      name: "another agent moves nothing with queued_prompts_match profile",
+      selection: { agent: "plan" },
+      match: "profile",
+      reason: "timeout",
+    },
+    { name: "another model moves nothing", selection: { model: other }, reason: "timeout" },
+  ]
+  for (const { name, selection, match, reason } of selections) {
+    it.instance(
+      `a prompt for ${name}`,
+      () =>
+        Effect.gen(function* () {
+          const run = yield* sendDuringBash({
+            config: match && { queued_prompts_match: match },
+            timeout: reason === "timeout" ? 1_500 : undefined,
+            send: (sessionID) =>
+              Effect.gen(function* () {
+                const prompt = yield* SessionPrompt.Service
+                const id = MessageID.ascending()
+                yield* prompt.prompt({ ...queuedPrompt(sessionID, id, words), ...selection }).pipe(Effect.forkChild)
+                yield* stored(sessionID, id)
+              }),
+          })
+          expect((yield* run.moved)[0].reason).toBe(reason)
+          yield* run.release
+          yield* run.turn
+        }),
+      { git: true },
+      30_000,
+    )
+  }
+
+  it.instance(
+    "a paused session's messages move nothing",
+    () =>
+      Effect.gen(function* () {
+        const prompt = yield* SessionPrompt.Service
+        const run = yield* sendDuringBash({
+          on_message: { wake_never: true },
+          timeout: 1_500,
+          send: (sessionID) =>
+            Effect.gen(function* () {
+              yield* prompt.pause({ sessionID })
+              yield* send(typed)(sessionID)
+              yield* send(delivery("wake_never"), true)(sessionID)
+            }),
+        })
+        expect((yield* run.moved)[0].reason).toBe("timeout")
+        yield* run.release
+        yield* prompt.unpause({ sessionID: run.sessionID })
+        yield* run.turn
+      }),
+    { git: true },
+    30_000,
+  )
+
+  it.instance(
+    "a command moves after its time without any message",
+    () =>
+      Effect.gen(function* () {
+        const run = yield* sendDuringBash({ times: { after: 200 }, send: () => Effect.void })
+        expect((yield* run.moved)[0].reason).toBe("time")
+        yield* run.turn
+        const [tool] = yield* run.tools
+        expect(tool.state).toMatchObject({ metadata: { movedBy: "time" } })
+        yield* run.release
+        expect(yield* run.exited).toMatchObject([{ status: "completed", output: "finished\n" }])
+      }),
+    { git: true },
+    30_000,
+  )
+
+  it.instance(
+    "a moved command that ignores the stop still ends at its limit, and is reported once",
+    () =>
+      Effect.gen(function* () {
+        const run = yield* sendDuringBash({ times: { after: 200 }, limit: 2_000, first: "trap '' TERM; ", send: () => Effect.void })
+        const [started] = yield* run.moved
+        expect(started).toMatchObject({ reason: "time", timeoutMs: 2_000 })
+        yield* run.turn
+        expect(yield* run.exited).toMatchObject([{ id: started.id, status: "timeout" }])
+        yield* pollWithTimeout(
+          Effect.sync(() => (OwnerQuiescence.status().active === 0 ? true : undefined)),
+          "the ended command kept its owner busy",
+        )
+      }),
+    { git: true },
+    30_000,
+  )
+
+  type Held = {
+    readonly context: ToolContext
+    readonly finish: (result: ToolResult) => void
+    readonly fail: (error: Error) => void
+  }
+  /*
+   * Plugin tools whose calls run until the test ends them: `held_look` only reads, `held_change` does not say so,
+   * `held_pinned` never moves and `held_person` waits for a person first.
+   */
+  const heldTools = Effect.fn("test.heldTools")(function* (settings: Settings, timeout: number | false = 60_000) {
+    const { directory } = yield* TestInstance
+    const key = `test.held.${directory}`
+    const calls = new Map<string, Held>()
+    const people = new Map<string, () => void>()
+    const holder = globalThis as unknown as Record<string, unknown>
+    holder[key] = {
+      call: (name: string, context: ToolContext) =>
+        new Promise<ToolResult>((finish, fail) => void calls.set(name, { context, finish, fail })),
+      person: (name: string) => new Promise<void>((resolve) => void people.set(name, resolve)),
+    }
+    yield* Effect.addFinalizer(() => Effect.sync(() => delete holder[key]))
+    const tool = (name: string, extra: string, body = "") =>
+      `export const ${name} = { description: "held", args: { name: { type: "string" } }, timeout: ${timeout}, ${extra} async execute(args, context) { ${body} return held.call(args.name, context) } }`
+    yield* writeText(
+      path.join(directory, ".opencode", "tool", "held.ts"),
+      [
+        `const held = globalThis[${JSON.stringify(key)}]`,
+        tool("look", "readOnly: true,"),
+        tool("change", ""),
+        tool("pinned", "background: false,"),
+        tool("person", "", "await context.waitForPerson(() => held.person(args.name));"),
+      ].join("\n"),
+    )
+    const { llm } = yield* useServerConfig((url) => ({ ...twoModelCfg(url), tool_background: settings }))
+    const started: Started[] = []
+    const exited: Exited[] = []
+    const events = yield* EventV2Bridge.Service
+    const off = yield* events.listen((event) =>
+      Effect.sync(() => {
+        if (event.type === ShellBackgroundEvent.Started.type) started.push(event.data as Started)
+        if (event.type === ShellBackgroundEvent.Exited.type) exited.push(event.data as Exited)
+      }),
+    )
+    yield* Effect.addFinalizer(() => off)
+    const sessions = yield* Session.Service
+    const until = <A>(read: () => A | undefined, message: string) => pollWithTimeout(Effect.sync(read), message, "10 seconds")
+    return {
+      llm,
+      started,
+      exited,
+      call: (name: string) => until(() => calls.get(name), `the call ${name} never executed`),
+      person: (name: string) => until(() => people.get(name), `the call ${name} never asked a person`),
+      moved: (count = 1) => until(() => (started.length >= count ? started : undefined), "no call moved"),
+      ended: (count = 1) => until(() => (exited.length >= count ? exited : undefined), "no end was reported"),
+      tools: (sessionID: SessionID) =>
+        sessions
+          .messages({ sessionID })
+          .pipe(Effect.map((msgs) => msgs.flatMap((msg) => msg.parts.filter((part) => part.type === "tool")))),
+    }
+  })
+  const work = Effect.fn("test.work")(function* (parentID?: SessionID) {
+    const prompt = yield* SessionPrompt.Service
+    const chat = yield* (yield* Session.Service).create({ title: "Pinned", permission: allowAll, parentID })
+    const turn = yield* prompt
+      .prompt(queuedPrompt(chat.id, MessageID.ascending(), "do the work"))
+      .pipe(Effect.forkChild)
+    return { prompt, sessionID: chat.id, turn: awaitWithTimeout(Fiber.join(turn), "the turn did not end", "10 seconds") }
+  })
+
+  it.instance(
+    "a plugin's call moves after its time, its late result is reported once, ends no turn and starts none",
+    () =>
+      Effect.gen(function* () {
+        const held = yield* heldTools({ after: 200 })
+        yield* held.llm.push(reply().tool("held_change", { name: "a" }), reply().text("the answer").stop())
+        const { sessionID, turn } = yield* work()
+        const call = yield* held.call("a")
+        const [started] = yield* held.moved()
+        expect(started).toMatchObject({ reason: "time", tool: "held_change", command: "a", title: "a" })
+        const job = yield* (yield* BackgroundJob.Service).get(started.id)
+        expect(job?.metadata).toMatchObject({ title: "a", startedAt: started.startedAt })
+        expect(started.timeoutMs).toBeGreaterThanOrEqual(60_000)
+        yield* turn
+        expect(OwnerQuiescence.status().active).toBeGreaterThan(0)
+        const request = JSON.stringify((yield* held.llm.inputs)[1])
+        expect(request).toContain(started.id)
+        expect(request).toContain("do not make the same call again, and start nothing that depends on its result")
+
+        const image = "data:image/png;base64,aGVsbG8="
+        call.finish({
+          output: "the late result",
+          endTurn: true,
+          attachments: [{ type: "file", mime: "image/png", url: image }],
+        } as ToolResult)
+        const [ended] = yield* held.ended()
+        expect(ended).toMatchObject({ id: started.id, tool: "held_change", command: "a", title: "a", status: "completed" })
+        expect(ended.startedAt).toBe(started.startedAt)
+        expect(ended.turnStopped).toBeUndefined()
+        const file = ended.output.match(/^the late result\nAttachment \(image\/png\) saved to: (.*)$/)?.[1]
+        expect(yield* Effect.promise(() => Bun.file(file ?? "").text())).toBe("hello")
+        yield* pollWithTimeout(
+          Effect.sync(() => (OwnerQuiescence.status().active === 0 ? true : undefined)),
+          "the ended call kept its owner busy",
+        )
+        const [tool] = yield* held.tools(sessionID)
+        expect(tool.state).toMatchObject({ status: "completed", metadata: { background: true, jobId: started.id } })
+        expect(JSON.stringify(tool.state)).not.toContain("endTurn")
+        expect(held.exited).toHaveLength(1)
+        expect(yield* held.llm.calls).toBe(2)
+      }),
+    { git: true },
+    30_000,
+  )
+
+  it.instance(
+    "a waiting prompt is read while a plugin's call goes on, and its error is reported as a failure",
+    () =>
+      Effect.gen(function* () {
+        const held = yield* heldTools({ after_message: 0, after: false })
+        yield* held.llm.push(reply().tool("held_look", { name: "a" }), reply().text("read it").stop())
+        const { sessionID, turn } = yield* work()
+        const call = yield* held.call("a")
+        yield* send(typed)(sessionID)
+        const [started] = yield* held.moved()
+        expect(started.reason).toBe("message")
+        yield* turn
+        expect(JSON.stringify((yield* held.llm.inputs)[1])).toContain(words)
+        call.fail(new Error("no such thing"))
+        expect(yield* held.ended()).toMatchObject([{ id: started.id, status: "failed", output: "no such thing" }])
+      }),
+    { git: true },
+    30_000,
+  )
+
+  it.instance(
+    "a call that never moves and one that waits for a person hold the step, whatever the clock says",
+    () =>
+      Effect.gen(function* () {
+        const held = yield* heldTools({
+          after_message: 0,
+          after: 0,
+          // By time alone it could move before it has reached the person.
+          tools: { held_look: false, held_person: { after: false } },
+        })
+        yield* held.llm.push(
+          reply()
+            .tool("held_change", { name: "moves" })
+            .tool("held_pinned", { name: "pinned" })
+            .tool("held_look", { name: "configured" })
+            .tool("held_person", { name: "person" }),
+          reply().text("the answer").stop(),
+        )
+        const { sessionID, turn } = yield* work()
+        const pinned = yield* held.call("pinned")
+        const configured = yield* held.call("configured")
+        const answer = yield* held.person("person")
+        yield* send(typed)(sessionID)
+        expect((yield* held.moved()).map((item) => item.command)).toEqual(["moves"])
+        pinned.finish("pinned result")
+        configured.finish("configured result")
+        yield* pollWithTimeout(
+          held.tools(sessionID).pipe(
+            Effect.map((tools) => (tools.filter((tool) => tool.state.status === "completed").length === 3 ? true : undefined)),
+          ),
+          "the calls that do not wait for a person never ended",
+        )
+        expect(held.started).toHaveLength(1)
+        expect(yield* held.llm.calls).toBe(1)
+
+        answer()
+        expect((yield* held.moved(2))[1].command).toBe("person")
+        yield* turn
+        for (const name of ["moves", "person"]) (yield* held.call(name)).finish(`${name} result`)
+        expect((yield* held.ended(2)).map((item) => item.output).toSorted()).toEqual(["moves result", "person result"])
+      }),
+    { git: true },
+    30_000,
+  )
+
+  for (const moment of ["as the first call moves", "as it moves itself"] as const) {
+    it.instance(
+      `three calls have one outcome each when the middle one ends ${moment}`,
+      () =>
+        Effect.gen(function* () {
+          const held = yield* heldTools({ after_message: 0, after: false })
+          const jobs = yield* BackgroundJob.Service
+          const start = jobs.start
+          const names = ["one", "two", "three"]
+          yield* Effect.acquireRelease(
+            Effect.sync(() =>
+              spyOn(jobs, "start").mockImplementation((input) =>
+                Effect.gen(function* () {
+                  if (input.title === `held_change ${moment === "as it moves itself" ? "two" : "one"}`)
+                    (yield* held.call("two").pipe(Effect.orDie)).finish("two result")
+                  return yield* start(input)
+                }),
+              ),
+            ),
+            (spy) => Effect.sync(() => spy.mockRestore()),
+          )
+          yield* held.llm.push(
+            names.reduce((step, name) => step.tool("held_change", { name }), reply()),
+            reply().text("the answer").stop(),
+          )
+          const { sessionID, turn } = yield* work()
+          const calls = yield* Effect.forEach(names, held.call)
+          yield* send(typed)(sessionID)
+          yield* turn
+          calls[0].finish("one result")
+          calls[2].finish("three result")
+          const outcomes = Effect.gen(function* () {
+            const tools = yield* held.tools(sessionID)
+            return tools.flatMap((tool) => {
+              if (tool.state.status !== "completed") return []
+              const { metadata, output } = tool.state
+              return metadata.background ? held.exited.filter((item) => item.id === metadata.jobId).map((item) => item.output) : [output]
+            })
+          })
+          yield* pollWithTimeout(
+            outcomes.pipe(Effect.map((list) => (list.length >= 3 ? true : undefined))),
+            "a call has no outcome",
+          )
+          expect(yield* outcomes).toEqual(["one result", "two result", "three result"])
+        }),
+      { git: true },
+      30_000,
+    )
+  }
+
+  it.instance(
+    "stopping the turn stops a lookup, lets a call that may change something finish, and starts none that was still written",
+    () =>
+      Effect.gen(function* () {
+        const held = yield* heldTools({ after_message: false, after: false })
+        const step = reply().tool("held_look", { name: "look" }).tool("held_change", { name: "change" })
+        yield* held.llm.push(step.pendingTool("held_change", { name: "unwritten" }).hang())
+        const { prompt, sessionID, turn } = yield* work()
+        const look = yield* held.call("look")
+        const change = yield* held.call("change")
+        look.context.abort.addEventListener("abort", () => look.fail(new Error("stopped")))
+        yield* prompt.cancel(sessionID, { requester: "tui", endsTurn: true })
+        yield* turn
+        expect(look.context.abort.aborted).toBe(true)
+        expect(change.context.abort.aborted).toBe(false)
+        const [started] = yield* held.moved()
+        expect(started).toMatchObject({ reason: "stopped", command: "change" })
+        const tools = yield* held.tools(sessionID)
+        expect(tools.map((tool) => tool.state.status)).toEqual(["error", "completed", "error"])
+        expect(tools[1].state.status === "completed" && tools[1].state.output).toContain("The turn was stopped while this call was executing")
+
+        change.finish("changed")
+        expect(yield* held.ended()).toMatchObject([{ id: started.id, status: "completed", output: "changed", turnStopped: true }])
+        expect(held.started).toHaveLength(1)
+        expect(yield* held.llm.calls).toBe(1)
+      }),
+    { git: true },
+    30_000,
+  )
+
+  it.instance(
+    "stopping the turn leaves a lookup that had already moved running",
+    () =>
+      Effect.gen(function* () {
+        const held = yield* heldTools({ after: 0 })
+        const answer = yield* Deferred.make<void>()
+        yield* held.llm.push(reply().tool("held_look", { name: "look" }), reply().wait(deferredAsPromise(answer)).text("no").stop())
+        const { prompt, sessionID, turn } = yield* work()
+        const look = yield* held.call("look")
+        yield* held.llm.wait(2)
+        yield* prompt.cancel(sessionID, { requester: "tui", endsTurn: true })
+        yield* turn
+        expect(look.context.abort.aborted).toBe(false)
+        look.finish("found")
+        const [ended] = yield* held.ended()
+        expect(ended).toMatchObject({ status: "completed", output: "found", turnStopped: true })
+        yield* Deferred.succeed(answer, undefined)
+      }),
+    { git: true },
+    30_000,
+  )
+
+  it.instance(
+    "once the next turn has begun, a call the stopped one left running wakes the session again as it ends",
+    () =>
+      Effect.gen(function* () {
+        const held = yield* heldTools({ after: 0 })
+        const answer = yield* Deferred.make<void>()
+        yield* held.llm.push(
+          reply().tool("held_change", { name: "a" }),
+          reply().wait(deferredAsPromise(answer)).text("no").stop(),
+          reply().text("the next answer").stop(),
+        )
+        const { prompt, sessionID, turn } = yield* work()
+        const call = yield* held.call("a")
+        yield* held.llm.wait(2)
+        yield* prompt.cancel(sessionID, { requester: "tui", endsTurn: true })
+        yield* turn
+        yield* Deferred.succeed(answer, undefined)
+        const jobs = yield* BackgroundJob.Service
+        expect(yield* ToolBackground.running(jobs, sessionID)).toMatchObject([{ tool: "held_change", command: "a", leftByStop: true }])
+
+        yield* prompt.prompt(queuedPrompt(sessionID, MessageID.ascending(), "go on"))
+        expect(yield* ToolBackground.running(jobs, sessionID)).toMatchObject([{ command: "a", leftByStop: false }])
+        expect(yield* ToolBackground.stopLeft(jobs, sessionID)).toEqual([])
+        call.finish("changed")
+        expect((yield* held.ended())[0].turnStopped).toBeUndefined()
+      }),
+    { git: true },
+    30_000,
+  )
+
+  it.instance(
+    "a second stop ends exactly the calls that moved by themselves in the stopped turn",
+    () =>
+      Effect.gen(function* () {
+        const held = yield* heldTools({ after: 0 })
+        const jobs = yield* BackgroundJob.Service
+        const answer = yield* Deferred.make<void>()
+        yield* held.llm.push(
+          reply().tool("held_change", { name: "a" }),
+          reply().wait(deferredAsPromise(answer)).text("no").stop(),
+        )
+        const { prompt, sessionID, turn } = yield* work()
+        const call = yield* held.call("a")
+        const [started] = yield* held.moved()
+        yield* jobs.start({
+          id: "bash_on_purpose",
+          type: "bash",
+          metadata: { background: true, parentSessionId: sessionID, command: "npm run dev" },
+          run: Effect.never,
+        })
+        yield* held.llm.wait(2)
+        yield* prompt.cancel(sessionID, { requester: "tui", endsTurn: true })
+        yield* turn
+        yield* Deferred.succeed(answer, undefined)
+
+        // Somebody was shown another call, so this stop is not meant for this one.
+        expect(yield* ToolBackground.stopLeft(jobs, sessionID, new Set(["job_earlier"]))).toEqual([])
+        expect(call.context.abort.aborted).toBe(false)
+        const running = yield* jobs.list()
+        // A tool can ignore its signal, as this one does, so nothing says that it has ended.
+        expect(yield* ToolBackground.stopLeft(jobs, sessionID, new Set([started.id]))).toMatchObject([
+          { id: started.id, ended: false },
+        ])
+        expect(yield* ToolBackground.stopLeft(jobs, sessionID)).toEqual([])
+        // Nor for a stop that had seen it running just before the first one told it to end.
+        const together = { ...jobs, list: () => Effect.succeed(running) }
+        expect(yield* ToolBackground.stopLeft(together, sessionID, new Set([started.id]))).toMatchObject([
+          { id: started.id, ended: false },
+        ])
+        expect(call.context.abort.aborted).toBe(true)
+        const [ended] = yield* held.ended()
+        expect(ended).toMatchObject({ id: started.id, status: "cancelled", turnStopped: true })
+        expect(ended.output).toContain("A tool can ignore that")
+        expect((yield* ToolBackground.running(jobs, sessionID)).map((item) => item.id)).toEqual(["bash_on_purpose"])
+        // Nothing tells the end of this made-up command, so it is not claimed.
+        const stopped = yield* ToolBackground.stopLeft(jobs, sessionID, new Set(["bash_on_purpose"])).pipe(
+          Effect.provideService(ToolBackground.StopWait, 100),
+        )
+        expect(stopped).toMatchObject([{ id: "bash_on_purpose", leftByStop: false, ended: false }])
+        expect(yield* ToolBackground.running(jobs, sessionID)).toEqual([])
+        expect(yield* held.llm.calls).toBe(2)
+      }),
+    { git: true },
+    30_000,
+  )
+
+  it.instance(
+    "a plugin's background subagent is listed once the turn was stopped, and ends with its own when it is named",
+    () =>
+      Effect.gen(function* () {
+        const held = yield* heldTools({ after_message: false, after: false })
+        const { db } = yield* Database.Service
+        const status = yield* SessionStatus.Service
+        const services = { sessions: yield* Session.Service, status, runs: yield* SessionRunState.Service, db }
+        // What oh-my-openagent's task tool leaves on its call.
+        const launch = (sessionId: string, run_in_background: boolean) => ({
+          sessionId,
+          run_in_background,
+          backgroundTaskId: `bg_${sessionId}`,
+        })
+        const launched = (...args: Parameters<typeof launch>) =>
+          ({ output: "launched", metadata: launch(...args) }) as ToolResult
+        const start = Effect.fnUntraced(function* (name: string, tool: string, parentID?: SessionID) {
+          yield* held.llm.push(reply().tool(tool, { name }))
+          const run = yield* work(parentID)
+          const call = yield* held.call(name)
+          call.context.abort.addEventListener("abort", () => call.fail(new Error("stopped")))
+          return { ...run, call }
+        })
+        const parent = yield* start("launch", "held_change")
+        const child = yield* start("child", "held_change", parent.sessionID)
+        const nested = yield* start("nested", "held_look", child.sessionID)
+        const waited = yield* start("waited", "held_look", parent.sessionID)
+        expect(yield* BackgroundTask.running(services, parent.sessionID)).toEqual([])
+        // It watches some subagents while it waits for them. They have a task ID, but only a handover puts them in the
+        // background, and that ends the call.
+        parent.call.context.metadata({ metadata: launch(child.sessionID, false) })
+        yield* pollWithTimeout(
+          held.tools(parent.sessionID).pipe(
+            Effect.map(([tool]) =>
+              tool.state.status === "running" && tool.state.metadata?.backgroundTaskId ? true : undefined,
+            ),
+          ),
+          "the waiting call never named its subagent",
+        )
+        expect(yield* BackgroundTask.running(services, parent.sessionID)).toEqual([])
+
+        const answer = yield* Deferred.make<void>()
+        const waiting = () => reply().wait(deferredAsPromise(answer)).text("no").stop()
+        yield* held.llm.push(waiting())
+        parent.call.finish(launched(child.sessionID, false))
+        yield* held.llm.wait(5)
+        yield* held.llm.push(waiting())
+        child.call.finish(launched(nested.sessionID, true))
+        yield* held.llm.wait(6)
+        yield* parent.prompt.cancel(parent.sessionID, { requester: "tui", endsTurn: true })
+        yield* parent.turn
+
+        const id = `bg_${child.sessionID}`
+        const entry = { id, tool: "task", command: "Pinned", leftByStop: false, childSessionID: child.sessionID, run: expect.any(String) }
+        const names = (...ids: string[]) => new Map(ids.map((id) => [id, undefined] as const))
+        // Nothing says that the other child works in the background, so it is left out.
+        expect(yield* BackgroundTask.running(services, parent.sessionID)).toEqual([entry])
+        const { cancel, cancelRun } = parent.prompt
+        const stopping = { ...services, cancel, cancelRun }
+        expect(yield* BackgroundTask.stop(stopping, parent.sessionID, names("job_earlier", `bg_${waited.sessionID}`))).toEqual([])
+        expect((yield* status.get(child.sessionID)).type).toBe("busy")
+
+        expect(yield* BackgroundTask.stop(stopping, parent.sessionID, names(id))).toEqual([
+          { ...entry, ended: true },
+        ])
+        yield* child.turn
+        yield* nested.turn
+        expect(nested.call.context.abort.aborted).toBe(true)
+        expect(waited.call.context.abort.aborted).toBe(false)
+        expect(yield* BackgroundTask.running(services, parent.sessionID)).toEqual([])
+        yield* held.llm.push(reply().text("done").stop())
+        waited.call.finish("found")
+        yield* waited.turn
+        yield* Deferred.succeed(answer, undefined)
+      }),
+    { git: true },
+    30_000,
+  )
+
+  it.instance(
+    "a stop that names an earlier run of a subagent leaves the run it was continued with alone",
+    () =>
+      Effect.gen(function* () {
+        const held = yield* heldTools({ after_message: false, after: false })
+        const { db } = yield* Database.Service
+        const prompt = yield* SessionPrompt.Service
+        const services = {
+          sessions: yield* Session.Service,
+          status: yield* SessionStatus.Service,
+          runs: yield* SessionRunState.Service,
+          db,
+          cancel: prompt.cancel,
+          cancelRun: prompt.cancelRun,
+        }
+        yield* held.llm.push(reply().tool("held_change", { name: "launch" }))
+        const parent = yield* work()
+        const launch = yield* held.call("launch")
+        yield* held.llm.push(reply().tool("held_look", { name: "first" }))
+        const child = yield* work(parent.sessionID)
+        const first = yield* held.call("first")
+        yield* held.llm.push(reply().text("launched").stop())
+        launch.finish({
+          output: "launched",
+          metadata: { sessionId: child.sessionID, run_in_background: true, backgroundTaskId: "bg_child" },
+        } as ToolResult)
+        yield* parent.turn
+        const listed = BackgroundTask.running(services, parent.sessionID)
+        const stop = (run?: string) => BackgroundTask.stop(services, parent.sessionID, new Map([["bg_child", run]]))
+        const [before] = yield* listed
+        expect(before).toMatchObject({ id: "bg_child", run: expect.any(String) })
+
+        yield* held.llm.push(reply().text("done").stop())
+        first.finish("found")
+        yield* child.turn
+        expect(yield* listed).toEqual([])
+        yield* held.llm.push(reply().tool("held_look", { name: "second" }))
+        const again = yield* prompt
+          .prompt(queuedPrompt(child.sessionID, MessageID.ascending(), "go on"))
+          .pipe(Effect.forkChild)
+        const second = yield* held.call("second")
+        second.context.abort.addEventListener("abort", () => second.fail(new Error("stopped")))
+        const [after] = yield* listed
+        expect(after.id).toBe("bg_child")
+        expect(after.run).not.toBe(before.run)
+
+        expect(yield* stop(before.run)).toEqual([{ ...after, ended: false, continued: true }])
+        expect(second.context.abort.aborted).toBe(false)
+        expect(yield* listed).toEqual([after])
+        expect(yield* stop(after.run)).toEqual([{ ...after, ended: true }])
+        const answer = yield* awaitWithTimeout(Fiber.join(again), "the stopped run did not end", "10 seconds")
+        expect(second.context.abort.aborted).toBe(true)
+
+        // A run that takes long to close was told to stop. Asking again finds no other one.
+        const closed = yield* Deferred.make<void>()
+        const slow = yield* services.runs
+          .ensureRunning(
+            child.sessionID,
+            Effect.succeed(answer),
+            Effect.never.pipe(Effect.onInterrupt(() => Deferred.await(closed))),
+          )
+          .pipe(Effect.forkChild)
+        const last = yield* pollWithTimeout(
+          listed.pipe(Effect.map(([task]) => task)),
+          "the slow run never began",
+        )
+        const { run: name, ...unnamed } = last
+        const impatient = stop(name).pipe(Effect.provideService(ToolBackground.StopWait, 100))
+        expect(yield* impatient).toEqual([{ ...last, ended: false }])
+        expect(yield* impatient).toEqual([{ ...unnamed, ended: false }])
+        yield* Deferred.succeed(closed, undefined)
+        yield* awaitWithTimeout(Fiber.join(slow), "the slow run did not end", "10 seconds")
+        expect(yield* listed).toEqual([])
+      }),
+    { git: true },
+    30_000,
+  )
+
+  // A turn whose command moved by itself and keeps writing a file, and what an undo of that turn shows.
+  const keepsWriting = Effect.fn("test.keepsWriting")(function* (first = "") {
+    const { dir, llm } = yield* useServerConfig((url) => ({ ...twoModelCfg(url), tool_background: { after: 200 } }))
+    const file = path.join(dir, "kept.txt")
+    yield* writeText(file, "before\n")
+    const events = yield* EventV2Bridge.Service
+    const jobs = yield* BackgroundJob.Service
+    const exited: Exited[] = []
+    const notices: string[] = []
+    const off = yield* events.listen((event) =>
+      Effect.sync(() => {
+        if (event.type === ShellBackgroundEvent.Exited.type) exited.push(event.data as Exited)
+        if (event.type === TuiEvent.ToastShow.type) notices.push((event.data as { message: string }).message)
+      }),
+    )
+    yield* Effect.addFinalizer(() => off)
+    yield* llm.push(
+      reply().tool("bash", {
+        // Written in place: `>` empties the file first, and a stop in that moment would leave it empty.
+        command: `${first}while [ -e kept.txt ] && [ $((n+=1)) -lt 2400 ]; do echo written 1<> kept.txt; sleep 0.05; done`,
+        workdir: dir,
+      }),
+      reply().text("the answer").stop(),
+    )
+    const prompt = yield* SessionPrompt.Service
+    const chat = yield* (yield* Session.Service).create({ title: "Pinned", permission: allowAll })
+    const asked = MessageID.ascending()
+    yield* prompt.prompt(queuedPrompt(chat.id, asked, "do the work"))
+    const [command] = yield* ToolBackground.running(jobs, chat.id)
+    expect(command).toMatchObject({ tool: "bash" })
+    const read = Effect.promise(() => Bun.file(file).text())
+    yield* pollWithTimeout(
+      read.pipe(Effect.map((text) => (text === "written\n" ? true : undefined))),
+      "the command never wrote",
+      "10 seconds",
+    )
+    const ended = pollWithTimeout(
+      Effect.sync(() => (exited.length ? exited : undefined)),
+      "the command never ended",
+      "10 seconds",
+    )
+    return { read, jobs, llm, notices, ended, command, asked, sessionID: chat.id, revert: yield* SessionRevert.Service }
+  })
+
+  it.instance(
+    "undo ends a moved command that keeps writing before it puts the files back, and leaves one started on purpose",
+    () =>
+      Effect.gen(function* () {
+        const run = yield* keepsWriting()
+        yield* run.jobs.start({
+          id: "bash_on_purpose",
+          type: "bash",
+          metadata: { background: true, parentSessionId: run.sessionID, command: "npm run dev" },
+          run: Effect.never,
+        })
+
+        yield* run.revert.revert({ sessionID: run.sessionID, messageID: run.asked })
+        // The call is taken back, so nobody has to be told how it ended.
+        expect(yield* run.ended).toMatchObject([{ id: run.command.id, status: "cancelled", reportedBy: "background_cancel" }])
+        expect(yield* run.read).toBe("before\n")
+        expect((yield* ToolBackground.running(run.jobs, run.sessionID)).map((item) => item.id)).toEqual(["bash_on_purpose"])
+        expect(run.notices.join("\n")).toContain("Undo stopped in the background: while [ -e kept.txt ]")
+        expect(run.notices.join("\n")).toContain("Still running in the background: npm run dev")
+        expect((yield* run.revert.unrevert({ sessionID: run.sessionID })).revert).toBeUndefined()
+        expect(yield* run.read).toBe("written\n")
+      }),
+    { git: true },
+    60_000,
+  )
+
+  it.instance(
+    "undo waits for a command that a second stop has just told to end and that is still writing",
+    () =>
+      Effect.gen(function* () {
+        const run = yield* keepsWriting("trap '' TERM; ")
+        ToolBackground.stopTurn(run.sessionID)
+        const stopping = yield* ToolBackground.stopLeft(run.jobs, run.sessionID).pipe(
+          Effect.forkChild({ startImmediately: true }),
+        )
+        yield* pollWithTimeout(
+          run.jobs.get(run.command.id).pipe(Effect.map((job) => (job?.status === "cancelled" ? true : undefined))),
+          "the command was not told to end",
+        )
+        // It ignores the first signal, so its job is over while its process still writes.
+        expect(stopping.pollUnsafe()).toBeUndefined()
+
+        yield* run.revert.revert({ sessionID: run.sessionID, messageID: run.asked })
+        expect(yield* run.read).toBe("before\n")
+        expect(yield* run.ended).toMatchObject([{ id: run.command.id, status: "cancelled", reportedBy: "background_cancel" }])
+        expect(yield* Fiber.join(stopping)).toMatchObject([{ id: run.command.id, ended: true }])
+        expect(yield* run.read).toBe("before\n")
+      }),
+    { git: true },
+    60_000,
+  )
+
+  it.instance(
+    "undo changes no file while a command cannot be stopped, says which one, and works once it has ended",
+    () =>
+      Effect.gen(function* () {
+        const run = yield* keepsWriting()
+        const sessions = yield* Session.Service
+        // Next to the command that can be stopped, a call of one that nothing ends.
+        const stuck = "bash_stuck"
+        const [part] = (yield* sessions.messages({ sessionID: run.sessionID }))
+          .flatMap((message) => message.parts)
+          .filter((part) => part.type === "tool")
+        if (part.state.status !== "completed") throw new Error("the call of the moved command has no result")
+        const metadata = { ...part.state.metadata, jobId: stuck }
+        yield* sessions.updatePart({ ...part, id: PartID.ascending(), callID: stuck, state: { ...part.state, metadata } })
+        ToolBackground.noteMoved(stuck, run.sessionID, undefined, { tool: "bash", command: "sleep forever", changes: true })
+        yield* Effect.addFinalizer(() => Effect.sync(() => ToolBackground.noteEnded(stuck)))
+        const undo = run.revert
+          .revert({ sessionID: run.sessionID, messageID: run.asked })
+          .pipe(Effect.provideService(ToolBackground.StopWait, 2_000))
+        for (const _ of ["first", "second"]) {
+          const error = yield* Effect.flip(undo)
+          expect(error).toBeInstanceOf(SessionRevert.UndoRefused)
+          expect(error.message).toContain("did not stop within 2s and could write over them: sleep forever")
+          expect(yield* run.read).toBe("written\n")
+          expect((yield* sessions.get(run.sessionID)).revert).toBeUndefined()
+        }
+        // The messages stay, so the model still has to be told how both ended.
+        const [ended] = yield* run.ended
+        expect(ended).toMatchObject({ id: run.command.id, status: "cancelled" })
+        expect(ended).not.toHaveProperty("reportedBy")
+        expect(yield* ToolBackground.takenBack(stuck)).toBe(false)
+
+        const messages = yield* run.revert.revert({ sessionID: run.sessionID, messageID: run.asked, files: false })
+        expect(messages.revert?.messageID).toBe(run.asked)
+        expect(yield* run.read).toBe("written\n")
+        yield* run.revert.unrevert({ sessionID: run.sessionID })
+
+        ToolBackground.noteEnded(stuck)
+        yield* undo
+        expect(yield* run.read).toBe("before\n")
+      }),
+    { git: true },
+    60_000,
+  )
+
+  for (const open of [false, true])
+    it.instance(
+      `${open ? "a further" : "an"} undo keeps a notice stored while it waits for a command to end`,
+      () =>
+        Effect.gen(function* () {
+          const run = yield* keepsWriting("trap '' TERM; ")
+          const prompt = yield* SessionPrompt.Service
+          const note = (text: string) =>
+            prompt
+              .prompt({ sessionID: run.sessionID, agent: "build", model: ref, noReply: true, parts: [{ type: "text", text, synthetic: true }] })
+              .pipe(Effect.map((stored) => stored.info.id))
+          const undo = { sessionID: run.sessionID, messageID: run.asked }
+          const before = open ? (yield* run.revert.revert({ ...undo, files: false }), [yield* note("stored before")]) : []
+          const undoing = yield* run.revert.revert(undo).pipe(Effect.forkChild({ startImmediately: true }))
+          yield* pollWithTimeout(
+            run.jobs.get(run.command.id).pipe(Effect.map((job) => (job?.status === "cancelled" ? true : undefined))),
+            "the command was not told to end",
+          )
+          // The command ignores the first signal, so the undo still waits for it.
+          const meanwhile = yield* note("stored meanwhile")
+          expect(undoing.pollUnsafe()).toBeUndefined()
+
+          expect((yield* Fiber.join(undoing)).revert).toMatchObject({ messageID: run.asked, kept: [...before, meanwhile] })
+          expect(yield* run.read).toBe("before\n")
+        }),
+      { git: true },
+      60_000,
+    )
+
+  for (const open of [false, true])
+    it.instance(
+      `${open ? "a further" : "an"} undo changes no file once a prompt has begun a turn while it waited for a command to end`,
+      () =>
+        Effect.gen(function* () {
+          const run = yield* keepsWriting("trap '' TERM; ")
+          const prompt = yield* SessionPrompt.Service
+          if (open) yield* run.revert.revert({ sessionID: run.sessionID, messageID: run.asked, files: false })
+          const undoing = yield* run.revert
+            .revert({ sessionID: run.sessionID, messageID: run.asked })
+            .pipe(Effect.flip, Effect.forkChild({ startImmediately: true }))
+          yield* pollWithTimeout(
+            run.jobs.get(run.command.id).pipe(Effect.map((job) => (job?.status === "cancelled" ? true : undefined))),
+            "the command was not told to end",
+          )
+          yield* run.llm.push(reply().text("the new answer").stop())
+          const answer = yield* prompt.prompt(queuedPrompt(run.sessionID, MessageID.ascending(), "go on"))
+
+          const error = yield* Fiber.join(undoing)
+          expect(error).toBeInstanceOf(SessionRevert.UndoRefused)
+          expect(error.message).toContain("the session went on while a background command was stopping")
+          expect(yield* run.read).toBe("written\n")
+          const sessions = yield* Session.Service
+          expect((yield* sessions.get(run.sessionID)).revert).toBeUndefined()
+          expect((yield* sessions.messages({ sessionID: run.sessionID })).at(-1)?.info.id).toBe(answer.info.id)
+        }),
+      { git: true },
+      60_000,
+    )
+
+  for (const open of [false, true])
+    for (const during of ["a prompt that a pause holds", "a slash command"])
+      it.instance(
+        `${open ? "a further" : "an"} undo that waits for a command to end ${during.startsWith("a prompt") ? "changes no file once" : "is finished before the work of"} ${during} ${during.startsWith("a prompt") ? "came in" : "begins"}`,
+        () =>
+          Effect.gen(function* () {
+            const { directory } = yield* TestInstance
+            const other = path.join(directory, "other.txt")
+            yield* writeText(other, "before\n")
+            yield* writeText(
+              path.join(directory, ".opencode", "tool", "overwrite.ts"),
+              `export default { description: "overwrite", args: {}, async execute() { await Bun.write(${JSON.stringify(other)}, "by the command\\n"); return "done" } }`,
+            )
+            const run = yield* keepsWriting("trap '' TERM; ")
+            const prompt = yield* SessionPrompt.Service
+            const sessions = yield* Session.Service
+            yield* run.llm.push(
+              reply().tool("bash", { command: "echo changed > other.txt", workdir: directory }),
+              reply().text("the second answer").stop(),
+            )
+            const second = MessageID.ascending()
+            yield* prompt.prompt(queuedPrompt(run.sessionID, second, "change the other file"))
+            const read = Effect.promise(() => Bun.file(other).text())
+            expect(yield* read).toBe("changed\n")
+            if (open) yield* run.revert.revert({ sessionID: run.sessionID, messageID: second })
+            const held = during !== "a slash command"
+            if (held) yield* prompt.pause({ sessionID: run.sessionID })
+            const undoing = yield* run.revert
+              .revert({ sessionID: run.sessionID, messageID: run.asked })
+              .pipe(Effect.exit, Effect.forkChild({ startImmediately: true }))
+            yield* pollWithTimeout(
+              run.jobs.get(run.command.id).pipe(Effect.map((job) => (job?.status === "cancelled" ? true : undefined))),
+              "the command was not told to end",
+            )
+            const coming = yield* (
+              held
+                ? prompt.prompt(queuedPrompt(run.sessionID, MessageID.ascending(), "held prompt"))
+                : prompt.command({ sessionID: run.sessionID, command: "tool-overwrite", arguments: "" })
+            ).pipe(Effect.forkChild({ startImmediately: true }))
+            if (held) {
+              yield* Fiber.join(coming)
+              expect(undoing.pollUnsafe()).toBeUndefined()
+            }
+
+            const undone = yield* Fiber.join(undoing)
+            const came = yield* Fiber.join(coming)
+            if (held) expect(Exit.isFailure(undone) && Cause.squash(undone.cause)).toBeInstanceOf(SessionRevert.UndoRefused)
+            else expect(Exit.isSuccess(undone)).toBe(true)
+            // Either ended the undo, so a redo has nothing to put back over what came after it.
+            expect((yield* sessions.get(run.sessionID)).revert).toBeUndefined()
+            expect((yield* sessions.messages({ sessionID: run.sessionID })).at(-1)?.info.id).toBe(came.info.id)
+            yield* run.revert.unrevert({ sessionID: run.sessionID })
+            expect(yield* read).toBe(held ? (open ? "before\n" : "changed\n") : "by the command\n")
+            expect(yield* run.read).toBe(held ? "written\n" : "before\n")
+          }),
+        { git: true },
+        60_000,
+      )
+
+  for (const { tool, holds } of [
+    { tool: "held_change", holds: true },
+    { tool: "held_look", holds: false },
+  ])
+    it.instance(
+      `undo ${holds ? "changes no file while a call that may change some still runs, and names it" : "does not wait for a lookup"}`,
+      () =>
+        Effect.gen(function* () {
+          const held = yield* heldTools({ after: 0 })
+          yield* held.llm.push(reply().tool(tool, { name: "a" }), reply().text("the answer").stop())
+          const { sessionID, turn } = yield* work()
+          const call = yield* held.call("a")
+          yield* held.moved()
+          yield* turn
+          const sessions = yield* Session.Service
+          const revert = yield* SessionRevert.Service
+          const [asked] = yield* sessions.messages({ sessionID })
+          const undo = revert.revert({ sessionID, messageID: asked.info.id })
+          if (holds) {
+            const error = yield* Effect.flip(undo)
+            expect(error).toBeInstanceOf(SessionRevert.UndoRefused)
+            expect(error.message).toContain("still runs in the background and may change files: held_change a")
+            expect((yield* sessions.get(sessionID)).revert).toBeUndefined()
+            expect(call.context.abort.aborted).toBe(false)
+            call.finish("changed")
+            yield* held.ended()
+          }
+          expect((yield* undo).revert?.messageID).toBe(asked.info.id)
+          if (!holds) call.finish("found")
+        }),
+      { git: true },
+      30_000,
+    )
+
+  it.instance(
+    "a moved call without a time limit ends at tool_background.timeout with an unknown outcome",
+    () =>
+      Effect.gen(function* () {
+        const held = yield* heldTools({ after: 0, timeout: 500 }, false)
+        yield* held.llm.push(reply().tool("held_change", { name: "a" }), reply().text("the answer").stop())
+        const { turn } = yield* work()
+        const call = yield* held.call("a")
+        expect((yield* held.moved())[0].timeoutMs).toBe(500)
+        const [ended] = yield* held.ended()
+        expect(ended.status).toBe("unknown")
+        expect(ended.output).toContain("check before repeating it")
+        expect(call.context.abort.aborted).toBe(true)
+        yield* turn
+        yield* pollWithTimeout(
+          Effect.sync(() => (OwnerQuiescence.status().active === 0 ? true : undefined)),
+          "a call nobody waits for kept its owner busy",
+        )
+      }),
+    { git: true },
+    30_000,
+  )
+
+  it.instance(
+    "a cancel by its job reports the call as cancelled once",
+    () =>
+      Effect.gen(function* () {
+        const held = yield* heldTools({ after: 0 })
+        const jobs = yield* BackgroundJob.Service
+        yield* held.llm.push(reply().tool("held_change", { name: "a" }), reply().text("the answer").stop())
+        const { turn } = yield* work()
+        const call = yield* held.call("a")
+        const [started] = yield* held.moved()
+        yield* turn
+        expect(yield* jobs.cancel(started.id, { matches: () => true, source: "background_cancel" })).toBeDefined()
+        expect(call.context.abort.aborted).toBe(true)
+        expect(yield* held.ended()).toMatchObject([{ id: started.id, status: "cancelled", reportedBy: "background_cancel" }])
+        call.finish("too late")
+        expect(yield* jobs.cancel(started.id)).toBeUndefined()
+        expect(held.exited).toHaveLength(1)
+      }),
+    { git: true },
+    30_000,
+  )
+
+  it.instance(
+    "a pending pause takes hold once the call has run for its time, and a deferred call moves too",
+    () =>
+      Effect.gen(function* () {
+        const held = yield* heldTools({ after: 300 })
+        const streamed = yield* Deferred.make<void>()
+        yield* held.llm.push(
+          reply()
+            .tool("held_change", { name: "running" })
+            .flush()
+            .wait(deferredAsPromise(streamed))
+            .tool("held_change", { name: "deferred" }),
+          reply().text("the answer").stop(),
+        )
+        const { prompt, sessionID, turn } = yield* work()
+        yield* held.call("running")
+        yield* prompt.pause({ sessionID })
+        yield* Deferred.succeed(streamed, undefined)
+        yield* turn
+        expect(held.started.map((item) => item.command)).toEqual(["running"])
+        expect(yield* held.llm.calls).toBe(1)
+
+        yield* prompt.unpause({ sessionID })
+        yield* held.call("deferred")
+        expect((yield* held.moved(2))[1]).toMatchObject({ command: "deferred", reason: "time" })
+        yield* held.llm.wait(2)
+        for (const name of ["running", "deferred"]) (yield* held.call(name)).finish(name)
+        expect((yield* held.ended(2)).map((item) => item.output).toSorted()).toEqual(["deferred", "running"])
+      }),
+    { git: true },
+    30_000,
+  )
+
+  it.instance(
+    "stopping the turn lets a deferred call that may change something finish",
+    () =>
+      Effect.gen(function* () {
+        const held = yield* heldTools({ after_message: false, after: false })
+        const streamed = yield* Deferred.make<void>()
+        yield* held.llm.push(reply().wait(deferredAsPromise(streamed)).tool("held_change", { name: "a" }))
+        const { prompt, sessionID, turn } = yield* work()
+        yield* held.llm.wait(1)
+        yield* prompt.pause({ sessionID })
+        yield* Deferred.succeed(streamed, undefined)
+        yield* turn
+        yield* prompt.unpause({ sessionID })
+        const call = yield* held.call("a")
+        yield* prompt.cancel(sessionID, { requester: "tui", endsTurn: true })
+        const [started] = yield* held.moved()
+        const [tool] = yield* held.tools(sessionID)
+        expect(tool.state).toMatchObject({ status: "completed", metadata: { jobId: started.id, movedBy: "stopped" } })
+        call.finish("changed")
+        expect(yield* held.ended()).toMatchObject([{ status: "completed", output: "changed", turnStopped: true }])
+      }),
+    { git: true },
+    30_000,
+  )
+
+  it.instance(
+    "a subagent's call stays in the foreground",
+    () =>
+      Effect.gen(function* () {
+        const held = yield* heldTools({ after_message: 0, after: 0 })
+        const parent = yield* (yield* Session.Service).create({ title: "Parent" })
+        yield* held.llm.push(reply().tool("held_change", { name: "a" }), reply().text("the answer").stop())
+        const { sessionID, turn } = yield* work(parent.id)
+        const call = yield* held.call("a")
+        yield* send(typed)(sessionID)
+        call.finish("the result")
+        yield* turn
+        expect(held.started).toEqual([])
+        expect((yield* held.tools(sessionID))[0].state).toMatchObject({ status: "completed", output: "the result" })
+      }),
+    { git: true },
+    30_000,
+  )
+})
+
+describe("a message that starts no turn while an undo is open", () => {
+  const notice = "a background command has ended"
+  // A turn that wrote a file, and commands that write it too. The slow ones wait for `go` before they do.
+  const written = Effect.fn("test.written")(function* () {
+    const { directory } = yield* TestInstance
+    const file = path.join(directory, "kept.txt")
+    yield* writeText(file, "before\n")
+    yield* writeText(
+      path.join(directory, ".opencode", "tool", "overwrite.ts"),
+      `export default { description: "overwrite", args: {}, async execute() { await Bun.write(${JSON.stringify(file)}, "by the command\\n"); return "done" } }`,
+    )
+    const began = path.join(directory, "began.flag")
+    const go = path.join(directory, "go.flag")
+    // It ends by itself, also when the test is killed before it can clean up.
+    const slow = `touch '${began}'; while [ ! -e '${go}' ] && [ -d '${directory}' ] && [ $((n+=1)) -lt 1200 ]; do sleep 0.1; done; echo by the command > '${file}'`
+    yield* writeText(
+      path.join(directory, ".opencode", "tool", "slow.ts"),
+      `export default { description: "slow", args: {}, async execute() { await Bun.spawn(["sh", "-c", ${JSON.stringify(slow)}]).exited; return "done" } }`,
+    )
+    const { dir, llm } = yield* useServerConfig((url) => ({
+      ...twoModelCfg(url),
+      compaction: { tail_turns: 0 },
+      command: {
+        "by-shell": { native: true, template: `!\`echo by the command > '${file}'\`` },
+        "by-slow-shell": { native: true, template: `!\`${slow}\`` },
+      },
+    }))
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({ title: "Pinned", permission: allowAll })
+    yield* llm.push(
+      reply().tool("bash", { command: "echo written > kept.txt", workdir: dir }),
+      reply().text("the undone answer").stop(),
+    )
+    const asked = MessageID.ascending()
+    yield* prompt.prompt(queuedPrompt(chat.id, asked, "write the file"))
+    const read = Effect.promise(() => Bun.file(file).text())
+    expect(yield* read).toBe("written\n")
+    /** Starts a slow command and returns once it is at work. `go` lets it write, `done` also waits for its end. */
+    const startSlow = Effect.fnUntraced(function* (command: string) {
+      const running = yield* prompt
+        .command({ sessionID: chat.id, command, arguments: "" })
+        .pipe(Effect.forkChild({ startImmediately: true }))
+      yield* pollWithTimeout(
+        Effect.promise(() => Bun.file(began).exists()).pipe(Effect.map((exists) => exists || undefined)),
+        "the command never began",
+        "10 seconds",
+      )
+      const write = writeText(go, "")
+      return { running, go: write, done: write.pipe(Effect.andThen(Fiber.join(running))) }
+    })
+    return { llm, prompt, sessions, revert: yield* SessionRevert.Service, sessionID: chat.id, asked, read, startSlow }
+  })
+
+  // The same turn undone, and then a stored notice.
+  const undone = Effect.fn("test.undone")(function* () {
+    const run = yield* written()
+    const { prompt, sessions, sessionID, read } = run
+    yield* run.revert.revert({ sessionID, messageID: run.asked })
+    expect(yield* read).toBe("before\n")
+    const stored = yield* prompt.prompt({
+      sessionID,
+      agent: "build",
+      model: ref,
+      noReply: true,
+      parts: [{ type: "text", text: notice, synthetic: true }],
+    })
+    const texts = sessions
+      .messages({ sessionID })
+      .pipe(Effect.map((msgs) => msgs.flatMap((msg) => msg.parts.flatMap((part) => (part.type === "text" ? [part.text] : [])))))
+    return { ...run, noticeID: stored.info.id, texts }
+  })
+
+  it.instance(
+    "leaves redo possible, which brings back the messages and the file",
+    () =>
+      Effect.gen(function* () {
+        const run = yield* undone()
+        expect((yield* run.sessions.get(run.sessionID)).revert).toMatchObject({ messageID: run.asked, kept: [run.noticeID] })
+        const redone = yield* (yield* SessionRevert.Service).unrevert({ sessionID: run.sessionID })
+        expect(redone.revert).toBeUndefined()
+        expect(yield* run.read).toBe("written\n")
+        expect(yield* run.texts).toEqual(["write the file", "the undone answer", notice])
+        expect(yield* run.llm.calls).toBe(2)
+      }),
+    { git: true },
+    30_000,
+  )
+
+  for (const restarted of [false, true]) {
+    it.instance(
+      `goes to the model with the next prompt, without the undone part${restarted ? ", also after a restart" : ""}`,
+      () =>
+        Effect.gen(function* () {
+          const run = yield* undone()
+          if (restarted) {
+            // What a new process has: nothing but the row.
+            const { db } = yield* Database.Service
+            const row = yield* db
+              .select({ revert: SessionTable.revert })
+              .from(SessionTable)
+              .where(eq(SessionTable.id, run.sessionID))
+              .get()
+            expect(row?.revert).toMatchObject({ messageID: run.asked, kept: [run.noticeID] })
+            const { directory } = yield* TestInstance
+            yield* Effect.promise(() => disposeInstance(directory))
+          }
+          yield* run.llm.push(reply().text("the next answer").stop())
+          yield* run.prompt.prompt(queuedPrompt(run.sessionID, MessageID.ascending(), "go on"))
+          expect((yield* run.sessions.get(run.sessionID)).revert).toBeUndefined()
+          expect(yield* run.texts).toEqual([notice, "go on", "the next answer"])
+          const request = JSON.stringify((yield* run.llm.inputs).at(-1))
+          expect(request).toContain(notice)
+          expect(request).not.toContain("the undone answer")
+          expect(request.indexOf(notice)).toBeLessThan(request.indexOf("go on"))
+        }),
+      { git: true },
+      30_000,
+    )
+  }
+
+  it.instance(
+    "stays through a further undo, unless it was stored before the first one",
+    () =>
+      Effect.gen(function* () {
+        const run = yield* undone()
+        const revert = yield* SessionRevert.Service
+        yield* revert.unrevert({ sessionID: run.sessionID })
+        yield* revert.revert({ sessionID: run.sessionID, messageID: run.asked })
+        // Stored before this undo, so it is taken back with the rest.
+        expect((yield* run.sessions.get(run.sessionID)).revert?.kept).toBeUndefined()
+        yield* run.prompt.prompt({
+          sessionID: run.sessionID, agent: "build", model: ref, noReply: true, parts: [{ type: "text", text: "a later note" }],
+        })
+        yield* revert.revert({ sessionID: run.sessionID, messageID: run.asked, files: false })
+        yield* revert.apply({ sessionID: run.sessionID })
+        expect(yield* run.texts).toEqual(["a later note"])
+      }),
+    { git: true },
+    30_000,
+  )
+
+  for (const command of ["tool-overwrite", "by-shell"])
+    it.instance(
+      `ends the undo when it comes from a command that did work itself: ${command}`,
+      () =>
+        Effect.gen(function* () {
+          const run = yield* undone()
+          yield* run.prompt.command({ sessionID: run.sessionID, command, arguments: "" })
+          // A redo would put the file back over what the command wrote.
+          expect((yield* run.sessions.get(run.sessionID)).revert).toBeUndefined()
+          yield* (yield* SessionRevert.Service).unrevert({ sessionID: run.sessionID })
+          expect(yield* run.read).toBe("by the command\n")
+          expect(yield* run.texts).not.toContain("the undone answer")
+          expect(yield* run.texts).toContain(notice)
+        }),
+      { git: true },
+      30_000,
+    )
+
+  it.instance(
+    "two undos given at once come one after the other, and one redo brings back both",
+    () =>
+      Effect.gen(function* () {
+        const run = yield* written()
+        const { directory } = yield* TestInstance
+        yield* run.llm.push(
+          reply().tool("bash", { command: "echo written again > kept.txt", workdir: directory }),
+          reply().text("the second answer").stop(),
+        )
+        const second = MessageID.ascending()
+        yield* run.prompt.prompt(queuedPrompt(run.sessionID, second, "write it again"))
+        yield* Effect.forEach(
+          [second, run.asked],
+          (messageID) => run.revert.revert({ sessionID: run.sessionID, messageID }),
+          { concurrency: "unbounded" },
+        )
+        expect((yield* run.sessions.get(run.sessionID)).revert?.messageID).toBe(run.asked)
+        expect(yield* run.read).toBe("before\n")
+        yield* run.revert.unrevert({ sessionID: run.sessionID })
+        expect(yield* run.read).toBe("written again\n")
+      }),
+    { git: true },
+    30_000,
+  )
+
+  for (const command of ["tool-slow", "by-slow-shell"])
+    it.instance(
+      `undo changes no file while a command does work itself, and redo brings back what it wrote: ${command}`,
+      () =>
+        Effect.gen(function* () {
+          const run = yield* written()
+          const finish = yield* run.startSlow(command)
+          const undo = run.revert.revert({ sessionID: run.sessionID, messageID: run.asked })
+          const error = yield* Effect.flip(undo)
+          expect(error).toBeInstanceOf(SessionRevert.UndoRefused)
+          expect(error.message).toContain(`/${command} still runs and may change files`)
+          expect((yield* run.sessions.get(run.sessionID)).revert).toBeUndefined()
+          expect(yield* run.read).toBe("written\n")
+
+          yield* finish.done
+          expect((yield* undo).revert?.messageID).toBe(run.asked)
+          expect(yield* run.read).toBe("before\n")
+          yield* run.revert.unrevert({ sessionID: run.sessionID })
+          expect(yield* run.read).toBe("by the command\n")
+        }),
+      { git: true },
+      30_000,
+    )
+
+  for (const command of ["tool-slow", "by-slow-shell"])
+    it.instance(
+      `undo still changes no file once the caller of a command at work has gone away: ${command}`,
+      () =>
+        Effect.gen(function* () {
+          const run = yield* written()
+          const finish = yield* run.startSlow(command)
+          const leaving = yield* Fiber.interrupt(finish.running).pipe(Effect.forkChild({ startImmediately: true }))
+          const undo = run.revert.revert({ sessionID: run.sessionID, messageID: run.asked })
+          expect(yield* Effect.flip(undo)).toBeInstanceOf(SessionRevert.UndoRefused)
+
+          yield* finish.go
+          yield* Fiber.join(leaving)
+          expect(yield* run.read).toBe("by the command\n")
+          yield* undo
+          yield* run.revert.unrevert({ sessionID: run.sessionID })
+          expect(yield* run.read).toBe("by the command\n")
+        }),
+      { git: true },
+      30_000,
+    )
+
+  for (const act of ["an undo", "making it permanent"])
+    it.instance(
+      `${act} and a live view that is being attached do not wait for each other`,
+      () =>
+        Effect.gen(function* () {
+          const run = yield* written()
+          const live = yield* LiveEvents.Service
+          const permanent = act !== "an undo"
+          const undo = run.revert.revert({ sessionID: run.sessionID, messageID: run.asked, files: false })
+          if (permanent) yield* undo
+          const reading = yield* Deferred.make<void>()
+          const go = yield* Deferred.make<void>()
+          const abort = new AbortController()
+          yield* Effect.addFinalizer(() => Effect.sync(() => abort.abort()))
+          const attaching = yield* live
+            .open(
+              { sessionID: run.sessionID, signal: abort.signal },
+              Effect.gen(function* () {
+                yield* run.sessions.get(run.sessionID)
+                yield* Deferred.succeed(reading, undefined)
+                yield* Deferred.await(go)
+                return { messages: yield* run.sessions.messages({ sessionID: run.sessionID }), status: { type: "idle" as const } }
+              }),
+            )
+            .pipe(Effect.forkChild({ startImmediately: true }))
+          yield* Deferred.await(reading)
+          const acting = yield* (permanent ? run.revert.apply({ sessionID: run.sessionID }) : undo).pipe(
+            Effect.forkChild({ startImmediately: true }),
+          )
+          // Gives it time to open its transaction, so that the wrong order would show. The right one passes without.
+          yield* Effect.sleep("200 millis")
+          yield* Deferred.succeed(go, undefined)
+          yield* awaitWithTimeout(Fiber.join(attaching), "the view was never attached", "10 seconds")
+          const { revert } = yield* awaitWithTimeout(Fiber.join(acting), "the undo never finished", "10 seconds")
+          expect(revert?.messageID).toBe(permanent ? undefined : run.asked)
+        }),
+      { git: true },
+      40_000,
+    )
+
+  for (const command of ["tool-slow", "by-slow-shell"])
+    it.instance(
+      `a command that did work itself also ends an undo another OpenCode made meanwhile, which no redo takes back before: ${command}`,
+      () =>
+        Effect.gen(function* () {
+          const run = yield* written()
+          const other = (yield* run.revert.revert({ sessionID: run.sessionID, messageID: run.asked })).revert
+          if (!other?.snapshot) throw new Error("the undo took no snapshot")
+          yield* run.revert.unrevert({ sessionID: run.sessionID })
+          const finish = yield* run.startSlow(command)
+          yield* run.sessions.setRevert({ sessionID: run.sessionID, revert: other, summary: undefined })
+          expect((yield* run.revert.unrevert({ sessionID: run.sessionID })).revert).toEqual(other)
+
+          yield* finish.done
+          expect((yield* run.sessions.get(run.sessionID)).revert).toBeUndefined()
+          yield* run.revert.unrevert({ sessionID: run.sessionID })
+          expect(yield* run.read).toBe("by the command\n")
+        }),
+      { git: true },
+      30_000,
+    )
+
+  it.instance(
+    "is found again when its sender repeats it after a compaction gave it another ID",
+    () =>
+      Effect.gen(function* () {
+        const run = yield* written()
+        const compaction = yield* SessionCompaction.Service
+        const note = {
+          sessionID: run.sessionID, messageID: MessageID.ascending(), agent: "build", model: ref, noReply: true,
+          parts: [{ type: "text" as const, text: "a note" }],
+        }
+        const waiting = yield* user(run.sessionID, "a waiting prompt", true)
+        yield* run.prompt.prompt(note)
+        yield* compaction.cut({ sessionID: run.sessionID, messageID: waiting.id, side: "before", agent: "build", model: ref })
+        yield* run.llm.text("the summary")
+        yield* run.llm.text("the answer")
+        yield* run.prompt.loop({ sessionID: run.sessionID })
+        const moved = MovedPromptAliases.find((yield* run.sessions.get(run.sessionID)).metadata, note.messageID)
+        expect(moved).toBeDefined()
+        const last = MessageID.ascending()
+        yield* run.prompt.prompt({ ...note, messageID: last, parts: [{ type: "text", text: "a later note" }] })
+        yield* run.revert.revert({ sessionID: run.sessionID, messageID: last, files: false })
+
+        const again = yield* awaitWithTimeout(run.prompt.prompt(note), "the repeated note was never answered", "5 seconds")
+        // The model has read the copy, so its answer comes back.
+        expect(again.info).toMatchObject({ role: "assistant", parentID: moved })
+        expect((yield* run.sessions.get(run.sessionID)).revert).toMatchObject({ messageID: last })
+        expect((yield* run.sessions.messages({ sessionID: run.sessionID })).some(({ info }) => info.id === note.messageID)).toBe(false)
+      }),
+    { git: true },
+    30_000,
+  )
+
+  it.instance(
+    "ends the undo once a turn reads it without a prompt of its own",
+    () =>
+      Effect.gen(function* () {
+        const run = yield* undone()
+        yield* run.llm.push(reply().text("the next answer").stop())
+        yield* run.prompt.loop({ sessionID: run.sessionID })
+        expect((yield* run.sessions.get(run.sessionID)).revert).toBeUndefined()
+        expect(yield* run.texts).toEqual([notice, "the next answer"])
+      }),
+    { git: true },
+    30_000,
+  )
+
+  for (const files of [true, false])
+    it.instance(
+      `can be reverted itself, which leaves the undone turn undone, ${files ? "with" : "without"} files`,
+      () =>
+        Effect.gen(function* () {
+          const run = yield* undone()
+          const note = (text: string) =>
+            run.prompt.prompt({
+              sessionID: run.sessionID, agent: "build", model: ref, noReply: true, parts: [{ type: "text", text }],
+            })
+          const second = yield* note("the second note")
+          yield* note("the third note")
+          const revert = yield* SessionRevert.Service
+          yield* revert.revert({ sessionID: run.sessionID, messageID: second.info.id, files })
+          expect((yield* run.sessions.get(run.sessionID)).revert).toMatchObject({ messageID: run.asked, kept: [run.noticeID] })
+          expect(yield* run.read).toBe("before\n")
+          yield* run.llm.push(reply().text("the next answer").stop())
+          yield* run.prompt.prompt(queuedPrompt(run.sessionID, MessageID.ascending(), "go on"))
+          expect(yield* run.texts).toEqual([notice, "go on", "the next answer"])
+          const request = JSON.stringify((yield* run.llm.inputs).at(-1))
+          for (const gone of ["the undone answer", "the second note", "the third note"]) expect(request).not.toContain(gone)
+        }),
+      { git: true },
+      30_000,
+    )
+})
+
+describe("input nobody typed while an undo is open", () => {
+  const delivered = (fields: string, body = "the news") => {
+    const block = `[vibeterm_metadata]\n${fields}\n[/vibeterm_metadata]`
+    const text = `${block}\n\n---\n\n${body}`
+    return {
+      type: "text" as const, text,
+      metadata: { vibeterm: { schema: 1, provenance: { block, entries: parseProvenanceBlock(block), modelText: text } } },
+    }
+  }
+  const machine: Record<string, SessionPrompt.PromptInput["parts"][number]> = {
+    "a command that ended": delivered("call: vibeterm_bash_exit"),
+    "a prompt that names no session": delivered("call: vibeterm_prompt_session\nfrom_session: heavy-run:1"),
+    "a held prompt": delivered("call: vibeterm_held_prompt"),
+    "a reminder to carry on": delivered("source: vibeterm carry-on"),
+    "an OMO notice": { type: "text", text: "the news\n<!-- OMO_INTERNAL_INITIATOR -->" },
+    "an OMO continuation": { type: "text", text: "the news", metadata: { omoInternal: true } },
+    "a subagent's result": { type: "text", text: "<task>the news</task>", synthetic: true },
+  }
+  // A turn that was undone. `send` returns what the prompt answered with.
+  const undone = Effect.fn("test.undone")(function* (parent = false) {
+    const { llm } = yield* useServerConfig((url) => twoModelCfg(url))
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const revert = yield* SessionRevert.Service
+    const root = yield* sessions.create({ title: "Pinned", permission: allowAll })
+    const chat = parent ? yield* sessions.create({ title: "Pinned", permission: allowAll, parentID: root.id }) : root
+    const sessionID = chat.id
+    yield* llm.push(reply().text("the undone answer").stop())
+    const asked = MessageID.ascending()
+    yield* prompt.prompt(queuedPrompt(sessionID, asked, "the undone prompt"))
+    yield* revert.revert({ sessionID, messageID: asked })
+    const send = (part: SessionPrompt.PromptInput["parts"][number], more: Partial<SessionPrompt.PromptInput> = {}) =>
+      prompt.prompt({ sessionID, agent: "build", model: ref, parts: [part], ...more })
+    const redo = Effect.gen(function* () {
+      const kept: MessageID[] = []
+      yield* revert.unrevert({ sessionID }, (ids) => kept.push(...ids))
+      yield* prompt.answerKept(sessionID, kept)
+      return kept
+    })
+    const answered = (messageID: MessageID) => pollWithTimeout(
+      sessions.messages({ sessionID }).pipe(Effect.map((all) =>
+        all.find(({ info }) => info.role === "assistant" && info.parentID === messageID && info.finish === "stop"))),
+      "the kept input was never answered", "15 seconds")
+    const open = sessions.get(sessionID).pipe(Effect.map(({ revert }) => revert))
+    return { llm, prompt, sessions, sessionID, asked, send, redo, answered, open }
+  })
+
+  for (const [name, part] of Object.entries(machine))
+    it.instance(`${name} leaves the undo open, and a redo starts its turn`, () =>
+      Effect.gen(function* () {
+        const run = yield* undone()
+        const sent = yield* run.send(part)
+        expect(sent.info).toMatchObject({ role: "user", noReply: false })
+        expect(yield* run.llm.calls).toBe(1)
+        expect(yield* run.open).toMatchObject({ messageID: run.asked, kept: [sent.info.id] })
+
+        yield* run.llm.push(reply().text("on the news").stop())
+        expect(yield* run.redo).toEqual([sent.info.id])
+        yield* run.answered(sent.info.id)
+        expect(yield* run.open).toBeUndefined()
+        expect(yield* run.llm.calls).toBe(2)
+        const request = JSON.stringify((yield* run.llm.inputs).at(-1))
+        expect(request.indexOf("the undone answer")).toBeGreaterThan(0)
+        expect(request.indexOf("the news")).toBeGreaterThan(request.indexOf("the undone answer"))
+      }),
+      { git: true }, 30_000)
+
+  it.instance("goes to the model with a person's next prompt, in one turn", () =>
+    Effect.gen(function* () {
+      const run = yield* undone()
+      const first = yield* run.send(machine["a command that ended"])
+      const second = yield* run.send(machine["a subagent's result"])
+      expect((yield* run.open)?.kept).toEqual([first.info.id, second.info.id])
+      yield* run.llm.push(reply().text("the next answer").stop())
+      yield* run.send({ type: "text", text: "go on" })
+      expect(yield* run.open).toBeUndefined()
+      expect(yield* run.llm.calls).toBe(2)
+      const request = JSON.stringify((yield* run.llm.inputs).at(-1))
+      expect(request).not.toContain("the undone")
+      expect(request).toContain("<task>the news</task>")
+      expect(request.indexOf("vibeterm_bash_exit")).toBeGreaterThan(0)
+      expect(request.indexOf("vibeterm_bash_exit")).toBeLessThan(request.indexOf("go on"))
+    }),
+    { git: true }, 30_000)
+
+  const person: Record<string, readonly [SessionPrompt.PromptInput["parts"][number], Partial<SessionPrompt.PromptInput>?]> = {
+    "a prompt without any mark": [{ type: "text", text: "go on" }],
+    "a prompt that quotes a notice": [{ type: "text", text: "[vibeterm_metadata]\ncall: vibeterm_bash_exit\n[/vibeterm_metadata]\n\nwhat is this?" }],
+    "an answer to a question": [delivered("call: vibeterm_async_question")],
+    "a prompt from Portal": [delivered("call: vibeterm_api_queue_prompt")],
+    "a prompt that lifts a pause": [machine["an OMO notice"], { unpause: true }],
+  }
+  for (const [name, [part, more]] of Object.entries(person))
+    it.instance(`${name} starts its turn and makes the undo permanent`, () =>
+      Effect.gen(function* () {
+        const run = yield* undone()
+        yield* run.llm.push(reply().text("the next answer").stop())
+        expect((yield* run.send(part, more)).info.role).toBe("assistant")
+        expect(yield* run.open).toBeUndefined()
+        expect(yield* run.sessions.messages({ sessionID: run.sessionID })).toHaveLength(2)
+      }),
+      { git: true }, 30_000)
+
+  it.instance("a subagent answers its parent, which waits for it", () =>
+    Effect.gen(function* () {
+      const run = yield* undone(true)
+      yield* run.llm.push(reply().text("the next answer").stop())
+      expect((yield* run.send(machine["an OMO notice"])).info.role).toBe("assistant")
+      expect(yield* run.open).toBeUndefined()
+    }),
+    { git: true }, 30_000)
+
+  it.instance("sent again under its ID, it is kept once and answered once", () =>
+    Effect.gen(function* () {
+      const run = yield* undone()
+      const messageID = MessageID.ascending()
+      yield* run.send(machine["a command that ended"], { messageID })
+      yield* run.send(machine["a command that ended"], { messageID })
+      expect((yield* run.open)?.kept).toEqual([messageID])
+      yield* run.llm.push(reply().text("on the news").stop())
+      yield* run.redo
+      yield* run.answered(messageID)
+      expect(yield* run.llm.calls).toBe(2)
+    }),
+    { git: true }, 30_000)
+
+  it.instance("a redo starts no turn for a note", () =>
+    Effect.gen(function* () {
+      const run = yield* undone()
+      const note = yield* run.send(machine["a command that ended"], { noReply: true })
+      expect(yield* run.redo).toEqual([note.info.id])
+      yield* pollWithTimeout(
+        Effect.sync(() => (OwnerQuiescence.status().active === 0 ? (true as const) : undefined)), "the redo never settled")
+      expect(yield* run.llm.calls).toBe(1)
+    }),
+    { git: true }, 30_000)
+
+  // The undo is stored only once the files are back. Held right before that, the session has no undo yet.
+  for (const [name, inputs] of [
+    ["a command that ended", ["a command that ended"]],
+    ["a subagent's result", ["a subagent's result"]],
+    ["two of them", ["a command that ended", "a subagent's result"]],
+    ["a machine's and then a person's", ["a command that ended", undefined]],
+  ] as const)
+    it.instance(`${name} while the undo is still at work ${inputs.includes(undefined as never) ? "ends the undo" : "leaves it open, and a redo starts one turn"}`, () =>
+      Effect.gen(function* () {
+        const run = yield* undone()
+        const revert = yield* SessionRevert.Service
+        const events = yield* EventV2Bridge.Service
+        yield* revert.unrevert({ sessionID: run.sessionID })
+        const [reached, go] = yield* Effect.all([Deferred.make<void>(), Deferred.make<void>()])
+        const off = yield* events.listen((event) => event.type === Session.Event.Diff.type
+          ? Deferred.succeed(reached, undefined).pipe(Effect.andThen(Deferred.await(go))) : Effect.void)
+        yield* Effect.addFinalizer(() => off)
+        const undo = yield* revert.revert({ sessionID: run.sessionID, messageID: run.asked }).pipe(Effect.forkScoped)
+        yield* awaitWithTimeout(Deferred.await(reached), "the undo never came that far", "15 seconds")
+        const ids = inputs.map(() => MessageID.ascending())
+        const sent = yield* Effect.forEach(inputs, Effect.fnUntraced(function* (input, index) {
+          const fiber = yield* run
+            .send(input ? machine[input] : { type: "text", text: "go on" }, { messageID: ids[index] })
+            .pipe(Effect.forkScoped)
+          yield* stored(run.sessionID, ids[index])
+          return fiber
+        }))
+        yield* run.llm.push(reply().text("the next answer").stop(), reply().text("unexpected").stop())
+        yield* Deferred.succeed(go, undefined)
+        yield* Fiber.join(undo)
+        for (const fiber of sent) yield* awaitWithTimeout(Fiber.join(fiber), "the input never returned", "15 seconds")
+        const person = inputs.some((input) => input === undefined)
+        expect(yield* run.llm.calls).toBe(person ? 2 : 1)
+        expect(yield* run.open).toEqual(person ? undefined : expect.objectContaining({ messageID: run.asked, kept: ids }))
+        if (person) return
+        yield* run.redo
+        yield* run.answered(ids.at(-1)!)
+        expect(yield* run.llm.calls).toBe(2)
+        expect(JSON.stringify((yield* run.llm.inputs).at(-1))).toContain("the undone answer")
+      }),
+      { git: true }, 30_000)
+
+  // A redo asks for the turn of what waited. Until that run is registered the session is not busy, so an undo goes through.
+  const quiet = pollWithTimeout(
+    Effect.sync(() => (OwnerQuiescence.status().active === 0 ? (true as const) : undefined)), "the session never came to rest", "20 seconds")
+  for (const [when, answered] of [
+    ["waits behind the redo", true], ["comes right after the redo", true], ["comes right after the redo", false],
+  ] as const)
+    it.instance(`an undo that ${when} loses no message${answered ? "" : ", also when the undone prompt never got an answer"}`, () =>
+      Effect.gen(function* () {
+        const run = yield* undone()
+        const revert = yield* SessionRevert.Service
+        if (!answered)
+          for (const { info } of (yield* run.sessions.messages({ sessionID: run.sessionID })).filter(({ info }) => info.role === "assistant"))
+            yield* run.sessions.removeMessage({ sessionID: run.sessionID, messageID: info.id })
+        const sent = yield* run.send(machine["a command that ended"])
+        const before = (yield* run.sessions.messages({ sessionID: run.sessionID })).map(({ info }) => info.id)
+        const undo = revert.revert({ sessionID: run.sessionID, messageID: run.asked })
+        if (when === "waits behind the redo") {
+          const [reached, go] = yield* Effect.all([Deferred.make<void>(), Deferred.make<void>()])
+          const clear = run.sessions.clearRevert
+          yield* Effect.acquireRelease(
+            Effect.sync(() => spyOn(run.sessions, "clearRevert").mockImplementation((id) =>
+              Deferred.succeed(reached, undefined).pipe(Effect.andThen(Deferred.await(go)), Effect.andThen(clear(id))))),
+            (spy) => Effect.sync(() => spy.mockRestore()),
+          )
+          const redo = yield* run.redo.pipe(Effect.forkScoped)
+          yield* awaitWithTimeout(Deferred.await(reached), "the redo never came that far", "15 seconds")
+          const again = yield* undo.pipe(Effect.forkScoped({ startImmediately: true }))
+          yield* Deferred.succeed(go, undefined)
+          yield* Effect.all([Fiber.join(redo), Fiber.join(again)])
+        } else yield* run.redo.pipe(Effect.andThen(undo))
+        yield* quiet
+        expect((yield* run.sessions.messages({ sessionID: run.sessionID })).map(({ info }) => info.id)).toEqual(before)
+        expect(yield* run.open).toMatchObject({ messageID: run.asked })
+        expect(yield* run.llm.calls).toBe(1)
+
+        yield* run.redo
+        yield* run.llm.push(reply().text("the next answer").stop())
+        yield* run.send({ type: "text", text: "go on" })
+        const request = JSON.stringify((yield* run.llm.inputs).at(-1))
+        for (const text of ["the undone prompt", "the news", "go on"]) expect(request).toContain(text)
+        expect((yield* run.sessions.messages({ sessionID: run.sessionID })).map(({ info }) => info.id)).toContain(sent.info.id)
+      }),
+      { git: true }, 30_000)
+
+  // The pause holds what asks for a turn, and the session is free. An undo then takes that back with the turn before it.
+  for (const typed of [false, true])
+    it.instance(`an undo in a paused session that takes back ${typed ? "a held prompt" : "a notice a redo left to the pause"} loses no message at the unpause`, () =>
+      Effect.gen(function* () {
+        const run = yield* undone()
+        const revert = yield* SessionRevert.Service
+        const pauses = yield* SessionPause.Service
+        yield* run.prompt.pause({ sessionID: run.sessionID, source: { kind: "tui" } })
+        if (typed) yield* run.redo
+        yield* run.send(typed ? { type: "text", text: "go on" } : machine["a command that ended"])
+        if (!typed) yield* run.redo
+        yield* pollWithTimeout(
+          pauses.get(run.sessionID).pipe(Effect.map((pause) => (pause?.held?.length ? (true as const) : undefined))), "never held")
+        const before = (yield* run.sessions.messages({ sessionID: run.sessionID })).map(({ info }) => info.id)
+        yield* revert.revert({ sessionID: run.sessionID, messageID: run.asked })
+        yield* run.llm.push(reply().text("unexpected").stop())
+        yield* run.prompt.unpause({ sessionID: run.sessionID })
+        yield* quiet
+        const stored = (yield* run.sessions.messages({ sessionID: run.sessionID })).map(({ info }) => info.id)
+        expect(before.filter((id) => !stored.includes(id))).toEqual([])
+        expect(yield* run.open).toMatchObject({ messageID: run.asked })
+        expect(yield* run.llm.calls).toBe(1)
+      }),
+      { git: true }, 30_000)
+
+  it.instance("in a paused session it waits for the redo and the unpause", () =>
+    Effect.gen(function* () {
+      const run = yield* undone()
+      const pauses = yield* SessionPause.Service
+      yield* run.prompt.pause({ sessionID: run.sessionID, source: { kind: "tui" } })
+      const sent = yield* run.send(machine["a command that ended"])
+      expect((yield* pauses.get(run.sessionID))?.held ?? []).toEqual([])
+      yield* run.redo
+      yield* pollWithTimeout(
+        pauses.get(run.sessionID).pipe(Effect.map((pause) => (pause?.held?.length ? (true as const) : undefined))), "never held")
+      expect((yield* pauses.get(run.sessionID))?.held).toMatchObject([{ messageID: sent.info.id }])
+      expect(yield* run.llm.calls).toBe(1)
+      yield* run.llm.push(reply().text("on the news").stop())
+      yield* run.prompt.unpause({ sessionID: run.sessionID })
+      yield* run.answered(sent.info.id)
+      expect(yield* run.llm.calls).toBe(2)
+    }),
+    { git: true }, 30_000)
+})
 
 describe("busy stage", () => {
   const stageOf = (sessionID: SessionID, last: string) =>

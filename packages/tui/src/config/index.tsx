@@ -884,6 +884,10 @@ export const Home = Schema.Struct({
     description:
       "Rows the home screen prompt grows to before it scrolls, or a percentage of the rows it can have (default: prompt.max_height)",
   }),
+  session_title: Schema.optional(Schema.Boolean).annotate({
+    description:
+      "Show an optional title field for the new session above the home screen prompt (default: false). A session with a title there keeps it; left empty, the title is generated after the first prompt. The field also names the model that writes the title and can have it written before you send",
+  }),
 }).annotate({ description: "Home screen settings" })
 export type Home = Schema.Schema.Type<typeof Home>
 
@@ -960,6 +964,16 @@ export const AgentDisplay = Schema.Struct({
   ].join(" "),
 })
 
+export const BackgroundActivity = Schema.Struct({
+  show: Schema.optional(Schema.Boolean).annotate({
+    description:
+      "List what runs in the session's background between the chat and the prompt: background commands, subagents and monitors, one line each. Takes no space while nothing runs (default: true)",
+  }),
+  max_rows: Schema.optional(Schema.Int.check(Schema.isGreaterThan(0))).annotate({
+    description: "Lines shown before the rest is counted as '+N more' (default: 4)",
+  }),
+}).annotate({ description: "What runs in the background of a session, listed above the prompt" })
+
 export const Info = Schema.Struct({
   $schema: Schema.optional(Schema.String),
   theme: Schema.optional(Schema.String),
@@ -1001,6 +1015,7 @@ export const Info = Schema.Struct({
   sidebar: Schema.optional(Sidebar),
   usage: Schema.optional(Usage),
   transcript: Schema.optional(Transcript),
+  background_activity: Schema.optional(BackgroundActivity),
   revert: Schema.optional(Revert),
   message_actions: Schema.optional(MessageActions),
   mouse: Schema.optional(Schema.Boolean).annotate({ description: "Enable or disable mouse capture (default: true)" }),

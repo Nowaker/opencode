@@ -1,5 +1,5 @@
 import { describe, expect } from "bun:test"
-import { Effect, Fiber, Layer, Stream } from "effect"
+import { Effect, Layer } from "effect"
 import { Catalog } from "@opencode-ai/core/catalog"
 import { Integration } from "@opencode-ai/core/integration"
 import { Credential } from "@opencode-ai/core/credential"
@@ -30,18 +30,24 @@ const catalogLayer = AppNodeBuilder.build(
 const it = testEffect(catalogLayer)
 
 describe("CatalogV2", () => {
-  it.effect("publishes an updated event after catalog changes", () =>
+  it.effect("exposes the updated snapshot to catalog.updated listeners", () =>
     Effect.gen(function* () {
       const catalog = yield* Catalog.Service
       const events = yield* EventV2.Service
-      const updated = yield* events
-        .subscribe(Catalog.Event.Updated)
-        .pipe(Stream.take(1), Stream.runCollect, Effect.forkScoped)
-      yield* Effect.yieldNow
+      const providerID = ProviderV2.ID.make("event-order-test")
+      const observed: boolean[] = []
+      const unsubscribe = yield* events.listen((event) =>
+        Effect.gen(function* () {
+          if (event.type !== Catalog.Event.Updated.type) return
+          const snapshot = yield* catalog.snapshot()
+          observed.push(snapshot.providers.some((provider) => provider.id === providerID))
+        }),
+      )
+      yield* Effect.addFinalizer(() => unsubscribe)
 
-      yield* catalog.transform((editor) => editor.provider.update(ProviderV2.ID.make("test"), () => {}))
+      yield* catalog.transform((editor) => editor.provider.update(providerID, () => {}))
 
-      expect((yield* Fiber.join(updated)).length).toBe(1)
+      expect(observed).toEqual([true])
     }),
   )
 
@@ -74,8 +80,9 @@ describe("CatalogV2", () => {
   })
 
   it.effect("derives availability from a provider's integration", () => {
-    const integrationID = Integration.ID.make("gateway")
-    const providerID = ProviderV2.ID.make("remote")
+      const integrationID = Integration.ID.make("gateway")
+      const providerID = ProviderV2.ID.make("remote")
+      const modelID = ModelV2.ID.make("remote-model")
     const localCatalogLayer = Layer.fresh(
       AppNodeBuilder.build(LayerNode.group([Catalog.node, Credential.node, Integration.node]), [
         [Location.node, locationLayer],
@@ -85,19 +92,26 @@ describe("CatalogV2", () => {
     return Effect.gen(function* () {
       const catalog = yield* Catalog.Service
       yield* (yield* Integration.Service).transform((editor) => editor.update(integrationID, () => {}))
-      yield* catalog.transform((editor) =>
+      yield* catalog.transform((editor) => {
         editor.provider.update(providerID, (provider) => {
           provider.integrationID = integrationID
-        }),
-      )
-      expect(yield* catalog.provider.available()).toEqual([])
+        })
+        editor.model.update(providerID, modelID, () => {})
+      })
+      expect(yield* catalog.snapshot()).toEqual({ providers: [], models: [] })
 
-      yield* (yield* Credential.Service).create({
+      const credentials = yield* Credential.Service
+      const saved = yield* credentials.create({
         integrationID,
         value: Credential.Key.make({ type: "key", key: "secret" }),
       })
 
-      expect((yield* catalog.provider.available()).map((provider) => provider.id)).toEqual([providerID])
+      const connected = yield* catalog.snapshot()
+      expect(connected.providers.map((provider) => provider.id)).toEqual([providerID])
+      expect(connected.models.map((model) => model.id)).toEqual([modelID])
+
+      yield* credentials.remove(saved.id)
+      expect(yield* catalog.snapshot()).toEqual({ providers: [], models: [] })
     }).pipe(Effect.provide(localCatalogLayer))
   })
 
@@ -283,6 +297,32 @@ describe("CatalogV2", () => {
       configured = false
       yield* catalog.reload()
       expect((yield* catalog.model.default())?.id).toBe(newest)
+    }),
+  )
+
+  it.effect("rebuilds an already-read snapshot when committed catalog fields change without changing IDs", () =>
+    Effect.gen(function* () {
+      const catalog = yield* Catalog.Service
+      const providerID = ProviderV2.ID.make("configured")
+      const modelID = ModelV2.ID.make("configured-model")
+      const name = { current: "Before" }
+      yield* catalog.transform((draft) => {
+        draft.provider.update(providerID, (provider) => {
+          provider.name = name.current
+          provider.request.headers.project = name.current
+        })
+        draft.model.update(providerID, modelID, () => {})
+      })
+      const original = yield* catalog.snapshot()
+      expect(original.models[0]?.request.headers.project).toBe("Before")
+
+      name.current = "After"
+      yield* catalog.reload()
+
+      const current = yield* catalog.snapshot()
+      expect(current.providers[0]?.name).toBe("After")
+      expect(current.models[0]?.request.headers.project).toBe("After")
+      expect(original.models[0]?.request.headers.project).toBe("Before")
     }),
   )
 

@@ -24,6 +24,38 @@ exports[`tool parameters JSON Schema (wire shape) bash 1`] = `
       "description": "The command to execute",
       "type": "string",
     },
+    "notify": {
+      "description": "Background only. Up to eight RE2 line regexes. Matching output sends rate-limited notices; see the output file for all lines.",
+      "items": {
+        "maxLength": 256,
+        "minLength": 1,
+        "type": "string",
+      },
+      "maxItems": 8,
+      "minItems": 1,
+      "type": "array",
+    },
+    "ready": {
+      "description": "Background only. Wait for one RE2 log line regex (log) or a TCP port on 127.0.0.1 (port). Optional timeout in ms (default 10000, maximum 120000); a miss leaves the job running.",
+      "properties": {
+        "log": {
+          "maxLength": 256,
+          "minLength": 1,
+          "type": "string",
+        },
+        "port": {
+          "exclusiveMinimum": 0,
+          "maximum": 65535,
+          "type": "integer",
+        },
+        "timeout": {
+          "exclusiveMinimum": 0,
+          "maximum": 120000,
+          "type": "integer",
+        },
+      },
+      "type": "object",
+    },
     "run_in_background": {
       "description": "Run the command in the background and return at once with its ID and output file. You are notified when it exits.",
       "type": "boolean",

@@ -1,5 +1,5 @@
 import { PermissionV1 } from "@opencode-ai/core/v1/permission"
-import { afterEach, describe, expect } from "bun:test"
+import { afterEach, describe, expect, spyOn } from "bun:test"
 import { NodeServices } from "@effect/platform-node"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { mkdir, writeFile } from "node:fs/promises"
@@ -29,7 +29,9 @@ import { Session } from "@/session/session"
 import { SessionPrompt } from "@/session/prompt"
 import { SessionRunState } from "@/session/run-state"
 import { EventV2Bridge } from "@/event-v2-bridge"
+import { FileWork } from "@/session/file-work"
 import { SessionPause } from "@/session/pause"
+import { SessionStatus } from "@/session/status"
 import { MessageID, PartID, SessionID, type SessionID as SessionIDType } from "../../src/session/schema"
 import { Database } from "@opencode-ai/core/database/database"
 import { MessageTable, PartTable, SessionInputTable, SessionMessageTable, SessionTable } from "@opencode-ai/core/session/sql"
@@ -1618,6 +1620,140 @@ describe("session HttpApi", () => {
             third.info.id,
           ])
         }
+      }),
+    { git: true, config: { formatter: false, lsp: false } },
+  )
+
+  it.instance(
+    "a /compact that is stopped as it is asked for stores nothing and leaves a pending revert restorable",
+    () =>
+      Effect.gen(function* () {
+        const test = yield* TestInstance
+        const svc = yield* Session.Service
+        const events = yield* EventV2Bridge.Service
+        const session = yield* createSession({ title: "stopped compact" })
+        const first = yield* createTextMessage(session.id, "first")
+        const second = yield* createTextMessage(session.id, "second")
+        yield* svc.setRevert({ sessionID: session.id, revert: { messageID: second.info.id }, summary: session.summary })
+        const headers = { "x-opencode-directory": test.directory, "content-type": "application/json" }
+        const client = yield* HttpClient.HttpClient
+        const shown: string[] = []
+        const off = yield* events.listen((event) => {
+          if (event.type !== SessionStatus.Event.Status.type) return Effect.void
+          const type = (event.data as { status: SessionStatus.Info }).status.type
+          shown.push(type)
+          if (type !== "busy") return Effect.void
+          // As a person's ESC in the moment the session shows as busy.
+          return request(`${pathFor(SessionPaths.abort, { sessionID: session.id })}?requester=tui`, { method: "POST", headers }).pipe(
+            Effect.map((response) => expect(response.status).toBe(200)),
+            Effect.provideService(HttpClient.HttpClient, client),
+            Effect.orDie,
+          )
+        })
+        yield* Effect.addFinalizer(() => off)
+        const response = yield* request(pathFor(SessionPaths.summarize, { sessionID: session.id }), {
+          method: "POST", headers, body: JSON.stringify({ providerID: "test", modelID: "test" }),
+        })
+
+        expect(response.status).toBe(200)
+        expect(shown.at(0)).toBe("busy")
+        expect(shown.at(-1)).toBe("idle")
+        expect((yield* svc.get(session.id)).revert).toEqual({ messageID: second.info.id })
+        expect((yield* svc.messages({ sessionID: session.id })).map((message) => message.info.id)).toEqual([
+          first.info.id,
+          second.info.id,
+        ])
+      }),
+    { git: true, config: { formatter: false, lsp: false } },
+  )
+
+  for (const when of ["it reads the session", "it waits for an undo that is still at work"] as const)
+    it.instance(
+      `a /compact that is stopped while ${when} leaves the revert open`,
+      () =>
+        Effect.gen(function* () {
+          const test = yield* TestInstance
+          const svc = yield* Session.Service
+          const client = yield* HttpClient.HttpClient
+          const session = yield* createSession({ title: "stopped compact" })
+          const first = yield* createTextMessage(session.id, "first")
+          const second = yield* createTextMessage(session.id, "second")
+          yield* svc.setRevert({ sessionID: session.id, revert: { messageID: second.info.id }, summary: session.summary })
+          const headers = { "x-opencode-directory": test.directory, "content-type": "application/json" }
+          let stops = 0
+          const stop = request(`${pathFor(SessionPaths.abort, { sessionID: session.id })}?requester=tui`, { method: "POST", headers }).pipe(
+            Effect.tap(() => Effect.sync(() => stops++)),
+            Effect.provideService(HttpClient.HttpClient, client),
+            Effect.orDie,
+          )
+          const [messages, hold] = [svc.messages, FileWork.hold]
+          yield* Effect.acquireRelease(
+            Effect.sync(() => when === "it reads the session"
+              ? spyOn(svc, "messages").mockImplementationOnce((input) => stop.pipe(Effect.andThen(messages(input))))
+              : spyOn(FileWork, "hold").mockImplementationOnce((id) => stop.pipe(Effect.andThen(hold(id))))),
+            (spy) => Effect.sync(() => spy.mockRestore()),
+          )
+          const response = yield* request(pathFor(SessionPaths.summarize, { sessionID: session.id }), {
+            method: "POST", headers, body: JSON.stringify({ providerID: "test", modelID: "test" }),
+          })
+
+          expect(response.status).toBe(200)
+          expect(stops).toBe(1)
+          expect((yield* svc.get(session.id)).revert).toEqual({ messageID: second.info.id })
+          expect((yield* svc.messages({ sessionID: session.id })).map((message) => message.info.id)).toEqual([
+            first.info.id,
+            second.info.id,
+          ])
+        }),
+      { git: true, config: { formatter: false, lsp: false } },
+    )
+
+  it.instance(
+    "refuses an automatic compaction while an undo is open, and leaves the undo open",
+    () =>
+      Effect.gen(function* () {
+        const test = yield* TestInstance
+        const svc = yield* Session.Service
+        const session = yield* createSession({ title: "automatic compaction" })
+        const first = yield* createTextMessage(session.id, "first")
+        yield* svc.setRevert({ sessionID: session.id, revert: { messageID: first.info.id }, summary: session.summary })
+        const response = yield* request(pathFor(SessionPaths.summarize, { sessionID: session.id }), {
+          method: "POST",
+          headers: { "x-opencode-directory": test.directory, "content-type": "application/json" },
+          body: JSON.stringify({ providerID: "test", modelID: "test", auto: true }),
+        })
+        expect(response.status).toBe(409)
+        expect(yield* response.json).toMatchObject({ _tag: "ConflictError", resource: "session.revert" })
+        expect((yield* svc.get(session.id)).revert).toEqual({ messageID: first.info.id })
+        expect(yield* svc.messages({ sessionID: session.id })).toHaveLength(1)
+      }),
+    { git: true, config: { formatter: false, lsp: false } },
+  )
+
+  it.instance(
+    "a redo starts the turn that input stored beside the undo had asked for",
+    () =>
+      Effect.gen(function* () {
+        const test = yield* TestInstance
+        const svc = yield* Session.Service
+        const state = yield* SessionRunState.Service
+        const session = yield* createSession({ title: "redo" })
+        const first = yield* createTextMessage(session.id, "first")
+        const news = yield* createTextMessage(session.id, "news")
+        yield* svc.setRevert({
+          sessionID: session.id, revert: { messageID: first.info.id, kept: [news.info.id] }, summary: session.summary,
+        })
+        const spy = yield* Effect.acquireRelease(
+          Effect.sync(() => spyOn(state, "ensureRunning").mockImplementation((_, onInterrupt) => onInterrupt)),
+          (spy) => Effect.sync(() => spy.mockRestore()),
+        )
+        const response = yield* request(pathFor(SessionPaths.unrevert, { sessionID: session.id }), {
+          method: "POST", headers: { "x-opencode-directory": test.directory },
+        })
+        expect(response.status).toBe(200)
+        expect((yield* svc.get(session.id)).revert).toBeUndefined()
+        yield* pollWithTimeout(
+          Effect.sync(() => (spy.mock.calls.some(([id]) => id === session.id) ? (true as const) : undefined)), "no turn began")
       }),
     { git: true, config: { formatter: false, lsp: false } },
   )

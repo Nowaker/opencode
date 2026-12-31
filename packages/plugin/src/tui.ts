@@ -55,6 +55,7 @@ export type {
   TuiComposerSealResult,
   TuiComposerSnapshot,
   TuiComposerTypingEvent,
+  TuiComposerTypingDispatch,
   TuiComposerTypingSubmit,
   TuiComposerTypingObserver,
   TuiPromptOptions,
@@ -219,6 +220,10 @@ export type TuiPromptInfo = {
   mode?: "normal" | "shell"
   /** The prompt-options control's choices; omitted by `set()`, the control keeps its choices. */
   promptOptions?: TuiPromptOptions
+  /** The new session's title on the home screen; omitted by `set()`, the field keeps its text. */
+  title?: string
+  /** The model picked to write that title when it is left empty. */
+  titleModel?: { providerID: string; modelID: string }
   parts: (
     | Omit<FilePart, "id" | "messageID" | "sessionID">
     | Omit<AgentPart, "id" | "messageID" | "sessionID">
@@ -245,7 +250,10 @@ export type TuiPromptRef = {
     readonly popup?: boolean
     /** Work already started can still change the prompt; a provider without it cannot be sealed. */
     readonly busy?: boolean
-    submit?(expected: { input: string; parts: number }, typed?: boolean): void
+    /** False when nothing was sent, because a newer text may still replace this one. */
+    submit?(expected: { input: string; parts: number }, typed?: boolean): boolean | void
+    /** The home prompt shows the title field, so `set()` honors `title` and `titleModel`. */
+    readonly acceptsTitle?: boolean
     presetPromptOptions?(take: () => NonNullable<Parameters<TuiComposerApi["replace"]>[0]["promptOptions"]> | undefined): void
     caret?(): TuiComposerCaret
     place?(caret: TuiComposerCaret): void

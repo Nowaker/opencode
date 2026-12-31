@@ -10,6 +10,20 @@ const waitForState = <A, E>(runner: Runner.Runner<A, E>, tag: Runner.State<A, E>
   }).pipe(Effect.timeout("1 second"))
 
 describe("Runner", () => {
+  it.live(
+    "a cancel that is refused as it is about to interrupt leaves the run alone",
+    Effect.gen(function* () {
+      const runner = Runner.make<string>(yield* Scope.Scope)
+      const answer = yield* Deferred.make<string>()
+      const run = yield* runner.ensureRunning(Deferred.await(answer)).pipe(Effect.forkChild)
+      yield* waitForState(runner, "Running")
+      yield* runner.cancelWith(() => false)
+      expect(runner.busy).toBe(true)
+      yield* Deferred.succeed(answer, "done")
+      expect(yield* Fiber.join(run)).toBe("done")
+    }),
+  )
+
   // --- ensureRunning semantics ---
 
   it.live(
@@ -206,6 +220,75 @@ describe("Runner", () => {
 
       expect(replay).toEqual({ kind: "claimed", value: null })
       expect(yield* Fiber.join(replacement)).toBe("replacement finished")
+    }),
+  )
+
+  // A run whose selected input was claimed, and which is still tidying up until `settle` is done.
+  const claimedRun = Effect.gen(function* () {
+    const runner = Runner.make<string>(yield* Scope.Scope, { onInterrupt: Effect.succeed("interrupted") })
+    const [selected, settle] = yield* Effect.all([Deferred.make<void>(), Deferred.make<void>()])
+    const aborted = yield* runner.ensureRunning(Effect.gen(function* () {
+      const input = yield* Runner.CurrentInput
+      input?.select(MessageID.ascending())
+      yield* Deferred.succeed(selected, undefined)
+      return yield* Effect.never
+    }).pipe(Effect.onInterrupt(() => Deferred.await(settle)))).pipe(Effect.forkChild)
+    yield* Deferred.await(selected)
+    const target = runner.exactTarget()
+    const claim = target && runner.claimExact(target, () => true)
+    if (claim?.kind !== "claimed" || !claim.value) throw new Error("the selected input was not claimed")
+    claim.value()
+    return { runner, aborted, settle }
+  })
+
+  it.live("callers that come while a claimed run still ends share a run of their own after it", () =>
+    Effect.gen(function* () {
+      const { runner, aborted, settle } = yield* claimedRun
+      const calls = yield* Ref.make(0)
+      const work = Ref.updateAndGet(calls, (n) => n + 1).pipe(Effect.map((n) => `run ${n}`))
+      const next = yield* Effect.forEach([1, 2], () =>
+        runner.ensureRunning(work).pipe(Effect.forkChild({ startImmediately: true })))
+      yield* Effect.yieldNow
+      expect(yield* Ref.get(calls)).toBe(0)
+      expect(runner.busy).toBe(true)
+
+      yield* Deferred.succeed(settle, undefined)
+      expect(yield* Fiber.join(aborted)).toBe("interrupted")
+      expect(yield* Effect.forEach(next, (fiber) => Fiber.join(fiber))).toEqual(["run 1", "run 1"])
+      expect(runner.state._tag).toBe("Idle")
+    }),
+  )
+
+  it.live("a run that waits behind a claimed one is not repeated for the caller it was made for", () =>
+    Effect.gen(function* () {
+      const { runner, aborted, settle } = yield* claimedRun
+      const calls = yield* Ref.make(0)
+      const next = yield* runner
+        .ensureRunning(Ref.updateAndGet(calls, (n) => n + 1).pipe(Effect.map((n) => `run ${n}`)), () => true)
+        .pipe(Effect.forkChild({ startImmediately: true }))
+      yield* Deferred.succeed(settle, undefined)
+      yield* Fiber.join(aborted)
+      expect(yield* Fiber.join(next)).toBe("run 1")
+      expect(yield* Ref.get(calls)).toBe(1)
+      expect(runner.state._tag).toBe("Idle")
+    }),
+  )
+
+  it.live("cancel ends the run that waits behind a claimed one", () =>
+    Effect.gen(function* () {
+      const { runner, aborted, settle } = yield* claimedRun
+      const calls = yield* Ref.make(0)
+      const next = yield* runner
+        .ensureRunning(Ref.update(calls, (n) => n + 1).pipe(Effect.as("ran")))
+        .pipe(Effect.forkChild({ startImmediately: true }))
+      const cancel = yield* runner.cancel.pipe(Effect.forkChild({ startImmediately: true }))
+      expect(runner.busy).toBe(false)
+      yield* Deferred.succeed(settle, undefined)
+      yield* Fiber.join(cancel)
+      expect(yield* Fiber.join(aborted)).toBe("interrupted")
+      expect(yield* Fiber.join(next).pipe(Effect.timeout("5 seconds"))).toBe("interrupted")
+      expect(yield* Ref.get(calls)).toBe(0)
+      expect(runner.state._tag).toBe("Idle")
     }),
   )
 
@@ -622,6 +705,53 @@ describe("Runner", () => {
       expect(Exit.isSuccess(exitA)).toBe(true)
       expect(Exit.isSuccess(exitB)).toBe(true)
       expect(yield* Ref.get(calls)).toBe(1)
+    }),
+  )
+
+  it.live(
+    "a run that waited behind a shell runs again for the check of a caller that joined it there",
+    Effect.gen(function* () {
+      const s = yield* Scope.Scope
+      const runner = Runner.make<number>(s)
+      const calls = yield* Ref.make(0)
+      const gate = yield* Deferred.make<void>()
+      const work = Ref.updateAndGet(calls, (n) => n + 1)
+
+      const sh = yield* runner.startShell(Deferred.await(gate).pipe(Effect.as(0))).pipe(Effect.forkChild)
+      yield* waitForState(runner, "Shell")
+      const first = yield* runner.ensureRunning(work).pipe(Effect.forkChild)
+      yield* waitForState(runner, "ShellThenRun")
+      const joined = yield* runner.ensureRunning(work, () => true).pipe(Effect.forkChild)
+      yield* Effect.gen(function* () {
+        while (runner.state._tag !== "ShellThenRun" || runner.state.run.again.length === 0) yield* Effect.yieldNow
+      }).pipe(Effect.timeout("1 second"))
+
+      yield* Deferred.succeed(gate, undefined)
+      yield* Fiber.join(sh)
+      expect(yield* Fiber.join(first)).toBe(2)
+      expect(yield* Fiber.join(joined)).toBe(2)
+      expect(yield* Ref.get(calls)).toBe(2)
+      expect(runner.state._tag).toBe("Idle")
+    }),
+  )
+
+  it.live(
+    "a cancel that keeps what waits ends the shell only, and tells that a run waits",
+    Effect.gen(function* () {
+      const s = yield* Scope.Scope
+      const runner = Runner.make<string>(s, { onInterrupt: Effect.succeed("stopped") })
+      const sh = yield* runner.startShell(Effect.never.pipe(Effect.as("aborted"))).pipe(Effect.forkChild)
+      yield* waitForState(runner, "Shell")
+      const run = yield* runner.ensureRunning(Effect.succeed("the answer")).pipe(Effect.forkChild)
+      yield* waitForState(runner, "ShellThenRun")
+
+      const told: boolean[] = []
+      yield* runner.cancelWith((waits) => void told.push(waits), { keepWaiting: true })
+
+      expect(told).toEqual([true])
+      expect(yield* Fiber.join(sh)).toBe("stopped")
+      expect(yield* Fiber.join(run)).toBe("the answer")
+      expect(runner.busy).toBe(false)
     }),
   )
 

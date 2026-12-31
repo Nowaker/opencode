@@ -427,11 +427,12 @@ it.live("aborting while the turn snapshot is pending leaves consistent parts and
  * window joins the run, which has already read history for the last time. Holding the step's closing snapshot keeps
  * the run there: the turn has ended (its "exiting loop" is logged) and the run has not been released.
  */
+type Sent = { id: MessageID; fiber: Fiber.Fiber<SessionV1.WithParts, unknown> }
 const sendAsRunFinishes = (input: {
   queued_prompts: "next_step" | "turn_end"
-  send: (
-    sessionID: Session.Info["id"],
-  ) => Effect.Effect<{ id: MessageID; fiber: Fiber.Fiber<SessionV1.WithParts, unknown> }, never, SessionPrompt.Service>
+  /** Sent while the turn's only step is still being written, so the run's last read of the history finds it. */
+  during?: (sessionID: Session.Info["id"]) => Effect.Effect<Sent, never, SessionPrompt.Service>
+  send: (sessionID: Session.Info["id"], during?: Sent) => Effect.Effect<Sent, never, SessionPrompt.Service>
 }) =>
   provideTmpdirServer(
     Effect.fnUntraced(function* ({ llm }) {
@@ -442,7 +443,12 @@ const sendAsRunFinishes = (input: {
       releases.push(release)
       holds.push(undefined, release, release)
       yield* llm.textMatch(asks("late words"), "late answer")
-      yield* llm.textMatch(asks("first question"), "first answer")
+      const written = yield* Deferred.make<void>()
+      if (!input.during) yield* Deferred.succeed(written, undefined)
+      yield* llm.pushMatch(
+        asks("first question"),
+        reply().wait(Effect.runPromise(Deferred.await(written))).text("first answer").stop(),
+      )
 
       let exits = 0
       const capture = Logger.make((options) => {
@@ -453,13 +459,22 @@ const sendAsRunFinishes = (input: {
       const loop = yield* prompt
         .loop({ sessionID: session.id })
         .pipe(Effect.provideService(Logger.CurrentLoggers, new Set([capture])), Effect.forkChild)
+      const during = input.during && (yield* Effect.gen(function* () {
+        yield* pollWithTimeout(
+          llm.hits.pipe(Effect.map((hits) => (hits.some(asks("first question")) ? true : undefined))),
+          "the step did not begin",
+        )
+        return yield* input.during!(session.id)
+      }))
+      if (during) yield* Fiber.join(during.fiber).pipe(Effect.orDie)
+      yield* Deferred.succeed(written, undefined)
       yield* pollWithTimeout(
         Effect.sync(() => (exits > 0 ? true : undefined)),
         "the turn did not end",
       )
       expect(loop.pollUnsafe()).toBeUndefined()
 
-      const sent = yield* input.send(session.id)
+      const sent = yield* input.send(session.id, during)
       yield* pollWithTimeout(
         sessions.messages({ sessionID: session.id }).pipe(
           Effect.orDie,
@@ -504,6 +519,49 @@ for (const queued_prompts of ["next_step", "turn_end"] as const) {
     }),
   )
 }
+
+// The run's last read of the history has seen the note in one case and not in the other.
+for (const when of ["during the turn's last step", "as the run finishes its ended turn"]) {
+  it.live(`a note stored ${when} is answered once somebody asks for that before the run is over`, () =>
+    Effect.gen(function* () {
+      const run = yield* sendAsRunFinishes({
+        queued_prompts: "next_step",
+        ...(when.startsWith("during") ? { during: sendLate(true) } : {}),
+        send: (sessionID, during) =>
+          Effect.gen(function* () {
+            const prompt = yield* SessionPrompt.Service
+            const sent = during ?? (yield* sendLate(true)(sessionID))
+            yield* Fiber.join(sent.fiber).pipe(Effect.orDie)
+            expect(yield* prompt.sendNow(sessionID, sent.id).pipe(Effect.orDie)).toEqual([sent.id])
+            return sent
+          }),
+      })
+
+      expect(run.turns).toBe(2)
+      const answer = run.messages.at(-1)
+      expect(answer?.role === "assistant" ? answer.parentID : undefined).toBe(run.lateID)
+    }),
+  )
+}
+
+it.live("sending queued notes now as the run finishes its ended turn is refused as busy, and the note waits", () =>
+  Effect.gen(function* () {
+    const run = yield* sendAsRunFinishes({
+      queued_prompts: "next_step",
+      send: (sessionID) =>
+        Effect.gen(function* () {
+          const prompt = yield* SessionPrompt.Service
+          const sent = yield* sendLate(true)(sessionID)
+          yield* Fiber.join(sent.fiber).pipe(Effect.orDie)
+          expect(yield* prompt.sendNow(sessionID).pipe(Effect.flip, Effect.orDie)).toMatchObject({ reason: "busy" })
+          return sent
+        }),
+    })
+
+    expect(run.turns).toBe(1)
+    expect(run.messages.at(-1)?.id).toBe(run.lateID)
+  }),
+)
 
 it.live("a note without a reply stored as the run finishes its ended turn starts no turn", () =>
   Effect.gen(function* () {

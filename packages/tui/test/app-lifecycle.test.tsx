@@ -148,7 +148,12 @@ test("an exit waits for a prompt being stored, and a plugin shutting down still 
   expect(texts).toEqual(["hi"])
   expect(waited).toEqual([true])
 
-  await whileRunning({ onExit: (waits) => waited.push(waits) }, async () => {})
+  await whileRunning({ onExit: (waits) => waited.push(waits) }, async (rig) => {
+    // The unsent text came along into this prompt. Left there, it would go on to the next test's.
+    rig.api.keymap.dispatchCommand("prompt.clear")
+    await rig.advance(0)
+    expect(rig.api.prompt.read().input).toBe("")
+  })
   expect(waited).toEqual([true, false])
 })
 

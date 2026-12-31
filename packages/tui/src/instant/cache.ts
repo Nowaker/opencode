@@ -41,6 +41,8 @@ export type Selected = {
 export type Directory = Selected & {
   branch?: string
   homeBottomRows?: number
+  // The model that writes the title of a new session, as the home screen named it.
+  titleModel?: string
   at: number
 }
 
@@ -214,6 +216,7 @@ function directory(value: unknown): Directory | undefined {
     ...selected(input),
     branch: text(input.branch),
     homeBottomRows: typeof rows === "number" && Number.isInteger(rows) && rows >= 0 ? rows : undefined,
+    titleModel: text(input.titleModel),
     at: input.at,
   }
 }

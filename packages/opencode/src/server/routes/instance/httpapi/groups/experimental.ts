@@ -1,5 +1,6 @@
 import { AccountID, OrgID } from "@/account/schema"
 import { MCP } from "@/mcp"
+import { BackgroundActivityEvent } from "@opencode-ai/schema/background-activity"
 
 import { Session } from "@/session/session"
 import { SessionID } from "@/session/schema"
@@ -7,7 +8,6 @@ import { Worktree } from "@/worktree"
 import { NonNegativeInt } from "@opencode-ai/core/schema"
 import { Schema } from "effect"
 import { HttpApi, HttpApiEndpoint, HttpApiError, HttpApiGroup, HttpApiSchema, OpenApi } from "effect/unstable/httpapi"
-import { ConflictError } from "../errors"
 import { Authorization } from "../middleware/authorization"
 import { InstanceContextMiddleware } from "../middleware/instance-context"
 import {
@@ -15,6 +15,15 @@ import {
   WorkspaceRoutingQuery,
   WorkspaceRoutingQueryFields,
 } from "../middleware/workspace-routing"
+import {
+  AmbiguousSessionAuthorityError,
+  ApiNotFoundError,
+  ConflictError,
+  ExecutionHomeElsewhereError,
+  OwnerSealedError,
+  ProtectedMessageHistoryError,
+  SendNowRefusedError,
+} from "../errors"
 import { described } from "./metadata"
 import { QueryBoolean } from "./query"
 import { ProviderV2 } from "@opencode-ai/core/provider"
@@ -94,6 +103,44 @@ export const SessionListQuery = Schema.Struct({
   archived: Schema.optional(QueryBoolean),
 })
 
+export const RunningCall = Schema.Struct({
+  id: Schema.String.annotate({
+    description:
+      "The job, which `experimental.background.cancel` takes. For a subagent (`tool` is `task`), the ID its launch gave the model. For what a plugin runs, the plugin's ID",
+  }),
+  tool: Schema.String,
+  command: Schema.String.annotate({ description: "The command, what another tool was asked, or the title of a subagent, on one line" }),
+  leftByStop: Schema.Boolean.annotate({
+    description: "It moved by itself during the turn a person then stopped, so its end starts no turn",
+  }),
+  childSessionID: Schema.optional(Schema.String).annotate({ description: "The session of a background subagent" }),
+  run: Schema.optional(Schema.String).annotate({
+    description: "Names the current run of a background subagent. It is another one once the subagent has been continued",
+  }),
+}).annotate({ identifier: "BackgroundCall" })
+export const StoppedCall = Schema.Struct({
+  ...RunningCall.fields,
+  ended: Schema.Boolean.annotate({
+    description:
+      "True for a command whose process is gone, for a call that had ended by itself and for a subagent whose turn is over or that its plugin told to stop. Otherwise it was only told to stop: a command or a subagent had not ended after 10 seconds, and another tool can ignore it",
+  }),
+  unknown: Schema.optional(Schema.Literal(true)).annotate({
+    description:
+      "Nobody knows this ID, so `ended` is false: it ended before and is forgotten, or never was the session's. `tool` and `command` are empty then",
+  }),
+  continued: Schema.optional(Schema.Boolean).annotate({
+    description: "The stop named an earlier run of this subagent, so nothing was stopped",
+  }),
+}).annotate({ identifier: "BackgroundCallStopped" })
+export const StopLeftPayload = Schema.Struct({
+  calls: Schema.optional(
+    Schema.Array(Schema.Union([Schema.String, Schema.Struct({ id: Schema.String, run: Schema.optional(Schema.String) })])),
+  ).annotate({
+    description:
+      "Stop exactly these, by ID, also what somebody put in the background on purpose. A stop that comes late then cannot end the calls of a later turn. A continued subagent keeps its ID, so send its `run` along: a later run is not stopped",
+  }),
+})
+
 export const ExperimentalPaths = {
   capabilities: "/experimental/capabilities",
   console: "/experimental/console",
@@ -105,6 +152,10 @@ export const ExperimentalPaths = {
   worktreeReset: "/experimental/worktree/reset",
   session: "/experimental/session",
   sessionBackground: "/experimental/session/:sessionID/background",
+  sessionRunning: "/experimental/session/:sessionID/background/running",
+  sessionStopLeft: "/experimental/session/:sessionID/background/stop",
+  sessionBackgroundChanged: "/experimental/session/:sessionID/background/changed",
+  sessionBackgroundWake: "/experimental/session/:sessionID/background/:itemID/wake",
   backgroundCancel: "/experimental/background/:jobID/cancel",
   resource: "/experimental/resource",
 } as const
@@ -251,6 +302,80 @@ export const ExperimentalApi = HttpApi.make("experimental")
             summary: "Background subagents",
             description:
               "Detach any synchronous subagents currently blocking the session and continue them in the background.",
+          }),
+        ),
+        HttpApiEndpoint.get("sessionRunning", ExperimentalPaths.sessionRunning, {
+          params: { sessionID: SessionID },
+          query: WorkspaceRoutingQuery,
+          success: described(Schema.Array(RunningCall), "What the session runs in the background"),
+          error: HttpApiError.BadRequest,
+        }).annotateMerge(
+          OpenApi.annotations({
+            identifier: "experimental.session.running",
+            summary: "List background work",
+            description:
+              "The bash commands and other tool calls a session runs in the background, oldest first, then the subagents that work for it in the background. What else plugins run comes last, such as monitors and subagents that wait in a queue. Ask after an abort what still runs.",
+          }),
+        ),
+        HttpApiEndpoint.post("sessionStopLeft", ExperimentalPaths.sessionStopLeft, {
+          params: { sessionID: SessionID },
+          query: WorkspaceRoutingQuery,
+          payload: [HttpApiSchema.NoContent, StopLeftPayload],
+          success: described(Schema.Array(StoppedCall), "Every call it told to stop, and every ID in `calls`, and whether it has ended"),
+          error: HttpApiError.BadRequest,
+        }).annotateMerge(
+          OpenApi.annotations({
+            identifier: "experimental.session.stopLeft",
+            summary: "Stop what a stopped turn left running",
+            description:
+              "Stop the calls that moved to the background by themselves during the turn a person then stopped (`leftByStop`). Work somebody put in the background on purpose goes on, and once another turn has begun nothing is stopped. With `calls`, stop exactly those instead, whoever put them in the background; a subagent stops together with those it launched, and what a plugin runs is stopped by that plugin.",
+          }),
+        ),
+        HttpApiEndpoint.get("sessionBackgroundList", ExperimentalPaths.sessionBackground, {
+          params: { sessionID: SessionID },
+          query: WorkspaceRoutingQuery,
+          success: described(Schema.Array(BackgroundActivityEvent.Item), "What runs outside the session's turn"),
+        }).annotateMerge(
+          OpenApi.annotations({
+            identifier: "experimental.background.list",
+            summary: "List background items",
+            description:
+              "List what runs for a session outside its turn: its own background commands and whatever plugins run, such as subagents and monitors. An ended item is listed until the model has read its result.",
+          }),
+        ),
+        HttpApiEndpoint.post("sessionBackgroundChanged", ExperimentalPaths.sessionBackgroundChanged, {
+          params: { sessionID: SessionID },
+          query: WorkspaceRoutingQuery,
+          success: described(Schema.Boolean, "Viewers were told"),
+        }).annotateMerge(
+          OpenApi.annotations({
+            identifier: "experimental.background.changed",
+            summary: "Report changed background items",
+            description:
+              "For the plugin that runs background items: publish session.background.changed, so viewers list the session's items again.",
+          }),
+        ),
+        HttpApiEndpoint.post("sessionBackgroundWake", ExperimentalPaths.sessionBackgroundWake, {
+          params: { sessionID: SessionID, itemID: Schema.String },
+          query: WorkspaceRoutingQuery,
+          payload: Schema.Struct({ wake: BackgroundActivityEvent.Wake }),
+          success: described(BackgroundActivityEvent.Switched, "What the item's result does now"),
+          error: [
+            HttpApiError.BadRequest,
+            ApiNotFoundError,
+            SendNowRefusedError,
+            OwnerSealedError,
+            ProtectedMessageHistoryError,
+            ConflictError,
+            ExecutionHomeElsewhereError,
+            AmbiguousSessionAuthorityError,
+          ],
+        }).annotateMerge(
+          OpenApi.annotations({
+            identifier: "experimental.background.wake",
+            summary: "Switch what a background item's result does",
+            description:
+              "Choose whether an item's result starts a turn or is read with the next message. Answers with what will really happen; late is true when the result had already started a turn or been read. Switching a result that is already stored to start a turn starts it now. Fails with 404 when nobody delivers a result for the item, and with 409 when a stored result cannot start a turn because the session is paused or archived.",
           }),
         ),
         HttpApiEndpoint.post("backgroundCancel", ExperimentalPaths.backgroundCancel, {

@@ -61,7 +61,8 @@ type Batch = {
   readonly suppressed: number
 }
 
-export function observe(options: NonNullable<Effect.Success<ReturnType<typeof prepare>>>) {
+/** `sequence` is that of the last batch an earlier follower of the same command announced. */
+export function observe(options: NonNullable<Effect.Success<ReturnType<typeof prepare>>>, sequence = 0) {
   const match = Deferred.makeUnsafe<void>()
   const pending = Latch.makeUnsafe()
   let watchLog = options.readyLog
@@ -70,7 +71,6 @@ export function observe(options: NonNullable<Effect.Success<ReturnType<typeof pr
   let lines: string[] = []
   let bytes = 0
   let suppressed = 0
-  let sequence = 0
   let tokens = BURST
   let replenishedAt = performance.now()
 

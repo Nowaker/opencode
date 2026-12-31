@@ -1,4 +1,4 @@
-import { createMemo, createSignal, onMount } from "solid-js"
+import { createEffect, createMemo, createSignal, onMount } from "solid-js"
 import { useLocal } from "../context/local"
 import { map, pipe, sortBy, take } from "remeda"
 import { DialogSelect } from "../ui/dialog-select"
@@ -52,6 +52,10 @@ export function DialogModel(props: {
 
   const connected = useConnected()
   const providers = createDialogProviderOptions()
+  // Without a connected provider the dialog also lists the popular ones to connect.
+  createEffect(() => {
+    if (!connected()) void sync.providers.load().catch(() => {})
+  })
 
   const showExtra = createMemo(() => connected() && !props.providerID)
 
@@ -85,7 +89,9 @@ export function DialogModel(props: {
       providers(),
       map((option) => ({
         ...option,
-        category: "Popular providers",
+        category: sync.data.provider_next.all.length
+          ? "Popular providers"
+          : "Popular providers: not loaded, reopen to retry",
       })),
       take(6),
     )

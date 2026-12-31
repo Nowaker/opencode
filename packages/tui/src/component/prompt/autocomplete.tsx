@@ -3,7 +3,7 @@ import { pathToFileURL } from "bun"
 import fuzzysort from "fuzzysort"
 import path from "path"
 import { firstBy } from "remeda"
-import { createMemo, createResource, createEffect, onMount, onCleanup, Index, Show, createSignal } from "solid-js"
+import { createMemo, createResource, createEffect, onMount, onCleanup, Index, Show, createSignal, on } from "solid-js"
 import { createStore } from "solid-js/store"
 import { useEditorContext } from "../../context/editor"
 import { useProject } from "../../context/project"
@@ -74,6 +74,8 @@ export type AutocompleteOption = {
   disabled?: boolean
   description?: string
   isDirectory?: boolean
+  // Selecting it runs a command and empties the box, instead of only completing the text.
+  runs?: true
   onSelect?: () => void
   path?: string
 }
@@ -94,6 +96,8 @@ export function Autocomplete(props: {
    * best match for it so far.
    */
   holdCommand: (name: string, first: string | undefined) => boolean
+  // Whether a command must not run on the text now; it says why itself.
+  refusesCommand?: () => boolean
 }) {
   const editor = useEditorContext()
   const sdk = useSDK()
@@ -291,6 +295,14 @@ export function Autocomplete(props: {
   }
 
   const references = createMemo(() => data.location.reference.list() ?? [])
+  createEffect(() => {
+    if (store.visible === "@") void data.location.reference.load().catch(() => {})
+  })
+  const referenceNote = createMemo(() => {
+    if (store.visible !== "@") return
+    if (data.location.reference.status() === "loading") return "Loading references…"
+    if (data.location.reference.status() === "failed") return "Could not load references"
+  })
 
   const referenceMatch = createMemo(() => {
     if (!store.visible || store.visible === "/") return
@@ -458,7 +470,7 @@ export function Autocomplete(props: {
   )
 
   const commands = createMemo((): AutocompleteOption[] => {
-    const results: AutocompleteOption[] = [...slashes()]
+    const results = slashes().map((command): AutocompleteOption => ({ ...command, runs: true }))
 
     for (const serverCommand of sync.data.command) {
       if (serverCommand.source === "skill") continue
@@ -544,6 +556,17 @@ export function Autocomplete(props: {
     setStore({ selected: 0, moved: false })
   })
 
+  // References and the server's commands can arrive while the menu is open, above the item the cursor was moved to. It
+  // stays on that item. Commands are padded to the longest one, which can be among the new ones.
+  createEffect(
+    on(options, (next, prev) => {
+      const item = prev?.[store.selected]?.display.trimEnd()
+      if (!store.moved || !item || next[store.selected]?.display.trimEnd() === item) return
+      const index = next.findIndex((option) => option.display.trimEnd() === item)
+      if (index !== -1) moveTo(index)
+    }),
+  )
+
   function move(direction: -1 | 1) {
     if (!store.visible) return
     if (!options().length) return
@@ -566,7 +589,7 @@ export function Autocomplete(props: {
   }
 
   function select(selected = options()[store.selected]) {
-    if (!selected) return
+    if (!selected || (selected.runs && props.refusesCommand?.())) return
     hide()
     selected.onSelect?.()
   }
@@ -753,11 +776,13 @@ export function Autocomplete(props: {
     })
   })
 
+  // Above the list, so that the list stays where it is when the line goes. An empty list says it itself.
+  const noteHeight = () => (referenceNote() && options().length ? 1 : 0)
   const height = createMemo(() => {
     const count = options().length || 1
     if (!store.visible) return Math.min(10, count)
     positionTick()
-    return Math.min(10, count, Math.max(1, props.anchor().y))
+    return Math.min(10, count, Math.max(1, props.anchor().y - noteHeight()))
   })
 
   let scroll: ScrollBoxRenderable
@@ -767,13 +792,18 @@ export function Autocomplete(props: {
     <box
       visible={store.visible !== false}
       position="absolute"
-      top={position().y - height()}
+      top={position().y - height() - noteHeight()}
       left={position().x}
       width={position().width}
       zIndex={100}
       {...SplitBorder}
       borderColor={theme.border}
     >
+      <Show when={noteHeight()}>
+        <box paddingLeft={1} paddingRight={1} height={1} flexShrink={0} backgroundColor={theme.backgroundMenu}>
+          <text fg={theme.textMuted}>{referenceNote()}</text>
+        </box>
+      </Show>
       <scrollbox
         ref={(r: ScrollBoxRenderable) => (scroll = r)}
         backgroundColor={theme.backgroundMenu}
@@ -785,7 +815,7 @@ export function Autocomplete(props: {
           each={options()}
           fallback={
             <box paddingLeft={1} paddingRight={1}>
-              <text fg={theme.textMuted}>No matching items</text>
+              <text fg={theme.textMuted}>{referenceNote() ?? "No matching items"}</text>
             </box>
           }
         >

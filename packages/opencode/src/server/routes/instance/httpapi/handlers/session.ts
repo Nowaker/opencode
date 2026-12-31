@@ -63,9 +63,10 @@ import {
   NextTurnUnsupported,
   notFound,
   PermissionNotFoundError,
+  ConflictError,
   PromptAdmissionError,
   PromptNotQueuedError,
-  SendNowRefusedError,
+  sendNowRefused,
   ServiceUnavailableError,
   SessionModelMovedError,
 } from "../errors"
@@ -150,17 +151,17 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
 
     // The host's pickers offer the choices; the engine checks what it would run: a primary agent, a model it serves
     // and that model's variant.
-    const runnableProfile = Effect.fn("SessionHttpApi.runnableProfile")(function* (profile: NextTurn.Profile) {
-      if (!NextTurn.chosen(profile)) return false
-      if (profile.agent !== undefined) {
-        const agent = yield* agentSvc.get(profile.agent)
-        if (!agent || agent.mode === "subagent") return false
-      }
-      if (!profile.model) return true
+    // The profile as it will run, its agent by name rather than by config key; undefined when it cannot run.
+    const runnableProfile = Effect.fn("SessionHttpApi.runnableProfile")(function* (input: NextTurn.Profile) {
+      if (!NextTurn.chosen(input)) return undefined
+      const agent = input.agent === undefined ? undefined : yield* agentSvc.get(input.agent)
+      if (input.agent !== undefined && (!agent || agent.mode === "subagent")) return undefined
+      const profile = agent ? { ...input, agent: agent.name } : input
+      if (!profile.model) return profile
       const provider = yield* Provider.Service
       const model = yield* provider.getModel(profile.model.providerID, profile.model.modelID).pipe(Effect.option)
-      if (Option.isNone(model)) return false
-      return profile.variant === undefined || !!model.value.variants?.[profile.variant]
+      if (Option.isNone(model)) return undefined
+      return profile.variant === undefined || model.value.variants?.[profile.variant] ? profile : undefined
     })
 
     const get = Effect.fn("SessionHttpApi.get")(function* (ctx: { params: { sessionID: SessionID } }) {
@@ -455,7 +456,7 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       if (Option.isNone(payload)) return yield* new HttpApiError.BadRequest({})
       const route = yield* localExactControl
       if (route?.sessionID !== ctx.params.sessionID) return { kind: "refused", code: "unverified" } as const
-      return yield* runState.exactAbort(ctx.params.sessionID, payload.value, payload.value.fence).pipe(
+      return yield* promptSvc.exactAbort(ctx.params.sessionID, payload.value, payload.value.fence).pipe(
         Effect.mapError(() => new HttpApiError.InternalServerError({})),
       )
     })
@@ -527,33 +528,49 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       params: { sessionID: SessionID }
       payload: typeof SummarizePayload.Type
     }) {
-      yield* requireSession(ctx.params.sessionID)
+      // Settling the undo deletes its messages for good, which only a person may ask for. Refused before the session shows
+      // as busy, for the reason below.
+      if ((yield* requireSession(ctx.params.sessionID)).revert && ctx.payload.auto === true)
+        return yield* new ConflictError({
+          message: "An undo is open in this session, and an automatic compaction would make it permanent",
+          resource: "session.revert",
+        })
       const cut = ctx.payload.cut && { sessionID: ctx.params.sessionID, ...ctx.payload.cut }
+      // Refused before the session shows as busy: plugins take the idle status behind it for the end of a turn.
       // Cleanup deletes a pending revert's messages for good, so a cut that will be refused is refused before it.
       if (cut) yield* SessionError.mapCompactionCut(cut.sessionID, compactSvc.checkCut(cut))
-      yield* revertSvc.cleanup(
-        yield* session.requireExecutionHome(ctx.params.sessionID).pipe(Effect.mapError(SessionError.executionConflict)),
-      )
-      const messages = yield* SessionError.mapStorageNotFound(session.messages({ sessionID: ctx.params.sessionID }))
-      const defaultAgent = yield* agentSvc.defaultAgent()
-      const currentAgent =
-        messages.findLast((message) => message.info.role === "user" && !MessageV2.isOneTurn(message.info))?.info.agent ??
-        defaultAgent
+      yield* session.requireExecutionHome(ctx.params.sessionID).pipe(Effect.mapError(SessionError.executionConflict))
+      const request = Effect.fnUntraced(function* (stopped: () => boolean) {
+        const messages = yield* SessionError.mapStorageNotFound(session.messages({ sessionID: ctx.params.sessionID }))
+        const { revert } = yield* requireSession(ctx.params.sessionID)
+        const reverted = revert ? messages.findIndex(({ info }) => info.id === revert.messageID) : -1
+        const defaultAgent = yield* agentSvc.defaultAgent()
+        const currentAgent =
+          messages.findLast(
+            ({ info }, index) =>
+              info.role === "user" && !MessageV2.isOneTurn(info) &&
+              // Without the messages that settling the revert is about to delete.
+              (reverted < 0 || index < reverted || (index === reverted && !!revert?.partID) || revert?.kept?.includes(info.id)),
+          )?.info.agent ?? defaultAgent
 
-      const target = {
-        sessionID: ctx.params.sessionID,
-        agent: currentAgent,
-        model: {
-          providerID: ctx.payload.providerID,
-          modelID: ctx.payload.modelID,
-        },
-      }
-      yield* cut
-        ? SessionError.mapCompactionCut(cut.sessionID, compactSvc.cut({ ...target, ...cut }))
-        : compactSvc
-            .create({ ...target, auto: ctx.payload.auto ?? false })
-            .pipe(Effect.mapError(SessionError.executionConflict))
-      yield* promptSvc.loop({ sessionID: ctx.params.sessionID }).pipe(
+        const target = {
+          sessionID: ctx.params.sessionID,
+          agent: currentAgent,
+          model: {
+            providerID: ctx.payload.providerID,
+            modelID: ctx.payload.modelID,
+          },
+        }
+        // Last, because reading a long session takes a while: a compaction that is stopped by then leaves the revert open.
+        yield* revertSvc.settle(ctx.params.sessionID, stopped)
+        if (stopped()) return
+        return yield* cut
+          ? SessionError.mapCompactionCut(cut.sessionID, compactSvc.cut({ ...target, ...cut }))
+          : compactSvc
+              .create({ ...target, auto: ctx.payload.auto ?? false })
+              .pipe(Effect.mapError(SessionError.executionConflict))
+      })
+      yield* promptSvc.compact(ctx.params.sessionID, request).pipe(
         Effect.mapError((error) => MachineProvenance.isExecutionError(error) ? new HttpApiError.InternalServerError({}) : error),
         SessionError.mapProtectedHistory,
       )
@@ -665,7 +682,7 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       yield* requireSession(ctx.params.sessionID)
       return yield* revertSvc.revert({ sessionID: ctx.params.sessionID, ...ctx.payload }).pipe(
         SessionError.mapBusy,
-        Effect.catchTag("NoUndoSnapshot", () => Effect.fail(new HttpApiError.BadRequest({}))),
+        Effect.catchTag("UndoRefused", () => Effect.fail(new HttpApiError.BadRequest({}))),
         SessionError.mapProtectedHistory,
       )
     })
@@ -677,7 +694,12 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
 
     const unrevert = Effect.fn("SessionHttpApi.unrevert")(function* (ctx: { params: { sessionID: SessionID } }) {
       yield* requireSession(ctx.params.sessionID)
-      return yield* revertSvc.unrevert(ctx.params).pipe(SessionError.mapBusy, SessionError.mapProtectedHistory)
+      const kept: MessageID[] = []
+      const redone = yield* revertSvc
+        .unrevert(ctx.params, (ids) => kept.push(...ids))
+        .pipe(SessionError.mapBusy, SessionError.mapProtectedHistory)
+      yield* promptSvc.answerKept(ctx.params.sessionID, kept)
+      return redone
     })
 
     const permissionRespond = Effect.fn("SessionHttpApi.permissionRespond")(function* (ctx: {
@@ -721,10 +743,11 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
               sessionID: error.sessionID,
               messageID: error.messageID,
               reason: error.reason,
-              message:
-                error.reason === "started"
-                  ? "The running turn has already picked up this prompt"
-                  : "This prompt is not queued behind a running turn",
+              message: {
+                started: "The running turn has already picked up this prompt",
+                unqueued: "This prompt is already being unqueued",
+                idle: "This prompt is not queued behind a running turn",
+              }[error.reason],
             }),
           ),
         ),
@@ -737,18 +760,7 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       const messageIDs = yield* promptSvc.sendNow(ctx.params.sessionID).pipe(
         SessionError.mapExecutionHome,
         Effect.catchTag("SessionSendNowRefusedError", (error) =>
-          Effect.fail(
-            new SendNowRefusedError({
-              sessionID: error.sessionID,
-              reason: error.reason,
-              message: {
-                archived: "The session is archived; unarchive it first",
-                busy: "A turn is already running; it reads the queued messages itself",
-                empty: "Nothing is queued: every message has already been read",
-                paused: "The session is paused; unpause it first",
-              }[error.reason],
-            }),
-          ),
+          Effect.fail(sendNowRefused(error)),
         ),
         SessionError.mapProtectedHistory,
       )
@@ -827,8 +839,9 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       )
       .handle("nextTurnUpdate", (ctx) =>
         Effect.gen(function* () {
-          if (ctx.payload.value && !(yield* runnableProfile(ctx.payload.value))) return yield* new HttpApiError.BadRequest({})
-          const result = yield* SessionError.mapStorageNotFound(NextTurn.mutate(session, ctx.params.sessionID, ctx.payload))
+          const value = ctx.payload.value && (yield* runnableProfile(ctx.payload.value))
+          if (value === undefined) return yield* new HttpApiError.BadRequest({})
+          const result = yield* SessionError.mapStorageNotFound(NextTurn.mutate(session, ctx.params.sessionID, { ...ctx.payload, value }))
           if (result.kind === "unsupported") return yield* nextTurnUnsupported(ctx.params.sessionID)
           if (result.kind === "conflict") return yield* new NextTurnConflict({ error: result.error, state: result.state })
           return result.state

@@ -32,6 +32,51 @@ function wrap(message: unknown): ReturnType<NamedError["toObject"]> {
   return { name: "", data: { message } }
 }
 
+describe("session.retry.isFault", () => {
+  const api = (statusCode: number, message = "boom") =>
+    new SessionV1.APIError({ message, statusCode, isRetryable: false }).toObject()
+  test.each([
+    ["an overloaded provider", api(529, "Overloaded"), true],
+    ["a server error", api(500), true],
+    ["a login that ended", api(401), true],
+    ["an account without credit", api(402), true],
+    ["a refused account", api(403), true],
+    ["no account left", api(429, "No routable Claude account: 3 accounts spent"), true],
+    ["an account without quota, said in the stream", new SessionV1.APIError({ message: "Quota exceeded.", isRetryable: false,
+      responseBody: JSON.stringify({ type: "error", error: { code: "insufficient_quota" } }) }).toObject(), true],
+    ["a plan without this use", new SessionV1.APIError({ message: "Upgrade.", isRetryable: false,
+      responseBody: JSON.stringify({ type: "response.failed", response: { error: { code: "usage_not_included" } } }) }).toObject(), true],
+    ["a missing key", new SessionV1.AuthError({ providerID: "test", message: "no key" }).toObject(), true],
+    ["a broken connection", wrap("fetch failed"), true],
+    ["a request too large", new SessionV1.ContextOverflowError({ message: "too long" }).toObject(), false],
+    ["an invalid request", api(400, "invalid request"), false],
+    ["an unknown model", api(404, "model not found"), false],
+    ["a summary without text", wrap("Compaction produced no accepted narrative"), false],
+  ])("%s: %#", (_name, error, expected) => {
+    expect(SessionRetry.isFault(error, retryProvider)).toBe(expected)
+  })
+
+  // In the middle of a reply there is only the event's code, no status.
+  test.each([
+    ["authentication_error", true],
+    ["invalid_authentication", true],
+    ["invalid_api_key", true],
+    ["permission_denied", true],
+    ["insufficient_quota", true],
+    ["usage_not_included", true],
+    ["server_error", true],
+    ["invalid_request_error", false],
+    ["bad_request", false],
+    ["invalid_prompt", false],
+    ["cyber_policy", false],
+    ["context_length_exceeded", false],
+  ])("a stream that ends with %s: %p", (code, expected) => {
+    const error = { code, message: "no" }
+    for (const event of [{ type: "error", error }, { type: "response.failed", response: { error } }])
+      expect(SessionRetry.isFault(MessageV2.fromError(event, { providerID }), retryProvider)).toBe(expected)
+  })
+})
+
 describe("session.retry.delay", () => {
   test("caps delay at 30 seconds when headers missing", () => {
     const error = apiError()
@@ -263,6 +308,24 @@ describe("session.retry.retryable", () => {
     }
   })
 
+  test("does not retry a code that says the request itself is wrong, whatever number its event has", () => {
+    const parse = (cause: unknown) => MessageV2.fromError(cause, { providerID: ProviderV2.ID.make("openai") })
+    const next = (code: string, sequence_number: number) => {
+      const error = { code, message: "from the fixture" }
+      return [
+        { type: "error", sequence_number, error },
+        { type: "response.failed", sequence_number, response: { error } },
+      ].map((cause) => SessionRetry.next({ attempt: 1, cause, provider: "openai", parse }))
+    }
+    // 429 and 500 also stand in the patterns for errors that are worth another try.
+    for (const sequence_number of [13, 429, 1500]) {
+      for (const code of ["invalid_image", "bad_request", "authentication_error", "permission_denied", "insufficient_quota"])
+        expect(next(code, sequence_number)).toEqual([undefined, undefined])
+      for (const code of ["server_error", "rate_limit_exceeded", "something_new"])
+        for (const retry of next(code, sequence_number)) expect(retry).toBeDefined()
+    }
+  })
+
   test("retries transport timeout errors", () => {
     const request = MessageV2.fromError(new ProviderError.HeaderTimeoutError(10000), { providerID })
     expect(SessionV1.APIError.isInstance(request)).toBe(true)
@@ -451,6 +514,7 @@ describe("session.message-v2.fromError", () => {
     "converts ECONNRESET socket errors to retryable APIError",
     async () => {
       using server = Bun.serve({
+        hostname: "127.0.0.1",
         port: 0,
         idleTimeout: 8,
         async fetch(_req) {

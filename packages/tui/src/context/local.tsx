@@ -35,10 +35,23 @@ export function parseModel(model: string) {
   }
 }
 
+/**
+ * A model whose requests Meridian writes to a file instead of sending (`x-meridian-debug: capture`):
+ * it answers nothing real, so it never becomes the model a session without one starts on.
+ */
+export function capturesOnly(headers: Record<string, string> | undefined) {
+  return Object.entries(headers ?? {}).some(
+    ([name, value]) => name.toLowerCase() === "x-meridian-debug" && value.trim().toLowerCase() === "capture",
+  )
+}
+
+/** `recent` with `model` first. A capture model is left out: the first valid entry is the default model. */
 export function recentModels(
   model: { providerID: string; modelID: string },
   recent: { providerID: string; modelID: string }[],
+  captures = false,
 ) {
+  if (captures) return recent
   const seen = new Set<string>()
   return [model, ...recent]
     .filter((item) => {
@@ -66,6 +79,9 @@ type ModelPick = { model: ModelRef; variant?: string | null }
 /** What is picked on one screen, a session or home: the agent, and for each agent a model was set for there, that. */
 type ScreenPick = { agent?: string; on: Record<string, ModelPick | undefined> }
 
+/** A prompt sent on the pick `as`, and the `pick` and `missed` the session had before it. */
+type Sent = { draftID: string; as: string; pick?: string; missed?: SessionPick }
+
 /** The session choice a prompt last followed. */
 type Adopted = {
   /** Whether a choice of the session was followed at all. */
@@ -82,10 +98,12 @@ type Adopted = {
   pick?: string
   /** The newest change a pick made by hand kept out. It is followed once the person goes back to `pick`. */
   missed?: SessionPick
-  /** The last prompt sent, and what it let go of: the server can still refuse it and give the draft back. */
-  sent?: { draftID: string; as: string; pick?: string; missed?: SessionPick }
+  /** The last prompts sent, and what each let go of: the server can still refuse one and give the draft back. */
+  sent?: readonly Sent[]
   /** The pick a screen started with, or was last sent on, where no choice of a session was followed: home, an empty fork. */
   opened?: string
+  /** `chosen()` as a session's screen started; it stands for `pick` until a choice of the session is followed or sent on. */
+  first?: string
   /** Whether the screen was left with a pick made by hand that no prompt was sent on. */
   unsent?: boolean
   /** Deleted while on screen; its pick goes once the screen is left. */
@@ -95,6 +113,8 @@ type Adopted = {
 const HOME = "home"
 // Sessions whose pick is kept although nothing in it is unsent; reopened later, a session follows its own history again.
 const MAX_IDLE_PICKS = 100
+// Prompts on their way at once whose refusal still gives a pick made by hand its hold back.
+const MAX_SENT = 10
 const plain = (model: ModelRef): ModelRef => ({ providerID: model.providerID, modelID: model.modelID })
 const sameModel = (a: ModelRef, b: ModelRef) => a.providerID === b.providerID && a.modelID === b.modelID
 const pickKey = (agent: string | undefined, model: ModelRef | undefined, variant: string | undefined) =>
@@ -257,6 +277,11 @@ export const {
       const filePath = path.join(paths.state, "model.json")
       const state = {
         pending: false,
+      }
+
+      function recentsWith(model: { providerID: string; modelID: string }) {
+        const info = sync.data.provider.find((item) => item.id === model.providerID)?.models[model.modelID]
+        return recentModels(model, modelStore.recent, capturesOnly(info?.headers))
       }
 
       function save() {
@@ -457,7 +482,7 @@ export const {
           if (!a) return
           picked = true
           setModel(a.name, next)
-          setModelStore("recent", recentModels(next, modelStore.recent))
+          setModelStore("recent", recentsWith(next))
           save()
         },
         /** Whether a person chose the model since the last prompt, also the one it already was; asking clears it. */
@@ -481,7 +506,7 @@ export const {
             setModel(a.name, model)
             if (options?.picked) picked = true
             if (options?.recent) {
-              setModelStore("recent", recentModels(model, modelStore.recent))
+              setModelStore("recent", recentsWith(model))
               save()
             }
           })
@@ -745,7 +770,9 @@ export const {
 
     const written = () => JSON.stringify(unwrap(screen()))
     /** Whether the screen's pick was made there by hand and not sent yet. */
-    const unsent = (item: Adopted) => (item.known ? chosen() !== item.pick : written() !== item.opened)
+    const unsent = (item: Adopted) => (item.pick === undefined ? written() !== item.opened : chosen() !== item.pick)
+    /** Whether the pick of a session on screen is another one than it was last followed, sent on or opened with. */
+    const byHand = (item: Adopted) => chosen() !== (item.pick ?? item.first)
     adopted(HOME).opened = written()
 
     function forget(id: string) {
@@ -785,7 +812,10 @@ export const {
         if (left.deleted || (last === HOME && !left.unsent)) forget(last)
       })
       const item = adopted(next)
-      if (fresh) item.opened = written()
+      if (fresh) {
+        item.opened = written()
+        item.first = chosen()
+      }
       // The one opened last stands last, so the ones not opened for longest are dropped first.
       followed.delete(next)
       followed.set(next, item)
@@ -807,6 +837,14 @@ export const {
       return { agent: name, model: plain(current), variant: model.variant.submitted(), chosen: chosen(), screen: written() }
     }
 
+    /** A prompt goes out on the pick, which is the session's choice from then on. */
+    function sending(sessionID: string, as: string, draftID: string) {
+      const item = adopted(sessionID)
+      item.sent = [...(item.sent ?? []).slice(1 - MAX_SENT), { draftID, as, pick: item.pick, missed: item.missed }]
+      item.pick = as
+      item.missed = undefined
+    }
+
     /** The session a prompt from home starts gets the pick it was sent on, whatever is on screen by then. */
     function start(sessionID: string, sent: NonNullable<ReturnType<typeof capture>>, draftID: string) {
       const as = pickKey(sent.agent, sent.model, sent.variant)
@@ -814,7 +852,7 @@ export const {
         agent: sent.agent,
         on: { [sent.agent]: { model: plain(sent.model), variant: sent.variant ?? null } },
       })
-      followed.set(sessionID, { known: true, loaded: true, pick: as, sent: { draftID, as } })
+      followed.set(sessionID, { known: true, loaded: true, pick: as, sent: [{ draftID, as }] })
       // Sent, home's pick is not kept for the next visit, unless it was changed since.
       adopted(HOME).opened = sent.screen
     }
@@ -822,14 +860,16 @@ export const {
     /** A prompt that was not sent after all: a pick made by hand holds again, unless a change was followed since. */
     function unsend(draftID: string | undefined) {
       for (const item of followed.values()) {
-        const sent = item.sent
-        if (!sent || sent.draftID !== draftID || sent.as !== item.pick) continue
-        Object.assign(item, {
-          pick: sent.pick,
-          missed: item.missed ?? sent.missed,
-          sent: undefined,
-          unsent: sent.pick !== sent.as,
-        })
+        const index = item.sent?.findIndex((sent) => sent.draftID === draftID) ?? -1
+        const sent = item.sent?.[index]
+        if (!sent) continue
+        // Sent on since, the pick is the next prompt's to give back, should that one be refused too.
+        const next = item.sent?.[index + 1]
+        item.sent = item.sent?.flatMap((other) =>
+          other === sent ? [] : other === next && next.pick === sent.as ? [{ ...next, pick: sent.pick, missed: next.missed ?? sent.missed }] : [other],
+        )
+        if (next || sent.as !== item.pick) continue
+        Object.assign(item, { pick: sent.pick, missed: item.missed ?? sent.missed, unsent: sent.pick !== sent.as })
       }
     }
 
@@ -838,6 +878,8 @@ export const {
       agent,
       adopted,
       chosen,
+      byHand,
+      sending,
       enter,
       capture,
       start,

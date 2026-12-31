@@ -35,6 +35,8 @@ export type SessionReviewFilePreviewV2Props = {
   diff: ReviewDiff
   diffStyle: SessionReviewDiffStyle
   expandMode?: SessionReviewExpandMode
+  /** The full diff is still being fetched, so a missing patch does not mean it was left out. */
+  loading?: boolean
   readFile?: (path: string) => Promise<FileContent | undefined>
   onLineComment?: (comment: SessionReviewLineComment) => void
   onLineCommentUpdate?: (comment: SessionReviewCommentUpdate) => void
@@ -112,6 +114,7 @@ export function SessionReviewFilePreviewV2(props: SessionReviewFilePreviewV2Prop
     preloaded: "preloaded" in props.diff ? props.diff.preloaded : undefined,
   }))
   const diffCanRender = createMemo(() => view().additions !== 0 || view().deletions !== 0)
+  const omitted = () => view().omitted && !props.loading
   const mediaKind = createMemo(() => mediaKindFromPath(props.file))
   const comments = createMemo(() => (props.comments ?? []).filter((comment) => comment.file === props.file))
   const commentedLines = createMemo(() => comments().map((comment) => comment.selection))
@@ -225,7 +228,7 @@ export function SessionReviewFilePreviewV2(props: SessionReviewFilePreviewV2Prop
         additionLines: view().fileDiff.additionLines.length,
         deletionLines: view().fileDiff.deletionLines.length,
       })}
-      hunkSeparators={view().fileDiff.isPartial ? "simple" : "line-info-basic"}
+      hunkSeparators="line-info-basic"
       enableLineSelection={lineCommentsEnabled()}
       enableGutterUtility={lineCommentsEnabled()}
       onLineSelected={(range: SelectedLineRange | null) => {
@@ -275,11 +278,11 @@ export function SessionReviewFilePreviewV2(props: SessionReviewFilePreviewV2Prop
         data-slot="session-review-v2-diff-scroll"
       >
         <Show
-          when={(diffCanRender() && !view().omitted) || mediaKind()}
+          when={(diffCanRender() && !omitted()) || mediaKind()}
           fallback={
             <div data-slot="session-review-v2-empty">
               <span class="text-12-regular text-text-weak">
-                {i18n.t(view().omitted ? "ui.sessionReview.largeDiff.title" : "ui.fileMedia.binary.title")}
+                {i18n.t(omitted() ? "ui.sessionReview.largeDiff.title" : "ui.fileMedia.binary.title")}
               </span>
             </div>
           }

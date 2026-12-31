@@ -13,8 +13,8 @@ import { Config } from "@/config/config"
 import { Global } from "@opencode-ai/core/global"
 import { Info } from "@opencode-ai/schema/file-diff"
 import { makeSnapshotStore, type CohortStats } from "./cohort"
-import { expireRemoved, keepRemoved, type Item, type Undo } from "./removed"
-import { restoreFiles, revertFiles, type Earlier, type Kept, type Unfinished } from "./revert"
+import { expireRemoved, keepRemoved, parents, type Item, type Undo } from "./removed"
+import { kind as kindOf, restoreFiles, revertFiles, type Earlier, type Kept, type Unfinished } from "./revert"
 import { snapshotWriters } from "./writers"
 
 export const Patch = Schema.Struct({
@@ -40,8 +40,29 @@ const CleanupPlan = Schema.Struct({ failures: Schema.Number, next: Schema.Number
 const decodePlan = Schema.decodeUnknownOption(Schema.fromJsonString(CleanupPlan))
 const oversize = 50 * 1024 * 1024
 const contextLines = 3
-/** The patches of one diffFull result take at most this many bytes. A user message stores them, and so does its event. */
+const ignoreFile = ".gitignore"
+const isIgnoreFile = (file: string) => path.posix.basename(file) === ignoreFile
+/** Only the lines of a diff that name the files. In git's output every line of content starts with a sign or a space. */
+function withoutContent(diff: string) {
+  let content = false
+  return diff
+    .split("\n")
+    .filter((line) => {
+      if (line.startsWith("diff --git ")) content = false
+      if (line.startsWith("@@")) content = true
+      return !content
+    })
+    .map((line) => `${line}\n`)
+    .join("")
+}
+
+/** The patches of one diffFull result take at most this many stored bytes. A user message stores them, and so does its event. */
 export const maxPatchBytes = 1024 * 1024
+/** The bytes a patch takes in stored JSON, which writes every newline, tab, quote and backslash as two. */
+export const patchBytes = (patch: string) => Buffer.byteLength(JSON.stringify(patch)) - 2
+// jsdiff works on this thread, and its time grows with the square of the changed lines: rewriting 1,000 lines took
+// 0.3 s and 5,000 took 15 s. Git diffs a file with more changed lines than this, in a process the timeout can stop.
+const maxLineDiff = 500
 const topLimit = 10
 const core = ["-c", "core.longpaths=true", "-c", "core.symlinks=true"]
 const cfg = ["-c", "core.autocrlf=false", ...core]
@@ -83,7 +104,7 @@ export interface Undone {
   readonly kept: Kept[]
   /** The saved files, by what happened to them. */
   readonly undo?: { readonly id: string; readonly removed: number; readonly changed: number; readonly overwritten: number }
-  /** Set by `restore` when not every file is as in the snapshot now. */
+  /** Set when not every file was put back as in the snapshot: by `restore`, or for `previous` by `revert`. */
   readonly unfinished?: Unfinished
 }
 
@@ -201,8 +222,12 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
           }
         })
 
-        // The files git ignores, or undefined when git cannot tell.
-        const ignored = Effect.fnUntraced(function* (files: string[], opts?: Pick<GitOptions, "forceKillAfter">) {
+        // The files git ignores, by the ignore files in `folder`, or undefined when git cannot tell.
+        const ignored = Effect.fnUntraced(function* (
+          files: string[],
+          opts?: Pick<GitOptions, "forceKillAfter">,
+          folder = state.worktree,
+        ) {
           if (!files.length) return new Set<string>()
           // check-ignore treats a leading colon as pathspec magic but accepts and echoes a protective ./ prefix.
           const checkIgnorePaths = files.map((item) => (item.startsWith(":") ? `./${item}` : item))
@@ -212,14 +237,14 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
               "--git-dir",
               path.join(state.worktree, ".git"),
               "--work-tree",
-              state.worktree,
+              folder,
               "check-ignore",
               "--no-index",
               "--stdin",
               "-z",
             ],
             {
-              cwd: state.worktree,
+              cwd: folder,
               stdin: encodeNulTerminatedPaths(checkIgnorePaths),
               ...opts,
             },
@@ -230,6 +255,53 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
               .split("\0")
               .filter(Boolean)
               .map((item) => (item.startsWith("./:") ? item.slice(2) : item)),
+          )
+        })
+
+        // Git refuses all names when one lies behind a link. This one tells about the others then. It is for what is shown,
+        // not for what undo may delete.
+        const ignoredShown = Effect.fnUntraced(function* (files: string[], opts?: Pick<GitOptions, "forceKillAfter">) {
+          const all = yield* ignored(files, opts)
+          if (all) return all
+          const behind = new Set(yield* behindLinks(files))
+          return behind.size ? yield* ignored(files.filter((file) => !behind.has(file)), opts) : undefined
+        })
+
+        /**
+         * Those of the files that were ignored when the snapshot was taken, which has none of them. All of them when git
+         * cannot tell. A snapshot has its own ignore files, but not git's `info/exclude`, so that is taken as it is now.
+         */
+        const ignoredThen = Effect.fnUntraced(function* (
+          snapshot: string,
+          files: string[],
+          opts?: Pick<GitOptions, "forceKillAfter">,
+        ) {
+          if (!files.length) return new Set<string>()
+          const root = { cwd: state.worktree, ...opts }
+          const names = [ignoreFile, ...new Set(files.flatMap(parents).map((folder) => `${folder}/${ignoreFile}`))]
+          return yield* Effect.gen(function* () {
+            const folder = yield* fs.makeTempDirectoryScoped({ prefix: "opencode-ignore-" })
+            for (let from = 0; from < names.length; from += 100) {
+              // A folder's name can begin with a colon, which git otherwise takes for pathspec magic.
+              const tree = yield* git(
+                ["--literal-pathspecs", ...args(["ls-tree", "-z", snapshot, "--", ...names.slice(from, from + 100)])],
+                root,
+              )
+              if (tree.code !== 0) return
+              // Git follows no link in place of an ignore file.
+              for (const [, id, name] of tree.text.matchAll(/100\d+ blob ([\da-f]+)\t([^\0]+)/g)) {
+                const rules = yield* git(args(["cat-file", "blob", id]), root)
+                if (rules.code !== 0) return
+                yield* fs.writeWithDirs(path.join(folder, name), rules.stdout)
+              }
+            }
+            return yield* ignored(files, opts, folder)
+          }).pipe(
+            Effect.scoped,
+            Effect.catch((error) =>
+              Effect.logWarning("failed to read the ignore files of a snapshot", { error }).pipe(Effect.as(undefined)),
+            ),
+            Effect.map((found) => found ?? new Set(files)),
           )
         })
 
@@ -270,7 +342,7 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
         })
 
         const ignore = (files: string[], opts?: Pick<GitOptions, "forceKillAfter">) =>
-          ignored(files, opts).pipe(Effect.map((result) => result ?? new Set<string>()))
+          ignoredShown(files, opts).pipe(Effect.map((result) => result ?? new Set<string>()))
 
         const stage = Effect.fnUntraced(function* (files: string[], excludeConfig: string[]) {
           if (!files.length) return true
@@ -372,6 +444,47 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
           }
         })
 
+        // Once such a file shrinks, a patch lists it as new, and only this list tells undo that it may be older.
+        const oversizedFile = path.join(state.gitdir, "opencode-oversized")
+        const oversized = () =>
+          fs.readFileString(oversizedFile).pipe(
+            Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed("")),
+            Effect.map((text) => text.split("\0").filter(Boolean)),
+            Effect.orElseSucceed(() => undefined),
+          )
+        const recordOversized = Effect.fnUntraced(function* (files: string[]) {
+          const known = new Set(yield* oversized())
+          const added = files.filter((file) => !known.has(file))
+          if (!added.length) return
+          yield* fs
+            .writeFileString(oversizedFile, encodeNulTerminatedPaths(added), { flag: "a" })
+            .pipe(Effect.catch((error) => Effect.logWarning("failed to record files too large for a snapshot", { error })))
+        })
+
+        const unlist = Effect.fnUntraced(function* (stdin: Uint8Array) {
+          const dropped = yield* git([...cfg, ...args(["update-index", "--force-remove", "-z", "--stdin"])], {
+            cwd: state.worktree,
+            stdin,
+          })
+          if (dropped.code === 0) return true
+          yield* Effect.logWarning("failed to remove stale snapshot entries", {
+            exitCode: dropped.code,
+            stderr: dropped.stderr,
+          })
+          return false
+        })
+
+        /** Those of the files that have a link in place of a folder above them. */
+        const behindLinks = Effect.fnUntraced(function* (files: string[]) {
+          const above = new Map(files.map((file) => [file, parents(file)] as const))
+          const folders = Array.from(new Set(Array.from(above.values()).flat()))
+          const states = yield* Effect.forEach(folders, (folder) => kindOf(path.join(state.worktree, folder)), {
+            concurrency: 8,
+          })
+          const links = new Set(folders.filter((_, index) => states[index] === "symlink"))
+          return links.size ? files.filter((file) => above.get(file)!.some((folder) => links.has(folder))) : []
+        })
+
         const add = Effect.fnUntraced(function* () {
           const root = { cwd: state.worktree }
           const [excludePath, excludeFile] = yield* Effect.all(
@@ -438,19 +551,10 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
             { concurrency: 8 },
           )).filter((file) => file !== undefined)
           if (ignored.stdout.length || replaced.length) {
-            const dropped = yield* git([...cfg, ...args(["update-index", "--force-remove", "-z", "--stdin"])], {
-              ...root,
-              stdin: replaced.length
-                ? Buffer.concat([ignored.stdout, Buffer.from(encodeNulTerminatedPaths(replaced))])
-                : ignored.stdout,
-            })
-            if (dropped.code !== 0) {
-              yield* Effect.logWarning("failed to remove stale snapshot entries", {
-                exitCode: dropped.code,
-                stderr: dropped.stderr,
-              })
-              return
-            }
+            const stale = replaced.length
+              ? Buffer.concat([ignored.stdout, Buffer.from(encodeNulTerminatedPaths(replaced))])
+              : ignored.stdout
+            if (!(yield* unlist(stale))) return
             let count = 0
             for (const byte of ignored.stdout) if (byte === 0) count++
             yield* Effect.logInfo("removed stale snapshot entries", { ignored: count, replacedGitlinks: replaced.length })
@@ -482,7 +586,11 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
             return
           }
 
-          const tracked = diff.text.split("\0").filter(Boolean)
+          const changed = diff.text.split("\0").filter(Boolean)
+          // git refuses to add a path behind a link, and with it all others. The link itself is among the untracked files.
+          const behind = new Set(yield* behindLinks(changed))
+          if (behind.size && !(yield* unlist(Buffer.from(encodeNulTerminatedPaths(Array.from(behind)))))) return
+          const tracked = changed.filter((file) => !behind.has(file))
           const untracked = other.text.split("\0").filter(Boolean)
           const candidates = Array.from(new Set([...tracked, ...untracked]))
           const ignoredRemovals = ignored.text.split("\0").filter(Boolean)
@@ -505,7 +613,10 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
           const sizes = new Map(stats.map((item) => [item[0], item[1]] as const))
           const untrackedSet = new Set(untracked)
           const block = new Set(candidates.filter((item) => untrackedSet.has(item) && (sizes.get(item) ?? 0) > limit))
-          if (block.size) yield* sync(exclude, Array.from(block))
+          if (block.size) {
+            yield* sync(exclude, Array.from(block))
+            yield* recordOversized(Array.from(block))
+          }
           const skip = yield* unreadableNested(stats.filter((item) => item[2]).map((item) => item[0]))
           if (skip.size) {
             yield* Effect.logInfo("skipping nested repositories without a readable HEAD", { repos: Array.from(skip) })
@@ -874,8 +985,10 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
 
         const inStore = (options: string[], command: string[], stdin?: string) =>
           git([...options, ...core, ...args(command)], { cwd: state.worktree, stdin })
-        const different = () =>
-          git([...core, ...args(["diff-files", "--name-only", "-z", ignoreSubmodules, "--", "."])], { cwd: state.directory })
+        const different = (scope: "folder" | "worktree") =>
+          git([...core, ...args(["diff-files", "--name-only", "-z", ignoreSubmodules, "--", "."])], {
+            cwd: scope === "folder" ? state.directory : state.worktree,
+          })
 
         // When this fails, the record also names files that are still there, which does no harm.
         const undone = Effect.fnUntraced(function* (
@@ -910,6 +1023,7 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
           const { kept, used, unfinished } = yield* writeLocked(
             restoreFiles({
               worktree: state.worktree,
+              directory: state.directory,
               snapshot,
               patches,
               git: inStore,
@@ -930,6 +1044,7 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
           const copies = keepRemoved({ worktree: state.worktree, session })
           const input = {
             worktree: state.worktree,
+            directory: state.directory,
             patches,
             git: inStore,
             different,
@@ -938,17 +1053,20 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
           }
           const before = previous
             ? yield* writeLocked(restoreFiles({ ...input, ...previous }))
-            : { kept: [], used: new Set<Item>() }
+            : { kept: [], used: new Set<Item>(), unfinished: undefined }
           const { kept, used } = yield* writeLocked(
-            revertFiles({ ...input, earlier, ignored, indexed, excludesChanged }),
+            revertFiles({ ...input, earlier, ignored, indexed, oversized, excludesChanged }),
             { unsafeOnInterrupt: true },
           )
           const files = new Set(kept.map((item) => item.file))
-          return yield* undone(
-            copies,
-            [...before.kept.filter((item) => !files.has(item.file)), ...kept],
-            new Set([...before.used, ...used]),
-          )
+          return {
+            ...(yield* undone(
+              copies,
+              [...before.kept.filter((item) => !files.has(item.file)), ...kept],
+              new Set([...before.used, ...used]),
+            )),
+            unfinished: before.unfinished,
+          }
         })
 
         const diff = Effect.fnUntraced(function* (hash: string) {
@@ -959,19 +1077,52 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
               const gitlinks = yield* gitlinkTypeChanges(["--cached", hash], opts)
               if (!gitlinks) return ""
               const excluded = gitlinks.map((file) => `:(top,exclude,literal)${file}`)
-              const result = yield* git(
-                [...quote, ...args(["diff", "--cached", "--no-ext-diff", ignoreSubmodules, hash, "--", ".", ...excluded])],
-                opts,
-              )
-              if (result.code !== 0) {
+              const read = Effect.fnUntraced(function* (options: string[], files: string[]) {
+                const result = yield* git(
+                  [
+                    ...quote,
+                    ...args(["diff", "--cached", "--no-color", "--no-ext-diff", ignoreSubmodules, ...options, hash, "--", ...files]),
+                  ],
+                  opts,
+                )
+                if (result.code === 0) return result.text
                 yield* Effect.logWarning("failed to get diff", {
                   hash,
                   exitCode: result.code,
                   stderr: result.stderr,
                 })
-                return ""
-              }
-              return result.text.trim()
+              })
+              const listed = yield* read(["--name-status", "--no-renames", "-z"], [".", ...excluded])
+              if (!listed) return ""
+              // Each status and each name ends in NUL.
+              const entries = listed.split("\0")
+              const files = entries.filter((_, index) => index % 2 === 1)
+              // A file that git ignores by now, such as a kept .env, only looks deleted. Its content must not be shown.
+              // Where git cannot tell, it could be such a file.
+              const known = yield* ignoredShown(files)
+              // One that was ignored in the snapshot only looks new, for example when an undo takes back the rule.
+              const then = files.some(isIgnoreFile)
+                ? yield* ignoredThen(hash, files.filter((_, index) => entries[2 * index] === "A"))
+                : []
+              const hidden = known ? new Set([...known, ...then, ...(yield* behindLinks(files))]) : new Set(files)
+              if (!hidden.size) return ((yield* read([], [".", ...excluded])) ?? "").trim()
+              const parts: string[] = []
+              // The name of a file or link in place of a folder also stands for the files that were below it.
+              const folders = new Set(files.flatMap(parents))
+              for (const secret of [false, true])
+                for (const replaced of [false, true]) {
+                  const names = files.filter((file) => hidden.has(file) === secret && folders.has(file) === replaced)
+                  for (let from = 0; from < names.length; from += 100) {
+                    const chunk = names.slice(from, from + 100)
+                    const part = yield* read([], [
+                      ...chunk.map((file) => `:(top,literal)${file}`),
+                      ...(replaced ? chunk.map((file) => `:(top,exclude,literal)${file}/`) : []),
+                    ])
+                    if (part === undefined) return ""
+                    parts.push(secret ? withoutContent(part) : part)
+                  }
+                }
+              return parts.join("").trim()
             }),
           )
         })
@@ -1129,7 +1280,9 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
               const statuses = yield* git(
                 [
                   ...quote,
-                  ...args(["diff", "--no-ext-diff", ignoreSubmodules, "--name-status", "--no-renames", from, to, "--", "."]),
+                  ...args([
+                    "diff", "--no-ext-diff", ignoreSubmodules, "--name-status", "--no-renames", "-z", from, to, "--", ".",
+                  ]),
                 ],
                 opts,
               )
@@ -1141,21 +1294,22 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
                 return []
               }
 
-              for (const line of statuses.text.trim().split("\n")) {
-                if (!line) continue
-                const [code, file] = line.split("\t")
-                if (!code || !file) continue
-                status.set(file, code.startsWith("A") ? "added" : code.startsWith("D") ? "deleted" : "modified")
+              // With -z git leaves names unquoted, and each status and each name ends in NUL.
+              const entries = statuses.text.split("\0")
+              for (let i = 0; i + 1 < entries.length; i += 2) {
+                const code = entries[i]
+                status.set(entries[i + 1], code === "A" ? "added" : code === "D" ? "deleted" : "modified")
               }
 
-              const gitlinks = /^T\t/m.test(statuses.text) ? yield* gitlinkTypeChanges([from, to], opts) : []
+              const typeChanged = new Set(entries.filter((_, index) => index % 2 === 1 && entries[index - 1] === "T"))
+              const gitlinks = typeChanged.size ? yield* gitlinkTypeChanges([from, to], opts) : []
               if (!gitlinks) return []
               const excluded = gitlinks.map((file) => `:(top,exclude,literal)${file}`)
               const numstat = yield* git(
                 [
                   ...quote,
                   ...args([
-                    "diff", "--no-ext-diff", ignoreSubmodules, "--no-renames", "--numstat", from, to, "--", ".", ...excluded,
+                    "diff", "--no-ext-diff", ignoreSubmodules, "--no-renames", "--numstat", "-z", from, to, "--", ".", ...excluded,
                   ]),
                 ],
                 opts,
@@ -1169,11 +1323,11 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
               }
 
               const rows = numstat.text
-                .trim()
-                .split("\n")
+                .split("\0")
                 .filter(Boolean)
                 .flatMap((line) => {
-                  const [adds, dels, file] = line.split("\t")
+                  const [adds, dels, ...name] = line.split("\t")
+                  const file = name.join("\t")
                   if (!file) return []
                   const binary = adds === "-" && dels === "-"
                   const additions = binary ? 0 : parseInt(adds)
@@ -1196,32 +1350,85 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
                 rows.length = 0
                 rows.push(...filtered)
               }
+              // Only named, like a binary one, is a file that was ignored on the side that lacks it, and one behind a link, as
+              // git cannot tell whether it ignores that. With its counts, the web app would say that its diff is too large.
+              const only = (kind: Row["status"]) => rows.filter((row) => row.status === kind).map((row) => row.file)
+              const named = new Set([
+                ...(yield* behindLinks(rows.map((row) => row.file))),
+                ...([...status.keys()].some(isIgnoreFile)
+                  ? [
+                      ...(yield* ignoredThen(from, only("added"), diffProcessOptions)),
+                      ...(yield* ignoredThen(to, only("deleted"), diffProcessOptions)),
+                    ]
+                  : []),
+              ])
+              for (const row of rows) if (named.has(row.file)) Object.assign(row, { binary: true, additions: 0, deletions: 0 })
 
               const step = 100
               let left = maxPatchBytes
-              const patch = (row: Row, before: string, after: string) => {
+              // A changed line takes at least three stored bytes: its sign and an escaped newline.
+              const fits = (row: Row) => 3 * (row.additions + row.deletions) <= left
+              // A file that became a symlink, or the reverse, comes from git as two diffs, which one patch cannot hold. With
+              // one line on one side, jsdiff is fast.
+              const diffedByGit = (row: Row) =>
+                row.status === "modified" && !typeChanged.has(row.file) && row.additions + row.deletions > maxLineDiff
+              const gitHunks = Effect.fnUntraced(function* (row: Row) {
+                const diffed = yield* git(
+                  [
+                    ...quote,
+                    ...args([
+                      "diff", "--no-ext-diff", "--no-textconv", "--no-color", ignoreSubmodules, "--no-renames",
+                      `--unified=${contextLines}`, "--inter-hunk-context=0", from, to, "--", `:(top,literal)${row.file}`,
+                    ]),
+                  ],
+                  opts,
+                )
+                const start = diffed.text.indexOf("\n@@ ")
+                if (diffed.code === 0 && start !== -1)
+                  return diffed.text.slice(start + 1)
+                yield* Effect.logWarning("failed to diff a snapshot file", {
+                  file: row.file,
+                  exitCode: diffed.code,
+                  stderr: diffed.stderr,
+                })
+              })
+              const patch = Effect.fnUntraced(function* (row: Row, text: Effect.Success<ReturnType<typeof load>>) {
+                if (row.binary || !fits(row)) return ""
+                // Let other work and the timeout run between files.
+                yield* Effect.yieldNow
+                // A control character would break the header's lines; patch readers take a quoted name.
+                const name = /[\t\r\n]/.test(row.file) ? JSON.stringify(row.file) : row.file
                 // An empty header writes a tab after the file name. The web app takes a patch with it for the whole
                 // file, which only an added or deleted file's patch is.
                 const header = row.status === "modified" ? undefined : ""
-                const text = formatPatch(
-                  structuredPatch(row.file, row.file, before, after, header, header, { context: contextLines }),
-                )
-                const bytes = Buffer.byteLength(text)
+                const head = { oldFileName: name, newFileName: name, oldHeader: header, newHeader: header, hunks: [] }
+                const result = yield* Effect.gen(function* () {
+                  if (diffedByGit(row)) {
+                    const hunks = yield* gitHunks(row)
+                    return hunks && formatPatch(head) + hunks
+                  }
+                  const hit = text?.get(row.file) ?? { before: "", after: "" }
+                  const [before, after] = text ? [hit.before, hit.after] : yield* show(row)
+                  return formatPatch(
+                    structuredPatch(name, name, before, after, header, header, { context: contextLines }),
+                  )
+                })
+                // Its stored form is never smaller, and making that takes long for a huge line.
+                if (!result || Buffer.byteLength(result) > left) return ""
+                const bytes = patchBytes(result)
                 if (bytes > left) return ""
                 left -= bytes
-                return text
-              }
+                return result
+              })
 
               for (let i = 0; i < rows.length; i += step) {
                 const run = rows.slice(i, i + step)
-                const text = yield* load(run)
+                const text = yield* load(run.filter((row) => fits(row) && !diffedByGit(row)))
 
                 for (const row of run) {
-                  const hit = text?.get(row.file) ?? { before: "", after: "" }
-                  const [before, after] = row.binary ? ["", ""] : text ? [hit.before, hit.after] : yield* show(row)
                   result.push({
                     file: row.file,
-                    patch: row.binary ? "" : patch(row, before, after),
+                    patch: yield* patch(row, text),
                     additions: row.additions,
                     deletions: row.deletions,
                     status: row.status,

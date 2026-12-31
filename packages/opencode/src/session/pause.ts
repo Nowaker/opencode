@@ -128,9 +128,23 @@ export function handOver(pause: Info, by: Pick<Info, "at" | "source" | "reason" 
   }
 }
 
+/**
+ * `pause` once a person ended the turn it had stopped, whose prompt was `messageID`: it only holds the session now, and its
+ * end has nothing to go on with but held prompts and a refused one that was not part of that turn.
+ */
+export function withoutTurn(pause: Info, messageID: string): Info {
+  const { stoppedAt: _stoppedAt, cutTurn: _cutTurn, waiter: _waiter, error, ...rest } = pause
+  if (!error) return rest
+  const { retryMessageID, ...refusal } = error
+  return { ...rest, error: retryMessageID === messageID ? refusal : error }
+}
+
 function withoutRoute({ model: _model, ...refusal }: Refusal): Refusal {
   return refusal
 }
+
+/** What the model reads of a deferred call after a person stopped the turn. */
+export const STOPPED_CALL = "not run: the turn was stopped before this call started"
 
 /** A tool part the model asked for while its session was paused; it was never started. */
 export function isDeferred(part: { type: string; state?: { status: string; metadata?: Record<string, any> } }) {
@@ -192,6 +206,10 @@ export function parkReason(message: string, code: Refusal["code"] = REFUSAL_CODE
   }
   return `opencode paused this session because Meridian had no account that could run its step; it resumes once one can. ${message}`
 }
+
+/** No step fits the model any more, and every try at compacting the conversation failed. */
+export const COMPACTION_PARK_REASON =
+  "opencode paused this session because its conversation no longer fits the model and compacting it failed, also for its older part alone. Unpausing tries again. Switch to another model first if this one keeps failing, or undo the last prompt."
 
 /** An automatic switch to another provider stopped the step for `cause`. */
 export function switchParkReason(reason: string) {

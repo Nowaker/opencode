@@ -5,6 +5,7 @@ import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { serviceUse } from "@opencode-ai/core/effect/service-use"
 import path from "path"
 import { BackgroundJob } from "@/background/job"
+import { ShellJobRecord } from "@/tool/shell/job-record"
 import { Decimal } from "decimal.js"
 import type { ProviderMetadata, Usage } from "@opencode-ai/llm"
 import { InstallationVersion } from "@opencode-ai/core/installation/version"
@@ -50,6 +51,7 @@ import { Snapshot } from "@/snapshot"
 import { ProjectV2 } from "@opencode-ai/core/project"
 import { WorkspaceV2 } from "@opencode-ai/core/workspace"
 import { SessionID, MessageID, PartID } from "./schema"
+import { SessionTitle } from "./title"
 
 import type { Provider } from "@/provider/provider"
 import { Global } from "@opencode-ai/core/global"
@@ -90,6 +92,7 @@ export function fromRow(row: SessionRow): Info {
         partID: row.revert.partID ? PartID.make(row.revert.partID) : undefined,
         snapshot: row.revert.snapshot,
         diff: row.revert.diff,
+        kept: row.revert.kept?.map((id) => MessageID.make(id)),
       }
     : undefined
   return {
@@ -165,6 +168,7 @@ export function toRow(info: Info) {
           partID: info.revert.partID,
           snapshot: info.revert.snapshot,
           diff: info.revert.diff,
+          kept: info.revert.kept?.map((id) => SessionMessage.ID.make(id)),
         }
       : null,
     permission: info.permission,
@@ -203,6 +207,16 @@ function settlePart(part: SessionV1.Part, end: number): SessionV1.Part {
     return { ...part, time: { ...part.time, end } }
   return part
 }
+
+// Work the source session still has in the background reports its end there only. The answer the call got so far
+// promises that report, so without this the copy would wait for it.
+const disownBackgroundWork = Effect.fnUntraced(function* (background: BackgroundJob.Interface, part: SessionV1.Part) {
+  if (part.type !== "tool" || part.state.status !== "completed" || part.state.metadata.background !== true) return part
+  const id: unknown = part.state.metadata.jobId
+  if (typeof id !== "string" || (yield* background.get(id))?.status !== "running") return part
+  const output = `${part.state.output}\n\nThis session is a copy made while ${id} was running. It belongs to the original session, and only that one is told how it ends: do not wait for it here.`
+  return { ...part, state: { ...part.state, output } }
+})
 
 export function withoutRoutingJournals(metadata: Info["metadata"]) {
   if (!metadata) return undefined
@@ -289,6 +303,9 @@ const Revert = Schema.Struct({
   partID: optional(PartID),
   snapshot: optional(Schema.String),
   diff: optional(Schema.String),
+  kept: optional(Schema.Array(MessageID)).annotate({
+    description: "Messages stored since the revert that start no turn, such as notices. They are not part of it and stay",
+  }),
 })
 
 export const Model = Schema.Struct({
@@ -346,6 +363,9 @@ export const CreateInput = Schema.optional(
     metadata: Schema.optional(Metadata),
     permission: Schema.optional(PermissionV1.Ruleset),
     workspaceID: Schema.optional(WorkspaceV2.ID),
+    titleModel: Schema.optional(SessionTitle.ModelChoice).annotate({
+      description: "The model that writes this session's generated title instead of the configured one. Unused with a title",
+    }),
   }),
 )
 export type CreateInput = Types.DeepMutable<Schema.Schema.Type<typeof CreateInput>>
@@ -507,11 +527,13 @@ export const getUsage = (input: { model: Provider.Model; usage: Usage; metadata?
   const effectiveModelID =
     standard && (speed === "fast" ? input.model.id : speed === "standard" ? ModelV2.ID.make(standard.id) : undefined)
   const contextTokens = inputTokens
+  // The catalog repeats a model's own tier as `experimentalOver200K`, whatever size that one starts at, so those
+  // rates count only for a model without tiers.
   const costInfo =
     cost?.tiers
       ?.filter((item) => item.tier.type === "context" && contextTokens > item.tier.size)
       .sort((a, b) => b.tier.size - a.tier.size)[0] ??
-    (cost?.experimentalOver200K && contextTokens > 200_000 ? cost.experimentalOver200K : cost)
+    (!cost?.tiers?.length && cost?.experimentalOver200K && contextTokens > 200_000 ? cost.experimentalOver200K : cost)
   const totalNanoAiu = input.metadata?.["copilot"]?.["totalNanoAiu"]
   return {
     cost:
@@ -556,6 +578,7 @@ export interface Interface {
     metadata?: typeof Metadata.Type
     permission?: PermissionV1.Ruleset
     workspaceID?: WorkspaceV2.ID
+    titleModel?: SessionTitle.ModelChoice
   }) => Effect.Effect<Info, MachineProvenance.ExecutionError>
   readonly fork: (input: ForkInput) => Effect.Effect<Info, NotFound | MessageHistoryState.Error | MachineProvenance.ExecutionError>
   readonly touch: (sessionID: SessionID) => Effect.Effect<void, MachineProvenance.ExecutionError>
@@ -910,6 +933,7 @@ const layer: Layer.Layer<
         // A broken session can be removed without instance state; job cancellation must precede the SQL write lock.
         const hasInstance = yield* InstanceState.directory.pipe(Effect.as(true), Effect.catchCause(() => Effect.succeed(false)))
         if (hasInstance) yield* Effect.forEach(ids, (id) => cancelBackgroundJobs(background, id), { discard: true })
+        yield* ShellJobRecord.stopRemaining(ids)
 
         // Acquire the publication guards before SQLite. The bridge reuses them for every deletion event.
         const batch = DatabaseTransaction.batch(db, Effect.gen(function* () {
@@ -970,6 +994,9 @@ const layer: Layer.Layer<
           sessionID: part.sessionID,
           part: structuredClone(part),
           time: Date.now(),
+        }, {
+          // A read during the write may have put the old row back.
+          commit: () => DatabaseTransaction.afterCommit(Effect.sync(() => MessageV2.forgetPart(part.id))),
         })
         return part
       }).pipe(Effect.withSpan("Session.updatePart"))
@@ -1004,6 +1031,7 @@ const layer: Layer.Layer<
       metadata?: typeof Metadata.Type
       permission?: PermissionV1.Ruleset
       workspaceID?: WorkspaceV2.ID
+      titleModel?: SessionTitle.ModelChoice
     }) {
       const ctx = yield* InstanceState.context
       const workspace = yield* InstanceState.workspaceID
@@ -1014,7 +1042,8 @@ const layer: Layer.Layer<
         title: input?.title,
         agent: input?.agent,
         model: input?.model,
-        metadata: input?.metadata,
+        metadata:
+          input?.titleModel && !input.title ? SessionTitle.withChosenModel(input.metadata, input.titleModel) : input?.metadata,
         permission: input?.permission,
         workspaceID: input?.workspaceID ?? workspace,
       })
@@ -1093,7 +1122,7 @@ const layer: Layer.Layer<
 
         for (const part of msg.parts) {
           const p: SessionV1.Part = {
-            ...(settle ? settlePart(part, settledAt) : part),
+            ...(yield* disownBackgroundWork(background, settle ? settlePart(part, settledAt) : part)),
             id: PartID.ascending(),
             messageID: cloned.id,
             sessionID: session.id,
@@ -1185,6 +1214,31 @@ const layer: Layer.Layer<
 
     const setArchived = Effect.fn("Session.setArchived")(function* (input: { sessionID: SessionID; time?: number }) {
       yield* patch(input.sessionID, { time: { archived: input.time } }).pipe(Effect.orDie)
+      if (input.time === undefined) return
+      yield* stopKeptCommands(input.sessionID)
+    })
+
+    /** Background commands that may outlive their opencode would run on for an archived session, which nobody opens. */
+    const stopKeptCommands = Effect.fnUntraced(function* (sessionID: SessionID) {
+      const kept = new Set((yield* ShellJobRecord.list).map(({ info }) => info.id))
+      if (kept.size === 0) return
+      const ids = new Set<SessionID>()
+      const visit = (id: SessionID): Effect.Effect<void> =>
+        Effect.gen(function* () {
+          if (ids.has(id)) return
+          ids.add(id)
+          yield* Effect.forEach(yield* childRows(id), (row) => visit(row.id), { discard: true })
+        })
+      yield* visit(sessionID)
+      const hasInstance = yield* InstanceState.directory.pipe(Effect.as(true), Effect.catchCause(() => Effect.succeed(false)))
+      const jobs = hasInstance ? yield* background.list() : []
+      yield* Effect.forEach(
+        jobs.filter((job) => kept.has(job.id) && job.status === "running" && job.metadata?.background === true &&
+          ids.has(SessionID.make(String(job.metadata.parentSessionId)))),
+        (job) => background.cancel(job.id),
+        { concurrency: "unbounded", discard: true },
+      )
+      yield* ShellJobRecord.stopRemaining(ids)
     })
 
     const storeMetadata = (sessionID: SessionID, metadata: NonNullable<Info["metadata"]>) =>
@@ -1242,6 +1296,7 @@ const layer: Layer.Layer<
           yield* storeMetadata(input.sessionID, metadata)
           yield* publishPatch(input.sessionID, { metadata, time: { updated: Date.now() } })
         }),
+        DatabaseTransaction.boundedBatch,
       )
     })
 
@@ -1355,7 +1410,7 @@ const layer: Layer.Layer<
     ) {
       return yield* live.guard(
         sessionID,
-        DatabaseTransaction.batch(db, Effect.gen(function* () {
+        DatabaseTransaction.boundedBatch(db, Effect.gen(function* () {
           const session = yield* requireExecutionHome(sessionID)
           if (admit && !(yield* admit(session))) return false
           const stamp = MachineProvenance.execution(sessionID)

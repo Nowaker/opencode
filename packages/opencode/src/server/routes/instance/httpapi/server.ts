@@ -7,6 +7,7 @@ import * as Observability from "@opencode-ai/core/observability"
 import { Account } from "@/account/account"
 import { Agent } from "@/agent/agent"
 import { Auth } from "@/auth"
+import { BackgroundActivity } from "@/background/activity"
 import { BackgroundJob } from "@/background/job"
 import { Command } from "@/command"
 import { Config } from "@/config/config"
@@ -99,6 +100,7 @@ import { providerHandlers } from "./handlers/provider"
 import { ptyConnectHandlers, ptyHandlers } from "./handlers/pty"
 import { questionHandlers } from "./handlers/question"
 import { sessionHandlers } from "./handlers/session"
+import { sessionTitleHandlers } from "./handlers/session-title"
 import { syncHandlers } from "./handlers/sync"
 import { tuiHandlers } from "./handlers/tui"
 import { handlers } from "@opencode-ai/server/handlers"
@@ -168,6 +170,7 @@ const instanceApiRoutes = HttpApiBuilder.layer(InstanceHttpApi).pipe(
     permissionHandlers,
     providerHandlers,
     sessionHandlers,
+    sessionTitleHandlers,
     syncHandlers,
     tuiHandlers,
     workspaceHandlers,
@@ -253,6 +256,7 @@ const app = LayerNode.group([
   SessionStatus.node,
   SessionPause.node,
   BackgroundJob.node,
+  BackgroundActivity.node,
   RuntimeFlags.node,
   EventV2Bridge.node,
   LiveEvents.node,

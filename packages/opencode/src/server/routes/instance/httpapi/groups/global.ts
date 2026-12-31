@@ -35,6 +35,9 @@ const GlobalHealth = Schema.Struct({
   "session.unpause.archived-guard.v2": Schema.optionalKey(Schema.Literal(true)),
   "session.auto-switch.continues-after-tool-call.v1": Schema.optionalKey(Schema.Literal(true)),
   "session.pause.until.v1": Schema.optionalKey(Schema.Literal(true)),
+  "session.title.generate.v1": Schema.optionalKey(Schema.Literal(true)).annotate({
+    description: "Serves `/session-title/model` and `/session-title/generate`, and takes `titleModel` when a session is created",
+  }),
 })
 
 const SyncEventSchemas = EventManifest.Latest.values()

@@ -248,20 +248,29 @@ const refusedByFilter = { code: "cyber_policy", message: "flagged" }
 for (const event of [
   { type: "error", sequence_number: 500, error: { type: "invalid_request", ...refusedByFilter, param: null } },
   { type: "response.failed", sequence_number: 500, response: { id: "resp_500", status: "failed", error: refusedByFilter } },
-]) {
-  it.live(`sends a request ChatGPT's safety filter refused once, as ${event.type}`, () =>
+]) for (const begun of [false, true]) {
+  it.live(`sends a request ChatGPT's safety filter refused once, as ${event.type}${begun ? " after the reply has begun" : ""}`, () =>
     Effect.gen(function* () {
       let requests = 0
       const server = yield* serve((request) => {
         if (request.method === "GET") return Response.json({ data: [{ id: wireChatgpt }] })
         // Another try would end here at once.
         if (++requests > 1) return Response.json({ error: { message: "no second request" } }, { status: 400 })
-        return new Response(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`, { headers: { "content-type": "text/event-stream" } })
+        const item = { type: "message", id: "msg_begun", phase: "final_answer" }
+        const events = [
+          ...(begun ? [
+            { type: "response.created", response: { id: "resp_500", created_at: 1, model: wireChatgpt } },
+            { type: "response.output_item.added", output_index: 0, item },
+            { type: "response.output_text.delta", item_id: item.id, delta: "begun" },
+          ] : []),
+          event,
+        ]
+        return new Response(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } })
       })
       const { handle, result, errors } = yield* provideTmpdirInstance((dir) => attempt(dir, chatgpt), fixture(server.url, chatgpt))
       expect(requests).toBe(1)
       expect(result).toBe("stop")
-      expect(handle.message.error).toMatchObject({ name: "APIError", data: { isRetryable: false } })
+      expect(handle.message.error).toMatchObject({ name: "APIError", data: { message: "flagged", isRetryable: false } })
       expect(JSON.stringify(handle.message.error)).toContain("cyber_policy")
       expect(errors).toHaveLength(1)
     }),
@@ -641,6 +650,29 @@ function liveStage(requestID: string) {
 const projected = testEffect(LayerNode.compile(LayerNode.group([routes, SessionProjector.node]), [
   [RuntimeFlags.node, RuntimeFlags.layer({ experimentalEventSystem: true })],
 ]))
+
+for (const [name, header, comment, expected] of [
+  ["the header", "messages=2;of=9;tokens=70", undefined, { messages: 2, of: 9, tokens: 70 }],
+  ["the comment, which is final, over the header", "messages=2;of=9;tokens=70", "messages=5;of=9;tokens=90", { messages: 5, of: 9, tokens: 90 }],
+  ["the comment alone", undefined, "messages=5;of=9", { messages: 5, of: 9 }],
+  ["nothing when nothing was left out", undefined, undefined, undefined],
+] as const) projected.live(`a step keeps what Meridian left out of its history: ${name}`, () =>
+  Effect.gen(function* () {
+    const server = yield* serve((request) => new Response(
+      (comment ? `: meridian-history-omitted ${comment}\n\n` : "") + reply("answer"),
+      { headers: { ...sse(request.headers.get("x-request-id") ?? ""), ...(header && { "x-meridian-history-omitted": header }) } },
+    ))
+    yield* provideTmpdirInstance((dir) => Effect.gen(function* () {
+      const { handle, result } = yield* attempt(dir, claude)
+      expect(result).toBe("continue")
+      const stored = yield* Session.Service.use((sessions) => sessions.messages({ sessionID: handle.message.sessionID }))
+      const step = stored.find((message) => message.info.role === "assistant")?.info
+      expect(step?.role === "assistant" && step.historyOmitted).toEqual(expected)
+    }), fixture(server.url, claude)).pipe(
+      Effect.provideService(MeridianRouting.Trust, { claudeInferenceURL: new URL("/v1/messages", server.url).href }),
+    )
+  }),
+)
 
 projected.live("records Meridian's Server-Timing stages under the wait, and the request id never reaches model input", () =>
   Effect.gen(function* () {

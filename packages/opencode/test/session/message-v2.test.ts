@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { createXai } from "@ai-sdk/xai"
+import { Effect } from "effect"
 import { APICallError, generateText, type ModelMessage } from "ai"
 import { owedContinuation } from "../../src/session/compaction-continuation"
 import { MessageV2 } from "../../src/session/message-v2"
@@ -381,9 +382,14 @@ describe("session.message-v2.toModelMessage", () => {
           },
         ] as SessionV1.Part[],
       },
+      // The compaction's request is shown only with its summary.
+      {
+        info: { ...assistantInfo("m-summary", messageID), summary: true, finish: "stop" } as SessionV1.Assistant,
+        parts: [{ ...basePart("m-summary", "s1"), type: "text", text: "the summary" }] as SessionV1.Part[],
+      },
     ]
 
-    expect(await MessageV2.toModelMessages(input, model)).toStrictEqual([
+    expect((await MessageV2.toModelMessages(input, model)).slice(0, 1)).toStrictEqual([
       {
         role: "user",
         content: [
@@ -1448,6 +1454,23 @@ describe("session.message-v2.toModelMessage", () => {
       expect(messages).toEqual([])
     })
 
+    test("a summary is read once it has a finish, and never before, whatever it holds", async () => {
+      const read = async (info: Record<string, unknown>) =>
+        JSON.stringify(await MessageV2.toModelMessages([step([{ type: "text", text: "half a summary" }], { summary: true, error: undefined, ...info })], model))
+      expect(await read({ finish: undefined })).toBe("[]")
+      expect(await read({ finish: "unknown" })).toContain("half a summary")
+    })
+
+    test("a compaction's request is read only with its finished summary", async () => {
+      const request = { info: userInfo("m-user"), parts: [{ ...basePart("m-user", "c1"), type: "compaction", auto: true }] } as SessionV1.WithParts
+      const summary = (info: Record<string, unknown>) => step([{ type: "text", text: "a summary" }], { summary: true, error: undefined, ...info })
+      const read = async (...answers: SessionV1.WithParts[]) => JSON.stringify(await MessageV2.toModelMessages([request, ...answers], model))
+      expect(await read()).toBe("[]")
+      expect(await read(summary({ finish: undefined }))).toBe("[]")
+      expect(await read(summary({ error: failed, finish: "error" }), summary({ finish: undefined }))).toBe("[]")
+      expect(await read(summary({ id: "m-unfinished", finish: undefined }), summary({ finish: "stop" }))).toContain("What did we do so far?")
+    })
+
     test("stays out as a failed compaction, whatever it holds", async () => {
       expect(await MessageV2.toModelMessages([step([completed], { summary: true })], model)).toEqual([])
     })
@@ -1906,6 +1929,27 @@ describe("session.message-v2.toModelMessage", () => {
   })
 })
 
+describe("session.message-v2.interruptedCall", () => {
+  const cutOff = (tool: string, jobId: string) => {
+    const part = {
+      id: "prt_cut",
+      sessionID: "ses_cut",
+      messageID: "msg_cut",
+      type: "tool",
+      callID: "call_cut",
+      tool,
+      state: { status: "running", input: {}, metadata: { background: true, jobId }, time: { start: 0 } },
+    } as unknown as SessionV1.ToolPart
+    return Effect.runSync(MessageV2.interruptedCall(part))
+  }
+
+  test("a moved command or call goes on, while a promoted subagent has ended with the turn", () => {
+    expect(cutOff("bash", "bash_1")).toContain("still running in the background as bash_1")
+    expect(cutOff("task", "job_1")).toContain("still running in the background as job_1")
+    expect(cutOff("task", "ses_child")).toBe(MessageV2.INTERRUPTED_CALL)
+  })
+})
+
 describe("session.message-v2.boundImages", () => {
   const image = (mib: number, filename: string): ModelMessage => ({
     role: "user",
@@ -2034,21 +2078,21 @@ describe("session.message-v2.boundImages", () => {
 
 describe("session.message-v2.fromError", () => {
   test("serializes context_length_exceeded as ContextOverflowError", () => {
-    const input = {
-      type: "error",
-      error: {
-        code: "context_length_exceeded",
-      },
-    }
-    const result = MessageV2.fromError(input, { providerID })
+    const error = { code: "context_length_exceeded" }
+    for (const input of [
+      { type: "error", error },
+      { type: "response.failed", response: { status: "failed", error } },
+    ]) {
+      const result = MessageV2.fromError(input, { providerID })
 
-    expect(result).toStrictEqual({
-      name: "ContextOverflowError",
-      data: {
-        message: "Input exceeds context window of this model",
-        responseBody: JSON.stringify(input),
-      },
-    })
+      expect(result).toStrictEqual({
+        name: "ContextOverflowError",
+        data: {
+          message: "Input exceeds context window of this model",
+          responseBody: JSON.stringify(input),
+        },
+      })
+    }
   })
 
   test("serializes response error codes", () => {
@@ -2072,23 +2116,25 @@ describe("session.message-v2.fromError", () => {
     ]
 
     cases.forEach((item) => {
-      const input = {
-        type: "error",
-        error: {
-          code: item.code,
-          message: item.code === "invalid_prompt" || item.code === "cyber_policy" ? item.message : undefined,
-        },
+      const error = {
+        code: item.code,
+        message: item.code === "invalid_prompt" || item.code === "cyber_policy" ? item.message : undefined,
       }
-      const result = MessageV2.fromError(input, { providerID })
+      for (const input of [
+        { type: "error", error },
+        { type: "response.failed", response: { status: "failed", error } },
+      ]) {
+        const result = MessageV2.fromError(input, { providerID })
 
-      expect(result).toStrictEqual({
-        name: "APIError",
-        data: {
-          message: item.message,
-          isRetryable: false,
-          responseBody: JSON.stringify(input),
-        },
-      })
+        expect(result).toStrictEqual({
+          name: "APIError",
+          data: {
+            message: item.message,
+            isRetryable: false,
+            responseBody: JSON.stringify(input),
+          },
+        })
+      }
     })
   })
 
@@ -2114,6 +2160,26 @@ describe("session.message-v2.fromError", () => {
         responseBody: JSON.stringify(body),
       },
     })
+  })
+
+  test("detects context overflow by the code in either event of the Responses API, whatever the sentence", () => {
+    const error = { code: "context_length_exceeded", message: "Too much." }
+    for (const event of [
+      { type: "error", error },
+      { type: "response.failed", response: { error } },
+    ]) {
+      const result = MessageV2.fromError(
+        new APICallError({
+          message: error.message,
+          url: "https://example.com",
+          requestBodyValues: {},
+          statusCode: 400,
+          responseBody: JSON.stringify(event),
+        }),
+        { providerID },
+      )
+      expect(SessionV1.ContextOverflowError.isInstance(result)).toBe(true)
+    }
   })
 
   test("detects context overflow from APICallError provider messages", () => {

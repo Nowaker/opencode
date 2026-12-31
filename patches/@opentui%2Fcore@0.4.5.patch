@@ -351,9 +351,18 @@ index 701d70dea2174e98ab56f4d614e678e868561479..55beab812aaef643cc1c97e9bee98852
      this.guard();
      this.lib.textBufferSetDefaultFg(this.bufferPtr, fg2);
 diff --git a/chunk-bun-tkm837n2.js b/chunk-bun-tkm837n2.js
-index e5e5874f758a2e8c622ca8e9301f20c60c245546..f740cd66819fa5dd6a378d095a7aff3d75375687 100644
+index e5e5874f758a2e8c622ca8e9301f20c60c245546..4a90b6c560517b8cd02a78348fdd7e5704876e11 100644
 --- a/chunk-bun-tkm837n2.js
 +++ b/chunk-bun-tkm837n2.js
+@@ -556,7 +556,7 @@ class Renderable extends BaseRenderable {
+   }
+   ensureZIndexSorted() {
+     if (this.needsZIndexSort) {
+-      this._childrenInZIndexOrder.sort((a, b) => a.zIndex > b.zIndex ? 1 : a.zIndex < b.zIndex ? -1 : 0);
++      this._childrenInZIndexOrder.sort((a, b) => (a.zIndex ?? 0) - (b.zIndex ?? 0));
+       this.needsZIndexSort = false;
+     }
+   }
 @@ -1258,7 +1258,7 @@ class Renderable extends BaseRenderable {
    destroySelf() {}
    processMouseEvent(event) {
@@ -531,15 +540,16 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..f740cd66819fa5dd6a378d095a7aff3d
    _screenMode = "alternate-screen";
    _footerHeight = DEFAULT_FOOTER_HEIGHT;
    _externalOutputMode = "passthrough";
-@@ -7063,6 +7119,7 @@ class CliRenderer extends EventEmitter5 {
+@@ -7063,6 +7119,8 @@ class CliRenderer extends EventEmitter5 {
    _onDestroy;
    themeModeState;
    _terminalFocusState = null;
++  heldMouseEvents = [];
 +  unfocusedFps;
    sequenceHandlers = [];
    prependedInputHandlers = [];
    shouldRestoreModesOnNextFocus = false;
-@@ -7136,6 +7193,7 @@ Captured external output:
+@@ -7136,6 +7194,7 @@ Captured external output:
      super();
      this.stdin = stdin;
      this.stdout = stdout;
@@ -547,7 +557,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..f740cd66819fa5dd6a378d095a7aff3d
      this._usesProcessStdout = stdout === process.stdout;
      this.realStdoutWrite = stdout.write;
      const lib = resolveRenderLib();
-@@ -7205,7 +7263,15 @@ Captured external output:
+@@ -7205,7 +7264,15 @@ Captured external output:
      this.rendererPtr = rendererPtr;
      this.clearOnShutdown = config.clearOnShutdown ?? true;
      this.lib.setClearOnShutdown(this.rendererPtr, this.clearOnShutdown);
@@ -564,7 +574,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..f740cd66819fa5dd6a378d095a7aff3d
      for (const key of forwardEnvKeys) {
        const value = process.env[key];
        if (value === undefined)
-@@ -7250,6 +7316,7 @@ Captured external output:
+@@ -7250,6 +7317,7 @@ Captured external output:
      this.enableMouseMovement = config.enableMouseMovement ?? true;
      this._useMouse = config.useMouse ?? true;
      this.autoFocus = config.autoFocus ?? true;
@@ -572,7 +582,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..f740cd66819fa5dd6a378d095a7aff3d
      this.nextRenderBuffer = this.lib.getNextBuffer(this.rendererPtr);
      this.currentRenderBuffer = this.lib.getCurrentBuffer(this.rendererPtr);
      this.postProcessFns = config.postProcessFns || [];
-@@ -7519,7 +7586,11 @@ Captured external output:
+@@ -7519,7 +7587,11 @@ Captured external output:
        return;
      }
      if (this._isRunning) {
@@ -585,7 +595,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..f740cd66819fa5dd6a378d095a7aff3d
          this.scheduleRenderTimer();
        }
        return;
-@@ -7622,6 +7693,14 @@ Captured external output:
+@@ -7622,6 +7694,14 @@ Captured external output:
    get targetFps() {
      return this._targetFps;
    }
@@ -600,7 +610,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..f740cd66819fa5dd6a378d095a7aff3d
    set targetFps(targetFps) {
      this._targetFps = targetFps;
      this.targetFrameTime = 1000 / this._targetFps;
-@@ -8654,6 +8733,8 @@ Captured external output:
+@@ -8654,6 +8734,8 @@ Captured external output:
        startupCursorCprActive
      });
      this.lib.setupTerminal(this.rendererPtr, this._screenMode === "alternate-screen");
@@ -609,7 +619,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..f740cd66819fa5dd6a378d095a7aff3d
      this._capabilities = this.lib.getTerminalCapabilities(this.rendererPtr);
      if (this.debugOverlay.enabled) {
        this.lib.setDebugOverlay(this.rendererPtr, true, this.debugOverlay.corner);
-@@ -8775,16 +8856,33 @@ Captured external output:
+@@ -8775,16 +8857,34 @@ Captured external output:
      if (sequence === "\x1B[I") {
        if (this.shouldRestoreModesOnNextFocus) {
          this.lib.restoreTerminalModes(this.rendererPtr);
@@ -638,12 +648,67 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..f740cd66819fa5dd6a378d095a7aff3d
 +        this.pointerGesture.selectionCancelled = !!this.pendingSelection || !!this.currentSelection?.isDragging;
 +      }
 +      this.pendingSelection = null;
++      this.heldMouseEvents = [];
 +      if (this.currentSelection?.isDragging)
 +        this.clearSelection();
        if (this._terminalFocusState !== false) {
          this._terminalFocusState = false;
          this.emit("blur" /* BLUR */);
-@@ -8926,16 +9024,49 @@ Captured external output:
+@@ -8823,7 +8923,7 @@ Captured external output:
+         this._keyHandler.processParsedKey(event.key);
+         return;
+       case "mouse":
+-        if (this._useMouse && this.processSingleMouseEvent(event.event)) {
++        if (this._useMouse && (this.holdMouseEvent(event.event) || this.processSingleMouseEvent(event.event))) {
+           return;
+         }
+         this.dispatchSequenceHandlers(event.raw);
+@@ -8897,6 +8997,44 @@ Captured external output:
+     }
+     return event;
+   }
++  // An update that rebuilds a row removes the old one at once, while the screen and the hit grid keep it until the next
++  // frame. A mouse event on it waits for that frame, and those after it wait behind it; it went to nothing otherwise.
++  hitsRemovedRenderable(mouseEvent) {
++    const id = this.hitTest(mouseEvent.x, mouseEvent.y - this.renderOffset);
++    if (id === 0)
++      return false;
++    let target = Renderable.renderablesByNumber.get(id);
++    while (target && target !== this.root)
++      target = target.parent;
++    return !target;
++  }
++  holdMouseEvent(mouseEvent) {
++    if (this.heldMouseEvents.length === 0 && !this.hitsRemovedRenderable(mouseEvent))
++      return false;
++    this.heldMouseEvents.push(mouseEvent);
++    this.requestRender();
++    return true;
++  }
++  releaseHeldMouseEvents() {
++    const held = this.heldMouseEvents;
++    this.heldMouseEvents = [];
++    // The first one always goes out, so a row rebuilt on every frame cannot hold them for good.
++    for (let index = 0; index < held.length && !this._isDestroyed; index++) {
++      if (index > 0 && this.hitsRemovedRenderable(held[index])) {
++        this.heldMouseEvents = held.slice(index);
++        this.requestRender();
++        return;
++      }
++      if (!this._useMouse)
++        continue;
++      // This runs inside the frame: a handler that throws must not end it, nor lose the events behind.
++      try {
++        this.processSingleMouseEvent(held[index]);
++      } catch (error) {
++        console.error("Error in mouse handler:", error);
++      }
++    }
++  }
+   processSingleMouseEvent(mouseEvent) {
+     if (this._splitHeight > 0) {
+       if (mouseEvent.y < this.renderOffset) {
+@@ -8926,16 +9064,49 @@ Captured external output:
          const event2 = new MouseEvent(scrollTarget, mouseEvent);
          scrollTarget.processMouseEvent(event2);
        }
@@ -693,7 +758,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..f740cd66819fa5dd6a378d095a7aff3d
          this.dispatchMouseEvent(maybeRenderable, mouseEvent);
          return true;
        }
-@@ -8951,11 +9082,18 @@ Captured external output:
+@@ -8951,11 +9122,18 @@ Captured external output:
        }
        return true;
      }
@@ -714,7 +779,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..f740cd66819fa5dd6a378d095a7aff3d
          });
          maybeRenderable.processMouseEvent(event2);
        }
-@@ -8964,6 +9102,11 @@ Captured external output:
+@@ -8964,6 +9142,11 @@ Captured external output:
      }
      if (mouseEvent.type === "down" && mouseEvent.button === 0 /* LEFT */ && this.currentSelection) {
        if (mouseEvent.modifiers.ctrl) {
@@ -726,7 +791,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..f740cd66819fa5dd6a378d095a7aff3d
          this.currentSelection.isDragging = true;
          this.updateSelection(maybeRenderable, mouseEvent.x, mouseEvent.y);
          return true;
-@@ -9014,7 +9157,7 @@ Captured external output:
+@@ -9014,7 +9197,7 @@ Captured external output:
      }
      let event;
      if (maybeRenderable) {
@@ -735,7 +800,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..f740cd66819fa5dd6a378d095a7aff3d
          this.setCapturedRenderable(maybeRenderable);
        } else {
          this.setCapturedRenderable(undefined);
-@@ -9027,6 +9170,9 @@ Captured external output:
+@@ -9027,6 +9210,9 @@ Captured external output:
      if (!event?.defaultPrevented && mouseEvent.type === "down" && this.currentSelection) {
        this.clearSelection();
      }
@@ -745,7 +810,15 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..f740cd66819fa5dd6a378d095a7aff3d
      return true;
    }
    recheckHoverState() {
-@@ -9338,6 +9484,8 @@ Captured external output:
+@@ -9327,6 +9513,7 @@ Captured external output:
+     }
+     this._suspendedMouseEnabled = this._useMouse;
+     this.disableMouse();
++    this.heldMouseEvents = [];
+     this.removeExitListeners();
+     this.waitingForPixelResolution = false;
+     this.updateStdinParserProtocolContext({
+@@ -9338,6 +9525,8 @@ Captured external output:
      this.stdinParser?.reset();
      this.stdin.removeListener("data", this.stdinListener);
      this.themeModeState.cancelRefresh();
@@ -754,7 +827,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..f740cd66819fa5dd6a378d095a7aff3d
      this.lib.suspendRenderer(this.rendererPtr);
      if (this.stdin.setRawMode) {
        this.stdin.setRawMode(false);
-@@ -9364,6 +9512,8 @@ Captured external output:
+@@ -9364,6 +9553,8 @@ Captured external output:
        this.lib.resumeRenderer(this.rendererPtr);
      }
      this.suspendedNonAltSurfacePreserved = false;
@@ -763,7 +836,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..f740cd66819fa5dd6a378d095a7aff3d
      this.flushPendingSplitOutputBeforeTransition(false, { allowSuspended: true, allowPassthrough: true });
      if (this._screenMode === "split-footer" && this._splitHeight > 0) {
        this.syncSplitFooterState();
-@@ -9425,6 +9575,8 @@ Captured external output:
+@@ -9425,6 +9616,8 @@ Captured external output:
      if (this._destroyCleanupPrepared)
        return;
      this._destroyCleanupPrepared = true;
@@ -772,7 +845,16 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..f740cd66819fa5dd6a378d095a7aff3d
      if (this._usesProcessStdout) {
        process.removeListener("SIGWINCH", this.sigwinchHandler);
      }
-@@ -9650,7 +9802,7 @@ Captured external output:
+@@ -9639,6 +9832,8 @@ Captured external output:
+           if (this._useMouse && this.lib.getHitGridDirty(this.rendererPtr)) {
+             this.recheckHoverState();
+           }
++          if (this.heldMouseEvents.length > 0)
++            this.releaseHeldMouseEvents();
+           const overallFrameTime = performance.now() - overallStart;
+           this.lib.updateStats(this.rendererPtr, overallFrameTime, this.renderStats.fps, this.renderStats.frameCallbackTime);
+           if (this.listenerCount("frame" /* FRAME */) > 0) {
+@@ -9650,7 +9845,7 @@ Captured external output:
              this.collectStatSample(overallFrameTime);
            }
            if (this._isRunning || this.immediateRerenderRequested) {
@@ -781,7 +863,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..f740cd66819fa5dd6a378d095a7aff3d
              const delay = Math.max(1, targetFrameTime - Math.floor(overallFrameTime));
              this.immediateRerenderRequested = false;
              this.renderTimeout = this.clock.setTimeout(() => {
-@@ -9664,7 +9816,7 @@ Captured external output:
+@@ -9664,7 +9859,7 @@ Captured external output:
          } else if (nativeStatus === "blocked") {
            const overallFrameTime = performance.now() - overallStart;
            if (this._isRunning || this.immediateRerenderRequested) {
@@ -790,7 +872,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..f740cd66819fa5dd6a378d095a7aff3d
              const delay = Math.max(1, targetFrameTime - Math.floor(overallFrameTime));
              this.immediateRerenderRequested = false;
              this.renderTimeout = this.clock.setTimeout(() => {
-@@ -9792,6 +9944,9 @@ Captured external output:
+@@ -9792,6 +9987,9 @@ Captured external output:
    startSelection(renderable, x, y) {
      if (!renderable.selectable)
        return;
@@ -800,7 +882,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..f740cd66819fa5dd6a378d095a7aff3d
      this.clearSelection();
      this.selectionContainers.push(renderable.parent || this.root);
      this.currentSelection = new Selection(renderable, { x, y }, { x, y });
-@@ -9808,8 +9963,11 @@ Captured external output:
+@@ -9808,8 +10006,11 @@ Captured external output:
        if (this.selectionContainers.length > 0) {
          const currentContainer = this.selectionContainers[this.selectionContainers.length - 1];
          if (!currentRenderable || !this.isWithinContainer(currentRenderable, currentContainer)) {
@@ -814,7 +896,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..f740cd66819fa5dd6a378d095a7aff3d
          } else if (currentRenderable && this.selectionContainers.length > 1) {
            let containerIndex = this.selectionContainers.indexOf(currentRenderable);
            if (containerIndex === -1) {
-@@ -9824,6 +9982,10 @@ Captured external output:
+@@ -9824,6 +10025,10 @@ Captured external output:
        this.notifySelectablesOfSelectionChange();
      }
    }
@@ -825,7 +907,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..f740cd66819fa5dd6a378d095a7aff3d
    requestSelectionUpdate() {
      if (this.currentSelection?.isDragging) {
        const pointer = this._latestPointer;
-@@ -9832,6 +9994,17 @@ Captured external output:
+@@ -9832,6 +10037,17 @@ Captured external output:
        this.updateSelection(maybeRenderable, pointer.x, pointer.y);
      }
    }
@@ -844,9 +926,18 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..f740cd66819fa5dd6a378d095a7aff3d
      let current = renderable;
      while (current) {
 diff --git a/chunk-node-51kpf0mz.js b/chunk-node-51kpf0mz.js
-index 4a2cb78c73179cc55c06dad549345a3145680120..61a7033b1a88c3491b290b46a962819dc3a7cf96 100644
+index 4a2cb78c73179cc55c06dad549345a3145680120..bedcb69c7ea35fad7183ceeb9acf946f25dbaa0c 100644
 --- a/chunk-node-51kpf0mz.js
 +++ b/chunk-node-51kpf0mz.js
+@@ -555,7 +555,7 @@ class Renderable extends BaseRenderable {
+   }
+   ensureZIndexSorted() {
+     if (this.needsZIndexSort) {
+-      this._childrenInZIndexOrder.sort((a, b) => a.zIndex > b.zIndex ? 1 : a.zIndex < b.zIndex ? -1 : 0);
++      this._childrenInZIndexOrder.sort((a, b) => (a.zIndex ?? 0) - (b.zIndex ?? 0));
+       this.needsZIndexSort = false;
+     }
+   }
 @@ -1257,7 +1257,7 @@ class Renderable extends BaseRenderable {
    destroySelf() {}
    processMouseEvent(event) {
@@ -897,15 +988,16 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..61a7033b1a88c3491b290b46a962819d
    _screenMode = "alternate-screen";
    _footerHeight = DEFAULT_FOOTER_HEIGHT;
    _externalOutputMode = "passthrough";
-@@ -7062,6 +7075,7 @@ class CliRenderer extends EventEmitter5 {
+@@ -7062,6 +7075,8 @@ class CliRenderer extends EventEmitter5 {
    _onDestroy;
    themeModeState;
    _terminalFocusState = null;
++  heldMouseEvents = [];
 +  unfocusedFps;
    sequenceHandlers = [];
    prependedInputHandlers = [];
    shouldRestoreModesOnNextFocus = false;
-@@ -7135,6 +7149,7 @@ Captured external output:
+@@ -7135,6 +7150,7 @@ Captured external output:
      super();
      this.stdin = stdin;
      this.stdout = stdout;
@@ -913,7 +1005,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..61a7033b1a88c3491b290b46a962819d
      this._usesProcessStdout = stdout === process.stdout;
      this.realStdoutWrite = stdout.write;
      const lib = resolveRenderLib();
-@@ -7204,7 +7219,15 @@ Captured external output:
+@@ -7204,7 +7220,15 @@ Captured external output:
      this.rendererPtr = rendererPtr;
      this.clearOnShutdown = config.clearOnShutdown ?? true;
      this.lib.setClearOnShutdown(this.rendererPtr, this.clearOnShutdown);
@@ -930,7 +1022,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..61a7033b1a88c3491b290b46a962819d
      for (const key of forwardEnvKeys) {
        const value = process.env[key];
        if (value === undefined)
-@@ -7249,6 +7272,7 @@ Captured external output:
+@@ -7249,6 +7273,7 @@ Captured external output:
      this.enableMouseMovement = config.enableMouseMovement ?? true;
      this._useMouse = config.useMouse ?? true;
      this.autoFocus = config.autoFocus ?? true;
@@ -938,7 +1030,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..61a7033b1a88c3491b290b46a962819d
      this.nextRenderBuffer = this.lib.getNextBuffer(this.rendererPtr);
      this.currentRenderBuffer = this.lib.getCurrentBuffer(this.rendererPtr);
      this.postProcessFns = config.postProcessFns || [];
-@@ -7518,7 +7542,11 @@ Captured external output:
+@@ -7518,7 +7543,11 @@ Captured external output:
        return;
      }
      if (this._isRunning) {
@@ -951,7 +1043,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..61a7033b1a88c3491b290b46a962819d
          this.scheduleRenderTimer();
        }
        return;
-@@ -7621,6 +7649,14 @@ Captured external output:
+@@ -7621,6 +7650,14 @@ Captured external output:
    get targetFps() {
      return this._targetFps;
    }
@@ -966,7 +1058,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..61a7033b1a88c3491b290b46a962819d
    set targetFps(targetFps) {
      this._targetFps = targetFps;
      this.targetFrameTime = 1000 / this._targetFps;
-@@ -8653,6 +8689,8 @@ Captured external output:
+@@ -8653,6 +8690,8 @@ Captured external output:
        startupCursorCprActive
      });
      this.lib.setupTerminal(this.rendererPtr, this._screenMode === "alternate-screen");
@@ -975,7 +1067,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..61a7033b1a88c3491b290b46a962819d
      this._capabilities = this.lib.getTerminalCapabilities(this.rendererPtr);
      if (this.debugOverlay.enabled) {
        this.lib.setDebugOverlay(this.rendererPtr, true, this.debugOverlay.corner);
-@@ -8774,16 +8812,33 @@ Captured external output:
+@@ -8774,16 +8813,34 @@ Captured external output:
      if (sequence === "\x1B[I") {
        if (this.shouldRestoreModesOnNextFocus) {
          this.lib.restoreTerminalModes(this.rendererPtr);
@@ -1004,12 +1096,67 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..61a7033b1a88c3491b290b46a962819d
 +        this.pointerGesture.selectionCancelled = !!this.pendingSelection || !!this.currentSelection?.isDragging;
 +      }
 +      this.pendingSelection = null;
++      this.heldMouseEvents = [];
 +      if (this.currentSelection?.isDragging)
 +        this.clearSelection();
        if (this._terminalFocusState !== false) {
          this._terminalFocusState = false;
          this.emit("blur" /* BLUR */);
-@@ -8925,16 +8980,49 @@ Captured external output:
+@@ -8822,7 +8879,7 @@ Captured external output:
+         this._keyHandler.processParsedKey(event.key);
+         return;
+       case "mouse":
+-        if (this._useMouse && this.processSingleMouseEvent(event.event)) {
++        if (this._useMouse && (this.holdMouseEvent(event.event) || this.processSingleMouseEvent(event.event))) {
+           return;
+         }
+         this.dispatchSequenceHandlers(event.raw);
+@@ -8896,6 +8953,44 @@ Captured external output:
+     }
+     return event;
+   }
++  // An update that rebuilds a row removes the old one at once, while the screen and the hit grid keep it until the next
++  // frame. A mouse event on it waits for that frame, and those after it wait behind it; it went to nothing otherwise.
++  hitsRemovedRenderable(mouseEvent) {
++    const id = this.hitTest(mouseEvent.x, mouseEvent.y - this.renderOffset);
++    if (id === 0)
++      return false;
++    let target = Renderable.renderablesByNumber.get(id);
++    while (target && target !== this.root)
++      target = target.parent;
++    return !target;
++  }
++  holdMouseEvent(mouseEvent) {
++    if (this.heldMouseEvents.length === 0 && !this.hitsRemovedRenderable(mouseEvent))
++      return false;
++    this.heldMouseEvents.push(mouseEvent);
++    this.requestRender();
++    return true;
++  }
++  releaseHeldMouseEvents() {
++    const held = this.heldMouseEvents;
++    this.heldMouseEvents = [];
++    // The first one always goes out, so a row rebuilt on every frame cannot hold them for good.
++    for (let index = 0; index < held.length && !this._isDestroyed; index++) {
++      if (index > 0 && this.hitsRemovedRenderable(held[index])) {
++        this.heldMouseEvents = held.slice(index);
++        this.requestRender();
++        return;
++      }
++      if (!this._useMouse)
++        continue;
++      // This runs inside the frame: a handler that throws must not end it, nor lose the events behind.
++      try {
++        this.processSingleMouseEvent(held[index]);
++      } catch (error) {
++        console.error("Error in mouse handler:", error);
++      }
++    }
++  }
+   processSingleMouseEvent(mouseEvent) {
+     if (this._splitHeight > 0) {
+       if (mouseEvent.y < this.renderOffset) {
+@@ -8925,16 +9020,49 @@ Captured external output:
          const event2 = new MouseEvent(scrollTarget, mouseEvent);
          scrollTarget.processMouseEvent(event2);
        }
@@ -1059,7 +1206,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..61a7033b1a88c3491b290b46a962819d
          this.dispatchMouseEvent(maybeRenderable, mouseEvent);
          return true;
        }
-@@ -8950,11 +9038,18 @@ Captured external output:
+@@ -8950,11 +9078,18 @@ Captured external output:
        }
        return true;
      }
@@ -1080,7 +1227,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..61a7033b1a88c3491b290b46a962819d
          });
          maybeRenderable.processMouseEvent(event2);
        }
-@@ -8963,6 +9058,11 @@ Captured external output:
+@@ -8963,6 +9098,11 @@ Captured external output:
      }
      if (mouseEvent.type === "down" && mouseEvent.button === 0 /* LEFT */ && this.currentSelection) {
        if (mouseEvent.modifiers.ctrl) {
@@ -1092,7 +1239,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..61a7033b1a88c3491b290b46a962819d
          this.currentSelection.isDragging = true;
          this.updateSelection(maybeRenderable, mouseEvent.x, mouseEvent.y);
          return true;
-@@ -9013,7 +9113,7 @@ Captured external output:
+@@ -9013,7 +9153,7 @@ Captured external output:
      }
      let event;
      if (maybeRenderable) {
@@ -1101,7 +1248,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..61a7033b1a88c3491b290b46a962819d
          this.setCapturedRenderable(maybeRenderable);
        } else {
          this.setCapturedRenderable(undefined);
-@@ -9026,6 +9126,9 @@ Captured external output:
+@@ -9026,6 +9166,9 @@ Captured external output:
      if (!event?.defaultPrevented && mouseEvent.type === "down" && this.currentSelection) {
        this.clearSelection();
      }
@@ -1111,7 +1258,15 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..61a7033b1a88c3491b290b46a962819d
      return true;
    }
    recheckHoverState() {
-@@ -9337,6 +9440,8 @@ Captured external output:
+@@ -9326,6 +9469,7 @@ Captured external output:
+     }
+     this._suspendedMouseEnabled = this._useMouse;
+     this.disableMouse();
++    this.heldMouseEvents = [];
+     this.removeExitListeners();
+     this.waitingForPixelResolution = false;
+     this.updateStdinParserProtocolContext({
+@@ -9337,6 +9481,8 @@ Captured external output:
      this.stdinParser?.reset();
      this.stdin.removeListener("data", this.stdinListener);
      this.themeModeState.cancelRefresh();
@@ -1120,7 +1275,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..61a7033b1a88c3491b290b46a962819d
      this.lib.suspendRenderer(this.rendererPtr);
      if (this.stdin.setRawMode) {
        this.stdin.setRawMode(false);
-@@ -9363,6 +9468,8 @@ Captured external output:
+@@ -9363,6 +9509,8 @@ Captured external output:
        this.lib.resumeRenderer(this.rendererPtr);
      }
      this.suspendedNonAltSurfacePreserved = false;
@@ -1129,7 +1284,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..61a7033b1a88c3491b290b46a962819d
      this.flushPendingSplitOutputBeforeTransition(false, { allowSuspended: true, allowPassthrough: true });
      if (this._screenMode === "split-footer" && this._splitHeight > 0) {
        this.syncSplitFooterState();
-@@ -9424,6 +9531,8 @@ Captured external output:
+@@ -9424,6 +9572,8 @@ Captured external output:
      if (this._destroyCleanupPrepared)
        return;
      this._destroyCleanupPrepared = true;
@@ -1138,7 +1293,16 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..61a7033b1a88c3491b290b46a962819d
      if (this._usesProcessStdout) {
        process.removeListener("SIGWINCH", this.sigwinchHandler);
      }
-@@ -9649,7 +9758,7 @@ Captured external output:
+@@ -9638,6 +9788,8 @@ Captured external output:
+           if (this._useMouse && this.lib.getHitGridDirty(this.rendererPtr)) {
+             this.recheckHoverState();
+           }
++          if (this.heldMouseEvents.length > 0)
++            this.releaseHeldMouseEvents();
+           const overallFrameTime = performance.now() - overallStart;
+           this.lib.updateStats(this.rendererPtr, overallFrameTime, this.renderStats.fps, this.renderStats.frameCallbackTime);
+           if (this.listenerCount("frame" /* FRAME */) > 0) {
+@@ -9649,7 +9801,7 @@ Captured external output:
              this.collectStatSample(overallFrameTime);
            }
            if (this._isRunning || this.immediateRerenderRequested) {
@@ -1147,7 +1311,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..61a7033b1a88c3491b290b46a962819d
              const delay = Math.max(1, targetFrameTime - Math.floor(overallFrameTime));
              this.immediateRerenderRequested = false;
              this.renderTimeout = this.clock.setTimeout(() => {
-@@ -9663,7 +9772,7 @@ Captured external output:
+@@ -9663,7 +9815,7 @@ Captured external output:
          } else if (nativeStatus === "blocked") {
            const overallFrameTime = performance.now() - overallStart;
            if (this._isRunning || this.immediateRerenderRequested) {
@@ -1156,7 +1320,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..61a7033b1a88c3491b290b46a962819d
              const delay = Math.max(1, targetFrameTime - Math.floor(overallFrameTime));
              this.immediateRerenderRequested = false;
              this.renderTimeout = this.clock.setTimeout(() => {
-@@ -9791,6 +9900,9 @@ Captured external output:
+@@ -9791,6 +9943,9 @@ Captured external output:
    startSelection(renderable, x, y) {
      if (!renderable.selectable)
        return;
@@ -1166,7 +1330,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..61a7033b1a88c3491b290b46a962819d
      this.clearSelection();
      this.selectionContainers.push(renderable.parent || this.root);
      this.currentSelection = new Selection(renderable, { x, y }, { x, y });
-@@ -9807,8 +9919,11 @@ Captured external output:
+@@ -9807,8 +9962,11 @@ Captured external output:
        if (this.selectionContainers.length > 0) {
          const currentContainer = this.selectionContainers[this.selectionContainers.length - 1];
          if (!currentRenderable || !this.isWithinContainer(currentRenderable, currentContainer)) {
@@ -1180,7 +1344,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..61a7033b1a88c3491b290b46a962819d
          } else if (currentRenderable && this.selectionContainers.length > 1) {
            let containerIndex = this.selectionContainers.indexOf(currentRenderable);
            if (containerIndex === -1) {
-@@ -9823,6 +9938,10 @@ Captured external output:
+@@ -9823,6 +9981,10 @@ Captured external output:
        this.notifySelectablesOfSelectionChange();
      }
    }
@@ -1191,7 +1355,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..61a7033b1a88c3491b290b46a962819d
    requestSelectionUpdate() {
      if (this.currentSelection?.isDragging) {
        const pointer = this._latestPointer;
-@@ -9831,6 +9950,17 @@ Captured external output:
+@@ -9831,6 +9993,17 @@ Captured external output:
        this.updateSelection(maybeRenderable, pointer.x, pointer.y);
      }
    }

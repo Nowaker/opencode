@@ -43,6 +43,7 @@ From the fork coordinator [`ses_d63d4bd4cffe1wuhnRs1HsBQAu`](https://portal.vibe
 | `dfe46e8a47` | 2026-12-23 | a part says that the rest follows | `MORE_FOLLOWS` in `summary-request.ts` |
 | `ed0014a2fd` | 2026-12-23 | only known machines' texts are shortened; put-off, failed and too long compactions | `packages/opencode/src/session/sender.ts`; `isPersonsInput` in `compaction-continuation.ts`; `needed` in `compaction.ts`; `dropped` in `processor.ts`; `failedCompaction` in `prompt.ts` |
 | `72d50ae850` | 2026-12-23 | only failures for size are remembered; OMO's marker counts only at a notice's end; delivery list updated | `failedCompaction` in `prompt.ts`; `KEPT_WHOLE`, `NEEDS_SENDER` and `OMO_NOTICE` in `sender.ts` |
+| `85f6d7ae58` | 2026-12-30 | a failed compaction counts for the model it ran on, not for the one its request names | `failedCompaction` and the check behind `readFailure` in `prompt.ts`; "a compaction that failed counts for the model it ran on ..." fails without it |
 
 ## Verification
 

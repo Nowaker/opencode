@@ -598,6 +598,66 @@ const scenarios: Scenario[] = [
       check(body === false, "background route should be a no-op without running subagents")
     }),
   http.protected
+    .get("/experimental/session/{sessionID}/background/running", "experimental.session.running")
+    .seeded((ctx) => ctx.session({ title: "Background list owner" }))
+    .at((ctx) => ({
+      path: route("/experimental/session/{sessionID}/background/running", { sessionID: ctx.state.id }),
+      headers: ctx.headers(),
+    }))
+    .json(200, (body) => {
+      check(Array.isArray(body) && body.length === 0, "a session without background work should list none")
+    }),
+  http.protected
+    .post("/experimental/session/{sessionID}/background/stop", "experimental.session.stopLeft")
+    .mutating()
+    .seeded((ctx) => ctx.session({ title: "Background stop owner" }))
+    .at((ctx) => ({
+      path: route("/experimental/session/{sessionID}/background/stop", { sessionID: ctx.state.id }),
+      headers: ctx.headers(),
+      body: { calls: ["job_earlier"] },
+    }))
+    .json(200, (body) => {
+      array(body)
+      check(body.length === 1, "every ID should get an answer")
+      object(body[0])
+      check(body[0].unknown === true && body[0].ended === false, "an ID nobody knows should not count as ended")
+    }),
+  http.protected
+    .get("/experimental/session/{sessionID}/background", "experimental.background.list")
+    .seeded((ctx) => ctx.session({ title: "Background items owner" }))
+    .at((ctx) => ({
+      path: route("/experimental/session/{sessionID}/background", { sessionID: ctx.state.id }),
+      headers: ctx.headers(),
+    }))
+    .json(200, (body) => {
+      array(body)
+      check(body.length === 0, "a session with nothing in the background should list nothing")
+    }),
+  http.protected
+    .post("/experimental/session/{sessionID}/background/changed", "experimental.background.changed")
+    .mutating()
+    .seeded((ctx) => ctx.session({ title: "Background items owner" }))
+    .at((ctx) => ({
+      path: route("/experimental/session/{sessionID}/background/changed", { sessionID: ctx.state.id }),
+      headers: ctx.headers(),
+    }))
+    .json(200, (body) => {
+      check(body === true, "a change should be passed on")
+    }),
+  http.protected
+    .post("/experimental/session/{sessionID}/background/{itemID}/wake", "experimental.background.wake")
+    .mutating()
+    .seeded((ctx) => ctx.session({ title: "Background items owner" }))
+    .at((ctx) => ({
+      path: route("/experimental/session/{sessionID}/background/{itemID}/wake", {
+        sessionID: ctx.state.id,
+        itemID: "bash_missing",
+      }),
+      headers: ctx.headers(),
+      body: { wake: "queue" },
+    }))
+    .status(404),
+  http.protected
     .post("/experimental/background/{jobID}/cancel", "experimental.background.cancel")
     .mutating()
     .at((ctx) => ({
@@ -1163,6 +1223,14 @@ const scenarios: Scenario[] = [
       headers: ctx.headers(),
     }))
     .status(404, undefined, "status"),
+  http.protected.get("/session-title/model", "sessionTitle.model").json(200, (body) => {
+    object(body)
+    check(body.model !== undefined, "the title model should be named, or null")
+  }),
+  http.protected
+    .post("/session-title/generate", "sessionTitle.generate")
+    .at((ctx) => ({ path: "/session-title/generate", headers: ctx.headers(), body: { text: " " } }))
+    .json(400, object, "status"),
   http.protected
     .get("/session", "session.list")
     .seeded((ctx) => ctx.session({ title: "List me" }))

@@ -937,6 +937,10 @@ export const RunCommand = effectCmd({
         return await execute(sdk)
       }
 
+      if (!interactive) {
+        const { ToolBackground } = await import("@/tool/background")
+        ToolBackground.keepInForeground()
+      }
       const fetchFn = (async (input: RequestInfo | URL, init?: RequestInit) => {
         const { Server } = await import("@/server/server")
         const request = new Request(input, init)

@@ -7,9 +7,9 @@
 - Agent/platform: `Sisyphus` on `anthropic/claude-opus-5-6` / darwin (mini)
 - Repository: `webapps/opencode`
 - Integration branch: `dev-nowaker`
-- Development branch(es): `bounded-stored-diffs`
+- Development branch(es): `bounded-stored-diffs`, `bounded-diffs-followups`, `review-panel-gap`
 - Upstream base: `f5019b302d`
-- Source result commit(s): `011457a5b2`
+- Source result commit(s): `011457a5b2`, `d4191436be`, `884825175a`, `a26fce4187`
 - Forklog commit: this file's introducing commit
 
 ## User requests
@@ -31,6 +31,8 @@ The disk coordinator `ses_e1bd6e6cbffe`, relayed by the fork coordinator:
 | Repository | Branch | Before | After | Action |
 |---|---|---|---|---|
 | `webapps/opencode` | `bounded-stored-diffs` | `9a2637208f` | `011457a5b2` | one fix commit |
+| `webapps/opencode` | `bounded-diffs-followups` | `5b04f34737` | `884825175a` | the review's follow-ups, two commits |
+| `webapps/opencode` | `review-panel-gap` | `993075fbed` | `a26fce4187` | one fix commit |
 
 ## Features touched
 
@@ -53,8 +55,11 @@ The disk coordinator `ses_e1bd6e6cbffe`, relayed by the fork coordinator:
 ## Commit provenance
 
 - `011457a5b2` - store the lines around a change, not whole files
+- `d4191436be` - keep a turn's diff from blocking the process or the database
+- `884825175a` - say when a diff was left out, and only then
+- `a26fce4187` - the review panel says how many lines a diff leaves out
 - Required trailer: `AI-Session-ID: ses_d63614081ffe82fwaUbRl4Y8KI`
 
 ## Unknowns and blocked verification
 
-- The web app's turn view was not opened in a browser.
+- The browser check used diffs from a fixture, not a real session.

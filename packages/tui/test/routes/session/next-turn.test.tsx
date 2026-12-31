@@ -15,7 +15,7 @@ const created = 1_700_000_000_000
 // A stand-in for the session's owner: it holds the override under a revision, takes a write only against the
 // revision it names, and keeps its own receipt of each turn that used it. The real owner and its record
 // are the engine's; this only gives the TUI something to show.
-function owner(initial?: NextTurnProfile) {
+function owner(initial?: NextTurnProfile, swap?: { requested?: string; admitted?: string; ran?: string }) {
   const listeners = new Set<(sessionID: string) => void>()
   const writes: (NextTurnProfile | null)[] = []
   const receipts = new Map<string, NextTurnProfile>()
@@ -39,7 +39,10 @@ function owner(initial?: NextTurnProfile) {
       return () => listeners.delete(listener)
     },
     // The owner's own receipts, by session and message: what a part says never counts on its own.
-    applied: ({ sessionID: session, messageID }) => receipts.get(`${session}/${messageID}`),
+    applied: ({ sessionID: session, messageID }) => {
+      const profile = receipts.get(`${session}/${messageID}`)
+      return profile && { profile, inputID: "msg_0100", requested: swap?.requested }
+    },
   }
   return {
     source,
@@ -49,10 +52,16 @@ function owner(initial?: NextTurnProfile) {
       const used = state.pending
       if (used) receipts.set(`${sessionID}/${messageID}`, used)
       publish(next())
+      const agent = swap?.admitted ?? used?.agent ?? "build"
+      rig.emit({
+        id: "evt_msg_0100",
+        type: "message.updated",
+        properties: { sessionID, info: { id: "msg_0100", sessionID, role: "user", agent, model: { providerID: "test", modelID: "model" }, time: { created: created + 15 } } },
+      })
       rig.emit({
         id: `evt_${messageID}`,
         type: "message.updated",
-        properties: { sessionID, info: { id: messageID, sessionID, role: "user", agent: "build", model: { providerID: "test", modelID: "model" }, time: { created: created + 20 } } },
+        properties: { sessionID, info: { id: messageID, sessionID, role: "user", agent, model: { providerID: "test", modelID: "model" }, time: { created: created + 20 } } },
       })
       const part: Part = {
         id: `prt_${messageID}`,
@@ -63,6 +72,17 @@ function owner(initial?: NextTurnProfile) {
         ignored: true,
       }
       rig.emit({ id: `evt_${part.id}`, type: "message.part.updated", properties: { sessionID, part, time: created } })
+    },
+    // The turn answers the input that used the override.
+    answer(rig: Rig) {
+      rig.emit({
+        id: "evt_msg_0102",
+        type: "message.updated",
+        properties: { sessionID, info: {
+          id: "msg_0102", sessionID, role: "assistant", parentID: "msg_0100", agent: swap?.ran ?? "build", mode: "", modelID: "model", providerID: "test",
+          cost: 0, path: { cwd: "", root: "" }, tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }, time: { created: created + 30 },
+        } },
+      })
     },
   }
 }
@@ -534,5 +554,37 @@ test.each([
     await rig.press(ESC)
     fake.use(rig, "msg_0101")
     await rig.until("the used event", () => rig.frame().includes("Next turn override used") && rig.frame().includes(notice))
+  })
+})
+
+const HEPHAESTUS = "Hephaestus - Deep Agent"
+const SISYPHUS = "Sisyphus - ultraworker"
+const model = { model: { providerID: "test", modelID: "other" }, variant: "max" }
+
+test.each([
+  ["full", { agent: HEPHAESTUS }, "Sisyphus - Ultraworker (asked for: Hephaestus - Deep Agent) · test/other max"],
+  ["shortened", { agent: HEPHAESTUS }, "Sisyphus (asked for: Hephaestus) · test/other max"],
+  ["none", { agent: HEPHAESTUS }, "Another agent than the one asked for · test/other max"],
+  ["shortened", {}, "Sisyphus (session's agent: Hephaestus) · test/other max"],
+  ["none", {}, "Another agent than the session's · test/other max"],
+] as const)("a used override the engine ran on another agent says so, names %s, override %o", async (name, agent, notice) => {
+  const fake = owner({ ...agent, ...model }, { requested: HEPHAESTUS, admitted: SISYPHUS })
+  await withApp({ width: 120, nextTurn: fake.source, config: { agent_display: { notices: { name } } } }, async (rig) => {
+    await rig.ready("second answer")
+    await rig.until("the waiting item", () => rig.frame().includes("waiting for the next turn"))
+    fake.use(rig, "msg_0101")
+    await rig.until("the used event", () => rig.frame().includes("Next turn override used") && rig.frame().includes(notice))
+  })
+})
+
+test("a used override names the agent that answered, not the one picked when the prompt was stored", async () => {
+  const fake = owner({ agent: HEPHAESTUS, ...model }, { requested: HEPHAESTUS, admitted: SISYPHUS, ran: HEPHAESTUS })
+  await withApp({ width: 120, nextTurn: fake.source }, async (rig) => {
+    await rig.ready("second answer")
+    fake.use(rig, "msg_0101")
+    await rig.until("the stored agent", () => rig.frame().includes("Sisyphus - Ultraworker (asked for: Hephaestus - Deep Agent)"))
+    fake.answer(rig)
+    await rig.until("the agent that answered", () => rig.frame().includes("Hephaestus - Deep Agent · test/other max"))
+    expect(rig.frame()).not.toContain("asked for")
   })
 })

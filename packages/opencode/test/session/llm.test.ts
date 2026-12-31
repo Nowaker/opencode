@@ -639,6 +639,7 @@ function waitStreamingRequest(pathname: string) {
 
 beforeAll(() => {
   state.server = Bun.serve({
+    hostname: "127.0.0.1",
     port: 0,
     async fetch(req) {
       // openai with a configured baseURL reads `<baseURL>/models` while the

@@ -40,12 +40,21 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Active features
 
+- [A long prompt is priced by the model's own rates, and a fast one by fast rates](./features/2026-12-30-long-prompt-price.md)
+- [A note that lands in a turn's last step waits for the next turn](./features/2026-12-24-queued-notes-wait.md)
+- [What runs in the background is listed above the prompt](./features/2026-12-24-background-section.md)
+- [A step says when Meridian left history out, and a compaction follows](./features/2026-12-23-omitted-history.md)
+- [A title for a new session, before its first prompt](./features/2026-12-29-session-title-field.md)
 - [A forked session keeps what asked for it](./features/2026-12-25-fork-names-its-maker.md)
 - [The model is told how a failed bash command ended](./features/2026-12-28-bash-exit-code.md)
 - [A process told to stop during a package install stops](./features/2026-12-29-stop-during-package-install.md)
 - [What ChatGPT's safety filter refused is not sent again](./features/2026-12-30-chatgpt-refusal-is-final.md)
 - [A failed step passes the model chosen in an unpause on to the prompt behind it](./features/2026-12-25-choice-after-failed-step.md)
 - [A running plugin or MCP call spins, and a queued prompt names what it waits for](./features/2026-12-25-running-tool-visible.md)
+- [What has the highest zIndex is drawn on top, also beside an empty `<Show>`](./features/2026-12-30-drawing-order.md)
+- [The TUI loads lists when somebody needs them, not at every start](./features/2026-12-30-lists-on-demand.md)
+- [A click on a row that was just rebuilt is no longer lost](./features/2026-12-30-click-rebuilt-row.md)
+- [The text given with --prompt goes out once, where it was meant to](./features/2026-12-30-start-prompt-goes-out.md)
 - [The wheel over a tool call always scrolls the chat](./features/2026-12-29-wheel-scrolls-chat.md)
 - [Parallel calls that end after a stop no longer throw](./features/2026-12-29-parallel-calls-after-stop.md)
 - [The saved context of a summary is one line until it is clicked](./features/2026-12-28-saved-context-folded.md)
@@ -63,6 +72,9 @@ carries every feature forward unchanged. That commit includes the full
 - [A Claude fast mode step shows and costs the speed it really ran at](./features/2026-12-26-fast-mode-effective-speed.md)
 - [The notice of /pause, /unpause and /discard says whether a person's key was proven](./features/2026-12-26-tui-pause-origin.md)
 - [The notice of an unpause by a prompt says whether a person or a machine sent it](./features/2026-12-21-unpause-prompt-origin.md)
+- [A Meridian capture model never becomes the model a new session starts on](./features/2026-12-30-capture-model-not-recent.md)
+- [A failed compaction is tried again, then for the older part only](./features/2026-12-26-compaction-tries.md)
+- [Input nobody typed leaves an open undo open](./features/2026-12-31-undo-stays-open.md)
 - [A stored command or /compact waits until a step answers it](./features/2026-12-23-stored-tasks-wait.md)
 - [An agent or model picked by hand stays until a prompt is sent on it](./features/2026-12-24-hand-pick-stays.md)
 - [TUI plugins can require() their own modules](./features/2026-12-23-plugin-require.md)
@@ -283,12 +295,20 @@ carries every feature forward unchanged. That commit includes the full
 - [A defer permission reply that fails only one ask](./features/2026-11-10-permission-defer-reply.md)
 - [Run bash commands in the background and move a timed-out one there](./features/2026-11-10-bash-background.md)
 - [Let a session fork be a child of another session](./features/2026-11-10-fork-as-child.md)
+- [A background bash command survives the end of its opencode](./features/2026-12-24-bash-survives-restart.md)
 
 ## Session records
 
+- [2026-12-30 a thought without a time](./sessions/2026-12-30-reasoning-without-time.md) - `434ecb9d80`: a null `time` no longer crashes the TUI, a null `end` is no date in 1970. Not installed yet.
+- [2026-12-30 the text given with --prompt goes out once, where it was meant to](./sessions/2026-12-30-start-prompt-goes-out.md) - `8bbd660777` to `ed794d2a3f`: sent as soon as OpenCode takes it and never by itself again, and into the session the TUI was started on. Not installed yet.
+- [2026-12-30 Stop, ESC and compaction joined with the background set, stop by name and the undo](./sessions/2026-12-30-joined-build-merge.md) - `783336cc8b`, `c36b60a823`: one way to cancel for Stop and for a stop by name, and what else the two sides decide together. Not installed yet.
+- [2026-12-30 ESC around an automatic compaction, merged onto the Stop series](./sessions/2026-12-30-esc-compaction-merge.md) - `c4acad8ba3` and four small fixes: the nine merge points, and which rule each test guards. Not installed yet.
+- [2026-12-23 history that Meridian left out](./sessions/2026-12-23-omitted-history.md) - `78dd713806` stores and shows how many old messages Meridian left out of a step, and compacts the session at the next one.
+- [2026-12-30 a person's Stop ends the turn for good, merged onto linked resubmission](./sessions/2026-12-30-stop-series-merge.md) - `45efe5ee49`, `7041a92023`: 49 reviewed commits; which side decides about a prompt held for a subagent. Not installed yet.
 - [2026-12-29 a command ended by a signal keeps its last output](./sessions/2026-12-29-signal-keeps-output.md) - `9befeb36d4`. Not installed yet.
 - [2026-12-28 a failed bash command says how it ended](./sessions/2026-12-28-bash-exit-code.md) - `f1a3064268` ends the result of a failed command with its exit code or signal. Not installed yet.
 - [2026-12-29 a click folds what find opened, everywhere in the chat](./sessions/2026-12-29-click-folds-what-find-opened.md) - `d00d23ef8a` gives commands, tool input and output, reads, written files, thoughts and error details the fold of the other labels. Not installed yet.
+- [2026-12-24 a background bash command survives its opencode](./sessions/2026-12-24-bash-survives-restart.md) - `c5ad5c6c4a` leaves a background command running when opencode restarts or crashes, and the next opencode of its session follows it again: output, exit code, limit, cancel and one notice. Needs its opencode-tools and OMO halves. Waiting for review.
 - [2026-12-28 a /compact at rest answers the prompt nothing has read yet](./sessions/2026-12-28-compact-keeps-unread-prompt.md) - on `compact-keeps-unread-prompt`: the prompt waits behind the summary, also after a restart before the compaction and when the summary fails, and a note keeps `noReply` in its stored message. Not landed or installed yet.
 - [2026-12-28 the model lists search model and provider together](./sessions/2026-12-28-model-list-search.md) - `5e11b4903f` makes `/models` and the Next turn model list find words in any order, highlight them and follow `model_label`. Not installed yet.
 - [2026-12-28 a command sent to the background says so in its call](./sessions/2026-12-28-background-command-in-chat.md) - `6aafa9890d` and `bde3f82010` show the command's ID, a Stop button and how it ended. Not installed yet.
@@ -303,10 +323,12 @@ carries every feature forward unchanged. That commit includes the full
 - [2026-12-29 a clipboard program that quits early is a failed copy](./sessions/2026-12-29-clipboard-program-quits-early.md) - `a9a631b1b6` handles the broken pipe `xclip` leaves without a display.
 - [2026-12-25 opening a session keeps its model, and Enter means what was typed](./sessions/2026-12-25-enter-means-the-command.md) - branches `open-keeps-bump`, `popup-submit` and `startup-draft-followups`: a model bump survives opening the session, and Enter on `see @foo` or `/one` no longer takes the closest match. The first has landed, the other two not yet.
 - [2026-12-22 a prompt whose Enter came before the TUI had loaded](./sessions/2026-12-22-home-enter-unsent.md) - an Enter pressed while OpenCode loads ends in a sent prompt, a run command or a message, on the agent and model shown; Enter right after `/undo` sends nothing; a hand pick survives a permission. Installed as `1.19.6-vt-1398`.
+- [2026-12-30 a capture model is never stored in recents](./sessions/2026-12-30-capture-model-not-recent.md) - `ff4af67679` keeps a model with `x-meridian-debug: capture` out of `model.json`'s `recent`, so a session without a model starts on the one used before it. Not installed yet; goes into the version after `fc47228218`.
 - [2026-12-24 stored commands wait](./sessions/2026-12-24-stored-commands.md) - `6a99d6de60` runs commands and /compacts in the order they were typed, each once, and tells the person about one an older engine dropped. Reverted by `3efec95ac5`, because the model could run such a command twice; back with the fixes `f5e38ee502`, `d0f1d55cf2` and `0af06812b1`. Not installed yet.
 - [2026-12-28 a paused session shows its pause whatever project it is filed under](./sessions/2026-12-28-paused-footer-other-project.md) - `6abfc3989b` takes the pause from the open session itself when the status list does not name it; `b94bfa238c` shows times below the prompt on the viewer's clock. Not installed yet.
 - [2026-12-24 a person's pause wins, a hand pick stays, and the status row is safe to click](./sessions/2026-12-24-pauses-picks-status-row.md) - the reviewed work of three sessions put together, plus `ca7a9b5979`, which stops a clicked status message from crashing the TUI. Installed as `1.19.6-vt-1354-f5019b302d` on m4max, m1pro, m2pro and mini.
 - [2026-12-23 summary requests that fit the model](./sessions/2026-12-23-summary-request-fits.md) - `d90e338280` sizes a compaction's request for the model, repeats a refused one smaller and compacts a session before its history is too large to summarize; a 4.9 MB history becomes a request of 1.69 MB.
+- [2026-12-23 ESC during an automatic compaction ends the work](./sessions/2026-12-23-ended-compactions.md) - `1b9a01046c` marks a compaction that a person canceled with ESC, so their next prompt no longer gets "Continue if you have next steps" in front of it.
 - [2026-12-23 stored session events stop repeating the excluded todo texts](./sessions/2026-12-23-counted-todo-exclusions.md) - `b2c932fe8f` stores a count instead of Vibeterm's list of excluded todo texts in `session.updated` events; 20 updates of real coordinator sessions take 0.59 MB instead of 5.84 MB.
 - [2026-12-23 closing a tab ends its file watchers first](./sessions/2026-12-23-watchers-end-first.md) - `ec175003dd` ends every `@parcel/watcher` subscription before the worker is terminated; a script that aborted in 26 of 60 runs no longer does.
 - [2026-12-23 undo keeps files it cannot place](./sessions/2026-12-23-undo-keeps-unclear-files.md) - `e44fcbc0ae` undoes files listed through a symlink; `943c64ae7f` keeps and reports every file undo cannot tell the session made. Real sessions on mini and m2pro: every file right. Not installed yet.

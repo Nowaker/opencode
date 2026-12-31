@@ -2,7 +2,9 @@ import { Effect } from "effect"
 import fs from "fs/promises"
 import path from "path"
 import {
+  deleteUndo,
   listRemoved,
+  mayGoOn,
   recoverDays,
   recoverRemoved,
   spaceLimit,
@@ -35,9 +37,33 @@ export const RecoverCommand = effectCmd({
         type: "boolean",
         default: false,
       })
-      .option("to", { describe: "restore below this folder instead of the project", type: "string" }),
+      .option("to", { describe: "restore below this folder instead of the project", type: "string" })
+      .option("delete", { describe: "delete the saved files of the undo for good", type: "boolean", default: false })
+      .option("project", { describe: "with --delete, of all undos of this project", type: "boolean", default: false }),
   handler: Effect.fn("Cli.recover")(function* (args) {
     const undos = yield* Effect.promise(() => listRemoved())
+    if (args.project && !args.delete) return yield* fail("--project works only together with --delete")
+    if (args.delete) {
+      const other = args.paths?.length || args.all || args.list || args.changed || args.to !== undefined
+      if (other || !!args.id === args.project)
+        return yield* fail("--delete takes whole undos: either one id, or --project for all of this project")
+      const chosen = args.project ? yield* Effect.promise(() => ofProject(undos)) : undos.filter((undo) => undo.id === args.id)
+      if (args.id && !chosen.length) return yield* fail(unknownUndo(args.id))
+      const open = args.project ? chosen.filter(mayGoOn) : []
+      const deleted = chosen.filter((undo) => !open.includes(undo))
+      for (const undo of deleted) {
+        yield* Effect.promise(() => deleteUndo(undo))
+        console.log(describe(undo, false))
+      }
+      const freed = size(deleted.reduce((sum, undo) => sum + undoSize(undo), 0))
+      if (deleted.length)
+        console.log(
+          `Deleted ${deleted.length === 1 ? "1 undo" : `${deleted.length} undos`}, which frees ${freed}. ${deleted.length === 1 ? "Its" : "Their"} files can no longer be brought back.`,
+        )
+      else console.log("No undo of this project was deleted.")
+      for (const undo of open) console.log(`Left ${undo.id}, which has not finished and may still be going on.`)
+      return
+    }
     if (!args.id) {
       if (args.list || args.to !== undefined) return yield* fail(`missing required argument: id (needed by --${args.list ? "list" : "to"})`)
       const shown = args.all ? undos : yield* Effect.promise(() => ofProject(undos))
@@ -54,7 +80,7 @@ export const RecoverCommand = effectCmd({
     }
 
     const undo = undos.find((item) => item.id === args.id)
-    if (!undo) return yield* fail(`no undo ${args.id}. List them with: opencode recover --all`)
+    if (!undo) return yield* fail(unknownUndo(args.id))
     const paths: string[] = args.paths ?? []
     const wanted = paths.map((name) => ({ name, files: select(undo, name) }))
     const unknown = wanted.find((item) => !item.files.length)
@@ -80,6 +106,8 @@ export const RecoverCommand = effectCmd({
       )
   }),
 })
+
+const unknownUndo = (id: string) => `no undo ${id}. List them with: opencode recover --all`
 
 async function ofProject(undos: Undo[]) {
   const git = await Process.text(["git", "rev-parse", "--show-toplevel"], { nothrow: true })

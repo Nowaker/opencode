@@ -4,6 +4,7 @@ import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { Cause, Clock, Duration, Effect, Schedule } from "effect"
 import { ProviderError } from "@/provider/error"
 import { MessageV2 } from "./message-v2"
+import { SessionPause } from "./pause"
 import { iife } from "@/util/iife"
 import { isRecord } from "@/util/record"
 
@@ -159,7 +160,10 @@ export function retryable(error: Err, provider: string) {
 }
 
 function matchesRetryableMessage(value: unknown) {
-  return typeof value === "string" && RETRYABLE_MESSAGE_PATTERNS.some((pattern) => pattern.test(value))
+  if (typeof value !== "string") return false
+  // An event's place in its stream is no status code.
+  const text = value.replace(/"sequence_number":\s*\d+/g, "")
+  return RETRYABLE_MESSAGE_PATTERNS.some((pattern) => pattern.test(text))
 }
 
 function str(value: unknown) {
@@ -182,6 +186,17 @@ function parseJSON(value: unknown) {
       return undefined
     }
   })
+}
+
+/**
+ * Whether an error is a fault of the moment - the network, the provider, an account or its login - and says nothing about
+ * the request: the same one can work later, and a different one would not work now.
+ */
+export function isFault(error: Err, provider: string) {
+  if (SessionV1.AuthError.isInstance(error) || SessionPause.refusal(error)) return true
+  if (SessionV1.APIError.isInstance(error) &&
+    ([401, 402, 403].includes(error.data.statusCode ?? 0) || ProviderError.refusedForAccount(error.data.responseBody))) return true
+  return retryable(error, provider) !== undefined
 }
 
 export type Retry = Retryable & {

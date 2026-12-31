@@ -120,6 +120,55 @@ export const Model = Schema.Struct({
 })
 export type Model = Schema.Schema.Type<typeof Model>
 
+type Rates = Omit<typeof Cost.Type, "tiers" | "context_over_200k">
+
+/**
+ * OpenAI's price for ultrafast on the models the catalog lists it for without one, as a multiple of the model's:
+ * 3 through February 28, 2027, 6 from March 1 (Pacific time).
+ * https://developers.openai.com/api/docs/models/gpt-6.2-sol and gpt-6.2-astra, read on 2026-12-30.
+ */
+const ULTRAFAST_MODELS = ["gpt-6.2-sol", "gpt-6.2-astra"]
+const ULTRAFAST_RISES_AT = Date.parse("2027-03-01T00:00:00-08:00")
+
+function unlistedModeCost(provider: string, model: Model, mode: string, now: number): Rates | undefined {
+  if (provider !== "openai" || mode !== "ultrafast" || !model.cost || !ULTRAFAST_MODELS.includes(model.id)) return
+  const { input, output, cache_read, cache_write } = model.cost
+  const times = now < ULTRAFAST_RISES_AT ? 3 : 6
+  return {
+    input: input * times,
+    output: output * times,
+    ...(cache_read !== undefined && { cache_read: cache_read * times }),
+    ...(cache_write !== undefined && { cache_write: cache_write * times }),
+  }
+}
+
+/**
+ * The price of a model's mode (fast, flex, ultrafast), or the model's own when none is known. The catalog lists only a
+ * mode's rates for short prompts, so its rates for long ones are the model's, raised or lowered as much as the short
+ * ones are.
+ */
+export function modeCost(provider: string, model: Model, name: string, now = Date.now()): Model["cost"] {
+  const base = model.cost
+  const mode = model.experimental?.modes?.[name]?.cost ?? unlistedModeCost(provider, model, name, now)
+  if (!base || !mode) return mode ?? base
+  // A rate only one of the two lists rises as the input rate does.
+  const scale = (key: keyof Rates, rate: number) => {
+    const [from, to] = base[key] && mode[key] !== undefined ? [base[key], mode[key]] : [base.input, mode.input]
+    return from ? (rate / from) * to : rate
+  }
+  const long = (rates: Rates) => ({
+    input: scale("input", rates.input),
+    output: scale("output", rates.output),
+    ...(rates.cache_read !== undefined && { cache_read: scale("cache_read", rates.cache_read) }),
+    ...(rates.cache_write !== undefined && { cache_write: scale("cache_write", rates.cache_write) }),
+  })
+  return {
+    ...(base.tiers && { tiers: base.tiers.map((item) => ({ ...long(item), tier: item.tier })) }),
+    ...(base.context_over_200k && { context_over_200k: long(base.context_over_200k) }),
+    ...mode,
+  }
+}
+
 export const Provider = Schema.Struct({
   api: Schema.optional(Schema.String),
   name: Schema.String,

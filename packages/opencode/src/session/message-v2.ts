@@ -45,8 +45,8 @@ import type { SystemError } from "bun"
 import type { Provider } from "@/provider/provider"
 import { Effect, Option, Schema } from "effect"
 import { SqlErrorMessage } from "./sql-error"
-import type { SessionAbort } from "./abort"
-import { createPartCache, type Admission } from "./message-part-cache"
+import { SessionAbort } from "./abort"
+import { createPartCache, type Admission, type Reading } from "./message-part-cache"
 
 /** Error shape thrown by Bun's fetch() when gzip/br decompression fails mid-stream */
 interface FetchDecompressionError extends Error {
@@ -134,11 +134,11 @@ export function forgetPart(id: PartID) {
 }
 
 export function forgetMessageParts(messageID: MessageID) {
-  partCache.forgetWhere((part) => part.messageID === messageID)
+  partCache.forgetMessage(messageID)
 }
 
 export function forgetSessionParts(sessionIDs: ReadonlySet<SessionID>) {
-  partCache.forgetWhere((part) => sessionIDs.has(part.sessionID))
+  partCache.forgetSessions(sessionIDs)
 }
 
 export function forgetInfo(id: MessageID) {
@@ -176,6 +176,7 @@ function buildAssistantInfo(row: typeof MessageTable.$inferSelect): Info {
     finish: d.finish,
     ...(d.ended !== undefined && { ended: d.ended }),
     ...(d.effectiveModelID !== undefined && { effectiveModelID: d.effectiveModelID }),
+    ...(d.historyOmitted !== undefined && { historyOmitted: d.historyOmitted }),
     ...(d.meridianRequestIDs !== undefined && { meridianRequestIDs: d.meridianRequestIDs }),
     id: row.id,
     sessionID: row.session_id,
@@ -435,6 +436,8 @@ type ReadCost = {
   partBytes: number
   partsRead: number
   partReadBytes: number
+  /** Parts read but not let into the full cache, so the next read of them goes to the database again. */
+  partsRefused: number
 }
 
 const readCost = (): ReadCost => ({
@@ -446,12 +449,21 @@ const readCost = (): ReadCost => ({
   partBytes: 0,
   partsRead: 0,
   partReadBytes: 0,
+  partsRefused: 0,
 })
 
 function describeRead(cost: ReadCost) {
   const mb = (bytes: number) => `${(bytes / 1_048_576).toFixed(1)} MB`
-  return `${cost.rows} rows ${mb(cost.bytes)} (${cost.read} read ${mb(cost.readBytes)}) · ${cost.parts} parts ${mb(cost.partBytes)} (${cost.partsRead} read ${mb(cost.partReadBytes)})`
+  return `${cost.rows} rows ${mb(cost.bytes)} (${cost.read} read ${mb(cost.readBytes)}) · ${cost.parts} parts ${mb(cost.partBytes)} (${cost.partsRead} read ${mb(cost.partReadBytes)}${cost.partsRefused ? `, ${cost.partsRefused} not cached` : ""})`
 }
+
+/** Hands on each row of a query with the read it belongs to, so that one invalidated meanwhile stays out of the cache. */
+const readParts = <Row, E, R>(query: Effect.Effect<Row[], E, R>, each: (row: Row, reading: Reading) => void) =>
+  Effect.acquireUseRelease(
+    Effect.sync(partCache.begin),
+    (reading) => query.pipe(Effect.orDie, Effect.map((rows) => rows.forEach((row) => each(row, reading)))),
+    (reading) => Effect.sync(() => partCache.end(reading)),
+  )
 
 // Rows without `data` are answered from the info cache, or read with one statement; one removed in between is left out.
 function hydrate(
@@ -508,14 +520,16 @@ function hydrate(
       const partMissing = partKeys.filter((row) => !partHits.has(row.id)).map((row) => row.id)
       const partFetched: Part[] = []
       for (let i = 0; i < partMissing.length; i += PART_FETCH) {
-        const fetchedParts = yield* db
-          .select(partColumns)
-          .from(PartTable)
-          .where(inArray(PartTable.id, partMissing.slice(i, i + PART_FETCH)))
-          .all()
-          .pipe(Effect.orDie)
-        if (cost) for (const row of fetchedParts) (cost.partsRead++, (cost.partReadBytes += row.dataBytes))
-        for (const row of fetchedParts) partFetched.push(partCache.read(row, admission))
+        yield* readParts(
+          db.select(partColumns).from(PartTable).where(inArray(PartTable.id, partMissing.slice(i, i + PART_FETCH))).all(),
+          (row, reading) => {
+            partFetched.push(partCache.read(row, admission, reading))
+            if (!cost) return
+            cost.partsRead++
+            cost.partReadBytes += row.dataBytes
+            if (!partCache.has(row.id)) cost.partsRefused++
+          },
+        )
       }
       const partByID = new Map(partFetched.map((part) => [part.id, part]))
       if (cost) {
@@ -552,11 +566,30 @@ export const NEVER_RUN_COMMAND = "Never run: an older OpenCode dropped this comm
 export const MAYBE_RUN_COMMAND = "An older OpenCode started this command and lost track of it. It may have run: check before sending it again."
 export const NEVER_RUN_COMPACTION = "Not run: an older OpenCode dropped this compaction."
 
+function stillRunning(metadata: Record<string, any> | undefined) {
+  if (metadata?.background !== true || typeof metadata.jobId !== "string") return
+  // A subagent's job is named after its session, and ends with the turn that is stopped.
+  if (!/^(bash|job)_/.test(metadata.jobId)) return
+  const output = typeof metadata.outputPath === "string" ? ` Output is being written to: ${metadata.outputPath}` : ""
+  return `Tool execution aborted, but its work is still running in the background as ${metadata.jobId}: do not start it again. You will be notified when it ends.${output}`
+}
+
+/**
+ * What the model reads of a call the end of its step cut off. Work that had already moved to the background goes on
+ * without the call, unless the whole engine is going away.
+ */
+export const interruptedCall = Effect.fnUntraced(function* (part: SessionV1.ToolPart | undefined) {
+  const run = yield* SessionAbort.Current
+  if (!part || part.state.status === "pending" || run?.metadata?.cause === "dispose")
+    return INTERRUPTED_CALL
+  return stillRunning(part.state.metadata) ?? INTERRUPTED_CALL
+})
+
 /** What an interrupted call had put out so far, which alone would look like its whole result. */
 export function interruptedOutput(state: SessionV1.ToolStateError) {
   const output: unknown = state.metadata?.interrupted === true ? state.metadata.output : undefined
   if (typeof output !== "string") return
-  return state.error === INTERRUPTED_CALL ? `${output}\n\n${INTERRUPTED_CALL}` : output
+  return [INTERRUPTED_CALL, stillRunning(state.metadata)].includes(state.error) ? `${output}\n\n${state.error}` : output
 }
 
 /** Whether the step ended before the model had finished it. */
@@ -673,7 +706,10 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
     return { type: "json", value: output as never }
   }
 
-  for (const msg of withoutFailedCompactions(input)) {
+  const history = withoutFailedCompactions(input)
+  const summarized = new Set(history.flatMap((msg) =>
+    msg.info.role === "assistant" && isFinishedSummary(msg) ? [msg.info.parentID] : []))
+  for (const msg of history) {
     if (msg.parts.length === 0) continue
 
     if (msg.info.role === "user") {
@@ -729,7 +765,8 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
           }
         }
 
-        if (part.type === "compaction") {
+        // Without its summary behind it the model would take this for a question of the person.
+        if (part.type === "compaction" && summarized.has(msg.info.id)) {
           userMessage.parts.push({
             type: "text",
             text: "What did we do so far?",
@@ -1076,6 +1113,21 @@ function resolveAnchor(db: Database.Interface["db"], sessionID: SessionID, value
   })
 }
 
+/** The IDs of the messages after `messageID`, oldest first, from the index alone. */
+export const idsAfter = Effect.fnUntraced(function* (input: { sessionID: SessionID; messageID: MessageID }) {
+  const { db } = yield* Database.Service
+  const rows = yield* db
+    .select({ id: MessageTable.id })
+    .from(MessageTable)
+    .where(
+      and(eq(MessageTable.session_id, input.sessionID), newer(yield* resolveAnchor(db, input.sessionID, input.messageID))),
+    )
+    .orderBy(asc(MessageTable.time_created), asc(MessageTable.id))
+    .all()
+    .pipe(Effect.orDie)
+  return rows.map((row) => row.id)
+})
+
 export function stream(sessionID: SessionID) {
   return scanNewest(sessionID)
 }
@@ -1114,14 +1166,12 @@ const scanNewest = Effect.fnUntraced(function* (sessionID: SessionID, stop?: (ms
 export function parts(messageID: MessageID) {
   return Effect.gen(function* () {
     const { db } = yield* Database.Service
-    const rows = yield* db
-      .select(partColumns)
-      .from(PartTable)
-      .where(eq(PartTable.message_id, messageID))
-      .orderBy(PartTable.id)
-      .all()
-      .pipe(Effect.orDie)
-    return rows.map((row) => partCache.read(row))
+    const result: Part[] = []
+    yield* readParts(
+      db.select(partColumns).from(PartTable).where(eq(PartTable.message_id, messageID)).orderBy(PartTable.id).all(),
+      (row, reading) => result.push(partCache.read(row, "evict", reading)),
+    )
+    return result
   })
 }
 
@@ -1151,18 +1201,21 @@ export const getUserText = Effect.fn("MessageV2.getUserText")(function* (input: 
   if (!row) return
   const message = info(row, false)
   if (message.role !== "user") return
-  const rows = yield* db
-    .select(partColumns)
-    .from(PartTable)
-    .where(and(
-      eq(PartTable.message_id, input.messageID),
-      eq(PartTable.session_id, input.sessionID),
-      sql`case when json_valid(${PartTable.data}) then json_extract(${PartTable.data}, '$.type') = 'text' end`,
-    ))
-    .orderBy(PartTable.id)
-    .all()
-    .pipe(Effect.orDie)
-  return { info: message, parts: rows.map((row) => partCache.read(row, "evict")) }
+  const result: Part[] = []
+  yield* readParts(
+    db
+      .select(partColumns)
+      .from(PartTable)
+      .where(and(
+        eq(PartTable.message_id, input.messageID),
+        eq(PartTable.session_id, input.sessionID),
+        sql`case when json_valid(${PartTable.data}) then json_extract(${PartTable.data}, '$.type') = 'text' end`,
+      ))
+      .orderBy(PartTable.id)
+      .all(),
+    (row, reading) => result.push(partCache.read(row, "evict", reading)),
+  )
+  return { info: message, parts: result }
 })
 
 export function ownedCompactionPart(parts: readonly Part[]) {
@@ -1236,7 +1289,8 @@ export function isOrphanedInterruptedTool(part: SessionV1.ToolPart) {
 
 // A step that finished its turn though it stopped at a tool call: a person ended it there, or the call was the answer.
 export function endsTurn(step: SessionV1.Assistant) {
-  return !!step.ended || step.structured !== undefined
+  // A finished summary answers its request, whatever reason the provider gave for the end of its text.
+  return !!step.ended || step.structured !== undefined || (step.summary === true && !!step.finish && !step.error)
 }
 
 export function hasOutstandingTurn(msg: SessionV1.WithParts) {
@@ -1608,11 +1662,17 @@ const newestTime = Effect.fnUntraced(function* (sessionID: SessionID) {
   return row?.created
 })
 
-// The user messages after the newest assistant message: prompts and notes no step has read yet. Notices are left
+// The user messages after the newest assistant message a model wrote: prompts and notes no step has read yet. Notices are left
 // out, since the model never sees them.
 export function unread(msgs: WithParts[]) {
-  const reader = msgs.findLastIndex(({ info }) => info.role === "assistant" && (!info.summary || info.finish || info.error))
-  return msgs.slice(reader + 1).filter((msg) => msg.info.role === "user" && !isNotice(msg))
+  // A record no model wrote reads nothing, and the message it belongs to asks nothing.
+  const recorded = new Set(
+    msgs.flatMap((msg) => (msg.info.role === "assistant" && isRecord(msg, msgs) ? [msg.info.id, msg.info.parentID] : [])),
+  )
+  const reader = msgs.findLastIndex(
+    ({ info }) => info.role === "assistant" && (!info.summary || info.finish || info.error) && !recorded.has(info.id),
+  )
+  return msgs.slice(reader + 1).filter((msg) => msg.info.role === "user" && !isNotice(msg) && !recorded.has(msg.info.id))
 }
 
 // Whether a step has read the message: an assistant message answers it or a newer user message, the rule the TUI's
@@ -1632,6 +1692,47 @@ export function answered(msgs: WithParts[], messageID: string) {
     return reads.id === target.id || isAfter(reads, target)
   })
 }
+
+// Whether the model has the message: `answered`, but not by a summary that failed or is still being written, nor by a
+// record no model wrote. Such a summary can hold a message back, and leaves the history as it was when it fails.
+export function isRead(msgs: WithParts[], messageID: string) {
+  return answered(
+    msgs.filter((msg) =>
+      !(msg.info.role === "assistant" && msg.info.summary && (msg.info.error || !msg.info.finish)) && !isRecord(msg, msgs)),
+    messageID,
+  )
+}
+
+/** Whether an assistant message only records what a person ran, a shell command or a stored subtask command. */
+function isRecord(msg: WithParts, msgs: readonly WithParts[]) {
+  // A model step stores its step-start before any call.
+  if (msg.info.role !== "assistant" || msg.parts.some((part) => part.type === "step-start")) return false
+  return msg.parts.some((part) => part.type === "tool") || answersSubtask(msg, msgs)
+}
+
+/**
+ * Differs once a message from this one on was stored, updated or removed. Whatever reads a message is stored after it, so
+ * as long as this stays the same, so does the answer of `isRead`.
+ */
+export const revisionFrom = Effect.fnUntraced(function* (input: { sessionID: SessionID; messageID: MessageID }) {
+  const { db } = yield* Database.Service
+  const row = yield* db
+    .select({
+      messages: count(),
+      newest: sql<string | null>`max(${MessageTable.id})`,
+      updated: sql<number | null>`max(${MessageTable.time_updated})`,
+      // For a second update within one millisecond. SQLite takes the size from the row's header, without loading the data.
+      size: sql<number | null>`sum(octet_length(${MessageTable.data}))`,
+    })
+    .from(MessageTable)
+    .where(and(
+      eq(MessageTable.session_id, input.sessionID),
+      sql`${MessageTable.time_created} >= (select time_created from ${MessageTable} as target where target.id = ${input.messageID})`,
+    ))
+    .get()
+    .pipe(Effect.orDie)
+  return Object.values(row ?? {}).join(":")
+})
 
 // A user message whose every part is an ignored text is a notice for the reader (a background fork's
 // receipt, Vibeterm's user_message): the model never sees it, so it must not count as the prompt a turn answers.

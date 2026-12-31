@@ -37,12 +37,13 @@ import {
   type BashBackground,
 } from "./bash-background-action"
 import { createBackgroundEnds } from "./background-ends"
+import { backgroundHeight, BackgroundSection, DialogBackground } from "./background-section"
 import type { ApprovedActionActivity } from "@opencode-ai/plugin"
 import { activityShown, approvedPreviewLines, describeActivity, isReceipt } from "./approved-action"
 import { useEvent } from "../../context/event"
 import { SplitBorder } from "../../ui/border"
 import { NextTurnNotice } from "./next-turn-notice"
-import { hasProfile } from "../../component/prompt/next-turn"
+import { hasProfile, ranAgent, type AppliedNextTurn } from "../../component/prompt/next-turn"
 import { useTuiPaths, useTuiTerminalEnvironment } from "../../context/runtime"
 import { Spinner } from "../../component/spinner"
 import { createSyntaxStyleMemo, generateSubtleSyntax, selectedForeground, useTheme } from "../../context/theme"
@@ -156,6 +157,8 @@ import parsers from "../../parsers-config"
 import { errorMessage } from "../../util/error"
 import { createTurnErrorCard, createTurnErrorTexts } from "../../plugin/turn-errors"
 import { Toast, useToast } from "../../ui/toast"
+import { useStartupPrompt } from "../../context/startup-prompt"
+import { useArgs } from "../../context/args"
 import { useKV } from "../../context/kv.tsx"
 import stripAnsi from "strip-ansi"
 import { usePromptRef } from "../../context/prompt"
@@ -293,6 +296,7 @@ const sessionBindingCommands = [
   "session.toggle.machine_messages",
   "session.toggle.scrollbar",
   "session.toggle.generic_tool_output",
+  "background.activity",
   "session.transcript_filter",
   "session.first",
   "session.last",
@@ -417,6 +421,7 @@ export function Session(props: {
   const kv = useKV()
   const { theme, syntax } = useTheme()
   const promptRef = usePromptRef()
+  const args = useArgs()
   const activity = promptRef.activity
   const session = createMemo(() => sync.session.get(route.sessionID))
   const location = createMemo(() => {
@@ -476,9 +481,17 @@ export function Session(props: {
     () => (!session()?.parentID || subagentPrompt()) && permissions().length === 0 && questions().length === 0,
   )
   const [columnHeight, setColumnHeight] = createSignal<number>()
+  const showBackground = () => tuiConfig.background_activity?.show ?? true
+  createEffect(() => {
+    if (showBackground()) onCleanup(sdk.background.watch(route.sessionID))
+  })
   const promptSpace = createMemo(() => {
     const height = columnHeight()
-    if (height !== undefined) return TuiLayout.sessionPromptSpace(height, find.find.isOpen() ? chatFindBarRows(contentWidth()) : undefined)
+    if (height === undefined) return
+    const background = showBackground()
+      ? backgroundHeight(sdk.background.items().length, tuiConfig.background_activity?.max_rows)
+      : 0
+    return TuiLayout.sessionPromptSpace(height, find.find.isOpen() ? chatFindBarRows(contentWidth()) : undefined) - background
   })
   const disabled = createMemo(() => permissions().length > 0 || questions().length > 0)
 
@@ -511,6 +524,14 @@ export function Session(props: {
       ? turnWork(messagesBeforeRevert(), (messageID) => sync.data.part[messageID] ?? [])
       : [],
   )
+
+  const appliedAgent = (applied: AppliedNextTurn, receipt: { agent: string }) => {
+    const read = deliveries().get(applied.inputID ?? "")
+    return ranAgent(applied, receipt, {
+      step: read && "step" in read ? read.step : undefined,
+      parts: sync.data.part[applied.inputID ?? ""] ?? [],
+    })
+  }
 
   // The messages as drawn: a prompt stays at the bottom until a step reads it, then sits just before that step. What a
   // revert took keeps its stored order at the end, so an index from the revert on is the same in `messages()`.
@@ -817,6 +838,7 @@ export function Session(props: {
   let seeded = false
   let scroll: ScrollBoxRenderable
   let prompt: PromptRef | undefined
+  const [composer, setComposer] = createSignal<PromptRef>()
 
   // Applying a pending revert per session: while it runs, undo, redo and a second apply wait. A failure
   // is kept for the revert it was about, so the card offers a retry until the revert changes.
@@ -867,6 +889,7 @@ export function Session(props: {
   onCleanup(promptRef.hold(() => (disabled() ? { disabled: applyingRevert() } : undefined)))
   const bind = (r: PromptRef | undefined) => {
     prompt = r
+    setComposer(r)
     promptRef.set(r)
     if (seeded || !r) return
     seeded = true
@@ -1055,11 +1078,56 @@ export function Session(props: {
   }
 
   function onPromptSubmit() {
+    keepStartupPrompt()
     if (keepScrollOnSubmit()) return
     toBottom()
   }
 
   const local = useLocal()
+
+  // `--prompt` of a TUI started on this session goes out once, when the session has loaded and its prompt takes it. It
+  // never replaces what is in the box, and is not sent any more after another prompt or once the session was left. Then
+  // it is put into a prompt for the person to send: this one, or the home screen's once this one is gone.
+  const startup = useStartupPrompt()
+  // Kept: when this screen is taken down, the route already names the next one.
+  const shown = route.sessionID
+  const waitsForSession = () => !!args.prompt && !startup.done && startup.sessionID === shown
+  function keepStartupPrompt() {
+    if (!args.prompt || !waitsForSession()) return
+    const text = args.prompt
+    startup.done = true
+    // The prompt that has just sent something else empties itself after it has said so.
+    queueMicrotask(() => {
+      if (!composer()) return startup.giveBack()
+      toast.show({ message: "The text given with --prompt was not sent. It is in the prompt.", variant: "warning" })
+      restorePrompt({ input: text, parts: [] })
+    })
+  }
+  function leaveStartupPrompt() {
+    if (!waitsForSession()) return
+    startup.giveBack()
+    toast.show({ message: "The text given with --prompt was not sent. It is on the home screen.", variant: "warning" })
+  }
+  onCleanup(leaveStartupPrompt)
+  // A subagent's screen has no prompt that could send it.
+  createEffect(() => {
+    if (session()?.parentID && !subagentPrompt()) leaveStartupPrompt()
+  })
+  createEffect(() => {
+    const target = composer()
+    if (!target || !args.prompt || !waitsForSession()) return
+    if (!sync.ready || !local.model.ready || !local.agent.current()) return
+    if (sync.data.message[shown] === undefined && sync.data.history_error[shown] === undefined) return
+    const handoff = target.handoff
+    if (handoff && (handoff.disabled || !(handoff.ready || handoff.popup))) return
+    const text = args.prompt
+    untrack(() => {
+      if (target.current.input || target.current.parts.length > 0) return keepStartupPrompt()
+      startup.done = true
+      target.set({ input: text, parts: [], mode: "normal" })
+      target.submit({ input: text })
+    })
+  })
 
   function enterChild(sessionID: string) {
     navigate({
@@ -1244,7 +1312,9 @@ export function Session(props: {
         dialog.clear()
         const revert = session()?.revert
         if (!revert) return
-        const message = messages().find((x) => x.role === "user" && x.id > revert.messageID)
+        const message = messages().find(
+          (x) => x.role === "user" && x.id > revert.messageID && !revert.kept?.includes(x.id),
+        )
         if (!message) {
           void unrevertSession({ sync, sdk, toast, sessionID: route.sessionID })
           // Only a reverted prompt was put in the composer; after a step revert, what is there is the user's own.
@@ -1430,6 +1500,16 @@ export function Session(props: {
         toggleMachineMessages()
         dialog.clear()
       },
+    },
+    {
+      title: "Background activity",
+      value: "background.activity",
+      category: "Session",
+      enabled: showBackground(),
+      slash: {
+        name: "background",
+      },
+      run: () => dialog.replace(() => <DialogBackground sessionID={route.sessionID} />),
     },
     {
       title: "Chat visibility",
@@ -1957,7 +2037,7 @@ export function Session(props: {
   const revertedLabel = () => {
     const prompts = revertRevertedMessages().length
     if (prompts) return Locale.pluralize(prompts, "{} message reverted", "{} messages reverted")
-    const steps = messages().length - revertMessageIndex()
+    const steps = messages().slice(revertMessageIndex()).filter((message) => !revertInfo()?.kept?.includes(message.id)).length
     return Locale.pluralize(steps, "{} step reverted", "{} steps reverted")
   }
 
@@ -1968,7 +2048,7 @@ export function Session(props: {
     if (index === -1) return []
     return messages()
       .slice(index)
-      .filter((message) => message.role === "user")
+      .filter((message) => message.role === "user" && !revertInfo()?.kept?.includes(message.id))
   })
 
   const revert = createMemo(() => {
@@ -2149,6 +2229,11 @@ export function Session(props: {
         !AutomaticInput.automaticOnly(parts)
       )
     }
+    // The server's rule (`MessageV2.unread`): the record of a command a person ran has read nothing.
+    const readsPrompts = (x: ReturnType<typeof messages>[number]) => {
+      const parts = sync.data.part[x.id] ?? []
+      return x.role === "assistant" && (parts.some((part) => part.type === "step-start") || !parts.some((part) => part.type === "tool"))
+    }
     dialog.replace(() => (
       <DialogMessage
         messageID={messageID}
@@ -2162,7 +2247,7 @@ export function Session(props: {
         }
         sendable={
           idle() &&
-          messages().findLastIndex((x) => x.role === "assistant") < messages().findIndex((x) => x.id === messageID) &&
+          messages().findLastIndex(readsPrompts) < messages().findIndex((x) => x.id === messageID) &&
           humanPrompt()
         }
         setPrompt={(promptInfo) => prompt?.set(promptInfo, { holdEnter: true })}
@@ -2404,7 +2489,12 @@ export function Session(props: {
                           })()}
                         </Match>
                         <Match
-                          when={revert()?.messageID && revertMessageIndex() !== -1 && index() >= revertMessageIndex()}
+                          when={
+                            revert()?.messageID &&
+                            revertMessageIndex() !== -1 &&
+                            index() >= revertMessageIndex() &&
+                            !revertInfo()?.kept?.includes(message.id)
+                          }
                         >
                           <></>
                         </Match>
@@ -2420,11 +2510,13 @@ export function Session(props: {
                             sdk.nextTurn.applied({ sessionID: route.sessionID, messageID: message.id, parts: sync.data.part[message.id] ?? [] })
                           }
                         >
-                          {(profile) => (
+                          {(applied) => (
                             <NextTurnNotice
                               kind="applied"
                               id={message.id}
-                              profile={profile()}
+                              profile={applied().profile}
+                              requested={applied().requested}
+                              ran={appliedAgent(applied(), message)}
                               visible={filter().notices.shown}
                               time={
                                 footer("time", "user", message.id)
@@ -2522,6 +2614,13 @@ export function Session(props: {
                   setBottomRows(this.height)
                 }}
               >
+                <Show when={showBackground()}>
+                  <BackgroundSection
+                    sessionID={route.sessionID}
+                    width={contentWidth()}
+                    busy={(sync.data.session_status[route.sessionID]?.type ?? "idle") !== "idle"}
+                  />
+                </Show>
                 <Show when={permissions().length > 0}>
                   <PermissionPrompt
                     request={permissions()[0]}
@@ -2747,22 +2846,20 @@ function UserMessage(props: {
     const step = read()?.step
     const profiles = step && filterKind() !== "machine_prompts" && overruledProfile(props.message, step)
     if (!profiles) return
-    const name = (profile: typeof profiles.asked, agent: string | undefined) =>
-      [
-        agent,
-        Model.label(ctx.providers(), profile.providerID, profile.modelID, ctx.tui.model_label),
-        profile.variant,
-      ]
-        .filter(Boolean)
-        .join(" · ")
-    const asked = name(profiles.asked, local.agent.label(profiles.asked.agent, "notices"))
-    const ran = name(profiles.ran, local.agent.label(profiles.ran.agent, "notices"))
-    if (asked !== ran) return { asked, ran }
-    // Shortened or hidden agent names can leave no visible difference; the full ones are it.
-    return {
-      asked: name(profiles.asked, Locale.titlecase(profiles.asked.agent)),
-      ran: name(profiles.ran, Locale.titlecase(profiles.ran.agent)),
+    const both = (agent: (name: string) => string | undefined, model: typeof ctx.tui.model_label) => {
+      const name = (profile: typeof profiles.asked) =>
+        [agent(profile.agent), Model.label(ctx.providers(), profile.providerID, profile.modelID, model), profile.variant]
+          .filter(Boolean)
+          .join(" · ")
+      return { asked: name(profiles.asked), ran: name(profiles.ran) }
     }
+    const label = (agent: string) => local.agent.label(agent, "notices")
+    const shown = both(label, ctx.tui.model_label)
+    if (shown.asked !== shown.ran) return shown
+    // Shortened or hidden agent names can leave no visible difference; the full ones are it. Or else it is the provider,
+    // which only a model's ID names.
+    const full = both(Locale.titlecase, ctx.tui.model_label)
+    return full.asked !== full.ran ? full : both(label, "id")
   })
   const time = createMemo(() => ctx.footer("time", "user", props.message.id))
   const messageID = createMemo(() => ctx.footer("message_id", "user", props.message.id))
@@ -3204,6 +3301,16 @@ function AssistantMessage(props: { message: AssistantMessage; parts: Part[]; las
           </text>
         </box>
       </Show>
+      <Show when={props.message.historyOmitted}>
+        {(omitted) => (
+          <box paddingLeft={3} marginTop={1}>
+            <text fg={theme.textMuted}>
+              The model didn't get {omitted().messages.toLocaleString("en-US")} of {omitted().of.toLocaleString("en-US")}{" "}
+              messages in this step
+            </text>
+          </box>
+        )}
+      </Show>
       <Show when={props.message.error?.name !== "MessageAbortedError" && props.message.error}>
         {(error) => (
           <TurnError message={props.message} error={error()} model={model()} newest={newest()} ordinal={props.parts.length} />
@@ -3488,9 +3595,10 @@ function ReasoningPart(props: { active: boolean; part: ReasoningPart; message: A
   const opaque = createMemo(() => !content() && Boolean(props.part.metadata || props.part.text.includes("[REDACTED]")))
   const compact = () => !props.active && ctx.thinkingMode() === "compact"
   const inMinimal = () => !compact() && ctx.thinkingMode() !== "stream"
+  // An engine older than this TUI can send an absent time or end as null.
   const duration = createMemo(() => {
-    const end = props.part.time.end
-    return end === undefined ? 0 : Math.max(0, end - props.part.time.start)
+    const end = props.part.time?.end
+    return end == null ? 0 : Math.max(0, end - props.part.time.start)
   })
   const summary = createMemo(() => reasoningSummary(content()))
   const syntax = createSyntaxStyleMemo(() => generateSubtleSyntax(theme))
@@ -3538,12 +3646,12 @@ function ReasoningPart(props: { active: boolean; part: ReasoningPart; message: A
               done={!props.active}
               title={summary().title}
               time={
-                ctx.footer("time", "reasoning", props.message.id, props.part.id) && props.part.time.end !== undefined
+                ctx.footer("time", "reasoning", props.message.id, props.part.id) && props.part.time?.end != null
                   ? Locale.todayTimeOrDateFirst(props.part.time.end, ctx.tui.datetime_format)
                   : undefined
               }
               duration={
-                props.part.time.end !== undefined &&
+                props.part.time?.end != null &&
                 ctx.footer("duration", "reasoning", props.message.id, props.part.id)
                   ? Locale.duration(duration())
                   : undefined

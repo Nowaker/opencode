@@ -96,8 +96,10 @@ export type Event =
   | EventServerConnected
   | EventGlobalDisposed
   | EventShellBackgroundStarted
+  | EventShellBackgroundKept
   | EventShellBackgroundLines
   | EventShellBackgroundExited
+  | EventSessionBackgroundChanged
   | EventVibetermSessionCybersecPreservationUpdated
   | EventServerInstanceDisposed
 
@@ -247,6 +249,7 @@ export type Session = {
     partID?: string
     snapshot?: string
     diff?: string
+    kept?: Array<string>
   }
 }
 
@@ -435,13 +438,21 @@ export type AssistantMessage = {
   variant?: string
   finish?: string
   /**
-   * A person ended the turn at this step, which has no error to say so: 'reject' by rejecting a permission or dismissing a question, 'cancel' by interrupting it before the next step. Absent when that is not known. Never sent to the model.
+   * A person ended the turn at this step: 'reject' by rejecting a permission or dismissing a question, 'cancel' by stopping it, during the step (which then has an error too) or before the next one. Absent when that is not known. Never sent to the model.
    */
   ended?: "cancel" | "reject"
   /**
    * On a Claude fast mode model: the model the latest step ran as, which is not `modelID`, the one asked for, when the provider answered at regular speed. Absent when that answer did not say. `cost` sums the steps, each at its own price.
    */
   effectiveModelID?: string
+  /**
+   * What Meridian left out of the history of this step's request to make it fit: `messages` of the `of` messages it was sent, about `tokens` tokens by its own estimate. Absent when nothing is known to be left out. Never sent to the model.
+   */
+  historyOmitted?: {
+    messages: number
+    of: number
+    tokens?: number
+  }
   /**
    * The x-request-id of each Meridian request behind this message, keying Meridian's telemetry. Display only; never sent to the model.
    */
@@ -1806,10 +1817,22 @@ export type GlobalEvent = {
           callID: string
           id: string
           command: string
+          tool?: string
+          title?: string
+          startedAt?: number
           outputPath: string
-          reason: "requested" | "timeout" | "user"
+          reason: "requested" | "timeout" | "user" | "message" | "time" | "stopped"
           timeoutMs: number
           cancelToolReceipt?: 1
+          wake?: "turn" | "queue"
+        }
+      }
+    | {
+        id: string
+        type: "shell.background.kept"
+        properties: {
+          sessionID: string
+          id: string
         }
       }
     | {
@@ -1831,17 +1854,31 @@ export type GlobalEvent = {
           sessionID: string
           id: string
           command: string
-          status: "completed" | "failed" | "timeout" | "cancelled"
+          tool?: string
+          title?: string
+          startedAt?: number
+          status: "completed" | "failed" | "timeout" | "cancelled" | "lost" | "unknown"
+          turnStopped?: boolean
           reportedBy?: "background_cancel"
           exitCode?: number
           durationMs: number
+          endedAt?: number
+          wake?: "turn" | "queue"
           outputPath: string
           output: string
+          outputCut?: boolean
           finalLines?: {
             sequence: number
             lines: Array<string>
             suppressed: number
           }
+        }
+      }
+    | {
+        id: string
+        type: "session.background.changed"
+        properties: {
+          sessionID: string
         }
       }
     | {
@@ -2309,6 +2346,32 @@ export type Config = {
      */
     timeout?: number | false
     on_timeout?: "background" | "kill"
+    keep_on_restart?: boolean
+  }
+  tool_background?: {
+    /**
+     * How long a call must have run before a waiting message moves it, in milliseconds, or false for never (default: 10000). A message that arrives sooner moves the call when it reaches that age, unless it has ended.
+     */
+    after_message?: number | false
+    /**
+     * How long a call may hold up the turn when no message waits, in milliseconds, or false for as long as it takes (default: 60000).
+     */
+    after?: number | false
+    timeout?: number
+    on_message?: {
+      prompt?: boolean
+      wake_now?: boolean
+      wake_later?: boolean
+      wake_never?: boolean
+    }
+    tools?: {
+      [key: string]:
+        | false
+        | {
+            after_message?: number | false
+            after?: number | false
+          }
+    }
   }
   compaction?: {
     auto?: boolean
@@ -2615,8 +2678,116 @@ export type GlobalSession = {
     partID?: string
     snapshot?: string
     diff?: string
+    kept?: Array<string>
   }
   project: ProjectSummary | null
+}
+
+export type BackgroundCall = {
+  /**
+   * The job, which `experimental.background.cancel` takes. For a subagent (`tool` is `task`), the ID its launch gave the model. For what a plugin runs, the plugin's ID
+   */
+  id: string
+  tool: string
+  /**
+   * The command, what another tool was asked, or the title of a subagent, on one line
+   */
+  command: string
+  /**
+   * It moved by itself during the turn a person then stopped, so its end starts no turn
+   */
+  leftByStop: boolean
+  childSessionID?: string
+  run?: string
+}
+
+export type BackgroundCallStopped = {
+  /**
+   * The job, which `experimental.background.cancel` takes. For a subagent (`tool` is `task`), the ID its launch gave the model. For what a plugin runs, the plugin's ID
+   */
+  id: string
+  tool: string
+  /**
+   * The command, what another tool was asked, or the title of a subagent, on one line
+   */
+  command: string
+  /**
+   * It moved by itself during the turn a person then stopped, so its end starts no turn
+   */
+  leftByStop: boolean
+  childSessionID?: string
+  run?: string
+  /**
+   * True for a command whose process is gone, for a call that had ended by itself and for a subagent whose turn is over or that its plugin told to stop. Otherwise it was only told to stop: a command or a subagent had not ended after 10 seconds, and another tool can ignore it
+   */
+  ended: boolean
+  unknown?: true
+  continued?: boolean
+}
+
+export type BackgroundWake = "turn" | "queue"
+
+export type BackgroundItem = {
+  id: string
+  tool: string
+  title: string
+  childSessionID?: string
+  run?: string
+  startedAt: number
+  endedAt?: number
+  status: "running" | "paused" | "completed" | "failed" | "cancelled"
+  note?: string
+  wake?: BackgroundWake
+  wakeFixed?: boolean
+  resultMessageID?: string
+  failureStartsTurn?: boolean
+}
+
+export type BackgroundWakeSwitched = {
+  wake: BackgroundWake
+  late: boolean
+}
+
+export type NotFoundError = {
+  name: "NotFoundError"
+  data: {
+    message: string
+  }
+}
+
+export type SendNowRefusedError = {
+  _tag: "SendNowRefusedError"
+  sessionID: string
+  reason: "busy" | "empty" | "paused" | "archived"
+  message: string
+}
+
+export type OwnerSealed = {
+  _tag: "OwnerSealed"
+  generation: number
+}
+
+export type ProtectedMessageHistoryError = {
+  name: "ProtectedMessageHistoryError"
+  data: {
+    code: "protected-message-history"
+    message: string
+  }
+}
+
+export type ExecutionHomeElsewhereError = {
+  code: "execution-home-elsewhere"
+  sessionId: string
+  machineId: string
+  machine: string | null
+  hostname: string | null
+  message: string
+}
+
+export type AmbiguousSessionAuthorityError = {
+  code: "ambiguous-session-authority"
+  sessionId: string
+  message: string
 }
 
 export type McpResource = {
@@ -2945,13 +3116,6 @@ export type ProviderAuthError1 = {
   }
 }
 
-export type NotFoundError = {
-  name: "NotFoundError"
-  data: {
-    message: string
-  }
-}
-
 export type AutoSwitchRoute = {
   agent: string
   providerID: string
@@ -3148,34 +3312,6 @@ export type SessionRuntime = {
   ms: number
 }
 
-export type ExecutionHomeElsewhereError = {
-  code: "execution-home-elsewhere"
-  sessionId: string
-  machineId: string
-  machine: string | null
-  hostname: string | null
-  message: string
-}
-
-export type AmbiguousSessionAuthorityError = {
-  code: "ambiguous-session-authority"
-  sessionId: string
-  message: string
-}
-
-export type OwnerSealed = {
-  _tag: "OwnerSealed"
-  generation: number
-}
-
-export type ProtectedMessageHistoryError = {
-  name: "ProtectedMessageHistoryError"
-  data: {
-    code: "protected-message-history"
-    message: string
-  }
-}
-
 export type SessionTransferPendingError = {
   _tag: "SessionTransferPendingError"
   sessionID: string
@@ -3302,14 +3438,7 @@ export type PromptNotQueuedError = {
   _tag: "PromptNotQueuedError"
   sessionID: string
   messageID: string
-  reason: "idle" | "started"
-  message: string
-}
-
-export type SendNowRefusedError = {
-  _tag: "SendNowRefusedError"
-  sessionID: string
-  reason: "busy" | "empty" | "paused" | "archived"
+  reason: "idle" | "started" | "unqueued"
   message: string
 }
 
@@ -3335,6 +3464,13 @@ export type PauseChangedError = {
 export type SessionDiscardResult = {
   sessionID: string
   discarded: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+}
+
+export type UpstreamError = {
+  _tag: "UpstreamError"
+  message: string
+  service?: string
+  status?: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
 }
 
 export type EventTuiPromptAppend = {
@@ -3668,8 +3804,10 @@ export type V2Event =
   | ServerConnected
   | GlobalDisposed
   | ShellBackgroundStarted
+  | ShellBackgroundKept
   | ShellBackgroundLines
   | ShellBackgroundExited
+  | SessionBackgroundChanged
 
 export type V2EventStream = string
 
@@ -3857,6 +3995,7 @@ export type RevertState = {
   snapshot?: string
   diff?: string
   files?: Array<FileDiff>
+  kept?: Array<string>
 }
 
 export type PermissionV2Source = {
@@ -6902,10 +7041,32 @@ export type ShellBackgroundStarted = {
     callID: string
     id: string
     command: string
+    tool?: string
+    title?: string
+    startedAt?: number
     outputPath: string
-    reason: "requested" | "timeout" | "user"
+    reason: "requested" | "timeout" | "user" | "message" | "time" | "stopped"
     timeoutMs: number
     cancelToolReceipt?: 1
+    wake?: "turn" | "queue"
+  }
+}
+
+export type ShellBackgroundKept = {
+  id: string
+  metadata?: {
+    [key: string]: unknown
+  }
+  type: "shell.background.kept"
+  durable?: {
+    aggregateID: string
+    seq: number
+    version: number
+  }
+  location?: LocationRef
+  data: {
+    sessionID: string
+    id: string
   }
 }
 
@@ -6947,17 +7108,41 @@ export type ShellBackgroundExited = {
     sessionID: string
     id: string
     command: string
-    status: "completed" | "failed" | "timeout" | "cancelled"
+    tool?: string
+    title?: string
+    startedAt?: number
+    status: "completed" | "failed" | "timeout" | "cancelled" | "lost" | "unknown"
+    turnStopped?: boolean
     reportedBy?: "background_cancel"
     exitCode?: number
     durationMs: number
+    endedAt?: number
+    wake?: "turn" | "queue"
     outputPath: string
     output: string
+    outputCut?: boolean
     finalLines?: {
       sequence: number
       lines: Array<string>
       suppressed: number
     }
+  }
+}
+
+export type SessionBackgroundChanged = {
+  id: string
+  metadata?: {
+    [key: string]: unknown
+  }
+  type: "session.background.changed"
+  durable?: {
+    aggregateID: string
+    seq: number
+    version: number
+  }
+  location?: LocationRef
+  data: {
+    sessionID: string
   }
 }
 
@@ -7938,10 +8123,23 @@ export type EventShellBackgroundStarted = {
     callID: string
     id: string
     command: string
+    tool?: string
+    title?: string
+    startedAt?: number
     outputPath: string
-    reason: "requested" | "timeout" | "user"
+    reason: "requested" | "timeout" | "user" | "message" | "time" | "stopped"
     timeoutMs: number
     cancelToolReceipt?: 1
+    wake?: "turn" | "queue"
+  }
+}
+
+export type EventShellBackgroundKept = {
+  id: string
+  type: "shell.background.kept"
+  properties: {
+    sessionID: string
+    id: string
   }
 }
 
@@ -7965,17 +8163,32 @@ export type EventShellBackgroundExited = {
     sessionID: string
     id: string
     command: string
-    status: "completed" | "failed" | "timeout" | "cancelled"
+    tool?: string
+    title?: string
+    startedAt?: number
+    status: "completed" | "failed" | "timeout" | "cancelled" | "lost" | "unknown"
+    turnStopped?: boolean
     reportedBy?: "background_cancel"
     exitCode?: number
     durationMs: number
+    endedAt?: number
+    wake?: "turn" | "queue"
     outputPath: string
     output: string
+    outputCut?: boolean
     finalLines?: {
       sequence: number
       lines: Array<string>
       suppressed: number
     }
+  }
+}
+
+export type EventSessionBackgroundChanged = {
+  id: string
+  type: "session.background.changed"
+  properties: {
+    sessionID: string
   }
 }
 
@@ -8286,6 +8499,10 @@ export type GlobalHealthResponses = {
     "session.unpause.archived-guard.v2"?: true
     "session.auto-switch.continues-after-tool-call.v1"?: true
     "session.pause.until.v1"?: true
+    /**
+     * Serves `/session-title/model` and `/session-title/generate`, and takes `titleModel` when a session is created
+     */
+    "session.title.generate.v1"?: true
   }
 }
 
@@ -8943,6 +9160,37 @@ export type ExperimentalSessionListResponses = {
 
 export type ExperimentalSessionListResponse = ExperimentalSessionListResponses[keyof ExperimentalSessionListResponses]
 
+export type ExperimentalBackgroundListData = {
+  body?: never
+  path: {
+    sessionID: string
+  }
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/experimental/session/{sessionID}/background"
+}
+
+export type ExperimentalBackgroundListErrors = {
+  /**
+   * Bad request
+   */
+  400: BadRequestError
+}
+
+export type ExperimentalBackgroundListError = ExperimentalBackgroundListErrors[keyof ExperimentalBackgroundListErrors]
+
+export type ExperimentalBackgroundListResponses = {
+  /**
+   * What runs outside the session's turn
+   */
+  200: Array<BackgroundItem>
+}
+
+export type ExperimentalBackgroundListResponse =
+  ExperimentalBackgroundListResponses[keyof ExperimentalBackgroundListResponses]
+
 export type ExperimentalSessionBackgroundData = {
   body?: never
   path: {
@@ -8974,6 +9222,157 @@ export type ExperimentalSessionBackgroundResponses = {
 
 export type ExperimentalSessionBackgroundResponse =
   ExperimentalSessionBackgroundResponses[keyof ExperimentalSessionBackgroundResponses]
+
+export type ExperimentalSessionRunningData = {
+  body?: never
+  path: {
+    sessionID: string
+  }
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/experimental/session/{sessionID}/background/running"
+}
+
+export type ExperimentalSessionRunningErrors = {
+  /**
+   * BadRequest | InvalidRequestError
+   */
+  400: EffectHttpApiErrorBadRequest | InvalidRequestError
+}
+
+export type ExperimentalSessionRunningError = ExperimentalSessionRunningErrors[keyof ExperimentalSessionRunningErrors]
+
+export type ExperimentalSessionRunningResponses = {
+  /**
+   * What the session runs in the background
+   */
+  200: Array<BackgroundCall>
+}
+
+export type ExperimentalSessionRunningResponse =
+  ExperimentalSessionRunningResponses[keyof ExperimentalSessionRunningResponses]
+
+export type ExperimentalSessionStopLeftData = {
+  body?: {
+    calls?: Array<
+      | string
+      | {
+          id: string
+          run?: string
+        }
+    >
+  }
+  path: {
+    sessionID: string
+  }
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/experimental/session/{sessionID}/background/stop"
+}
+
+export type ExperimentalSessionStopLeftErrors = {
+  /**
+   * BadRequest | InvalidRequestError
+   */
+  400: EffectHttpApiErrorBadRequest | InvalidRequestError
+}
+
+export type ExperimentalSessionStopLeftError =
+  ExperimentalSessionStopLeftErrors[keyof ExperimentalSessionStopLeftErrors]
+
+export type ExperimentalSessionStopLeftResponses = {
+  /**
+   * Every call it told to stop, and every ID in `calls`, and whether it has ended
+   */
+  200: Array<BackgroundCallStopped>
+}
+
+export type ExperimentalSessionStopLeftResponse =
+  ExperimentalSessionStopLeftResponses[keyof ExperimentalSessionStopLeftResponses]
+
+export type ExperimentalBackgroundChangedData = {
+  body?: never
+  path: {
+    sessionID: string
+  }
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/experimental/session/{sessionID}/background/changed"
+}
+
+export type ExperimentalBackgroundChangedErrors = {
+  /**
+   * Bad request
+   */
+  400: BadRequestError
+}
+
+export type ExperimentalBackgroundChangedError =
+  ExperimentalBackgroundChangedErrors[keyof ExperimentalBackgroundChangedErrors]
+
+export type ExperimentalBackgroundChangedResponses = {
+  /**
+   * Viewers were told
+   */
+  200: boolean
+}
+
+export type ExperimentalBackgroundChangedResponse =
+  ExperimentalBackgroundChangedResponses[keyof ExperimentalBackgroundChangedResponses]
+
+export type ExperimentalBackgroundWakeData = {
+  body?: {
+    wake: BackgroundWake
+  }
+  path: {
+    sessionID: string
+    itemID: string
+  }
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/experimental/session/{sessionID}/background/{itemID}/wake"
+}
+
+export type ExperimentalBackgroundWakeErrors = {
+  /**
+   * BadRequest | InvalidRequestError
+   */
+  400: EffectHttpApiErrorBadRequest | InvalidRequestError
+  /**
+   * NotFoundError
+   */
+  404: NotFoundError
+  /**
+   * SendNowRefusedError | OwnerSealed | ProtectedMessageHistoryError | ConflictError | ExecutionHomeElsewhereError | AmbiguousSessionAuthorityError
+   */
+  409:
+    | SendNowRefusedError
+    | OwnerSealed
+    | ProtectedMessageHistoryError
+    | ConflictError
+    | ExecutionHomeElsewhereError
+    | AmbiguousSessionAuthorityError
+}
+
+export type ExperimentalBackgroundWakeError = ExperimentalBackgroundWakeErrors[keyof ExperimentalBackgroundWakeErrors]
+
+export type ExperimentalBackgroundWakeResponses = {
+  /**
+   * What the item's result does now
+   */
+  200: BackgroundWakeSwitched
+}
+
+export type ExperimentalBackgroundWakeResponse =
+  ExperimentalBackgroundWakeResponses[keyof ExperimentalBackgroundWakeResponses]
 
 export type ExperimentalBackgroundCancelData = {
   body?: never
@@ -10828,6 +11227,10 @@ export type SessionCreateData = {
     }
     permission?: PermissionRuleset
     workspaceID?: string
+    titleModel?: {
+      providerID: string
+      modelID: string
+    }
   }
   path?: never
   query?: {
@@ -12613,6 +13016,92 @@ export type PartUpdateResponses = {
 }
 
 export type PartUpdateResponse = PartUpdateResponses[keyof PartUpdateResponses]
+
+export type SessionTitleModelData = {
+  body?: never
+  path?: never
+  query?: {
+    directory?: string
+    workspace?: string
+    providerID?: string
+    modelID?: string
+  }
+  url: "/session-title/model"
+}
+
+export type SessionTitleModelErrors = {
+  /**
+   * InvalidRequestError
+   */
+  400: InvalidRequestError
+}
+
+export type SessionTitleModelError = SessionTitleModelErrors[keyof SessionTitleModelErrors]
+
+export type SessionTitleModelResponses = {
+  /**
+   * Success
+   */
+  200: {
+    model: {
+      providerID: string
+      modelID: string
+    }
+  }
+}
+
+export type SessionTitleModelResponse = SessionTitleModelResponses[keyof SessionTitleModelResponses]
+
+export type SessionTitleGenerateData = {
+  body?: {
+    /**
+     * The prompt to name the session after
+     */
+    text: string
+    model?: {
+      providerID: string
+      modelID: string
+    }
+    titleModel?: {
+      providerID: string
+      modelID: string
+    }
+  }
+  path?: never
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/session-title/generate"
+}
+
+export type SessionTitleGenerateErrors = {
+  /**
+   * InvalidRequestError
+   */
+  400: InvalidRequestError
+  /**
+   * UpstreamError
+   */
+  502: UpstreamError
+}
+
+export type SessionTitleGenerateError = SessionTitleGenerateErrors[keyof SessionTitleGenerateErrors]
+
+export type SessionTitleGenerateResponses = {
+  /**
+   * Success
+   */
+  200: {
+    title: string
+    model: {
+      providerID: string
+      modelID: string
+    }
+  }
+}
+
+export type SessionTitleGenerateResponse = SessionTitleGenerateResponses[keyof SessionTitleGenerateResponses]
 
 export type SyncStartData = {
   body?: never

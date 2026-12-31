@@ -42,6 +42,20 @@ export const Prompt = {
   statusInset: 1,
 } as const
 
+// The optional title of a new session, a row above the home prompt (home.session_title).
+export const SessionTitle = {
+  gapBelow: 1,
+  placeholder: "Title (optional)",
+  generate: "Generate now",
+  // What the button says while a title is written, after the spinner's frame.
+  cancel: "Cancel",
+  // The field keeps these columns; the model gives its own up first, then the button.
+  minWidth: 18,
+  modelMinWidth: 8,
+  gap: 2,
+} as const
+export const sessionTitleRows = 1 + SessionTitle.gapBelow
+
 export const Session = {
   paddingX: 2,
   paddingBottom: 1,
@@ -113,6 +127,8 @@ export const StartupNotice = {
   options: "Not run: commands can't take prompt options",
   commands: "Not submitted: commands did not load",
   interrupted: "Not submitted: press Enter to send it",
+  // The text Vibeterm handed over first, before it says that nothing was typed there since; it keeps all of it in Drafts.
+  unconfirmed: "Not submitted: newer text may be in Drafts",
   elsewhere: "Typed for another session, not submitted",
   unknown: "Not run: no such command here",
   unavailable: "Agent/model you chose is not available here",
@@ -121,6 +137,9 @@ export const StartupNotice = {
   sessionLoading: "Loading session…",
   gap: 1,
 } as const
+
+// For a row too narrow for the whole notice: what comes before the colon already says that nothing was sent.
+export const startupNoticeShort = (notice: string) => notice.split(":")[0]
 
 export const Spinner = {
   frames: ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"],
@@ -180,9 +199,24 @@ export function homePromptSpace(input: { height: number; logo: number; notice: n
   return input.height - (input.logo > 0 ? input.logo + Home.logoGapMin : 0) - input.notice - Home.promptPaddingTop
 }
 
-// The logo gives way on a terminal too short for it and a prompt with one row to type in.
-export function homeLogoFits(input: { height: number; logo: number; notice: number }) {
-  return homePromptSpace(input) - promptChromeRows(1) >= 1
+// The logo gives way on a terminal too short for it and a prompt with one row to type in, with the session title above it.
+export function homeLogoFits(input: { height: number; logo: number; notice: number; sessionTitle?: boolean }) {
+  return homePromptSpace(input) - (input.sessionTitle ? sessionTitleRows : 0) - promptChromeRows(1) >= 1
+}
+
+// Whether the session title fits above the prompt as tall as it is now. The prompt never gives a row up for it.
+export function sessionTitleFits(input: { space: number | undefined; prompt: number }) {
+  return input.space === undefined || input.prompt + sessionTitleRows <= input.space
+}
+
+// What stands at the right end of the session title's row, `width` columns wide with its bar: the button, and the
+// columns the name of the model that writes the title may take.
+export function sessionTitleEnd(input: { width: number; model: number }) {
+  const T = SessionTitle
+  const room = input.width - Prompt.borderWidth - 2 * Prompt.paddingX - T.minWidth
+  const button = room >= T.gap + T.generate.length
+  const left = button ? room - 2 * T.gap - T.generate.length : 0
+  return { button, model: left >= Math.min(input.model, T.modelMinWidth) ? Math.min(input.model, left) : 0 }
 }
 
 // Rows the session prompt may take, chrome included: the transcript column less its bottom
@@ -195,6 +229,10 @@ export function sessionPromptSpace(columnHeight: number, railRows: number = Sess
 export function sessionPromptMinRows(input: { min?: Size; max?: Size; height: number }) {
   const text = promptRows({ ...input, terminalHeight: input.height, space: sessionPromptSpace(input.height) }).min
   return text + promptChromeRows(1) + Session.paddingBottom + Session.gap
+}
+
+export function sessionTitleModel(label: string, columns: number) {
+  return label.length > columns ? label.slice(0, columns - 1) + "…" : label
 }
 
 // The rows of the home column from the top: the spacer, the gap above the logo, the gap below it

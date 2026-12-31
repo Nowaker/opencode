@@ -6,9 +6,10 @@ import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { Runner } from "@/effect/runner"
 import { Busy } from "@/busy"
 import { BackgroundJob } from "@/background/job"
+import { ShellAdoption } from "@/tool/shell/adoption"
 import { ShellID } from "@/tool/shell/id"
 import type { EffectDrizzleQueryError } from "drizzle-orm/effect-core/errors"
-import { Effect, Latch, Layer, Scope, Context } from "effect"
+import { Context, Deferred, Effect, Latch, Layer, Scope } from "effect"
 import type { SqlError } from "effect/unstable/sql/SqlError"
 import { Session } from "./session"
 import { SessionID } from "./schema"
@@ -16,6 +17,7 @@ import { SessionStatus } from "./status"
 import { OwnerQuiescence } from "@/owner/quiescence"
 import { observeDisposal } from "@/effect/instance-registry"
 import { SessionAbort } from "./abort"
+import { ToolBackground } from "@/tool/background"
 import { AutoSwitch } from "./auto-switch"
 import { LeftSelection } from "./left-selection"
 import type { MachineProvenance } from "./machine-provenance"
@@ -27,12 +29,30 @@ type ExactAbortResult =
 
 export interface Interface {
   readonly assertNotBusy: (sessionID: SessionID) => Effect.Effect<void, Session.BusyError>
-  readonly cancel: (sessionID: SessionID, options?: SessionAbort.CancelOptions) => Effect.Effect<void>
+  /** `stopped` runs once the session's own run has stopped; its background jobs may still be ending. */
+  readonly cancel: (
+    sessionID: SessionID,
+    options?: SessionAbort.CancelOptions,
+    stopped?: Effect.Effect<void>,
+  ) => Effect.Effect<void>
+  /** Names the session's current run, from before the session is shown as busy. Another run has another name. */
+  readonly current: (sessionID: SessionID) => Effect.Effect<string | undefined>
+  /**
+   * Cancels the run `run`, or nothing once it is over. Tells whether it did; then `taken` is called just before, and
+   * `stopped` runs as for `cancel`. A run that `waits` for this one to end goes on.
+   */
+  readonly cancelRun: (
+    sessionID: SessionID,
+    run: string,
+    options: SessionAbort.CancelOptions & { readonly taken: (waits: boolean) => void; readonly stopped: Effect.Effect<void> },
+  ) => Effect.Effect<boolean>
   readonly exactTarget: (sessionID: SessionID) => Effect.Effect<Runner.ExactTarget | null>
   readonly exactAbort: (
     sessionID: SessionID,
     target: Runner.ExactTarget,
     fence: ExactOwnerFence,
+    /** Runs as the claim succeeds, before the run is interrupted. Must be synchronous: SQLite's writer is reserved. */
+    onClaim?: () => void,
   ) => Effect.Effect<ExactAbortResult, EffectDrizzleQueryError | SqlError>
   readonly ensureRunning: (
     sessionID: SessionID,
@@ -59,6 +79,7 @@ const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
     const background = yield* BackgroundJob.Service
+    const adoption = yield* ShellAdoption.Service
     const status = yield* SessionStatus.Service
     const sessions = yield* Session.Service
     const database = yield* Database.Service
@@ -70,6 +91,7 @@ const layer = Layer.effect(
         const runners = new Map<SessionID, {
           runner: Runner.Runner<SessionV1.WithParts, MachineProvenance.ExecutionError>
           abort: SessionAbort.State
+          run: string | undefined
         }>()
         const off = observeDisposal((directory, reason) => {
           if (directory !== ctx.directory) return
@@ -98,9 +120,11 @@ const layer = Layer.effect(
       const existing = data.runners.get(sessionID)
       if (existing) return existing
       let abort: SessionAbort.State = {}
+      let run: string | undefined
       const next = Runner.make<SessionV1.WithParts, MachineProvenance.ExecutionError>(data.scope, {
         prepare: (work) => {
           abort = { sessionID, metadata: data.disposal.metadata }
+          run = crypto.randomUUID()
           return work.pipe(
             Effect.provideService(SessionAbort.Current, abort),
             Effect.provideService(DatabaseTransaction.Deadline, runDeadline(() => abort.metadata !== undefined)),
@@ -122,6 +146,9 @@ const layer = Layer.effect(
         get abort() {
           return abort
         },
+        get run() {
+          return next.busy ? run : undefined
+        },
       }
       data.runners.set(sessionID, entry)
       return entry
@@ -134,21 +161,56 @@ const layer = Layer.effect(
     })
 
     const cancel = Effect.fn("SessionRunState.cancel")(
-      function* (sessionID: SessionID, options?: SessionAbort.CancelOptions) {
+      function* (sessionID: SessionID, options?: SessionAbort.CancelOptions, stopped: Effect.Effect<void> = Effect.void) {
         const data = yield* InstanceState.get(state)
         const existing = data.runners.get(sessionID)
         yield* Effect.all(
           [
-            existing
+            (existing
               ? existing.runner.cancelWith(() => {
                   SessionAbort.markCanceled(existing.abort, options)
                 })
-              : Effect.void,
+              : Effect.void
+            ).pipe(Effect.andThen(stopped)),
             cancelBackgroundJobs(background, sessionID),
           ],
           { concurrency: "unbounded", discard: true },
         )
         if (!existing && !data.runners.has(sessionID)) yield* status.set(sessionID, { type: "idle" })
+      },
+      Effect.uninterruptible,
+    )
+
+    const current = Effect.fn("SessionRunState.current")(function* (sessionID: SessionID) {
+      return (yield* InstanceState.get(state)).runners.get(sessionID)?.run
+    })
+
+    const cancelRun: Interface["cancelRun"] = Effect.fn("SessionRunState.cancelRun")(
+      function* (sessionID, run, { taken, stopped, ...options }) {
+        const existing = (yield* InstanceState.get(state)).runners.get(sessionID)
+        if (!existing) return false
+        const decided = yield* Deferred.make<boolean>()
+        yield* Effect.all(
+          [
+            existing.runner
+              .cancelWith((waits) => {
+                if (existing.run !== run) return false
+                taken(waits)
+                SessionAbort.markCanceled(existing.abort, options)
+                Deferred.doneUnsafe(decided, Effect.succeed(true))
+              }, { keepWaiting: true })
+              .pipe(
+                Effect.ensuring(Deferred.succeed(decided, false)),
+                Effect.andThen(Deferred.await(decided)),
+                Effect.flatMap((canceled) => (canceled ? stopped : Effect.void)),
+              ),
+            Deferred.await(decided).pipe(
+              Effect.flatMap((canceled) => (canceled ? cancelBackgroundJobs(background, sessionID) : Effect.void)),
+            ),
+          ],
+          { concurrency: "unbounded", discard: true },
+        )
+        return yield* Deferred.await(decided)
       },
       Effect.uninterruptible,
     )
@@ -161,7 +223,7 @@ const layer = Layer.effect(
     })
 
     const exactAbort: Interface["exactAbort"] = Effect.fn("SessionRunState.exactAbort")(
-      function* (sessionID, target, fence) {
+      function* (sessionID, target, fence, onClaim) {
         const data = yield* InstanceState.get(state)
         return yield* Effect.suspend(() => {
           let reserved: Runner.ClaimedRun | null = null
@@ -172,6 +234,7 @@ const layer = Layer.effect(
               const abort = entry.abort
               const result = entry.runner.claimExact(target, checkDeadline, () => {
                 SessionAbort.markCanceled(abort, { requester: "api" })
+                onClaim?.()
               })
               if (result.kind === "claimed") reserved = result.value
               return result
@@ -207,6 +270,8 @@ const layer = Layer.effect(
       unrecorded: Effect.Effect<void, MachineProvenance.ExecutionError> = Effect.void,
     ) {
       yield* sessions.requireExecutionHome(sessionID)
+      // A session this process was not opened on, whose commands an earlier process left running.
+      yield* adoption.open(sessionID)
       const entry = yield* runner(sessionID, onInterrupt)
       let recorded = executionRecorded
       // Shown as busy from here on: recording the run can wait minutes for SQLite's writer.
@@ -245,6 +310,8 @@ const layer = Layer.effect(
     return Service.of({
       assertNotBusy,
       cancel,
+      current,
+      cancelRun,
       exactTarget,
       exactAbort,
       ensureRunning: (...args) => OwnerQuiescence.activity(ensureRunning(...args)).pipe(OwnerQuiescence.subject(args[0])),
@@ -295,7 +362,8 @@ const cancelBackgroundJobs = Effect.fn("SessionRunState.cancelBackgroundJobs")(f
     if (cancelled.has(job.id)) return false
     // A cancelled turn stops a foreground bash command through the call's abort signal; a background one keeps
     // running, like a dev server, until it exits, reaches its limit, is cancelled on its own or its session is removed.
-    if (job.type === ShellID.ToolID) return false
+    // So does another tool's call that moved there.
+    if (job.type === ShellID.ToolID || job.type === ToolBackground.JOB_TYPE) return false
     if (pending.has(job.id)) return true
     if (typeof job.metadata?.sessionId === "string" && pending.has(job.metadata.sessionId)) return true
     return typeof job.metadata?.parentSessionId === "string" && pending.has(job.metadata.parentSessionId)
@@ -324,6 +392,6 @@ function busyError(sessionID: SessionID) {
   return new Session.BusyError({ sessionID })
 }
 
-export const node = LayerNode.make({ service: Service, layer: layer, deps: [BackgroundJob.node, SessionStatus.node, Session.node, Database.node] })
+export const node = LayerNode.make({ service: Service, layer: layer, deps: [BackgroundJob.node, ShellAdoption.node, SessionStatus.node, Session.node, Database.node] })
 
 export * as SessionRunState from "./run-state"

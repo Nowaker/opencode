@@ -99,3 +99,16 @@ The fork coordinator approved (a)-(d) on 2026-12-19 and deferred (e). Tests, typ
 - Red first: the 7 new tests fail on `e1fac4e694` and pass on the fix. A scratch run of the review's sequence with the clock moved past the window: 92 parts re-read before, 0 after; the same after deleting the first session.
 - On hania-arch, one file at a time with a 60 s test limit: `message-v2-part-cache` 12 pass, `history-read-bound` 4 pass, `message-v2-hydration` 11 pass. Under load 30 the part-cache file's oldest test had exceeded the default 5 s limit before any change. The typecheck of every package is the pre-push hook's, so a pushed branch has passed it.
 - Not measured: the effect on a real workload, and memory with the cache kept full.
+
+## Follow-ups to the review fix, 2026-12-24
+
+- Session: [`ses_d5e1871a6ffeFMW9nm2j0ecrSn`](https://portal.vibeterm.hania-arch.ts.nowaker.net/session/ses_d5e1871a6ffeFMW9nm2j0ecrSn) on hania-arch. Branch `part-cache-followups`, on `part-cache-idle` `98194d92dc`: `98bc9325be` and the commit before this one. Not landed and not installed.
+- A cached part is served only for the message it was read with; a part moved under the same time and size kept its old message. Red first.
+- Removing a message no longer searches the whole part cache: 300 removals cost 0.2 s with 5,363 cached parts and 0.9 s with 60,349, inside the revert's write transaction. The ids then came from the part table's index; since the review the cache keeps them itself, see below.
+- `history.page` and `history.scan` spans in the busy log say `N not cached` when the full cache refused parts, to judge the five-minute limit on real use.
+- Decided against copying file and tool parts before `experimental.chat.messages.transform`. Copying itself is cheap: over the 26 of the 40 most recent hania-arch sessions with at least 50 such parts, a shallow copy took 0.02 to 0.08 ms per step and a full one 3 ms (median) to 13 ms. But `opencode-image-dim-cap-plugin` shrinks images inside the cached parts and keeps no copy of its own, so with copies it would shrink every oversized image again at each step.
+- `message-v2-part-cache`, `history-read-bound`, `revert-compact` and `test/busy`: 46 pass.
+- Review of `a3e6c8e865`, rejected for one point: asking the table which parts a removed message had misses a cached part whose row is already gone, and one stored between that query and the delete. The commit before this one lets the cache index its parts by message and forget the whole message, which needs neither the query nor a search. Both cases are tests, red before.
+- `message-v2-part-cache` 16, `session` 18, `messages-pagination` 56 and `revert-compact` 18 pass.
+- Second follow-up, on branch `part-cache-generation`, on `ee3e060486`: `9216332ed5`. A read that had its rows when a part was rewritten or removed put the old row back into the cache; within the same millisecond and at the same size it was then served for good. Each read now notes what is invalidated while it runs and leaves only that out of the cache. A single counter for all invalidations would have refused nearly every page while a turn streams. Six new tests, red before; `message-v2-part-cache` 22, `message-v2-hydration` 11 and `message-v2` 73 pass. Not reviewed, not landed.
+- Not changed: the info cache of whole messages has the same window between a read and `forgetInfo`.

@@ -19,7 +19,8 @@ it.live("keeps the original history when a summary stream ends without a finish"
       ),
     })
 
-    expect(out.result).toBe("stop")
+    expect(out.result).toBe("failed")
+    expect(out.requests).toBe(2)
     expect(out.summary?.info).toMatchObject({ error: { name: "UnknownError" } })
     expect(out.filtered.some((message) => message.info.id === out.original.id)).toBe(true)
     expect(out.seen).not.toContain(SessionCompaction.Event.Compacted.type)

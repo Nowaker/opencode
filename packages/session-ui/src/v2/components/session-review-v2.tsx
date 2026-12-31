@@ -34,6 +34,8 @@ export type SessionReviewV2Props = {
   onDiffStyleChange?: (style: SessionReviewDiffStyle) => void
   expandMode: SessionReviewExpandMode
   onExpandModeChange: (mode: SessionReviewExpandMode) => void
+  /** Whether the shown diff holds the lines between its changes. */
+  expandable?: boolean
   preview?: JSX.Element
   hasDiffs: boolean
 }
@@ -267,6 +269,7 @@ export function SessionReviewV2(props: SessionReviewV2Props) {
     <>
       <SegmentedControlV2
         value={props.expandMode}
+        disabled={props.expandable === false}
         onChange={(value) => {
           if (value !== "expand" && value !== "collapse") return
           props.onExpandModeChange(value)

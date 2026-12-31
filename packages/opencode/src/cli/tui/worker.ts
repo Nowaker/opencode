@@ -27,6 +27,7 @@ import { FSUtil } from "@opencode-ai/core/fs-util"
 import { Watcher } from "@opencode-ai/core/filesystem/watcher"
 import path from "path"
 import { InstanceRef } from "@/effect/instance-ref"
+import { ShellAdoption } from "@/tool/shell/adoption"
 import { ShellHandoff } from "@/tool/shell/handoff"
 import { InstanceStore } from "@/project/instance-store"
 import { WorkerApprovedAction } from "@/owner/approved-action-worker"
@@ -122,6 +123,24 @@ function withBashOwner<A>(
   )
 }
 
+/**
+ * Follows the commands an earlier process left running for the session this one was opened on; nothing waits for it.
+ * Loading a project keeps the owner busy, so that is left to whoever needs the project, or to a command that is there.
+ */
+function followCommands(sessionID: SessionID) {
+  void AppRuntime.runPromise(
+    Effect.gen(function* () {
+      const adoption = yield* ShellAdoption.Service
+      const store = yield* InstanceStore.Service
+      const instance = yield* store.existing(process.cwd())
+      if (instance) yield* adoption.open(sessionID).pipe(Effect.provideService(InstanceRef, instance))
+      // A subagent's command can belong to another directory than its session's.
+      for (const directory of yield* adoption.directories(sessionID))
+        yield* store.provide({ directory }, adoption.open(sessionID))
+    }),
+  ).catch((error) => errors.record(error, "unhandledRejection"))
+}
+
 export const rpc = {
   enableStartupProgress(_: undefined) {
     StartupProgress.configure(FSUtil.resolve(process.cwd()), (event) => Rpc.emit("startup.progress", event))
@@ -143,7 +162,10 @@ export const rpc = {
     return WorkerApprovedAction.activity(Schema.decodeUnknownSync(SessionID)(input.sessionID))
   },
   bindAutoSwitchOwner(input: { sessionID: string }) {
-    return AutoSwitch.bindOwner(Schema.decodeUnknownSync(SessionID)(input.sessionID))
+    const id = Schema.decodeUnknownSync(SessionID)(input.sessionID)
+    const bound = AutoSwitch.bindOwner(id)
+    if (bound) followCommands(id)
+    return bound
   },
   bindSessionOwner(input: { sessionID: string }) {
     transport ??= "unconfigured"
@@ -164,7 +186,9 @@ export const rpc = {
           const target = yield* instances.provide({ directory: process.cwd() }, WorkspaceAdapterRuntime.target(workspace))
           if (target.type !== "local") return false
         }
-        return AutoSwitch.bindOwner(id)
+        if (!AutoSwitch.bindOwner(id)) return false
+        followCommands(id)
+        return true
       }),
     )
   },

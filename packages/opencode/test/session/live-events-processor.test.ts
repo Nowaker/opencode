@@ -120,7 +120,10 @@ it.instance("pending input retention ends at each parsed call and never writes d
     const events = yield* EventV2Bridge.Service
     const database = yield* Database.Service
     const native: string[] = []
-    const off = yield* events.listen((event) => Effect.sync(() => { native.push(event.type) }))
+    // Only what the session's stream causes: a timer reports its status, and the list of models can be refreshed meanwhile.
+    const off = yield* events.listen((event) => Effect.sync(() => {
+      if (isRecord(event.data) && event.data.sessionID === chat.id && event.type !== "session.status") native.push(event.type)
+    }))
     const run = yield* handle.process(input).pipe(Effect.forkChild)
     for (let i = 0; i < 16; i++) {
       const id = `call-${i}`

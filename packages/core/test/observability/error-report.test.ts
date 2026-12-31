@@ -94,6 +94,7 @@ describe("ErrorReport.flush", () => {
     const statuses = [202, 400, 503]
     const bodies: string[] = []
     const server = Bun.serve({
+      hostname: "127.0.0.1",
       port: 0,
       async fetch(request) {
         bodies.push(`${request.headers.get("x-sentry-auth")}\n${await request.text()}`)

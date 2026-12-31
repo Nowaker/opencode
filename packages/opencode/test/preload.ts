@@ -105,11 +105,17 @@ delete process.env["OPENCODE_SERVER_PASSWORD"]
 delete process.env["OPENCODE_SERVER_USERNAME"]
 delete process.env["OPENCODE_EXPERIMENTAL"]
 delete process.env["OPENCODE_ENABLE_EXPERIMENTAL_MODELS"]
+// Every Vibeterm tab sets it, and what a pause or an archive stores names it.
+delete process.env["VIBETERM_MACHINE_NAME"]
 // A run started from an opencode shell inherits that session's config; its plugins then load into every test.
 delete process.env["OPENCODE_CONFIG"]
 delete process.env["OPENCODE_CONFIG_DIR"]
 delete process.env["OPENCODE_CONFIG_CONTENT"]
 delete process.env["OPENCODE_TUI_CONFIG"]
+// Set in shells of a machine that keeps Claude Code's files out; the skill tests read those files.
+delete process.env["OPENCODE_DISABLE_CLAUDE_CODE"]
+delete process.env["OPENCODE_DISABLE_CLAUDE_CODE_PROMPT"]
+delete process.env["OPENCODE_DISABLE_CLAUDE_CODE_SKILLS"]
 delete process.env["OTEL_EXPORTER_OTLP_ENDPOINT"]
 delete process.env["OTEL_EXPORTER_OTLP_HEADERS"]
 delete process.env["OTEL_RESOURCE_ATTRIBUTES"]

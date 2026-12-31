@@ -199,7 +199,11 @@ test("refreshes integrations after integration updates", async () => {
 
   try {
     await mounted
-    await wait(() => data.location.integration.list() !== undefined)
+    await Promise.all([
+      data.location.integration.refresh(),
+      data.location.model.refresh(),
+      data.location.provider.refresh(),
+    ])
     expect(data.location.integration.list()).toEqual([])
     const before = { ...requests }
 
@@ -226,12 +230,21 @@ test("refreshes effective catalog data after catalog updates", async () => {
     }
   }, events)
 
+  let data!: ReturnType<typeof useData>
+  const mounted = Promise.withResolvers<void>()
+
+  function Probe() {
+    data = useData()
+    onMount(mounted.resolve)
+    return <box />
+  }
+
   const app = await testRender(() => (
     <TestTuiContexts>
       <SDKProvider url="http://test" directory={directory} events={events.source} fetch={calls.fetch}>
         <ProjectProvider>
           <DataProvider>
-            <box />
+            <Probe />
           </DataProvider>
         </ProjectProvider>
       </SDKProvider>
@@ -239,10 +252,49 @@ test("refreshes effective catalog data after catalog updates", async () => {
   ))
 
   try {
-    await wait(() => requests.model > 0 && requests.provider > 0)
+    await mounted.promise
+    await Promise.all([data.location.model.refresh(), data.location.provider.refresh()])
     const before = { ...requests }
     emitEvent(events, { id: "evt_catalog", type: "catalog.updated", properties: {} })
     await wait(() => requests.model > before.model && requests.provider > before.provider)
+  } finally {
+    app.renderer.destroy()
+  }
+})
+
+test("asks for no list by itself, at the start or after a change event", async () => {
+  const events = createEventSource()
+  const paths: string[] = []
+  const calls = createFetch((url) => void paths.push(url.pathname), events)
+  let data!: ReturnType<typeof useData>
+  const mounted = Promise.withResolvers<void>()
+
+  function Probe() {
+    data = useData()
+    onMount(mounted.resolve)
+    return <box />
+  }
+
+  const app = await testRender(() => (
+    <TestTuiContexts>
+      <SDKProvider url="http://test" directory={directory} events={events.source} fetch={calls.fetch}>
+        <ProjectProvider>
+          <DataProvider>
+            <Probe />
+          </DataProvider>
+        </ProjectProvider>
+      </SDKProvider>
+    </TestTuiContexts>
+  ))
+
+  try {
+    await mounted.promise
+    emitEvent(events, { id: "evt_catalog", type: "catalog.updated", properties: {} })
+    emitEvent(events, { id: "evt_integration", type: "integration.updated", properties: {} })
+    emitEvent(events, { id: "evt_reference", type: "reference.updated", properties: {} })
+    // Asked last, so that anything the events caused is on the list before it.
+    await data.location.skill.refresh()
+    expect(paths.filter((path) => path.startsWith("/api/") && path !== "/api/event")).toEqual(["/api/skill"])
   } finally {
     app.renderer.destroy()
   }
@@ -285,7 +337,8 @@ test("refreshes references after updates", async () => {
 
   try {
     await mounted
-    await wait(() => requests === 1)
+    await data.location.reference.load()
+    expect(requests).toBe(1)
     emitEvent(events, { id: "evt_reference_1", type: "reference.updated", properties: {} })
     await wait(() => data.location.reference.list()?.length === 1)
     expect(data.location.reference.list()?.[0]?.name).toBe("docs")

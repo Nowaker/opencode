@@ -2,7 +2,7 @@ import { LEADING_BLOCK, splitVibetermHead } from "@opencode-ai/core/util/vibeter
 import type { SessionV1 } from "@opencode-ai/core/v1/session"
 import { humanDeliveryKind, isAutomatedVtCall } from "@opencode-ai/tui/util/content-class/deliveries"
 import { readPartProvenance } from "@opencode-ai/tui/util/vibeterm-provenance"
-import { isOmoNotice } from "@opencode-ai/core/v1/derived-input"
+import { isDerivedInput, isOmoNotice } from "@opencode-ai/core/v1/derived-input"
 
 export type Sender =
   | { readonly kind: "person" | "unknown" }
@@ -25,13 +25,46 @@ const NEEDS_SENDER = new Set(["vibeterm_prompt_session", "vibeterm_notify_sessio
 const OMO_NOTICE = /^(?:<system-reminder>|\[SYSTEM DIRECTIVE)[\s\S]*\n<!--\s*OMO_INTERNAL_INITIATOR\s*-->\s*(?:<!--\s*OMO_INTERNAL_NOREPLY\s*-->\s*)?$/
 
 /**
+ * Whether nobody typed this input. A mark has to prove it: what carries none is taken for a person's, such as a prompt of
+ * `opencode run` or the web app. Asked while an undo is open, which a person's prompt makes permanent. So it differs from
+ * `senderOf`: a delivery that repeats a person's words, or names no session, still comes without anybody at the keyboard.
+ */
+export function nobodyTyped(parts: readonly SessionV1.Part[]) {
+  const typed = parts.filter((part) => part.type !== "text" || (!part.synthetic && !part.ignored))
+  if (typed.length) return typed.every((part) => part.type === "text" && fromMachine(part))
+  return parts.length > 0 && !parts.some((part) => part.type === "text" && fromPerson(part))
+}
+
+const deliveryCall = (part: SessionV1.TextPart) => {
+  const entries = readPartProvenance(part)?.entries ?? []
+  const field = (key: string) =>
+    entries.flatMap((entry) => (entry.key === key && entry.value.kind === "scalar" ? [entry.value.value] : [])).at(0)
+  return field("call") ?? field("source")
+}
+
+const fromPerson = (part: SessionV1.TextPart) => {
+  const call = deliveryCall(part)
+  return call !== undefined && humanDeliveryKind(call) !== undefined
+}
+
+const fromMachine = (part: SessionV1.TextPart) => {
+  if (fromPerson(part)) return false
+  const call = deliveryCall(part)
+  return isDerivedInput([part]) || part.metadata?.omoInternal === true || (call !== undefined && isAutomatedVtCall(call))
+}
+
+/**
  * Who wrote a text of a user message. `isMachineInput` answers another question, who chose the message's profile, and so
  * takes everything Vibeterm delivers for a machine's: also a person's answers and what they send from Portal. Here only a
  * delivery whose record still belongs to this text and names a known machine is one. Anything else is unknown.
  */
 export function senderOf(part: SessionV1.TextPart): Sender {
   const head = splitVibetermHead(part.text)
-  if (!head) return OMO_NOTICE.test(part.text) ? { kind: "machine", body: part.text } : { kind: "person" }
+  if (!head) {
+    if (OMO_NOTICE.test(part.text)) return { kind: "machine", body: part.text }
+    // OMO's continuation of a background task. Like the deliveries kept whole, it says what the session is to do.
+    return { kind: part.metadata?.omoInternal === true ? "unknown" : "person" }
+  }
   if (isOmoNotice(part)) return { kind: "machine", name: /^call: (.+)$/m.exec(head.fields)?.[1], body: head.body }
   const entries = readPartProvenance(part)?.entries ?? []
   const field = (key: string) =>

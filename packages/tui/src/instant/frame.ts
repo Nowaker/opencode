@@ -45,8 +45,12 @@ export type Input = {
   version: string
   editor: InstantEditor.Editor
   placeholder: string
+  // The new session's title as Vibeterm handed it over, and whether its model is one picked there.
+  title?: string
   scroll: number
   queued: boolean
+  // Why an Enter was not taken, shown in place of the hints until the text changes.
+  notice?: "unconfirmed" | "interrupted"
   // The command a click queued, shown pressed until the TUI runs it.
   action?: string
   // Cells a drag outside the prompt selected, from the press to where it is now.
@@ -97,7 +101,9 @@ const lineText = (text: string, line: InstantEditor.Line) =>
 function statusRow(input: Input, promptWidth: number) {
   const P = TuiLayout.Prompt
   const notice = TuiLayout.StartupNotice
-  const noticeWidth = 1 + notice.gap + width(notice.queued)
+  const reason = !input.queued && input.notice ? notice[input.notice] : undefined
+  const refused = reason && width(reason) > promptWidth - P.statusInset ? TuiLayout.startupNoticeShort(reason) : reason
+  const noticeWidth = refused ? width(refused) : 1 + notice.gap + width(notice.queued)
   const usage = input.session?.entry?.usage
   const right: [string, string][] = usage
     ? [
@@ -110,11 +116,13 @@ function statusRow(input: Input, promptWidth: number) {
       ]
   const itemWidth = ([key, label]: [string, string]) => (key ? width(key) + 1 : 0) + width(label)
   const shortcutsWidth = right.reduce((sum, item) => sum + itemWidth(item), 0) + P.statusGap * (right.length - 1)
-  const sessionNotice = !!input.session && input.queued
+  const shown = input.queued || !!refused
+  const sessionNotice = !!input.session && shown
   const rightWidth = sessionNotice ? noticeWidth : shortcutsWidth
   const left = input.session ? displayPath(input.cwd, input.home, input.config.pathRoots) : ""
   const leftLines = left ? InstantEditor.layout(left, Math.max(1, promptWidth - rightWidth - P.statusInset)) : []
-  return { right, usage, rightWidth, sessionNotice, noticeWidth, left, leftLines, rows: Math.max(1, leftLines.length) }
+  const rows = Math.max(1, leftLines.length)
+  return { right, usage, rightWidth, refused, shown, sessionNotice, noticeWidth, left, leftLines, rows }
 }
 
 // `space` is the rows the whole prompt may take, as the TUI passes it to the prompt.
@@ -150,14 +158,20 @@ export function layout(input: Input) {
   const promptX = Math.round(H.paddingX + (inner - promptWidth) / 2)
   const logoShown =
     input.config.homeLogo !== false &&
-    TuiLayout.homeLogoFits({ height: homeHeight, logo: logo.left.length, notice: 0 })
+    TuiLayout.homeLogoFits({
+      height: homeHeight,
+      logo: logo.left.length,
+      notice: 0,
+      sessionTitle: input.config.homeSessionTitle,
+    })
   const logoHeight = logoShown ? logo.left.length : 0
-  const geometry = promptGeometry(
-    input,
-    promptWidth,
-    TuiLayout.homePromptSpace({ height: homeHeight, logo: logoHeight, notice: 0 }),
-  )
-  const promptHeight = H.promptPaddingTop + geometry.height
+  const space = TuiLayout.homePromptSpace({ height: homeHeight, logo: logoHeight, notice: 0 })
+  const geometry = promptGeometry(input, promptWidth, space)
+  const titleRows =
+    input.config.homeSessionTitle && TuiLayout.sessionTitleFits({ space, prompt: geometry.height })
+      ? TuiLayout.sessionTitleRows
+      : 0
+  const promptHeight = H.promptPaddingTop + titleRows + geometry.height
   const logoWidth = logo.left[0].length + 1 + logo.right[0].length
   // A recorded 0 is the tips hidden on an earlier run; shown now, they take their default rows.
   const bottomRows = input.tips === false ? 0 : input.entry?.homeBottomRows || TuiLayout.defaultHomeBottomRows
@@ -175,9 +189,10 @@ export function layout(input: Input) {
     logo: logoHeight
       ? { x: Math.round(H.paddingX + (inner - logoWidth) / 2), y: Math.round(stack.logoTop) }
       : undefined,
+    title: titleRows ? { x: promptX, y: Math.round(stack.promptTop + H.promptPaddingTop), width: promptWidth } : undefined,
     prompt: {
       x: promptX,
-      y: Math.round(stack.promptTop + H.promptPaddingTop),
+      y: Math.round(stack.promptTop + H.promptPaddingTop + titleRows),
       width: promptWidth,
       textX: promptX + P.borderWidth + P.paddingX,
       ...geometry,
@@ -222,6 +237,7 @@ function canvas(input: Input) {
     text: rgb(theme?.text),
     muted: rgb(theme?.textMuted),
     warning: rgb(theme?.warning),
+    error: rgb(theme?.error),
     success: rgb(theme?.success),
   }
   for (const row of grid) for (const cell of row) cell.bg = colors.background
@@ -270,7 +286,7 @@ type PromptBox = ReturnType<typeof layout>["prompt"]
 
 function paintPrompt(c: Canvas, input: Input, prompt: PromptBox, selected: InstantCache.Selected | undefined) {
   const P = TuiLayout.Prompt
-  const { element, text, muted, warning, background } = c.colors
+  const { element, text, muted, warning, error, background } = c.colors
   const border = rgb(selected?.agent?.color) ?? rgb(input.theme?.border)
   const contentX = prompt.x + P.borderWidth
   const contentWidth = prompt.width - P.borderWidth
@@ -352,14 +368,11 @@ function paintPrompt(c: Canvas, input: Input, prompt: PromptBox, selected: Insta
     c.put(prompt.x + P.statusInset, statusY + index, lineText(status.left, line), { fg: muted }),
   )
   const right = prompt.x + prompt.width - status.rightWidth
-  if (status.sessionNotice) {
-    c.spin(right, statusY, TuiLayout.StartupNotice.queued, text, background)
-  }
-  if (input.queued && !input.session) {
-    c.spin(prompt.x + P.statusInset, statusY, TuiLayout.StartupNotice.queued, text, background)
-  }
+  const noticeX = status.sessionNotice ? right : prompt.x + P.statusInset
+  if (status.refused) c.put(noticeX, statusY, status.refused, { fg: error, bg: background })
+  else if (status.shown) c.spin(noticeX, statusY, TuiLayout.StartupNotice.queued, text, background)
   const homeNoticeFits = P.statusInset + status.noticeWidth + P.statusGap + status.rightWidth <= prompt.width
-  if (!status.sessionNotice && (!input.queued || input.session || homeNoticeFits)) {
+  if (!status.sessionNotice && (!status.shown || homeNoticeFits)) {
     let x = right
     for (const [key, label] of status.right) {
       const start = x
@@ -376,6 +389,35 @@ function paintPrompt(c: Canvas, input: Input, prompt: PromptBox, selected: Insta
     cursor: { x: prompt.textX + caret.col, y: textY + caret.row - scroll },
     text: { x: prompt.textX, y: textY, width: prompt.textWidth, rows: prompt.textRows, scroll, lines: prompt.lines },
   }
+}
+
+// The title field above the home prompt, as component/prompt/session-title.tsx draws it. A click on it, its model or
+// its button is carried out once the TUI has loaded.
+function paintSessionTitle(c: Canvas, input: Input, at: { x: number; y: number; width: number }) {
+  const P = TuiLayout.Prompt
+  const T = TuiLayout.SessionTitle
+  const { element, text, muted } = c.colors
+  const label = input.entry?.titleModel ?? ""
+  // Without a model known from an earlier start nothing says that this engine generates titles at all.
+  const end = TuiLayout.sessionTitleEnd({ width: at.width, model: width(label) })
+  const right = at.x + at.width - P.paddingX
+  c.put(at.x, at.y, "│", { fg: rgb(input.theme?.border) })
+  c.fill(at.x + P.borderWidth, at.y, at.width - P.borderWidth, element)
+  const button = label && end.button ? right - T.generate.length : right
+  if (button < right) {
+    const active = !!input.editor.text.trim()
+    c.put(button, at.y, T.generate, { fg: active ? text : muted, bg: element })
+    c.target(button, at.y, right, "session.title.generate")
+  }
+  const model = end.model ? button - T.gap - end.model : button
+  if (end.model) {
+    c.put(model, at.y, TuiLayout.sessionTitleModel(label, end.model), { fg: muted, bg: element })
+    c.target(model, at.y, button - T.gap, "session.title.model")
+  }
+  const start = at.x + P.borderWidth + P.paddingX
+  const stop = model < right ? model - T.gap : right
+  c.put(start, at.y, input.title || T.placeholder, { fg: input.title ? text : muted, bg: element }, stop)
+  c.target(start, at.y, stop, "session.rename")
 }
 
 function paintHome(c: Canvas, input: Input) {
@@ -401,6 +443,7 @@ function paintHome(c: Canvas, input: Input) {
       paintLogo(logo.right[index], at.x + line.length + 1, at.y + index, logoText, true)
     })
 
+  if (box.title) paintSessionTitle(c, input, box.title)
   const result = paintPrompt(c, input, box.prompt, input.entry)
 
   const H = TuiLayout.Home

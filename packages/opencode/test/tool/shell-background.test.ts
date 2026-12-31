@@ -31,6 +31,8 @@ import { Plugin } from "../../src/plugin"
 import { MessageID, SessionID } from "../../src/session/schema"
 import { ShellTool } from "../../src/tool/shell"
 import { ShellHandoff } from "../../src/tool/shell/handoff"
+import { ToolBackground } from "../../src/tool/background"
+import { SessionAbort } from "../../src/session/abort"
 import { InstanceState } from "@/effect/instance-state"
 import { readFile, unlink, writeFile } from "node:fs/promises"
 import path from "node:path"
@@ -1242,6 +1244,27 @@ exit 0`,
   )
 
   it.live(
+    "a command put in the background on purpose is stopped only by its name, and has ended once its process is gone",
+    () =>
+      inProject(
+        { bash_background: { timeout: false } },
+        Effect.gen(function* () {
+          const jobs = yield* BackgroundJob.Service
+          const seen = yield* watch()
+          yield* runShell({ command: "sleep 30", run_in_background: true })
+          const { id } = yield* seen.started
+          expect(yield* ToolBackground.stopLeft(jobs, ctx.sessionID)).toEqual([])
+          expect(yield* ToolBackground.stopLeft(jobs, ctx.sessionID, new Set(["bash_other"]))).toEqual([])
+          expect(yield* ToolBackground.stopLeft(jobs, ctx.sessionID, new Set([id]))).toMatchObject([
+            { id, tool: "bash", command: "sleep 30", leftByStop: false, ended: true },
+          ])
+          expect(yield* seen.exited).toMatchObject({ id, status: "cancelled" })
+        }),
+      ),
+    30_000,
+  )
+
+  it.live(
     "publishes an unmarked cancellation for the legacy stop request",
     () =>
       inProject(
@@ -1325,6 +1348,52 @@ exit 0`,
       ),
     30_000,
   )
+
+  for (const [cause, canceled] of [["a cancel", true], ["a broken stream", false]] as const) {
+    it.live(`${cause} in the tick a message is accepted ${canceled ? "ends the command" : "lets the move finish"}`, () =>
+      inProject(
+        { shell: "/bin/bash" },
+        Effect.gen(function* () {
+          const ctrl = new AbortController()
+          const run: SessionAbort.State = {}
+          const stored: unknown[] = []
+          const seen = yield* watch()
+          const result = yield* runShell(
+            { command: "while [ ! -e release ]; do sleep 0.02; done", timeout: 10_000 },
+            {
+              ...ctx,
+              abort: ctrl.signal,
+              metadata: ({ metadata }) => Effect.sync(() => void stored.push(metadata)),
+            },
+          ).pipe(
+            Effect.provideService(
+              ToolBackground.Due,
+              // A cancel is recorded on the run before it reaches the call's signal; the message is accepted in between.
+              () => Effect.sync(() => {
+                if (canceled) SessionAbort.markCanceled(run)
+                queueMicrotask(() => ctrl.abort())
+                return "prompt" as const
+              }),
+            ),
+            Effect.provideService(SessionAbort.Current, run),
+          )
+          const background = yield* BackgroundJob.Service
+          if (canceled) {
+            expect(result.output).toContain("User aborted the command")
+            expect(result.metadata).not.toHaveProperty("jobId")
+            expect((yield* background.list()).every((job) => job.status !== "running")).toBe(true)
+            return
+          }
+          const started = yield* seen.started
+          expect(started.reason).toBe("message")
+          expect(stored).toContainEqual({ background: true, jobId: started.id, outputPath: started.outputPath })
+          yield* background.cancel(started.id)
+          yield* seen.exited
+        }),
+      ),
+      20_000,
+    )
+  }
 
   it.live("rejects missing jobs and leaves non-Bash jobs to the legacy unscoped stop", () =>
     inProject({}, Effect.gen(function* () {

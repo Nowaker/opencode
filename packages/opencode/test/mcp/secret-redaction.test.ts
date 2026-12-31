@@ -13,6 +13,7 @@ const redacted = "MCP connection failed for a server using a config secret"
 const rejecting = Effect.acquireRelease(
   Effect.sync(() =>
     Bun.serve({
+      hostname: "127.0.0.1",
       port: 0,
       fetch: (request) => new Response(`rejected ${request.headers.get("authorization")}`, { status: 500 }),
     }),

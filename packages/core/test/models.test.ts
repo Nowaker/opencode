@@ -1,4 +1,4 @@
-import { describe, expect, beforeAll, beforeEach, afterAll } from "bun:test"
+import { describe, expect, beforeAll, beforeEach, afterAll, test } from "bun:test"
 import { Effect, Layer, Ref } from "effect"
 import { HttpClient, HttpClientResponse } from "effect/unstable/http"
 import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
@@ -125,6 +125,53 @@ const initialState: MockState = {
   status: 200,
   calls: [],
 }
+
+describe("the price of ultrafast, which the catalog leaves out", () => {
+  const model = (id: string, listed?: number) =>
+    ({
+      id,
+      name: id,
+      release_date: "2026-11-17",
+      attachment: false,
+      reasoning: true,
+      temperature: false,
+      tool_call: true,
+      limit: { context: 1_050_000, output: 128_000 },
+      cost: {
+        input: 2,
+        output: 10,
+        cache_read: 0.1,
+        tiers: [{ input: 4, output: 15, cache_read: 0.2, tier: { type: "context", size: 272_000 } }],
+      },
+      experimental: { modes: { ultrafast: listed ? { cost: { input: listed, output: listed } } : {}, pro: {} } },
+    }) satisfies ModelsDev.Model
+  const price = (provider: string, item: ModelsDev.Model, mode: string, now: string) =>
+    ModelsDev.modeCost(provider, item, mode, Date.parse(now))
+
+  test("is OpenAI's: 3 times the model's through February 2027 in Pacific time, then 6 times", () => {
+    expect(price("openai", model("gpt-6.2-sol"), "ultrafast", "2027-02-28T23:59:59-08:00")).toEqual({
+      input: 6,
+      output: 30,
+      cache_read: expect.closeTo(0.3, 10),
+      tiers: [
+        { input: 12, output: 45, cache_read: expect.closeTo(0.6, 10), tier: { type: "context", size: 272_000 } },
+      ],
+    })
+    expect(price("openai", model("gpt-6.2-astra"), "ultrafast", "2027-03-01T00:00:00-08:00")).toMatchObject({
+      input: 12,
+      output: 60,
+    })
+  })
+
+  test("gives way to a price the catalog lists, and is for no other model, mode or provider", () => {
+    const now = "2026-12-30T00:00:00Z"
+    const regular = model("gpt-6.2-sol").cost
+    expect(price("openai", model("gpt-6.2-sol", 9), "ultrafast", now)).toMatchObject({ input: 9, output: 9 })
+    expect(price("openai", model("gpt-6.2-sol"), "pro", now)).toEqual(regular)
+    expect(price("openai", model("gpt-7-sol"), "ultrafast", now)).toEqual(regular)
+    expect(price("acme", model("gpt-6.2-sol"), "ultrafast", now)).toEqual(regular)
+  })
+})
 
 describe("ModelsDev Service", () => {
   it.live("get() returns providers from disk when cache file exists", () =>

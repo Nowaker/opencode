@@ -16,8 +16,9 @@ import { stringWidth, truncate } from "../../util/tool-input"
 // whole. A message shown whole takes no clicks. `full` is the message `text` stands in for, when that is a shorter one.
 // Times are on the viewer's clock, without the underline they have elsewhere: here that says a click opens the message.
 // Every copy gives them back as written.
+// `short` is shown instead of a cut `text`.
 // The parent lays it out in a row. Give the parent a minimum width, not this: Yoga leaves an item unshrunk at its own.
-export function StatusMessage(props: { title: string; text: string; full?: string; fg: RGBA }) {
+export function StatusMessage(props: { title: string; text: string; full?: string; short?: string; fg: RGBA }) {
   const dialog = useDialog()
   // The click reads these, not the props: a conditional prop makes a new memo at every read, and one made in an event
   // handler has no owner, so it lives on and throws once the row's <Show> is gone.
@@ -27,7 +28,7 @@ export function StatusMessage(props: { title: string; text: string; full?: strin
   const line = createMemo(() => (standsIn() ? `${local().text}…` : local().text))
   const [width, setWidth] = createSignal(Infinity)
   const [hover, setHover] = createSignal(false)
-  const shown = createMemo(() => truncate(line(), width()))
+  const shown = createMemo(() => truncate(props.short && stringWidth(line()) > width() ? props.short : line(), width()))
   const opens = createMemo(() => standsIn() || shown() !== line())
   let target: TextRenderable | undefined
   createEffect(() => {

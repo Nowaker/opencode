@@ -209,6 +209,9 @@ test("only the current busy unfinished message's last open reasoning part is act
   expect(TranscriptFilter.activeReasoning(live, part, { ...activity, busy: false })).toBe(false)
   expect(TranscriptFilter.activeReasoning(live, part, { ...activity, last: false })).toBe(false)
   expect(TranscriptFilter.activeReasoning(live, { ...part, time: { start: 1, end: 2 } }, activity)).toBe(false)
+  // An engine older than the TUI can send an absent field as null.
+  for (const time of [null, { start: 1, end: null }])
+    expect(TranscriptFilter.activeReasoning(live, { ...part, time } as unknown as Part, activity)).toBe(true)
 })
 
 test("stop prose before the last tool counts as a note and prose after it counts as an answer", () => {

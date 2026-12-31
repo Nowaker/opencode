@@ -1,11 +1,15 @@
-import { Effect, Option, Schema } from "effect"
-import { and, eq, sql } from "drizzle-orm"
+import { Effect, Fiber, Option, Schema } from "effect"
+import { and, desc, eq, sql } from "drizzle-orm"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { DatabaseTransaction } from "@opencode-ai/core/database/transaction"
 import { PartTable } from "@opencode-ai/core/session/sql"
 import type { Database } from "@opencode-ai/core/database/database"
+import { ToolBackground } from "@/tool/background"
+import type { SessionPrompt } from "./prompt"
+import type { SessionRunState } from "./run-state"
 import type { Session } from "./session"
 import type { MessageID, SessionID } from "./schema"
+import type { SessionStatus } from "./status"
 
 /*
  * A subagent its parent launched in the background, stored in `session.metadata.backgroundTask` of the child. The
@@ -78,6 +82,116 @@ export const delivered = (db: Database.Interface["db"], parentID: SessionID, mes
       Effect.map((row) => row !== undefined),
       Effect.orDie,
     )
+
+interface Services {
+  readonly sessions: Session.Interface
+  readonly status: SessionStatus.Interface
+  readonly runs: Pick<SessionRunState.Interface, "current">
+  readonly db: Database.Interface["db"]
+}
+
+// The newest call decides: a child launched in the background can be continued by a call that waits for it.
+const backgroundCall = (db: Database.Interface["db"], parentID: SessionID, childID: SessionID) =>
+  db
+    .select()
+    .from(PartTable)
+    .where(
+      and(
+        eq(PartTable.session_id, parentID),
+        sql`json_valid(${PartTable.data}) and json_extract(${PartTable.data}, '$.state.metadata.sessionId') = ${childID}`,
+      ),
+    )
+    .orderBy(desc(PartTable.time_created), desc(PartTable.id))
+    .get()
+    .pipe(
+      Effect.map((row) => {
+        if (!row) return undefined
+        const part = { ...row.data, id: row.id, sessionID: row.session_id, messageID: row.message_id } as SessionV1.Part
+        // A plugin can give a call that waits for its subagent a task ID as well. Handing it over ends that call.
+        if (part.type === "tool" && part.state.status === "running") {
+          const metadata = part.state.metadata
+          if (metadata?.background !== true && !metadata?.run_in_background) return undefined
+        }
+        return fromToolPart(childID, part)
+      }),
+      Effect.orDie,
+    )
+
+interface Running extends ToolBackground.Running {
+  readonly childSessionID: SessionID
+}
+
+/**
+ * The subagents that work for the session in the background, oldest first, each under the ID its launch gave the model. A
+ * stop of the session ends the engine's own; those a plugin launched go on.
+ *
+ * A call's result names one session. Of several subagents a plugin started with one call only that one is found, and none
+ * that took over in a new session after its call had returned. The plugin lists those (`background.list`).
+ */
+export const running = Effect.fn("BackgroundTask.running")(function* (services: Services, parentID: SessionID) {
+  const statuses = yield* services.status.list()
+  const working = (yield* services.sessions.children(parentID)).filter(
+    (child) => (statuses.get(child.id)?.type ?? "idle") !== "idle",
+  )
+  const tasks = yield* Effect.forEach(
+    working.toSorted((a, b) => a.time.created - b.time.created),
+    Effect.fnUntraced(function* (child) {
+      const launch = yield* backgroundCall(services.db, parentID, child.id)
+      if (!launch) return []
+      const run = yield* services.runs.current(child.id)
+      const task: Running = {
+        id: launch.jobID ?? child.id,
+        tool: "task",
+        command: child.title,
+        leftByStop: false,
+        childSessionID: child.id,
+        ...(run && { run }),
+      }
+      return [task]
+    }),
+  )
+  return tasks.flat()
+})
+
+/**
+ * Stops those of the session's background subagents that `only` names, with the ones they launched themselves. A
+ * continued subagent keeps its ID, so a name can come with the run somebody was shown: a later one then goes on.
+ */
+export const stop = Effect.fn("BackgroundTask.stop")(function* (
+  services: Services & Pick<SessionPrompt.Interface, "cancel" | "cancelRun">,
+  parentID: SessionID,
+  only: ReadonlyMap<string, string | undefined>,
+) {
+  const wait = yield* ToolBackground.StopWait
+  // Read before the stop: a subagent that ends first would hide what it launched.
+  const under = (sessionID: SessionID): Effect.Effect<SessionID[]> =>
+    running(services, sessionID).pipe(
+      Effect.flatMap((tasks) => Effect.forEach(tasks, (task) => under(task.childSessionID))),
+      Effect.map((nested) => [sessionID, ...nested.flat()]),
+    )
+  const named = (yield* running(services, parentID)).filter((task) => only.has(task.id))
+  return yield* Effect.forEach(
+    named,
+    Effect.fnUntraced(function* (task) {
+      const how = { requester: "api", endsTurn: true } as const
+      const run = only.get(task.id)
+      const launched = (yield* under(task.childSessionID)).slice(1)
+      const stopping = yield* Effect.gen(function* () {
+        if (run === undefined) yield* services.cancel(task.childSessionID, how)
+        else if (!(yield* services.cancelRun(task.childSessionID, run, how))) return false
+        yield* Effect.forEach(launched, (sessionID) => services.cancel(sessionID, how), { discard: true })
+        return true
+      }).pipe(Effect.forkDetach({ startImmediately: true }))
+      const stopped = yield* Fiber.join(stopping).pipe(Effect.timeoutOption(wait))
+      const ended = (yield* services.status.get(task.childSessionID)).type === "idle"
+      // Another stop can have ended the named run, which then has no name while it closes.
+      const now = yield* services.runs.current(task.childSessionID)
+      const continued = Option.isSome(stopped) && !stopped.value && now !== undefined && now !== run
+      return { ...task, ended, ...(!ended && continued && { continued }) }
+    }),
+    { concurrency: "unbounded" },
+  )
+})
 
 export function renderOutput(input: {
   sessionID: SessionID

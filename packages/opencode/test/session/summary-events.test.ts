@@ -253,6 +253,37 @@ it.live("suppresses repeated oversized summaries but publishes content changes a
   ),
 )
 
+const nonWindowsIt = process.platform === "win32" ? it.live.skip : it.live
+
+nonWindowsIt("names a file as it is, also one with quotes around its name", () =>
+  provideTmpdirInstance(
+    (dir) =>
+      Effect.gen(function* () {
+        const sessions = yield* Session.Service
+        const summary = yield* SessionSummary.Service
+        const snapshot = yield* Snapshot.Service
+        const session = yield* sessions.create({})
+        const message = yield* user(session.id)
+        const input = { sessionID: session.id, messageID: message.id }
+        const names = ['"foo"', '"żółw"', "tab\tname.txt"]
+        const before = yield* snapshot.track()
+        yield* Effect.forEach(names, (name) => Effect.promise(() => Bun.write(`${dir}/${name}`, "one\n")))
+        yield* reply(dir, message, before, yield* snapshot.track())
+        yield* summary.summarize(input)
+        expect((yield* summary.diff(input)).map((item) => item.file)).toEqual(names)
+
+        // How a version that took git's quoted names stored them.
+        const quoted = ['"\\"foo\\""', '"tab\\tname.txt"']
+        yield* sessions.updateMessage({
+          ...message,
+          summary: { diffs: quoted.map((file) => ({ file, patch: "", additions: 1, deletions: 0, status: "added" as const })) },
+        })
+        expect((yield* summary.diff(input)).map((item) => item.file)).toEqual(['"foo"', "tab\tname.txt"])
+      }),
+    { git: true },
+  ),
+)
+
 it.live("keeps diffs stored with whole files until their content changes", () =>
   provideTmpdirInstance(
     (dir) =>

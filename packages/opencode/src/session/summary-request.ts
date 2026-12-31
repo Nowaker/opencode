@@ -223,6 +223,7 @@ export function smaller(sent: number, message = "") {
 /**
  * Has the conversation summarized in requests of at most `limit` bytes. Each part updates the summary of the ones before
  * it, and only the last one writes the summary that stays. A request refused for its size is followed by a smaller one.
+ * `limit` in the result is how large a request may be now.
  */
 export const summarize = Effect.fnUntraced(function* <E, R>(input: {
   readonly messages: readonly SessionV1.WithParts[]
@@ -246,25 +247,59 @@ export const summarize = Effect.fnUntraced(function* <E, R>(input: {
   while (true) {
     const room = limit - Buffer.byteLength(MORE_FOLLOWS + input.ask("", summary, part))
     const parts = fit(rest, Math.max(room, MIN_CONVERSATION_BYTES))
-    if (part + parts.length - 1 > MAX_PARTS) return { kind: "too-many" as const }
+    if (part + parts.length - 1 > MAX_PARTS) return { kind: "too-many" as const, limit }
     const text = (parts.length > 1 ? MORE_FOLLOWS : "") + input.ask(render(parts[0]), summary, part)
     const outcome = yield* input.send({ text, part, parts: part + parts.length - 1, refused })
-    if (outcome.kind === "failed" || outcome.kind === "put-off") return outcome
+    if (outcome.kind === "failed" || outcome.kind === "put-off") return { ...outcome, limit }
     if (outcome.kind === "too-large") {
       const sent = Buffer.byteLength(text)
       limit = smaller(sent, outcome.message)
-      if (refused === MAX_SMALLER || limit - (sent - sizeOf(parts[0])) < MIN_CONVERSATION_BYTES) return outcome
+      if (refused === MAX_SMALLER || limit - (sent - sizeOf(parts[0])) < MIN_CONVERSATION_BYTES) return { ...outcome, limit }
       refused++
       rest = parts.flat()
       continue
     }
     read.push(...parts[0])
-    if (parts.length === 1) return { kind: "written" as const, note: shortenedNote(read) }
+    if (parts.length === 1) return { kind: "written" as const, note: shortenedNote(read), limit }
     summary = outcome.text
     rest = parts.slice(1).flat()
     part++
   }
 })
+
+/**
+ * Where to cut a conversation that could not be summarized, so that only what is older than the message at that index is:
+ * the last place with at most `share` of the bytes before it, or without one the first place there is. Never between an
+ * input and the first step that answers it, which also keeps a command with its result. A step is one message, so a cut
+ * does not reach into one, nor between a tool call and what it returned.
+ */
+export function cutBack(messages: readonly SessionV1.WithParts[], share: number) {
+  const sizes = messages.map((message) => sizeOf(segments([message])))
+  const total = sizes.reduce((sum, size) => sum + size, 0)
+  const inputs = new Map<string, number>(messages.flatMap(({ info }, index) => (info.role === "user" ? [[info.id, index]] : [])))
+  // Up to which index the inputs read so far still wait for their first step.
+  const answers = new Map<number, number>()
+  messages.forEach(({ info }, index) => {
+    const input = info.role === "assistant" ? inputs.get(info.parentID) : undefined
+    if (input !== undefined && !answers.has(input)) answers.set(input, index)
+  })
+  // The result of a command that ran since is stored behind these messages.
+  messages.forEach(({ parts }, index) => {
+    if (!answers.has(index) && parts.some((part) => part.type === "subtask")) answers.set(index, messages.length)
+  })
+  let before = 0
+  let together = 0
+  let found: number | undefined
+  for (let index = 1; index < messages.length; index++) {
+    before += sizes[index - 1]
+    together = Math.max(together, answers.get(index - 1) ?? 0)
+    if (index <= together) continue
+    // Behind a cut there has to be something, or the same request would be sent again.
+    if (before >= total || (found !== undefined && before > total * share)) break
+    found = index
+  }
+  return found
+}
 
 export type Sizes = Map<string, { readonly bytes: number; readonly state: unknown }>
 

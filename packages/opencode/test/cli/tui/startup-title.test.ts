@@ -71,7 +71,8 @@ const launch = Effect.fnUntraced(function* (input: {
         if (child.exitCode !== null || child.signalCode !== null) return false
       }),
       `TUI did not render ${pattern}`,
-      "30 seconds",
+      // From the launch on. On a loaded runner the TUI alone took up to 39 seconds to draw its prompt.
+      "120 seconds",
     ).pipe(
       Effect.flatMap((found) => (found ? Effect.void : Effect.fail(new Error(`TUI exited before rendering ${pattern}`)))),
       Effect.mapError((error) => new Error(`${error.message}: ${JSON.stringify(output.slice(-3000))}`)),
@@ -84,6 +85,18 @@ const launch = Effect.fnUntraced(function* (input: {
       terminal.write("\x0e")
       yield* waitForOutput(/\x1b\][02];OpenCode[\x07\x1b]/, since)
       terminal.write(`${prompt}\r`)
+    }),
+    // The up arrow brings the last prompt back. Were it sent by itself, it would go out without what is typed after it.
+    recalledInNewSession: (typed: string) => Effect.gen(function* () {
+      const since = output.length
+      terminal.write("\x0e")
+      yield* waitForOutput(/\x1b\][02];OpenCode[\x07\x1b]/, since)
+      const home = output.length
+      terminal.write("\x1b[A")
+      yield* waitForOutput(new RegExp(prompt), home)
+      terminal.write("\x1b[F")
+      for (const char of typed) terminal.write(char)
+      terminal.write("\r")
     }),
   }
 })
@@ -120,20 +133,27 @@ if (process.platform !== "win32") {
             expect(yield* llm.calls).toBe(1)
 
             yield* llm.text("tui-new-session-reply")
-            yield* tui.newSession
+            yield* tui.recalledInNewSession(" again")
             yield* tui.waitForOutput(/tui-new-session-reply/)
+            expect(
+              db.query<{ text: string }, []>("select json_extract(p.data, '$.text') as text from part p join message m on m.id = p.message_id where json_extract(m.data, '$.role') = 'user' and json_extract(p.data, '$.type') = 'text' order by m.time_created")
+                .all().map((part) => part.text),
+            ).toEqual([prompt, `${prompt} again`])
             expect(created(database).map((session) => session.title)).toEqual([title, defaultTitle])
             return initial
           }),
         )
 
+        yield* llm.text("tui-resumed-reply")
         const resumed = yield* launch({ home, llmURL: llm.url, title: "Do not use", sessionID: initial.id })
         yield* resumed.waitForOutput(/OC \| Title supplied by Vibeterm/)
+        yield* resumed.waitForOutput(/tui-resumed-reply/)
+        expect(created(database)).toHaveLength(2)
         yield* llm.text("tui-post-resume-reply")
         yield* resumed.newSession
         yield* resumed.waitForOutput(/tui-post-resume-reply/)
         expect(created(database).map((session) => session.title)).toEqual([title, defaultTitle, defaultTitle])
       }),
-    90_000,
+    400_000,
   )
 }

@@ -12,7 +12,7 @@ const read = async (config: unknown, progress?: string) => {
 test("the instant screen reads prompt sizes, percentages and the home screen layout", async () => {
   const settings = await read({
     prompt: { min_height: "25%", max_height: "100%", max_width: "80%" },
-    home: { logo: false, tips: false, prompt_position: "top", prompt_min_height: "35%", prompt_max_height: 12 },
+    home: { logo: false, tips: false, prompt_position: "top", prompt_min_height: "35%", prompt_max_height: 12, session_title: true },
   })
   expect(settings).toMatchObject({
     promptMinHeight: "25%",
@@ -20,6 +20,7 @@ test("the instant screen reads prompt sizes, percentages and the home screen lay
     promptMaxWidth: "80%",
     homeLogo: false,
     homeTips: false,
+    homeSessionTitle: true,
     homePromptPosition: "top",
     homePromptMinHeight: "35%",
     homePromptMaxHeight: 12,
@@ -29,7 +30,7 @@ test("the instant screen reads prompt sizes, percentages and the home screen lay
 test("the instant screen ignores sizes and positions tui.json would reject", async () => {
   const settings = await read({
     prompt: { min_height: "0%", max_height: "150%", max_width: 0 },
-    home: { logo: "no", tips: "no", prompt_position: "left" },
+    home: { logo: "no", tips: "no", prompt_position: "left", session_title: "yes" },
   })
   expect(settings).toMatchObject({
     promptMinHeight: undefined,
@@ -37,6 +38,7 @@ test("the instant screen ignores sizes and positions tui.json would reject", asy
     promptMaxWidth: undefined,
     homeLogo: true,
     homeTips: undefined,
+    homeSessionTitle: false,
     homePromptPosition: "middle",
   })
 })

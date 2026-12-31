@@ -1,26 +1,37 @@
 import { Account } from "@/account/account"
 import { Agent } from "@/agent/agent"
+import { BackgroundActivity } from "@/background/activity"
 import { BackgroundJob } from "@/background/job"
+import { ToolBackground } from "@/tool/background"
 import { Config } from "@/config/config"
 import { InstanceState } from "@/effect/instance-state"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { MCP } from "@/mcp"
 import { Project } from "@/project/project"
+import { BackgroundTask } from "@/session/background-task"
+import { SessionPrompt } from "@/session/prompt"
 import { Session } from "@/session/session"
+import { SessionRunState } from "@/session/run-state"
+import { SessionStatus } from "@/session/status"
 import type { SessionID } from "@/session/schema"
 import { ToolJsonSchema } from "@/tool/json-schema"
 import { ToolRegistry } from "@/tool/registry"
+import { ShellJobRecord } from "@/tool/shell/job-record"
 import { ShellID } from "@/tool/shell/id"
 import { Worktree } from "@/worktree"
+import { Database } from "@opencode-ai/core/database/database"
 import { Effect, Option } from "effect"
 import * as HttpServerResponse from "effect/unstable/http/HttpServerResponse"
 import { HttpApiBuilder, HttpApiError } from "effect/unstable/httpapi"
+import type { BackgroundActivityEvent } from "@opencode-ai/schema/background-activity"
 import { InstanceHttpApi } from "../api"
-import { ConflictError } from "../errors"
+import { ConflictError, notFound, sendNowRefused } from "../errors"
+import * as SessionError from "./session-errors"
 import {
   BackgroundCancelQuery,
   ConsoleSwitchPayload,
   SessionListQuery,
+  StopLeftPayload,
   ToolListQuery,
   WorktreeApiError,
 } from "../groups/experimental"
@@ -42,7 +53,15 @@ export const experimentalHandlers = HttpApiBuilder.group(InstanceHttpApi, "exper
     const worktreeSvc = yield* Worktree.Service
     const sessions = yield* Session.Service
     const background = yield* BackgroundJob.Service
+    const activity = yield* BackgroundActivity.Service
     const flags = yield* RuntimeFlags.Service
+    const subagents = {
+      sessions,
+      status: yield* SessionStatus.Service,
+      runs: yield* SessionRunState.Service,
+      db: (yield* Database.Service).db,
+    }
+    const { cancel, cancelRun } = yield* SessionPrompt.Service
 
     const capabilities = Effect.fn("ExperimentalHttpApi.capabilities")(function* () {
       return { backgroundSubagents: flags.experimentalBackgroundSubagents }
@@ -179,18 +198,49 @@ export const experimentalHandlers = HttpApiBuilder.group(InstanceHttpApi, "exper
       return promoted.some((job) => job !== undefined)
     })
 
+    const sessionBackgroundList = Effect.fn("ExperimentalHttpApi.sessionBackgroundList")(function* (ctx: {
+      params: { sessionID: SessionID }
+    }) {
+      return yield* activity.list(ctx.params.sessionID)
+    })
+
+    const sessionBackgroundChanged = Effect.fn("ExperimentalHttpApi.sessionBackgroundChanged")(function* (ctx: {
+      params: { sessionID: SessionID }
+    }) {
+      yield* activity.changed(ctx.params.sessionID)
+      return true
+    })
+
+    const sessionBackgroundWake = Effect.fn("ExperimentalHttpApi.sessionBackgroundWake")(function* (ctx: {
+      params: { sessionID: SessionID; itemID: string }
+      payload: { wake: BackgroundActivityEvent.Wake }
+    }) {
+      const switched = yield* activity
+        .setWake({ sessionID: ctx.params.sessionID, id: ctx.params.itemID, wake: ctx.payload.wake })
+        .pipe(
+          SessionError.mapExecutionHome,
+          Effect.catchTag("SessionSendNowRefusedError", (error) =>
+            Effect.fail(sendNowRefused(error, "The session is changing too quickly to switch this result; try again"))),
+          SessionError.mapProtectedHistory,
+        )
+      if (!switched) return yield* notFound(`Nobody delivers a result for background item ${ctx.params.itemID}`)
+      return switched
+    })
+
     const backgroundCancel = Effect.fn("ExperimentalHttpApi.backgroundCancel")(function* (ctx: {
       params: { jobID: string }
       query: typeof BackgroundCancelQuery.Type
     }) {
       const { toolResultForSessionID, requestedBySessionID } = ctx.query
       const sessionID = toolResultForSessionID ?? requestedBySessionID
-      const backgroundBash = (job: BackgroundJob.Info) => job.type === ShellID.ToolID && job.metadata?.background === true
+      const backgroundCall = (job: BackgroundJob.Info) =>
+        (job.type === ShellID.ToolID || job.type === ToolBackground.JOB_TYPE) && job.metadata?.background === true
       if (toolResultForSessionID === undefined && requestedBySessionID !== undefined) {
-        // A fork copies the call with the ID of its command, which stays with the session that ran it.
+        // A fork copies the call with the ID of its command or background work, which stays with the session that ran it.
         const job = yield* background.get(ctx.params.jobID)
-        if (job?.status === "running" && backgroundBash(job) && job.metadata?.parentSessionId !== requestedBySessionID)
-          return yield* new ConflictError({ message: "The command belongs to another session" })
+        if (job?.status === "running" && backgroundCall(job) && job.metadata?.parentSessionId !== requestedBySessionID)
+          return yield* new ConflictError({ message: "The call belongs to another session" })
+        yield* activity.quiet(requestedBySessionID, new Map([[ctx.params.jobID, undefined]]))
       }
       const stopped = yield* background.cancel(
         ctx.params.jobID,
@@ -198,10 +248,42 @@ export const experimentalHandlers = HttpApiBuilder.group(InstanceHttpApi, "exper
           ? undefined
           : {
               ...(toolResultForSessionID === undefined ? {} : { source: "background_cancel" }),
-              matches: (job) => backgroundBash(job) && job.metadata?.parentSessionId === sessionID,
+              matches: (job) => backgroundCall(job) && job.metadata?.parentSessionId === sessionID,
             },
       )
-      return stopped !== undefined
+      if (stopped?.type !== ShellID.ToolID) return stopped !== undefined
+      // A command that could not be ended yet, or had ended by itself, is reported to its session when it is over.
+      const info = yield* ShellJobRecord.find(stopped.id)
+      return info === undefined || info.ended?.status === "cancelled"
+    })
+
+    const sessionRunning = Effect.fn("ExperimentalHttpApi.sessionRunning")(function* (ctx: {
+      params: { sessionID: SessionID }
+    }) {
+      const calls = [
+        ...(yield* ToolBackground.running(background, ctx.params.sessionID)),
+        ...(yield* BackgroundTask.running(subagents, ctx.params.sessionID)),
+      ]
+      return [...calls, ...(yield* activity.running(ctx.params.sessionID, calls))]
+    })
+
+    const sessionStopLeft = Effect.fn("ExperimentalHttpApi.sessionStopLeft")(function* (ctx: {
+      params: { sessionID: SessionID }
+      payload: typeof StopLeftPayload.Type | void
+    }) {
+      const calls =
+        ctx.payload?.calls &&
+        new Map(ctx.payload.calls.map((call) => (typeof call === "string" ? [call, undefined] : [call.id, call.run])))
+      if (calls) yield* activity.quiet(ctx.params.sessionID, calls)
+      const stopped = (yield* Effect.all(
+        [
+          ToolBackground.stopLeft(background, ctx.params.sessionID, calls),
+          calls ? BackgroundTask.stop({ ...subagents, cancel, cancelRun }, ctx.params.sessionID, calls) : Effect.succeed([]),
+        ],
+        { concurrency: "unbounded" },
+      )).flat()
+      const left = new Map([...(calls ?? [])].filter(([id]) => !stopped.some((call) => call.id === id)))
+      return [...stopped, ...(yield* activity.stop(ctx.params.sessionID, left))]
     })
 
     const resource = Effect.fn("ExperimentalHttpApi.resource")(function* () {
@@ -221,6 +303,11 @@ export const experimentalHandlers = HttpApiBuilder.group(InstanceHttpApi, "exper
       .handle("worktreeReset", worktreeReset)
       .handle("session", session)
       .handle("sessionBackground", sessionBackground)
+      .handle("sessionRunning", sessionRunning)
+      .handle("sessionStopLeft", sessionStopLeft)
+      .handle("sessionBackgroundList", sessionBackgroundList)
+      .handle("sessionBackgroundChanged", sessionBackgroundChanged)
+      .handle("sessionBackgroundWake", sessionBackgroundWake)
       .handle("backgroundCancel", backgroundCancel)
       .handle("resource", resource)
   }),

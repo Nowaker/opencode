@@ -2,7 +2,7 @@
 
 ## Identity
 
-- Status: active
+- Status: superseded
 - Integration branch: `dev-nowaker`
 - Development branch(es): `tui-lazy-provider-list` (off upstream `dev` `ecc4916b5a`; also the upstream PR head), landed through `idle-perf-land`
 - First local commit: `ccf60408f3`
@@ -69,6 +69,8 @@ Relayed by coordinator `ses_ef8235798ffejGr4sa22eXmVNv` (item 13), the user's wo
 - 2026-10-12 [`ses_ece4671adffe4Y4d8Yv35NSjXh`](../sessions/2026-10-12-v1-v2-patch-rig.md) -
   rig run: `tui-lazy-provider-list` applies on `v1.19.0`; v2 superseded: `context/location.tsx` on `github/dev` starts the catalog load without awaiting it; only `--prompt` auto-submit waits for it. See the [matrix](../README.md#tui-patches-on-v1-and-v2).
 
+- 2026-12-30 [`ses_d44198eccffeHD7UZV7P2p4dkU`](https://portal.vibeterm.mini.ts.nowaker.net/session/ses_d44198eccffeHD7UZV7P2p4dkU) - superseded, see the end of this file.
+
 ## Current maintenance notes
 
 - Drop the fork commit once PR #53680 (or an equivalent) is in upstream `dev`.
@@ -83,4 +85,6 @@ Relayed by coordinator `ses_ef8235798ffejGr4sa22eXmVNv` (item 13), the user's wo
 
 ## Supersession or removal
 
-- Not applicable; status is active.
+- Date: 2026-12-30
+- Local replacement: `92148e05a8`, [The TUI loads lists when somebody needs them, not at every start](./2026-12-30-lists-on-demand.md)
+- Why it is no longer required: the start no longer asks for `GET /provider`, so there is nothing to move out of its way.

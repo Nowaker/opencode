@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto"
-import type { TuiComposerTypingEvent, TuiComposerTypingObserver, TuiComposerTypingSubmit } from "@opencode-ai/plugin/tui"
+import type { TuiComposerTypingDispatch, TuiComposerTypingEvent, TuiComposerTypingObserver, TuiComposerTypingSubmit } from "@opencode-ai/plugin/tui"
 
 export function createTypingObservers() {
   const observers = new Set<TuiComposerTypingObserver>()
@@ -21,6 +21,10 @@ export function createTypingObservers() {
     },
     beforeSubmit(event: TuiComposerTypingSubmit) {
       return Promise.all([...observers].map((observer) => observer.beforeSubmit(event)))
+    },
+    get gatesDispatch() { return [...observers].some((observer) => observer.beforeDispatch) },
+    beforeDispatch(event: TuiComposerTypingDispatch) {
+      return Promise.all([...observers].map((observer) => observer.beforeDispatch?.(event)))
     },
   }
 }
