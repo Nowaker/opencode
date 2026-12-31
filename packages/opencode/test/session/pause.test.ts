@@ -1964,6 +1964,12 @@ it.instance("an unpause with nothing but an undone turn to go on with leaves the
     yield* quiet
     expect((yield* ctx.sessions.get(sessionID)).revert?.messageID).toBe(before[0]!.info.id)
     expect(yield* ctx.llm.calls).toBe(1)
+    // A second pause stops nothing. The calls the first one had deferred start a run at its end all the same.
+    yield* ctx.prompt.pause({ sessionID, source: { kind: "tui" } })
+    yield* ctx.prompt.unpause({ sessionID })
+    yield* quiet
+    expect((yield* ctx.sessions.get(sessionID)).revert?.messageID).toBe(before[0]!.info.id)
+    expect(yield* ctx.llm.calls).toBe(1)
 
     yield* undo.unrevert({ sessionID })
     const ids = (yield* ctx.sessions.messages({ sessionID })).map(({ info }) => info.id)
@@ -1974,6 +1980,24 @@ it.instance("an unpause with nothing but an undone turn to go on with leaves the
     // The next prompt takes the turn up where the pause had cut it, with the calls the pause had deferred.
     expect(toolParts(yield* ctx.sessions.messages({ sessionID })).map((part) => part.state.status))
       .toEqual(["completed", "completed", "completed"])
+  }),
+  { git: true },
+  60_000,
+)
+
+it.instance("an unpause still goes on with a cut turn when only a ! command behind it was undone", () =>
+  Effect.gen(function* () {
+    const ctx = yield* pausedWithThreeCalls()
+    const sessionID = ctx.chat.id
+    const undo = yield* SessionRevert.Service
+    const { info } = yield* ctx.prompt.shell({ sessionID, agent: "build", model: ref, command: "echo beside" })
+    if (info.role !== "assistant") throw new Error("expected the command's record")
+    yield* undo.revert({ sessionID, messageID: info.parentID })
+    yield* ctx.llm.text("the turn went on")
+    yield* ctx.prompt.unpause({ sessionID })
+    yield* quiet
+    expect(yield* ctx.llm.calls).toBe(2)
+    expect((yield* ctx.sessions.get(sessionID)).revert).toBeUndefined()
   }),
   { git: true },
   60_000,

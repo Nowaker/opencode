@@ -5212,12 +5212,14 @@ const layer = Layer.effect(
       const due = MessageV2.unread(history).filter(({ info }) => info.role === "user" && info.noReply !== true)
       const asking = due.filter(({ info }) => takenBack(info.id))
       // An undo that begins inside a turn leaves the prompt, and the turn goes on.
-      const step = undone.findLast(({ info }) => info.role === "assistant" && !info.summary)?.info
+      const step = undone.findLast((msg) => msg.info.role === "assistant" && !msg.info.summary && !MessageV2.isRecord(msg, history))?.info
       const turnUndone = step?.role === "assistant" && takenBack(step.parentID)
+      // Calls a pause deferred start a run also at the end of a later pause, which stopped nothing and is not in `released`.
+      const cutUndone = turnUndone && (released !== undefined || undone.some((msg) => msg.parts.some(isDeferredToolPart)))
       const exact = releasedInput.get(sessionID)
       if (![...(released?.held ?? []).map((held) => held.messageID), ...(exact ? [exact] : [])].every(takenBack)) return false
       if (released?.stoppedAt !== undefined && !(released.cutTurn ? turnUndone : asking.length === due.length)) return false
-      return (asking.length > 0 || (released !== undefined && turnUndone)) &&
+      return (asking.length > 0 || cutUndone) &&
         asking.every(({ info, parts }) => !kept?.includes(info.id) || nobodyTyped(parts))
     })
 
