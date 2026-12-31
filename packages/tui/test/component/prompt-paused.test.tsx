@@ -90,17 +90,18 @@ const clickOn = (rig: PromptRig, text: string) => {
 }
 const unpauses = (rig: PromptRig) => rig.paths.filter((path) => path.endsWith("/unpause")).length
 
-for (const [name, client, stops] of [
-  ["stops a session that waits to try a failed step again", "step_failed", 1],
-  ["does nothing in a session paused for another reason", "vibeterm", 0],
+for (const [keys, presses, name, client, stops] of [
+  ["Esc twice", ["\x1b", "\x1b"], "stops a session that waits to try a failed step again", "step_failed", 1],
+  ["Esc twice", ["\x1b", "\x1b"], "does nothing in a session paused for another reason", "vibeterm", 0],
+  ["alt+Esc once", ["\x1b\x1b"], "stops a session that waits to try a failed step again", "step_failed", 1],
+  ["alt+Esc once", ["\x1b\x1b"], "does nothing in a session paused for another reason", "vibeterm", 0],
 ] as const) {
-  test(`Esc twice ${name}`, async () => {
+  test(`${keys} ${name}`, async () => {
     await whilePaused(
       async (rig) => {
         await rig.settle()
-        await rig.press("\x1b")
-        await rig.press("\x1b")
-        // Sent after the two, so a stop of theirs has arrived before it.
+        for (const key of presses) await rig.press(key)
+        // Sent after them, so a stop of theirs has arrived before it.
         await clickOn(rig, button)
         await wait(() => unpauses(rig) > 0)
         expect(rig.paths.filter((path) => path.endsWith("/abort"))).toHaveLength(stops)

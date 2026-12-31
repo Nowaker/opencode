@@ -1624,10 +1624,10 @@ export function Prompt(props: PromptProps) {
     bindings: tuiConfig.keybinds.gather("prompt.lists", ["prompt.indent", "prompt.outdent"]),
   }))
 
-  // Only while the session runs, so a key shared with the input (ctrl+k deletes to line end) keeps working when idle.
+  // Only while there is something to stop, so a key shared with the input (ctrl+k deletes to line end) keeps working when idle.
   useBindings(() => ({
     mode: OPENCODE_BASE_MODE,
-    enabled: status().type !== "idle",
+    enabled: stoppable(),
     priority: 1,
     bindings: tuiConfig.keybinds.get("session.abort"),
   }))
