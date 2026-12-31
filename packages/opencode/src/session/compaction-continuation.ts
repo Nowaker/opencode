@@ -85,6 +85,15 @@ export function unreadContinuations(messages: SessionV1.WithParts[], linked: boo
     (!step || MessageV2.isAfter(msg.info, step.info)))
 }
 
+/** Requests to go on that no step has read and that no cancel has put off yet, also those a killed engine left. */
+export function pendingContinuations(messages: SessionV1.WithParts[]) {
+  const step = messages.findLast(({ info }) => info.role === "assistant" && !info.summary)
+  return messages.flatMap((msg) => {
+    const part = continuationPart(msg)
+    return part && !waitsForPrompt(msg) && (!step || MessageV2.isAfter(msg.info, step.info)) ? [part] : []
+  })
+}
+
 const WAITING = "compaction_wait_for_prompt"
 
 export function waitsForPrompt(msg: SessionV1.WithParts) {
@@ -438,7 +447,10 @@ export const settleContinuation = Effect.fnUntraced(function* (input: Input) {
     if (boundary.kind === "canceled" && (input.linked
       ? !explicit || boundary.running !== undefined
       : !taker || (boundary.running && !readsMidTurn(input.rule, taker, boundary.running)))) return "idle" as const
-    const aborted = (yield* SessionAbort.Current)?.metadata?.cause === "cancel"
+    const abort = yield* SessionAbort.Current
+    const aborted = abort?.metadata?.cause === "cancel"
+    // Stored with the continuation: the cancel's own marks come in a later write, which a killed engine never makes.
+    const ended = aborted && abort?.canceled?.endsTurn === true
     const replacement = taker && (boundary.kind === "canceled" || !sameProfile(taker, input.source)) ? taker : undefined
     const profile = replacement ?? input.source
     const asked = replacement ?? input.asked
@@ -495,7 +507,7 @@ export const settleContinuation = Effect.fnUntraced(function* (input: Input) {
       // A linked turn goes on before anything that waited, a delivery that chose its own model included.
       const next = input.linked ? requeue[0] : explicit
       for (const msg of requeue) {
-        if (carry && msg.info.id === next?.info.id) continuation = yield* writeContinuation(input, profile, asked, waiting, created)
+        if (carry && msg.info.id === next?.info.id) continuation = yield* writeContinuation(input, profile, asked, waiting, ended, created)
         const movedID = yield* copyPrompt(msg, created)
         copies.set(msg.info.id, movedID)
       }
@@ -503,7 +515,7 @@ export const settleContinuation = Effect.fnUntraced(function* (input: Input) {
       if (moved && copies.size) yield* DatabaseTransaction.afterCommit(Effect.sync(() => moved(copies)))
       if (copies.size) yield* session.recordPromptMoves(sessionID, copies)
       for (const msg of requeue) yield* session.removeMessage({ sessionID, messageID: msg.info.id })
-      if (carry && !next) continuation = yield* writeContinuation(input, profile, asked, waiting, created)
+      if (carry && !next) continuation = yield* writeContinuation(input, profile, asked, waiting, ended, created)
       if (continuation) {
         const tail = requeue.findLast((msg) => isExplicitInput(msg) && !sameProfile(msg.info, profile))
         const end = tail && copies.get(tail.info.id)
@@ -593,7 +605,7 @@ function rebindReceipt(part: SessionV1.Part, ids: ReadonlyMap<string, PartID>): 
 }
 
 const writeContinuation = Effect.fnUntraced(function* (input: Input, profile: Profile, asked: Asked | undefined, waits: boolean,
-  created: number) {
+  ended: boolean, created: number) {
   const session = yield* Session.Service
   const { sessionID, boundary } = input
   const message = yield* session.createMessage({
@@ -618,6 +630,7 @@ const writeContinuation = Effect.fnUntraced(function* (input: Input, profile: Pr
       compaction_continue: true,
       ...(recovered.length && { compaction_recovered: recovered }),
       ...(waits && { [WAITING]: true }),
+      ...(waits && ended && { [ENDED]: true }),
       ...(input.linked && { [LINKED]: true }),
     },
     text: overflow + next,

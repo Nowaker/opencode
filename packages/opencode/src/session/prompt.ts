@@ -41,6 +41,7 @@ import {
   leftPart,
   owedContinuation,
   pendingCompactions,
+  pendingContinuations,
   recoveredHistory,
   settleContinuation,
   waitForPrompt,
@@ -2563,10 +2564,10 @@ const layer = Layer.effect(
       const owed = canceled.endsTurn
         ? owedContinuation(recoveredHistory(MessageV2.withoutSettledCompactions(history))) : undefined
       const debts = owed?.debts.filter((debt) => !debt.ended && !due.some(({ info }) => info.id === debt.info.id)) ?? []
-      const waiting = new Set([continuation, ...debts.map((debt) => {
+      const waiting = new Map([continuation, ...(canceled.endsTurn ? pendingContinuations(history) : []), ...debts.map((debt) => {
         const msg = debt.waits ? history.find(({ info }) => info.id === debt.info.id) : undefined
         return msg && continuationPart(msg)
-      })].filter((part) => part !== undefined))
+      })].flatMap((part) => (part ? [[part.id, part] as const] : [])))
       if (!cut && !due.length && !deferred.length && !debts.length && !waiting.size) return
       yield* live.guard(sessionID, DatabaseTransaction.boundedBatch(db, Effect.gen(function* () {
         // Moved to another machine while this waited for the writer: the marks would only change the copy left here.
@@ -2589,7 +2590,7 @@ const layer = Layer.effect(
           yield* sessions.updatePart(canceledPart({ sessionID, messageID: info.id, resume, ended: canceled.endsTurn }))
         for (const debt of debts)
           if (!debt.waits) yield* sessions.updatePart(canceledPart({ sessionID, messageID: debt.info.id, resume: false, ended: true }))
-        for (const { messageID, id: partID } of waiting) {
+        for (const { messageID, id: partID } of waiting.values()) {
           // Read again: a new run stops waiting for these marks after a minute, and can have taken it up.
           const current = yield* sessions.getPart({ sessionID, messageID, partID })
           if (current?.type === "text") yield* sessions.updatePart(waitForPrompt(current, canceled.endsTurn))
