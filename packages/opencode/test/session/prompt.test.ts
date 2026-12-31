@@ -10583,6 +10583,107 @@ for (const reason of ["tool-calls", "stop"] as const)
     60_000,
   )
 
+const hosted = (id: string) => LLMEvent.toolCall({ id, name: "hosted_search", providerExecuted: true, input: {} })
+const found = (id: string) =>
+  LLMEvent.toolResult({ id, name: "hosted_search", providerExecuted: true, result: { type: "text", value: "found" } })
+
+for (const [breaks, message, running] of [
+  ["an error", "The stream timed out", false],
+  ["an error while it runs another", "The stream timed out", true],
+  ["a refusal", `${SessionPause.REFUSAL_PREFIX}all of them are spent`, false],
+] as const)
+  it.instance(`a request in which the provider ran a call is not sent again after ${breaks}, and its result stays`, () =>
+    Effect.gen(function* () {
+      yield* useServerConfig(providerCfg)
+      const plugin = yield* Plugin.Service
+      const trigger = spyOn(plugin, "trigger")
+      yield* Effect.addFinalizer(() => Effect.sync(() => trigger.mockRestore()))
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const llm = yield* LLM.Service
+      const chat = yield* sessions.create({ title: "Pinned" })
+      const requests: ModelMessage[][] = []
+      const stream = spyOn(llm, "stream").mockImplementation(({ messages }) => {
+        requests.push(structuredClone(messages))
+        if (requests.length === 1)
+          return Stream.fromIterable([hosted("one"), found("one"), ...(running ? [hosted("two")] : [])]).pipe(
+            Stream.concat(Stream.fail(new Error(message))),
+          )
+        return Stream.make(
+          LLMEvent.textStart({ id: "final" }),
+          LLMEvent.textDelta({ id: "final", text: "went on" }),
+          LLMEvent.textEnd({ id: "final" }),
+          LLMEvent.stepFinish({ index: 0, reason: "stop" }),
+        )
+      })
+      yield* Effect.addFinalizer(() => Effect.sync(() => stream.mockRestore()))
+      const clock = yield* TestClock.make()
+      yield* clock.setTime(Date.now())
+      yield* user(chat.id, "go")
+      const run = yield* prompt.loop({ sessionID: chat.id }).pipe(Effect.provideService(Clock.Clock, clock), Effect.forkScoped)
+      const passing = clock.adjust("1 second").pipe(Effect.forever)
+      const step = yield* awaitWithTimeout(Effect.raceFirst(Fiber.join(run), passing), "the turn never ended", "30 seconds")
+      expect(requests).toHaveLength(1)
+      expect(trigger.mock.calls.filter(([name]) => name === "experimental.session.step.failed")).toEqual([])
+      expect(yield* (yield* SessionPause.Service).get(chat.id)).toBeUndefined()
+      expect(step.info.role === "assistant" && step.info.error).toMatchObject({
+        data: { message: expect.stringContaining(message) },
+      })
+      expect(step.parts.flatMap((part) => (part.type === "tool" ? [part.state] : []))).toMatchObject([
+        { status: "completed", output: "found" },
+        ...(running ? [{ status: "error", error: MessageV2.INTERRUPTED_CALL }] : []),
+      ])
+
+      yield* user(chat.id, "and now?")
+      yield* awaitWithTimeout(prompt.loop({ sessionID: chat.id }), "the next turn never ended", "20 seconds")
+      expect(requests).toHaveLength(2)
+      expect(pairs(requests[1])).toEqual([["one", "found"], ...(running ? [["two", MessageV2.INTERRUPTED_CALL]] : [])])
+    }),
+    60_000,
+  )
+
+it.instance("a finished hosted result stops typed overflow without compaction or resend", () =>
+  Effect.gen(function* () {
+    yield* useServerConfig((url) => ({ ...providerCfg(url), compaction: { auto: true } }))
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const llm = yield* LLM.Service
+    const chat = yield* sessions.create({ title: "Pinned" })
+    const failure = { type: "error", error: { code: "context_length_exceeded", message: "Too much." } }
+    const stream = spyOn(llm, "stream").mockImplementation(() =>
+      stream.mock.calls.length === 1
+        ? Stream.make(hosted("one"), found("one")).pipe(Stream.concat(Stream.fail(failure)))
+        : Stream.make(
+            LLMEvent.textStart({ id: "final" }),
+            LLMEvent.textDelta({ id: "final", text: "went on" }),
+            LLMEvent.textEnd({ id: "final" }),
+            LLMEvent.stepFinish({ index: 0, reason: "stop" }),
+          ),
+    )
+    yield* Effect.addFinalizer(() => Effect.sync(() => stream.mockRestore()))
+    yield* user(chat.id, "go")
+    yield* awaitWithTimeout(prompt.loop({ sessionID: chat.id }), "the turn never ended", "20 seconds")
+
+    const messages = yield* sessions.messages({ sessionID: chat.id })
+    const step = messages[1]
+    expect(step.parts.flatMap((part) => (part.type === "tool" ? [part.state] : []))).toMatchObject([
+      { status: "completed", output: "found" },
+    ])
+    expect({
+      error: step.info.role === "assistant" && step.info.error,
+      requests: stream.mock.calls.length,
+      compacted: messages.some(({ parts, info }) =>
+        (info.role === "assistant" && info.summary) || parts.some((part) => part.type === "compaction"),
+      ),
+    }).toMatchObject({
+      error: { name: "ContextOverflowError", data: { responseBody: JSON.stringify(failure) } },
+      requests: 1,
+      compacted: false,
+    })
+  }),
+  60_000,
+)
+
 for (const announced of [true, false]) for (const way of ["a normal end", "an error", "a Stop", "a pause", "a compaction"] as const)
   it.instance(`a finished ${announced ? "" : "but unannounced "}call keeps its result when ${way} ends the stream`, () =>
     Effect.gen(function* () {

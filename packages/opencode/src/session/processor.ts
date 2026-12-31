@@ -379,6 +379,7 @@ const layer = Layer.effect(
       let singleDispatch = false
       let goesOnAfterTool = false
       let toolCalled = false
+      let hostedCalled = false
       let streamAttempt: object | undefined
       // The model request of the current attempt and what it is doing: waiting for its first byte, reasoning, text.
       let request: Busy.Span | undefined
@@ -1211,6 +1212,7 @@ const layer = Layer.effect(
             if (ctx.assistantMessage.summary) {
               throw new Error(`Tool call not allowed while generating summary: ${value.name}`)
             }
+            if (value.providerExecuted) hostedCalled = true
             const attempt = value.name === ShellID.ToolID && !value.providerExecuted ? streamAttempt : undefined
             if (!attempt && promotedTools.has(value.id)) return
             if (value.providerExecuted) yield* mutateTool(ensureToolCall(value))
@@ -1562,6 +1564,14 @@ const layer = Layer.effect(
         if (snapshotSkipped) yield* summarizeSnapshots
       })
 
+      const failStep = Effect.fnUntraced(function* (error: NonNullable<SessionV1.Assistant["error"]>, replacement: boolean) {
+        ctx.assistantMessage.error = error
+        // Another try at the summary can follow. The compaction announces the failure once none does.
+        if (ctx.assistantMessage.summary && !aborted) return
+        if (!replacement) yield* events.publish(Session.Event.Error, { sessionID: ctx.sessionID, error })
+        yield* status.set(ctx.sessionID, { type: "idle" })
+      })
+
       const halt = Effect.fn("SessionProcessor.halt")(function* (e: unknown, replacement: boolean) {
         yield* mutateTool(Effect.sync(clearRaw))
         if (e instanceof MeridianRouting.DispatchBlocked) {
@@ -1577,6 +1587,11 @@ const layer = Layer.effect(
           ...(sqlite ? { sqlite } : {}),
         })
         const error = parse(e)
+        // A hosted-only result cannot be replayed automatically, including after a compaction.
+        if (hostedCalled && !toolCalled) {
+          ctx.needsCompaction = false
+          return yield* failStep(error, replacement)
+        }
         if (!replacement && SessionV1.ContextOverflowError.isInstance(error)) {
           if ((yield* config.get()).compaction?.auto === false && !ctx.assistantMessage.summary) {
             ctx.assistantMessage.error = error
@@ -1643,13 +1658,7 @@ const layer = Layer.effect(
           if (!toolCalled) ctx.assistantMessage.finish = undefined
           return
         }
-        ctx.assistantMessage.error = error
-        // Another try at the summary can follow. The compaction announces the failure once none does.
-        if (ctx.assistantMessage.summary && !aborted) return
-        if (!replacement) {
-          yield* events.publish(Session.Event.Error, { sessionID: ctx.sessionID, error })
-        }
-        yield* status.set(ctx.sessionID, { type: "idle" })
+        yield* failStep(error, replacement)
       })
 
       /** Follows a call from the start of its tool to its end. */
@@ -1788,6 +1797,7 @@ const layer = Layer.effect(
         tierRefusedBeforeInference = false
         hasEffects = false
         toolCalled = false
+        hostedCalled = false
         // A compaction sends all its requests with one processor and removes from the message what a refused one left.
         // Nothing of that may be written again.
         closing.clear()
@@ -1926,6 +1936,7 @@ const layer = Layer.effect(
                 while: (error) =>
                   !singleDispatch &&
                   !toolCalled &&
+                  !hostedCalled &&
                   !(away && hasEffects) &&
                   !(error instanceof MeridianRouting.DispatchBlocked) &&
                   !(error instanceof MeridianRouting.TierEmpty) &&
