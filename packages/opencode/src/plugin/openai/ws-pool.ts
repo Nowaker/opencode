@@ -1,5 +1,6 @@
 import WebSocket from "ws"
 import { ProviderError } from "@/provider/error"
+import { codexFetch, ownedFetch } from "@/provider/wire-dispatch"
 import { isRecord } from "@/util/record"
 import { OpenAIWebSocket } from "./ws"
 
@@ -29,7 +30,7 @@ const DEFAULT_MAX_CONNECTION_AGE = 55 * 60 * 1000
 const CONNECTION_LIMIT_REACHED_CODE = "websocket_connection_limit_reached"
 
 export function createWebSocketFetch(options?: CreateWebSocketFetchOptions) {
-  const httpFetch = options?.httpFetch ?? globalThis.fetch
+  const httpFetch = codexFetch(options?.httpFetch ?? globalThis.fetch)
   const pool = new Map<string, PoolEntry>()
   const connectTimeout = options?.connectTimeout ?? DEFAULT_CONNECT_TIMEOUT
   const idleTimeout = options?.idleTimeout ?? DEFAULT_IDLE_TIMEOUT
@@ -192,7 +193,7 @@ export function createWebSocketFetch(options?: CreateWebSocketFetchOptions) {
     pool.delete(key)
   }
 
-  return Object.assign(websocketFetch, { close, remove })
+  return ownedFetch(Object.assign(websocketFetch, { close, remove }))
 }
 
 function connectionLimitError(event: Record<string, unknown>) {

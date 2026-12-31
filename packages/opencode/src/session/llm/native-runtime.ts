@@ -4,6 +4,7 @@ import type { Provider } from "@/provider/provider"
 import { MeridianAttribution } from "@/provider/meridian-attribution"
 import { MeridianTiming } from "@/provider/meridian-timing"
 import { ProviderTransform } from "@/provider/transform"
+import { observeFetch, type DispatchObserver } from "@/provider/wire-dispatch"
 import { errorMessage } from "@/util/error"
 import { isRecord } from "@/util/record"
 import { asSchema, type ModelMessage, type Tool } from "ai"
@@ -46,6 +47,7 @@ type StreamInput = {
   readonly attribution?: MeridianAttribution.RequestAttribution
   readonly cybersecPreservation?: Effect.Effect<MeridianAttribution.PreservationPreference>
   readonly abort: AbortSignal
+  readonly onDispatch?: DispatchObserver
 }
 
 export function status(input: Pick<StreamInput, "model" | "provider" | "auth">): RuntimeStatus {
@@ -145,6 +147,12 @@ export function stream(input: StreamInput): StreamResult {
             ),
           )
         const stream = provider.pipe(Stream.concat(Stream.fromQueue(results)))
+        const currentFetch = fetch ?? (yield* FetchHttpClient.Fetch)
+        const observed = observeFetch(currentFetch, {
+          observer: input.onDispatch,
+          adapter: input.model.api.npm,
+          custom: currentFetch !== globalThis.fetch,
+        })
         if (
           fetch || input.auth?.type === "oauth" || input.provider.options.fetch != null ||
           !(
@@ -152,12 +160,11 @@ export function stream(input: StreamInput): StreamResult {
             (input.cybersecPreservation &&
               MeridianAttribution.matchesPreservationBase(current.baseURL ?? input.model.api.url, input.model.api.npm))
           )
-        ) return stream
-        const currentFetch = yield* FetchHttpClient.Fetch
-        if (currentFetch !== globalThis.fetch) return stream
+        ) return stream.pipe(Stream.provideService(FetchHttpClient.Fetch, observed))
+        if (currentFetch !== globalThis.fetch) return stream.pipe(Stream.provideService(FetchHttpClient.Fetch, observed))
         const cybersecPreservation = input.cybersecPreservation ? yield* input.cybersecPreservation : undefined
         const taggedFetch = Object.assign(
-          MeridianTiming.observe(MeridianAttribution.wrapFetch(currentFetch, input.attribution, cybersecPreservation)),
+          MeridianTiming.observe(MeridianAttribution.wrapFetch(observed, input.attribution, cybersecPreservation)),
           currentFetch,
         )
         return stream.pipe(Stream.provideService(FetchHttpClient.Fetch, taggedFetch))
@@ -167,7 +174,7 @@ export function stream(input: StreamInput): StreamResult {
 
   return {
     ...current,
-    stream: fetch ? stream.pipe(Stream.provideService(FetchHttpClient.Fetch, fetch)) : stream,
+    stream,
   }
 }
 

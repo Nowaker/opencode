@@ -35,6 +35,7 @@ import { ModelStatus } from "./model-status"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { ProviderError } from "./error"
 import { MeridianRouting } from "./meridian-routing"
+import { observeFetch, type DispatchObserver } from "./wire-dispatch"
 import { MeridianAttribution } from "./meridian-attribution"
 import { MeridianTiming } from "./meridian-timing"
 
@@ -98,6 +99,7 @@ function timeoutController(ms: number) {
 }
 
 type LanguageOptions<Preference = Effect.Effect<MeridianAttribution.PreservationPreference>> = {
+  readonly onDispatch?: DispatchObserver
   readonly transport?: MeridianRouting.Transport
   readonly attribution?: MeridianAttribution.RequestAttribution
   readonly cybersecPreservation?: Preference
@@ -107,10 +109,11 @@ type ResolvedLanguageOptions = LanguageOptions<MeridianAttribution.PreservationP
 
 // Applies the `headerTimeout`, `chunkTimeout` (SSE idle) and `timeout` provider options at the
 // fetch layer, on top of `options.fetch` when a custom fetch is configured.
-function timeoutFetch(options: Record<string, any>, request?: ResolvedLanguageOptions) {
+function timeoutFetch(options: Record<string, any>, request?: ResolvedLanguageOptions, adapter = "") {
   const customFetch = options["fetch"]
   const transport = request?.transport
-  const fetchFn = MeridianTiming.observe(customFetch ?? MeridianRouting.dispatchFetch(fetch, {
+  const observed = observeFetch(customFetch ?? fetch, { observer: request?.onDispatch, adapter, custom: customFetch != null })
+  const fetchFn = MeridianTiming.observe(customFetch != null ? observed : MeridianRouting.dispatchFetch(observed, {
     transport,
     attribution: request?.attribution,
     preservation: request?.cybersecPreservation,
@@ -2155,11 +2158,11 @@ const layer = Layer.effect(
             options,
           }),
         )
-        const scoped = input.sensitive || input.request?.transport || input.request?.attribution || input.request?.cybersecPreservation
+        const scoped = input.sensitive || input.request?.transport || input.request?.attribution || input.request?.cybersecPreservation || input.request?.onDispatch
         const existing = scoped ? undefined : s.sdk.get(key)
         if (existing) return existing
 
-        options["fetch"] = timeoutFetch(options, input.request)
+        options["fetch"] = timeoutFetch(options, input.request, model.api.npm)
         delete options["chunkTimeout"]
         delete options["headerTimeout"]
 
@@ -2266,7 +2269,7 @@ const layer = Layer.effect(
       const useReference = reference !== undefined && reference === apiKey
       const load = s.authLoaders.get(model.providerID)
       const blocked = s.blockedAuth.has(model.providerID) && apiKey == null
-      const scoped = reference !== undefined || blocked || request?.transport || attribution || cybersecPreservation
+      const scoped = reference !== undefined || blocked || request?.transport || attribution || cybersecPreservation || request?.onDispatch
       const cached = scoped ? undefined : s.models.get(key)
       if (cached) return cached
 
@@ -2288,7 +2291,7 @@ const layer = Layer.effect(
             envs,
             options,
             sensitive: reference !== undefined || refs !== undefined,
-            request: { transport: request?.transport, attribution, cybersecPreservation },
+            request: { transport: request?.transport, attribution, cybersecPreservation, onDispatch: request?.onDispatch },
           })
           const language = await Promise.resolve().then(() => s.modelLoaders[model.providerID]
             ? s.modelLoaders[model.providerID](
