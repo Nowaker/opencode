@@ -1,6 +1,13 @@
 import { describe, expect, test } from "bun:test"
 import type { AssistantMessage, Message, UserMessage } from "@opencode-ai/sdk/v2"
-import { isTimelineReady, loadOlderTimeline, selectUserMessages, selectVisibleUserMessages } from "./model"
+import {
+  isTimelineReady,
+  loadOlderTimeline,
+  revertTo,
+  selectRevertedUserMessages,
+  selectUserMessages,
+  selectVisibleUserMessages,
+} from "./model"
 
 const user = (id: string) => ({ id, role: "user" }) as UserMessage
 const assistant = (id: string) => ({ id, role: "assistant" }) as AssistantMessage
@@ -11,8 +18,27 @@ describe("timeline model", () => {
     const users = selectUserMessages(messages)
 
     expect(users.map((message) => message.id)).toEqual(["msg_z", "msg_b", "msg_c"])
-    expect(selectVisibleUserMessages(users, "msg_b").map((message) => message.id)).toEqual(["msg_z"])
+    expect(selectVisibleUserMessages(users, { messageID: "msg_b" }).map((message) => message.id)).toEqual(["msg_z"])
     expect(selectVisibleUserMessages(users)).toBe(users)
+  })
+
+  test("a message stored beside the undo stays visible and is not one of the undone", () => {
+    const users = [user("msg_a"), user("msg_b"), user("msg_c"), user("msg_d"), user("msg_e")]
+    const ids = (messages: UserMessage[]) => messages.map((message) => message.id)
+    const revert = { messageID: "msg_b", kept: ["msg_d"] }
+
+    expect(ids(selectVisibleUserMessages(users, revert))).toEqual(["msg_a", "msg_d"])
+    expect(ids(selectRevertedUserMessages(users, revert))).toEqual(["msg_b", "msg_c", "msg_e"])
+    expect(selectRevertedUserMessages(users)).toEqual([])
+    expect(selectRevertedUserMessages(users, { messageID: "msg_gone", kept: ["msg_d"] })).toEqual([])
+  })
+
+  test("moving the undo keeps what is stored beside it, unless that is what is taken back", () => {
+    const revert = { messageID: "msg_b", kept: ["msg_d", "msg_e"] }
+
+    expect(revertTo(revert, "msg_a")).toEqual({ messageID: "msg_a", kept: ["msg_d", "msg_e"] })
+    expect(revertTo(revert, "msg_e")).toEqual({ messageID: "msg_b", kept: ["msg_d"] })
+    expect(revertTo(undefined, "msg_a")).toEqual({ messageID: "msg_a", kept: undefined })
   })
 
   test("waits for an assistant-only load to hydrate its user root", () => {

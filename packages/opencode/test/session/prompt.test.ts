@@ -51,7 +51,7 @@ import { SessionCompaction } from "../../src/session/compaction"
 import { LiveEvents } from "../../src/session/live-events"
 import { MovedPromptAliases } from "../../src/session/moved-prompt-aliases"
 import { SessionPause } from "../../src/session/pause"
-import { pendingCompactions } from "../../src/session/compaction-continuation"
+import { continuationPart, pendingCompactions, unreadContinuations } from "../../src/session/compaction-continuation"
 import { SessionAbort } from "../../src/session/abort"
 import { SessionSummary } from "../../src/session/summary"
 import { Instruction } from "../../src/session/instruction"
@@ -12299,6 +12299,104 @@ const summaryWithoutBoundary = Effect.fn("test.summaryWithoutBoundary")(function
   return { llm, prompt, sessions, sessionID, turn, sent, open, summaries }
 })
 
+it.instance("a person's ESC between a summary and its request to go on ends the work, also when the marks after it are lost", () =>
+  Effect.gen(function* () {
+    const { llm, prompt, sessions, sessionID, turn } = yield* summaryWithoutBoundary(Effect.never)
+    // As when the engine is killed right after the summary's own write.
+    const read = yield* Effect.acquireRelease(
+      Effect.sync(() => spyOn(MessageV2, "filterCompactedEffect").mockImplementationOnce(() => Effect.die(new Error("killed")))),
+      (spy) => Effect.sync(() => spy.mockRestore()),
+    )
+    yield* prompt.cancel(sessionID, { requester: "tui", endsTurn: true })
+    yield* Fiber.await(turn)
+    yield* pollWithTimeout(Effect.sync(() => read.mock.calls.length > 0 || undefined), "the marks were never tried", "10 seconds")
+    const requests = (yield* sessions.messages({ sessionID })).flatMap(({ parts }) => parts)
+      .filter((part) => part.type === "text" && part.metadata?.compaction_continue)
+    expect(requests).toHaveLength(1)
+
+    yield* llm.text("the answer")
+    yield* llm.text("unexpected extra response")
+    yield* prompt.prompt(typedInput(sessionID, "the person's question"))
+    const sent = (yield* llm.inputs).slice(2).map((body) => JSON.stringify(body))
+    expect(sent).toHaveLength(1)
+    expect(sent[0]).toContain("the person's question")
+    expect(sent[0]).not.toContain(goOn)
+  }),
+  30_000,
+)
+
+for (const [who, options, ended, command] of [
+  ["a person's ESC", { requester: "tui", endsTurn: true }, true],
+  ["an abort that does not say a person asked", { requester: "api" }, false],
+  ["a person's ESC after a ! command", { requester: "tui", endsTurn: true }, true, true],
+] as const)
+  it.instance(`${who} before the first step after a killed engine ${ended ? "ends" : "leaves"} the work its summary was to go on with`, () =>
+    Effect.gen(function* () {
+      const store = yield* InstanceStore.Service
+      const { directory } = yield* TestInstance
+      const events = yield* EventV2Bridge.Service
+      const [stored, between, release] = yield* Effect.all(Array.from({ length: 3 }, () => Deferred.make<void>()))
+      let killed = false
+      const off = yield* events.listen((event) => {
+        if (event.type === SessionCompaction.Event.Compacted.type)
+          return Deferred.succeed(stored, undefined).pipe(Effect.andThen(Effect.never))
+        if (!killed || event.type !== SessionStatus.Event.Status.type) return Effect.void
+        const { status } = event.data as { status: SessionStatus.Info }
+        if (status.type !== "busy" || status.stage?.path.at(-1)?.detail !== "1") return Effect.void
+        return Deferred.succeed(between, undefined).pipe(Effect.andThen(Deferred.await(release)))
+      })
+      yield* Effect.addFinalizer(() => off)
+      const { llm, prompt, sessionID, turn } = yield* summaryWithoutBoundary(Effect.void)
+      yield* awaitWithTimeout(Deferred.await(stored), "the summary was never published", "10 seconds")
+      yield* store.disposeDirectory(directory, "exit")
+      yield* Fiber.await(turn)
+      if (command) yield* prompt.shell({ sessionID, agent: "build", model: ref, command: "echo beside" })
+      killed = true
+
+      const next = yield* prompt.loop({ sessionID }).pipe(Effect.forkChild)
+      yield* awaitWithTimeout(Deferred.await(between), "the next run never began", "10 seconds")
+      yield* cancelHeld(sessionID, release, options)
+      yield* Fiber.await(next)
+      killed = false
+      yield* llm.text("the answer")
+      yield* llm.text("unexpected extra response")
+      yield* prompt.prompt(typedInput(sessionID, "the person's question"))
+      const sent = (yield* llm.inputs).slice(2).map((body) => JSON.stringify(body))
+      expect(sent).toHaveLength(1)
+      expect(sent[0]).toContain("the person's question")
+      expect(sent[0]!.includes(goOn)).toBe(!ended)
+    }),
+    30_000,
+  )
+
+it.instance("a ! command does not stop the next compaction from replacing an unread recovered continuation", () =>
+  Effect.gen(function* () {
+    const store = yield* InstanceStore.Service
+    const { directory } = yield* TestInstance
+    const events = yield* EventV2Bridge.Service
+    const published = yield* Deferred.make<void>()
+    const off = yield* events.listen((event) => event.type === SessionCompaction.Event.Compacted.type
+      ? Deferred.succeed(published, undefined).pipe(Effect.andThen(Effect.never))
+      : Effect.void)
+    yield* Effect.addFinalizer(() => off)
+    const { prompt, sessions, sessionID, turn } = yield* summaryWithoutBoundary(Effect.void)
+    yield* awaitWithTimeout(Deferred.await(published), "the summary was never published", "10 seconds")
+    yield* store.disposeDirectory(directory, "exit")
+    yield* Fiber.await(turn)
+    const history = yield* sessions.messages({ sessionID })
+    const continuation = history.flatMap((msg) => continuationPart(msg) ?? [])[0]
+    const request = history.find((msg) => msg.parts.some((part) => part.type === "compaction"))
+    if (!continuation || !request) throw new Error("expected a stored compaction and its continuation")
+    yield* sessions.updatePart({ ...continuation, metadata: { ...continuation.metadata, compaction_recovered: [request.info.id] } })
+
+    yield* prompt.shell({ sessionID, agent: "build", model: ref, command: "echo beside" })
+
+    const stored = yield* sessions.messages({ sessionID })
+    expect(unreadContinuations(stored, false).map(({ info }) => info.id)).toEqual([continuation.messageID])
+  }),
+  30_000,
+)
+
 for (const next of ["the engine's next run", "a new prompt"] as const) {
   it.instance(`${next} finishes a compaction whose engine went away between the summary and its continuation`, () =>
     Effect.gen(function* () {
@@ -15270,6 +15368,7 @@ describe("input nobody typed while an undo is open", () => {
     "an OMO continuation": { type: "text", text: "the news", metadata: { omoInternal: true } },
     "a subagent's result": { type: "text", text: "<task>the news</task>", synthetic: true },
   }
+  const picture = { type: "file" as const, mime: "image/png", filename: "shot.png", url: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==" }
   // A turn that was undone. `send` returns what the prompt answered with.
   const undone = Effect.fn("test.undone")(function* (parent = false) {
     const { llm } = yield* useServerConfig((url) => twoModelCfg(url))
@@ -15287,8 +15386,10 @@ describe("input nobody typed while an undo is open", () => {
       prompt.prompt({ sessionID, agent: "build", model: ref, parts: [part], ...more })
     const redo = Effect.gen(function* () {
       const kept: MessageID[] = []
-      yield* revert.unrevert({ sessionID }, (ids) => kept.push(...ids))
-      yield* prompt.answerKept(sessionID, kept)
+      yield* revert.unrevert({ sessionID }, (ids) => {
+        kept.push(...ids)
+        return prompt.answerKept(sessionID, ids)
+      })
       return kept
     })
     const answered = (messageID: MessageID) => pollWithTimeout(
@@ -15318,6 +15419,44 @@ describe("input nobody typed while an undo is open", () => {
         expect(request.indexOf("the news")).toBeGreaterThan(request.indexOf("the undone answer"))
       }),
       { git: true }, 30_000)
+
+  for (const [who, text, open] of [
+    ["a machine's", machine["a prompt that names no session"], true],
+    ["a person's", { type: "text" as const, text: "look at this" }, false],
+    ["no", undefined, false],
+  ] as const)
+    it.instance(`a file beside ${who} text ${open ? "leaves the undo open" : "makes the undo permanent"}`, () =>
+      Effect.gen(function* () {
+        const run = yield* undone()
+        yield* run.llm.push(reply().text("the next answer").stop())
+        yield* run.send(picture, { parts: text ? [text, picture] : [picture] })
+        expect((yield* run.open) !== undefined).toBe(open)
+        expect(yield* run.llm.calls).toBe(open ? 1 : 2)
+      }),
+      { git: true }, 30_000)
+
+  it.instance("a redo whose caller goes away as the undo closes still starts the turn", () =>
+    Effect.gen(function* () {
+      const run = yield* undone()
+      const sent = yield* run.send(machine["a command that ended"])
+      yield* run.llm.push(reply().text("on the news").stop())
+      const [reached, go] = yield* Effect.all([Deferred.make<void>(), Deferred.make<void>()])
+      const clear = run.sessions.clearRevert
+      yield* Effect.acquireRelease(
+        Effect.sync(() => spyOn(run.sessions, "clearRevert").mockImplementation((id) =>
+          Deferred.succeed(reached, undefined).pipe(Effect.andThen(Deferred.await(go)), Effect.andThen(clear(id))))),
+        (spy) => Effect.sync(() => spy.mockRestore()),
+      )
+      const redo = yield* run.redo.pipe(Effect.forkScoped)
+      yield* awaitWithTimeout(Deferred.await(reached), "the redo never came that far", "15 seconds")
+      const left = yield* Fiber.interrupt(redo).pipe(Effect.forkScoped({ startImmediately: true }))
+      yield* Deferred.succeed(go, undefined)
+      yield* Fiber.join(left)
+      expect(yield* run.open).toBeUndefined()
+      yield* run.answered(sent.info.id)
+      expect(yield* run.llm.calls).toBe(2)
+    }),
+    { git: true }, 30_000)
 
   it.instance("goes to the model with a person's next prompt, in one turn", () =>
     Effect.gen(function* () {

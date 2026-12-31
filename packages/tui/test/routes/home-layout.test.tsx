@@ -60,7 +60,7 @@ function measure(frame: string) {
       const edge = rows.find((row) => row.includes("╹▀")) ?? ""
       return edge.trimEnd().length - edge.indexOf("╹")
     })(),
-    status: rows.findIndex((row) => row.includes("ctrl+p commands")),
+    status: rows.findIndex((row) => row.includes("^p commands")),
     footer: rows.findIndex((row) => row.includes(":main")),
     tip: rows.findIndex((row) => row.includes("● Tip")),
   }
@@ -112,8 +112,8 @@ function instantInput(options: Options): InstantFrame.Input {
     config: settings,
     entry: { branch: "main", at: 0 },
     tips: config.home?.tips,
-    shortcuts: { agents: "tab", commands: "ctrl+p" },
-    optionsKey: "ctrl+o",
+    shortcuts: { agents: "tab", commands: "^p" },
+    optionsKey: "^o",
     cwd: directory,
     home: "/nonexistent",
     version: "local",
@@ -270,7 +270,7 @@ describe("home screen layout", () => {
       home({ width: 100, height: 30, lines: 40, config: { prompt: { max_height: 999, options_summary: summary } } })
     const shown = await tall("always")
     const plain = await tall("changed")
-    expect(shown.line).toMatch(/^.*Build · Model Test {2,}≡ Advanced ctrl\+o$/)
+    expect(shown.line).toMatch(/^.*Build · Model Test {2,}≡ Advanced \^o$/)
     // The prompt is 75 wide: the bar, then 2 cells of padding on each side of the line.
     expect(Bun.stringWidth(shown.line!)).toBe(75 - 1 - 2 * 2)
     expect(plain.line).not.toContain("≡")
@@ -298,7 +298,7 @@ describe("home screen layout", () => {
       if (room < 18) expect(screen.line).toBe("Build · Model Test".slice(0, room).trim())
       else seen.push(screen.line!.split("Build · Model Test")[1].trim())
     }
-    expect(new Set(seen)).toEqual(new Set(["≡ Advanced ctrl+o", "≡ ctrl+o", "≡", ""]))
+    expect(new Set(seen)).toEqual(new Set(["≡ Advanced ^o", "≡ ^o", "≡", ""]))
   }, 60_000)
 
   const cases: Options[] = [
@@ -461,7 +461,7 @@ describe("session prompt layout", () => {
         session: { time: { created: 1, updated: 1, archived: 2 } },
       },
     )
-    expect(line).toMatch(/Build · Model Test {2,}archived {2}≡ Advanced ctrl\+o$/)
+    expect(line).toMatch(/Build · Model Test {2,}archived {2}≡ Advanced \^o$/)
   }, 30_000)
 
   test("a plugin's content on the right of the line stays, beside Advanced", async () => {
@@ -478,7 +478,7 @@ describe("session prompt layout", () => {
       },
       { width: 100, height: 24, plugins: [plugin], config: { prompt: { options_summary: "always" } } },
     )
-    expect(line).toMatch(/Build · Model Test {2,}plugin {2}≡ Advanced ctrl\+o$/)
+    expect(line).toMatch(/Build · Model Test {2,}plugin {2}≡ Advanced \^o$/)
   }, 30_000)
 
   test("a click on Advanced opens the options, and one on the empty part of the line does not", async () => {

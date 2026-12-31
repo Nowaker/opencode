@@ -1037,12 +1037,12 @@ test("direct footer shows editable prompts and additional queued work while runn
     expect(spinner).toBeDefined()
     expect(frame).toContain("a-model-name-long-enough-to-force-responsive-truncation")
     expect(frame).toContain("3 queued")
-    expect(frame).toContain("ctrl+b background")
-    expect(frame).toContain("ctrl+x q 3 queued")
-    expect(frame).toContain("ctrl+x down subagents")
-    expect(frame).toContain("ctrl+p cmd")
+    expect(frame).toContain("^b background")
+    expect(frame).toContain("^x q 3 queued")
+    expect(frame).toContain("^x down subagents")
+    expect(frame).toContain("^p cmd")
     expect(frame).toContain("a-model-name-long-enough-to-force-responsive-truncation")
-    expect(frame).toContain("subagents · ctrl+p cmd")
+    expect(frame).toContain("subagents · ^p cmd")
     expect(frame).not.toContain("1 agent")
     expect(statusline.backgroundColor.toInts()).toEqual(tinted)
     expect(mode.backgroundColor.toInts()).toEqual(accent)
@@ -1078,8 +1078,8 @@ test("direct footer separates a lone context hint from model and command hint", 
     const frame = app.captureCharFrame()
 
     expect(frame).toContain("GPT-5")
-    expect(frame).toContain("xhigh · ctrl+x down subagents · ctrl+p cmd")
-    expect(frame).not.toContain("ctrl+b background")
+    expect(frame).toContain("xhigh · ^x down subagents · ^p cmd")
+    expect(frame).not.toContain("^b background")
     expect(frame).not.toContain("queued")
   } finally {
     app.cleanup()
@@ -1106,8 +1106,8 @@ test("direct footer hides the subagent hint when only completed subagents remain
     const frame = app.captureCharFrame()
 
     expect(frame).toContain("GPT-5")
-    expect(frame).toContain("xhigh · ctrl+p cmd")
-    expect(frame).not.toContain("ctrl+x down subagents")
+    expect(frame).toContain("xhigh · ^p cmd")
+    expect(frame).not.toContain("^x down subagents")
   } finally {
     app.cleanup()
   }
@@ -1124,7 +1124,7 @@ test("direct footer omits interrupt key hint when interrupt is unbound", async (
     const frame = app.captureCharFrame()
 
     expect(frame).toContain("interrupt")
-    expect(frame).not.toContain("ctrl+l")
+    expect(frame).not.toContain("^l")
   } finally {
     app.cleanup()
   }

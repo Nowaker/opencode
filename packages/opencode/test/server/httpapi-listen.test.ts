@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, test } from "bun:test"
+import { afterEach, describe, expect, spyOn, test } from "bun:test"
+import http from "node:http"
 import net from "node:net"
 import path from "node:path"
 import { pathToFileURL } from "node:url"
@@ -351,6 +352,55 @@ describe("HttpApi Server.listen", () => {
       if (listener) await stop(listener, "timed out cleaning up plugin client listener").catch(() => undefined)
       if (previous === undefined) delete process.env.OPENCODE_DISABLE_DEFAULT_PLUGINS
       else process.env.OPENCODE_DISABLE_DEFAULT_PLUGINS = previous
+    }
+  })
+
+  // The port is open before the routes are there. Holds the start until `send` has reached the server in between.
+  async function listenWith<A>(event: "request" | "upgrade", send: (url: URL) => Promise<A>) {
+    const listen = http.Server.prototype.listen
+    const sent = Promise.withResolvers<A>()
+    const spy = spyOn(http.Server.prototype, "listen").mockImplementation(function (this: http.Server, ...args: unknown[]) {
+      const opened = args.pop() as () => void
+      const emit = this.emit
+      this.emit = (name: string | symbol, ...rest: unknown[]) => {
+        const heard = Reflect.apply(emit, this, [name, ...rest])
+        if (name === event) {
+          this.emit = emit
+          opened()
+        }
+        return heard
+      }
+      return Reflect.apply(listen, this, [...args, () => {
+        const address = this.address() as net.AddressInfo
+        send(new URL(`http://127.0.0.1:${address.port}`)).then(sent.resolve, sent.reject)
+      }])
+    })
+    const listener = await withTimeout(startNoAuthListener(), 20_000, "the listener never started").finally(() => spy.mockRestore())
+    return { listener, sent: withTimeout(sent.promise, 5_000, "the first request was never answered") }
+  }
+
+  test("answers a request that arrives before the routes are there", async () => {
+    await using tmp = await tmpdir({ git: true, config: { formatter: false, lsp: false } })
+    const { listener, sent } = await listenWith("request", (url) =>
+      fetch(new URL("/session", url), {
+        method: "POST",
+        headers: { "x-opencode-directory": tmp.path, "content-type": "application/json" },
+        body: JSON.stringify({ title: "the first request" }),
+      }))
+    try {
+      expect(await (await sent).json()).toMatchObject({ title: "the first request" })
+    } finally {
+      await stop(listener, "timed out cleaning up listener")
+    }
+  })
+
+  testPty("answers a websocket that arrives before the routes are there", async () => {
+    const { listener, sent } = await listenWith("upgrade", (url) =>
+      expectSocketRejected(new URL(PtyPaths.connect.replace(":ptyID", "pty_missing"), url.href.replace("http", "ws"))))
+    try {
+      await sent
+    } finally {
+      await stop(listener, "timed out cleaning up listener")
     }
   })
 

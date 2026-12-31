@@ -50,8 +50,12 @@ export type Input = {
   scroll: number
   queued: boolean
   // Why an Enter was not taken, shown in place of the hints until the text changes.
-  notice?: "unconfirmed" | "interrupted"
-  // The command a click queued, shown pressed until the TUI runs it.
+  notice?: "unconfirmed" | "interrupted" | "commandFirst"
+  // A command pressed after the leader was not run. It is said for a moment, whatever else the row shows.
+  notRun?: boolean
+  // The command in `action` is on no cell that could be shown pressed.
+  waiting?: boolean
+  // The command a click or a leader key queued, shown pressed until the TUI runs it.
   action?: string
   // Cells a drag outside the prompt selected, from the press to where it is now.
   mark?: Mark
@@ -101,7 +105,15 @@ const lineText = (text: string, line: InstantEditor.Line) =>
 function statusRow(input: Input, promptWidth: number) {
   const P = TuiLayout.Prompt
   const notice = TuiLayout.StartupNotice
-  const reason = !input.queued && input.notice ? notice[input.notice] : undefined
+  const reason = input.notRun
+    ? notice.notRun
+    : input.queued
+      ? undefined
+      : input.notice
+        ? notice[input.notice]
+        : input.waiting
+          ? notice.waiting
+          : undefined
   const refused = reason && width(reason) > promptWidth - P.statusInset ? TuiLayout.startupNoticeShort(reason) : reason
   const noticeWidth = refused ? width(refused) : 1 + notice.gap + width(notice.queued)
   const usage = input.session?.entry?.usage
@@ -122,7 +134,7 @@ function statusRow(input: Input, promptWidth: number) {
   const left = input.session ? displayPath(input.cwd, input.home, input.config.pathRoots) : ""
   const leftLines = left ? InstantEditor.layout(left, Math.max(1, promptWidth - rightWidth - P.statusInset)) : []
   const rows = Math.max(1, leftLines.length)
-  return { right, usage, rightWidth, refused, shown, sessionNotice, noticeWidth, left, leftLines, rows }
+  return { right, usage, rightWidth, refused, calm: reason === notice.waiting, shown, sessionNotice, noticeWidth, left, leftLines, rows }
 }
 
 // `space` is the rows the whole prompt may take, as the TUI passes it to the prompt.
@@ -369,7 +381,7 @@ function paintPrompt(c: Canvas, input: Input, prompt: PromptBox, selected: Insta
   )
   const right = prompt.x + prompt.width - status.rightWidth
   const noticeX = status.sessionNotice ? right : prompt.x + P.statusInset
-  if (status.refused) c.put(noticeX, statusY, status.refused, { fg: error, bg: background })
+  if (status.refused) c.put(noticeX, statusY, status.refused, { fg: status.calm ? text : error, bg: background })
   else if (status.shown) c.spin(noticeX, statusY, TuiLayout.StartupNotice.queued, text, background)
   const homeNoticeFits = P.statusInset + status.noticeWidth + P.statusGap + status.rightWidth <= prompt.width
   if (!status.sessionNotice && (!status.shown || homeNoticeFits)) {

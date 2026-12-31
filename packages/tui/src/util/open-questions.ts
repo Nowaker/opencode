@@ -1,5 +1,6 @@
 import stripAnsi from "strip-ansi"
 import { stringWidth } from "./tool-input"
+import { parseQuestionRef } from "./question-ref"
 
 // Vibeterm ends a final answer with the questions the session is still waiting on, as a block the model reads back as
 // part of its own answer:
@@ -40,27 +41,30 @@ export function splitOpenQuestions(text: string): { readonly body: string; reado
   if (!block) return { body: text }
   // A request that asked one question has its title on its own line; only one that asked several has numbered lines.
   let numbered = false
-  for (const line of block.lines) {
-    const request = /^- qst_\w+(?: (.*))?$/.exec(line)
-    if (request) numbered = /^ ?(?:\((?:subagent: )?ses_\w+\))?$/.test(request[1] ?? "")
-    else if (!numbered || !/^ {2}- Q\d+ /.test(line)) return { body: text }
-  }
   const width = String(block.lines.filter((line) => line.startsWith("- ")).length).length
   let count = 0
   let request = ""
-  const questions = block.lines.map((line, index): OpenQuestionLine => {
-    if (!line.startsWith("- ")) {
-      const text = line.slice(4)
-      return { lead: " ".repeat(width + 2), text, request, number: Number(/^Q(\d+)/.exec(text)![1]) }
+  const questions: OpenQuestionLine[] = []
+  for (const [index, line] of block.lines.entries()) {
+    const entry = /^- (\S+)(?: (.*))?$/.exec(line)
+    if (!entry) {
+      const child = /^ {2}- Q(\d+) /.exec(line)
+      if (!numbered || !child) return { body: text }
+      questions.push({ lead: " ".repeat(width + 2), text: line.slice(4), request, number: Number(child[1]) })
+      continue
     }
-    request = /^qst_\w+/.exec(line.slice(2))![0]
-    return {
+    const ref = parseQuestionRef(entry[1])
+    // The original block also accepts bare request IDs containing underscores.
+    if (!ref && !/^qst_\w+$/.test(entry[1])) return { body: text }
+    request = ref?.id ?? entry[1]
+    numbered = ref?.number === undefined && /^ ?(?:\((?:subagent: )?ses_\w+\))?$/.test(entry[2] ?? "")
+    questions.push({
       lead: `${String(++count).padStart(width)}. `,
       text: line.slice(2),
       request,
-      ...(block.lines[index + 1]?.startsWith("  - ") ? {} : { number: 1 }),
-    }
-  })
+      ...(block.lines[index + 1]?.startsWith("  - ") ? {} : { number: ref?.number ?? 1 }),
+    })
+  }
   return { body: block.body, questions }
 }
 

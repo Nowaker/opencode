@@ -162,6 +162,14 @@ type Input = {
   stopSequences?: readonly string[]
   /** Failures in a row that ended the steps before this one. They count towards its retries. */
   failures?: number
+  /**
+   * Asked before a failure ends the step for good. When it answers true, the caller goes on with the turn: the step then
+   * ends without its error, which is neither stored nor announced.
+   */
+  takeFailure?: (failure: {
+    readonly error: NonNullable<SessionV1.Assistant["error"]>
+    readonly toolCalled: boolean
+  }) => Effect.Effect<boolean>
 }
 
 export interface Interface {
@@ -225,6 +233,7 @@ interface ProcessorContext extends Input {
   reasoningMap: Record<string, SessionV1.ReasoningPart>
   refusal: SessionPause.Refusal | undefined
   retry: SessionRetry.Retry | undefined
+  taken: boolean
 }
 
 type StreamEvent = LLMEvent
@@ -433,6 +442,7 @@ const layer = Layer.effect(
         reasoningMap: {},
         refusal: undefined,
         retry: undefined,
+        taken: false,
       }
       // Meridian's answer to one attempt. The stages it reports, in its response headers and then in body comments
       // when a Claude stream flushed its headers before the model was started, become finished spans under the wait
@@ -1559,7 +1569,14 @@ const layer = Layer.effect(
         const retry = toolCalled && (!singleDispatch || goesOnAfterTool) && !refusal
           ? SessionRetry.next({ attempt, cause: e, provider: input.model.providerID, parse })
           : undefined
-        if (toolCalled && (retry || refusal)) {
+        // Only what is worth a retry at all: anything else would fail there too, or is an answer.
+        const away = !refusal && !retry && elsewhere && !hasEffects &&
+          SessionRetry.next({ attempt: 1, cause: e, provider: input.model.providerID, parse }) !== undefined
+        // A request on another route that is too large there is for the switch to undo.
+        const taken = !refusal && !retry && !away && !ctx.assistantMessage.summary && !ctx.blocked &&
+          !SessionV1.AbortedError.isInstance(error) && !SessionV1.ContextOverflowError.isInstance(error) &&
+          input.takeFailure !== undefined && (yield* input.takeFailure({ error, toolCalled }))
+        if (toolCalled && (retry || refusal || taken)) {
           ctx.assistantMessage.finish = "tool-calls"
           // A rejected permission ends the turn, whatever became of the stream.
           if (ctx.blocked) return
@@ -1583,9 +1600,14 @@ const layer = Layer.effect(
           ctx.retry = retry
           return
         }
-        // Only what is worth a retry at all: anything else would fail there too, or is an answer.
-        if (elsewhere && !hasEffects && SessionRetry.next({ attempt: 1, cause: e, provider: input.model.providerID, parse })) {
+        if (away) {
           unavailable = true
+          return
+        }
+        if (taken) {
+          ctx.taken = true
+          // Dropped once the caller has stored what becomes of it. Until then it must not read as a step that ended whole.
+          if (!toolCalled) ctx.assistantMessage.finish = undefined
           return
         }
         ctx.assistantMessage.error = error
@@ -1711,6 +1733,7 @@ const layer = Layer.effect(
         ctx.needsCompaction = false
         ctx.refusal = undefined
         ctx.retry = undefined
+        ctx.taken = false
         routeRefusal = undefined
         tierRefusedBeforeInference = false
         hasEffects = false
@@ -1739,6 +1762,16 @@ const layer = Layer.effect(
           if (tool.onInputAvailable) observed.onInputAvailable = observeTool(tool.onInputAvailable)
           return [name, observed]
         }))
+
+        const interrupted = Effect.gen(function* () {
+          aborted = true
+          abort = yield* SessionAbort.metadata
+          const dropped = abort?.cause !== "cancel" && options?.dropped ? yield* options.dropped : false
+          if (!ctx.assistantMessage.error && !dropped) {
+            yield* halt(new DOMException("Aborted", "AbortError"), replacement)
+            if (ctx.assistantMessage.error) ctx.assistantMessage.ended ??= yield* SessionAbort.endedBy
+          }
+        })
 
         return yield* Effect.gen(function* () {
           const outer = yield* Busy.here
@@ -1866,29 +1899,20 @@ const layer = Layer.effect(
                 }
               }),
             ),
-            Effect.onInterrupt(() =>
-              Effect.gen(function* () {
-                aborted = true
-                abort = yield* SessionAbort.metadata
-                const dropped = abort?.cause !== "cancel" && options?.dropped ? yield* options.dropped : false
-                if (!ctx.assistantMessage.error && !dropped) {
-                  yield* halt(new DOMException("Aborted", "AbortError"), replacement)
-                  if (ctx.assistantMessage.error) ctx.assistantMessage.ended ??= yield* SessionAbort.endedBy
-                }
-              }),
-            ),
+            Effect.onInterrupt(() => interrupted),
             Effect.catchCauseIf(
               (cause) => !Cause.hasInterruptsOnly(cause),
               (cause) => Effect.fail(Cause.squash(cause)),
             ),
-            Effect.catch((error) => halt(error, replacement)),
+            // A failed step may still wait for a plugin's decision when a Stop comes.
+            Effect.catch((error) => halt(error, replacement).pipe(Effect.onInterrupt(() => interrupted))),
             Effect.ensuring(Effect.suspend(() => {
               Busy.exit(retryWait)
               return cleanup()
             })),
           )
 
-          if (ctx.refusal || dispatchBlocked || unavailable) return "stop"
+          if (ctx.refusal || ctx.taken || dispatchBlocked || unavailable) return "stop"
           // A rejection ends the turn. A compaction would go on with it afterwards, and the next prompt gets one anyway.
           if (ctx.blocked) return "stop"
           if (ctx.needsCompaction) return "compact"

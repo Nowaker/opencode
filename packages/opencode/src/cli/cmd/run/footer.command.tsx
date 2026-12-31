@@ -689,7 +689,7 @@ export function RunQueuedPromptSelectBody(props: {
     props.prompts().map((prompt) => ({
       category: "",
       display: prompt.prompt.text.replaceAll("\n", " "),
-      footer: "queued · ctrl+e edit · ctrl+d remove",
+      footer: "queued · ^e edit · ^d remove",
       keywords: prompt.prompt.text,
       prompt,
     })),

@@ -1,5 +1,5 @@
 import { expect, setDefaultTimeout, test } from "bun:test"
-import type { TuiQuestionStates, TuiQuestionsSource } from "@opencode-ai/plugin/tui"
+import type { TuiClickEvent, TuiQuestionStates, TuiQuestionsSource } from "@opencode-ai/plugin/tui"
 import { rgb, sessionID, withApp, type Rig } from "../../fixture/apply-revert"
 
 setDefaultTimeout(60_000)
@@ -113,6 +113,45 @@ const rows = (rig: Rig) => {
   const start = lines.indexOf("Questions:") + 1
   return lines.slice(start, lines.indexOf("", start))
 }
+
+test("clicking the hash or final digit of a rendered indexed question gives plugins both forms", async () => {
+  const value = "qst_29d4b3b2b001G4UCytwGnb5bMQ"
+  const reference = `${value}#2`
+  await withApp({ width: 120 }, async (rig) => {
+    await rig.ready("second answer")
+    const legacy: string[] = []
+    const targets: TuiClickEvent["target"][] = []
+    const stopLegacy = rig.api.click.on(({ target }) => {
+      legacy.push(target.value)
+      return true
+    })
+    const stopIndexed = rig.api.click.on(({ target }) => void targets.push(target))
+
+    const questions = source()
+    rig.api.questions.register(questions.registered)
+    answer(rig, [`- ${reference} Which port`])
+    await rig.until("the indexed question to be watched", () => questions.watches.length === 1)
+    expect(questions.watches[0].ids).toEqual([value])
+    questions.update({ [value]: { 1: { state: "denied" }, 2: { state: "answered" } } })
+    const shown = `${reference} Which port · answered`
+    await rig.until("the indexed question's status", () => rig.frame().includes(shown))
+    const lines = rig.frame().split("\n")
+    const y = lines.findIndex((line) => line.includes(shown))
+    const hash = lines[y].indexOf(reference) + value.length
+    await rig.mouse.click(hash, y, undefined, { delayMs: 0 })
+    await rig.mouse.click(hash + 1, y, undefined, { delayMs: 0 })
+    expect(targets).toMatchObject([
+      { kind: "id", value, reference },
+      { kind: "id", value, reference },
+    ])
+    expect(legacy).toEqual([value, value])
+    stopLegacy()
+    stopIndexed()
+    await rig.mouse.click(hash + 1, y, undefined, { delayMs: 0 })
+    await rig.until("the unclaimed reference to be copied", () => rig.copied.length === 1)
+    expect(rig.copied).toEqual([reference])
+  })
+})
 
 test("a settled question is marked by itself, live, and an unknown one stays as written", async () => {
   await withApp({ width: 120 }, async (rig) => {

@@ -222,6 +222,7 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
           }),
       )
       rendererStarted?.()
+      ignoreClosedTerminal(process.stdout, () => renderer.isDestroyed)
       win32DisableProcessedInput()
       // Until the renderer is gone, a warning, console line or stray write would land over the screen at the
       // cursor; it goes to output.jsonl in the log directory instead, and console lines still reach the overlay.
@@ -440,17 +441,16 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
       process.exitCode = 1
     }
     if (result.epilogue) {
-      ignoreClosedTerminal(process.stdout)
       process.stdout.write(result.epilogue + "\n")
     }
   })
 })
 
-// A tab that was closed has no terminal left for its last words. Without a listener Bun reports the failed write as an
-// unhandled rejection, one for every closed tab.
-function ignoreClosedTerminal(stream: NodeJS.WriteStream) {
+// A tab that was closed has no terminal left for the renderer's clean-up and the last words. Without a listener Bun
+// reports the failed write as an unhandled rejection, one for every closed tab. Until OpenCode is `closing` it stays an error.
+function ignoreClosedTerminal(stream: NodeJS.WriteStream, closing = () => true) {
   stream.on("error", (error: NodeJS.ErrnoException) => {
-    if (error.code !== "EIO") throw error
+    if (!closing() || !error.code || !["EIO", "EPIPE", "ENXIO"].includes(error.code)) throw error
   })
 }
 
@@ -502,10 +502,15 @@ function App(props: { instant: Accessor<boolean>; onSnapshot?: () => Promise<str
     const sessionID = route.data.type === "session" ? route.data.sessionID : undefined
     const ours =
       found.value === sessionID || (sessionID && sync.data.message[sessionID]?.some((x) => x.id === found.value))
-    const target = { kind: found.kind, value: found.value, ...("before" in found ? { before: found.before } : {}) }
+    const target = {
+      kind: found.kind,
+      value: found.value,
+      ...("before" in found ? { before: found.before } : {}),
+      ...("reference" in found && found.reference !== undefined ? { reference: found.reference } : {}),
+    }
     if (found.kind === "commit") return ids.run({ target, context: { sessionID } })
     if ((found.own && ours) || !ids.run({ target, context: { sessionID } }))
-      copyText(clipboard, toast.show, found.value)
+      copyText(clipboard, toast.show, target.reference ?? target.value)
     return true
   })
 

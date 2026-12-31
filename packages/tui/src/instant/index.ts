@@ -10,6 +10,7 @@ import { TuiLayout } from "../layout"
 import { InstantCache } from "./cache"
 import { open, type Target } from "./checkpoint"
 import { InstantConfig } from "./config"
+import type { InstantKeys } from "./keys"
 import { InstantSession } from "./session"
 import { awaitsCommit, clock, transfer, watchStartupDraft, type Transfer } from "./startup-draft"
 import type { Message, Reply } from "./worker"
@@ -42,12 +43,14 @@ export type Handoff = {
   selection?: { start: number; end: number }
   placeholder: number
   queued?: InstantSession.Queued
-  notice?: InstantSession.Notice
+  notice?: Exclude<InstantSession.Notice, "commandFirst">
   draft?: InstantSession.AdoptedDraft
   revision: number
   cachedSelection?: InstantCache.Selection
-  // The command a click on the screen queued for the TUI to run.
+  // The command a click or a leader key on the screen queued for the TUI to run.
   action?: string
+  // The leader key was the last one pressed: the next one is for the prompt that takes over.
+  leader?: InstantKeys.Key
   entry?: InstantCache.Directory
   homeBottomRows: number
   // No prompt claimed it in time, or it lands elsewhere than where it was typed for; an Enter queued on it is no longer
@@ -557,11 +560,13 @@ export function claim(target?: { sessionID: string | null; occupied?: boolean })
     selection: self.core.editor.selection(),
     placeholder: self.init.placeholder,
     queued: state.queued,
-    notice: state.notice,
+    // In the loaded prompt an Enter goes before a command that still waits.
+    notice: state.notice === "commandFirst" ? "interrupted" : state.notice,
     draft: elsewhere ? undefined : state.draft,
     revision: state.revision,
     cachedSelection: self.core.selection(),
     action: elsewhere ? undefined : state.action,
+    leader: elsewhere ? undefined : self.core.pendingLeader,
     expired: elsewhere ? { sessionID: from } : undefined,
     entry: self.init.entry,
     homeBottomRows: self.init.entry?.homeBottomRows ?? TuiLayout.defaultHomeBottomRows,
@@ -588,7 +593,7 @@ export function expireUnclaimed() {
   if (draft?.deadline !== undefined && draft.deadline > clock()) return
   const state = draft && self.phase === "gap" ? self.core.state() : undefined
   const left = claim()
-  if (left?.text) unclaimed = { ...left, action: undefined, expired: { sessionID: typedFor(self) } }
+  if (left?.text) unclaimed = { ...left, action: undefined, leader: undefined, expired: { sessionID: typedFor(self) } }
   if (draft && state?.revision === 0 && !state.text && !state.draft && !draft.finished) startupDraft = draft
   if (unclaimed) for (const notify of unclaimedListeners) notify()
 }

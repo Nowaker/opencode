@@ -40,6 +40,8 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Active features
 
+- [A numbered question reference is one click target](./features/2026-12-30-indexed-question-links.md)
+- [A session carries on by itself after a failed step](./features/2026-12-26-failed-step-carries-on.md)
 - [A long prompt is priced by the model's own rates, and a fast one by fast rates](./features/2026-12-30-long-prompt-price.md)
 - [A note that lands in a turn's last step waits for the next turn](./features/2026-12-24-queued-notes-wait.md)
 - [What runs in the background is listed above the prompt](./features/2026-12-24-background-section.md)
@@ -75,6 +77,8 @@ carries every feature forward unchanged. That commit includes the full
 - [A Meridian capture model never becomes the model a new session starts on](./features/2026-12-30-capture-model-not-recent.md)
 - [A failed compaction is tried again, then for the older part only](./features/2026-12-26-compaction-tries.md)
 - [Input nobody typed leaves an open undo open](./features/2026-12-31-undo-stays-open.md)
+- [A task interrupted from inside its own step runs its whole cleanup](./features/2026-12-31-interrupt-own-step.md)
+- [A request sent while the server starts gets its answer](./features/2026-12-31-first-request-answered.md)
 - [A stored command or /compact waits until a step answers it](./features/2026-12-23-stored-tasks-wait.md)
 - [An agent or model picked by hand stays until a prompt is sent on it](./features/2026-12-24-hand-pick-stays.md)
 - [TUI plugins can require() their own modules](./features/2026-12-23-plugin-require.md)

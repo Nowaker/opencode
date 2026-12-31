@@ -6,7 +6,7 @@ import { expect, test } from "bun:test"
 import { onCleanup } from "solid-js"
 import type { InputRenderable, TextareaRenderable } from "@opentui/core"
 import { TuiKeybind } from "../src/config/keybind"
-import { getOpencodeModeStack, OPENCODE_BASE_MODE, OpencodeKeymapProvider, registerOpencodeKeymap } from "../src/keymap"
+import { formatKeySequence, getOpencodeModeStack, OPENCODE_BASE_MODE, OpencodeKeymapProvider, registerOpencodeKeymap } from "../src/keymap"
 import type { LineDiscard } from "../src/util/line-discard"
 
 function createResolvedKeymapConfig(input: TuiKeybind.KeybindOverrides = {}) {
@@ -318,6 +318,52 @@ test("leader then v runs the raw paste, and a terminal paste after the leader fi
       { text: "one\ntwo\nthree", leader: false },
       { text: "one\ntwo\nthree", leader: true },
     ])
+  } finally {
+    app.renderer.destroy()
+  }
+})
+
+// `\x07` is ctrl+g and `\x18` ctrl+x, the default.
+test.each([
+  ["ctrl+g,ctrl+y", "\x07", "^g"],
+  [" , ctrl+g", "\x07", "^g"],
+  ["nosuchmodifier+g", "\x18", undefined],
+] as const)("the leader setting %j leaves one leader key and OpenCode starts", async (leader, bytes, shown) => {
+  let ran = 0
+  let display = ""
+
+  function Harness() {
+    const renderer = useRenderer()
+    const keymap = createDefaultOpenTuiKeymap(renderer)
+    const config = createResolvedKeymapConfig({ leader })
+    const offKeymap = registerOpencodeKeymap(keymap, renderer, config)
+    const offLayer = keymap.registerLayer({
+      commands: [{ name: "prompt.paste.raw", run: () => void ran++ }],
+      bindings: config.keybinds.get("prompt.paste.raw"),
+    })
+    display = formatKeySequence(
+      keymap.getCommandBindings({ visibility: "registered", commands: ["prompt.paste.raw"] }).get("prompt.paste.raw")![0].sequence,
+      config,
+    )
+    onCleanup(() => {
+      offLayer()
+      offKeymap()
+    })
+    return (
+      <OpencodeKeymapProvider keymap={keymap}>
+        <textarea focused />
+      </OpencodeKeymapProvider>
+    )
+  }
+
+  const app = await testRender(() => <Harness />)
+  try {
+    app.renderer.stdin.emit("data", Buffer.from(bytes))
+    await Bun.sleep(50)
+    app.renderer.stdin.emit("data", Buffer.from("v"))
+    await Bun.sleep(50)
+    expect(ran).toBe(1)
+    if (shown) expect(display).toBe(`${shown} v`)
   } finally {
     app.renderer.destroy()
   }

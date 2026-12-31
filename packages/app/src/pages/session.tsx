@@ -78,7 +78,7 @@ import {
   shouldShowFileTree,
 } from "@/pages/session/helpers"
 import { MessageTimeline } from "@/pages/session/timeline/message-timeline"
-import { createTimelineModel } from "@/pages/session/timeline/model"
+import { createTimelineModel, revertTo, selectRevertedUserMessages } from "@/pages/session/timeline/model"
 import { type DiffStyle, SessionReviewTab, type SessionReviewTabProps } from "@/pages/session/review-tab"
 import { useSessionLayout } from "@/pages/session/session-layout"
 import { restorePromptModel, syncPromptModel, syncSessionModel } from "@/pages/session/session-model-helpers"
@@ -556,8 +556,7 @@ export default function Page() {
   })
   const activeTab = tabState.activeTab
   const activeFileTab = tabState.activeFileTab
-  const revertMessageID = createMemo(() => info()?.revert?.messageID)
-  const timeline = createTimelineModel({ sessionID: () => params.id, revertMessageID })
+  const timeline = createTimelineModel({ sessionID: () => params.id, revert: () => info()?.revert })
   const historyLoading = timeline.history.loading
   const historyMore = timeline.history.more
   const lastUserMessage = timeline.lastUserMessage
@@ -1866,7 +1865,7 @@ export default function Page() {
       await runPromptRollbackMutation({
         capturePrompt: prompt.capture,
         optimistic: (prompt) => {
-          roll(input.sessionID, { messageID: input.messageID }, target)
+          roll(input.sessionID, revertTo(last, input.messageID), target)
           prompt.set(value)
         },
         request: () => halt(input.sessionID).then(() => session.revert.stage(input)),
@@ -1884,15 +1883,16 @@ export default function Page() {
 
       const session = sdk().api.session
       const target = sync()
-      const index = userMessages().findIndex((item) => item.id === id)
-      if (index < 0) return
-      const next = userMessages()[index + 1]
       const last = target.session.get(sessionID)?.revert
+      const undone = selectRevertedUserMessages(userMessages(), last)
+      const index = undone.findIndex((item) => item.id === id)
+      if (index < 0) return
+      const next = undone[index + 1]
 
       await runPromptRollbackMutation({
         capturePrompt: prompt.capture,
         optimistic: (promptSession) => {
-          roll(sessionID, next ? { messageID: next.id } : undefined, target)
+          roll(sessionID, next ? revertTo(last, next.id) : undefined, target)
           if (next) {
             promptSession.set(draft(next.id))
             return
@@ -1923,15 +1923,9 @@ export default function Page() {
     return restoreMutation.mutateAsync(id)
   }
 
-  const rolled = createMemo(() => {
-    const id = revertMessageID()
-    if (!id) return []
-    const index = userMessages().findIndex((item) => item.id === id)
-    if (index < 0) return []
-    return userMessages()
-      .slice(index)
-      .map((item) => ({ id: item.id, text: line(item.id) }))
-  })
+  const rolled = createMemo(() =>
+    selectRevertedUserMessages(userMessages(), info()?.revert).map((item) => ({ id: item.id, text: line(item.id) })),
+  )
 
   // attachment bytes are embedded as a data URL, so downloading always works;
   // revealing requires the on-disk path captured by the client that attached the file

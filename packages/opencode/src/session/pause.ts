@@ -113,10 +113,11 @@ export function stoppedNothing(pause: Info) {
 
 /**
  * `pause` handed to whoever set `by`: all that the stopped turn needs to go on stays, the refused step of a park and
- * the held prompts included. Only the refused route goes, as a prompt on another one must not lift this pause.
+ * the held prompts included. The refused route goes, as a prompt on another one must not lift this pause, and so does the
+ * time at which the engine would have ended it.
  */
 export function handOver(pause: Info, by: Pick<Info, "at" | "source" | "reason" | "root" | "until">): Info {
-  const { reason: _reason, root: _root, replaced: _replaced, until: _until, error, ...rest } = pause
+  const { reason: _reason, root: _root, replaced: _replaced, until: _until, resumeAt: _resumeAt, error, ...rest } = pause
   return {
     ...rest,
     at: by.at,
@@ -137,6 +138,15 @@ export function withoutTurn(pause: Info, messageID: string): Info {
   if (!error) return rest
   const { retryMessageID, ...refusal } = error
   return { ...rest, error: retryMessageID === messageID ? refusal : error }
+}
+
+/**
+ * What a Stop leaves of `pause`, the wait for a failed step that it ended: a pause of whoever stopped it, for the prompts
+ * that came in meanwhile, as they were accepted. Nothing of the wait stays, so no timer, engine or plugin takes it for one.
+ */
+export function afterWait(pause: Info, source: Source): Info | undefined {
+  if (!pause.held?.length) return undefined
+  return { at: Date.now(), mode: "soft", state: "paused", source, reason: STOPPED_WAIT_REASON, held: pause.held }
 }
 
 function withoutRoute({ model: _model, ...refusal }: Refusal): Refusal {
@@ -187,6 +197,8 @@ export type Refusal = SessionPauseEvent.Refusal & {
 }
 
 export const REFUSAL_CODE = "no_routable_account"
+/** The code, and the source's client, of a pause that waits out a failed step for a plugin. */
+export const STEP_FAILED_CODE = "step_failed"
 export const REFUSAL_PREFIX = "No routable Claude account: "
 const isRefusalCode = Schema.is(Refusal.fields.code)
 
@@ -195,12 +207,19 @@ export function isPark(pause: Pick<Info, "source">) {
   return pause.source.kind === "api" && isRefusalCode(pause.source.client)
 }
 
+/** Whether the session waits to run a failed step again, as a plugin decided. Such a wait ends with a Stop. */
+export function waitsOutFailure(pause: Pick<Info, "source"> | undefined) {
+  return pause?.source.kind === "api" && pause.source.client === STEP_FAILED_CODE
+}
+
 /*
  * Pause reasons are read by a person ("paused · /unpause · <reason>"), so each says who paused the session and why.
  * A park keeps Meridian's own message at the end: Vibeterm reads its "No routable Claude account: " prefix and its
  * trailing "(incident inc_...)" token from there.
  */
 export function parkReason(message: string, code: Refusal["code"] = REFUSAL_CODE) {
+  // The plugin wrote it for the person.
+  if (code === STEP_FAILED_CODE) return message
   if (code === "loaner_tier_unavailable") {
     return `opencode paused this session because its Meridian routing tier had no eligible profile; it resumes when that route can run. ${message}`
   }
@@ -210,6 +229,9 @@ export function parkReason(message: string, code: Refusal["code"] = REFUSAL_CODE
 /** No step fits the model any more, and every try at compacting the conversation failed. */
 export const COMPACTION_PARK_REASON =
   "opencode paused this session because its conversation no longer fits the model and compacting it failed, also for its older part alone. Unpausing tries again. Switch to another model first if this one keeps failing, or undo the last prompt."
+
+export const STOPPED_WAIT_REASON =
+  "A Stop ended the wait for a failed step. Prompts that came in during the wait are held: unpausing answers them."
 
 /** An automatic switch to another provider stopped the step for `cause`. */
 export function switchParkReason(reason: string) {
@@ -244,7 +266,7 @@ export function refusal(error: { name: string; data?: unknown }): Refusal | unde
     ...(string(found.request_id) !== undefined && { request_id: string(found.request_id) }),
     ...(string(found.reset_at) !== undefined && { reset_at: string(found.reset_at) }),
     ...(Array.isArray(found.profiles) && { profiles: found.profiles.flatMap(profileSummary) }),
-    api_error: errorSummary(error, data),
+    api_error: errorSummary(error),
   }
 }
 
@@ -252,7 +274,8 @@ export function refusal(error: { name: string; data?: unknown }): Refusal | unde
  * The pause is read on every change of its session row, so it keeps only what resume and the UI read: the
  * response body, headers and message of the provider error repeat the refusal itself.
  */
-function errorSummary(error: { name: string }, data: Record<string, unknown>) {
+export function errorSummary(error: { readonly name: string; readonly data?: unknown }) {
+  const data = isRecord(error.data) ? error.data : {}
   return { name: error.name, ...(typeof data.statusCode === "number" && { statusCode: data.statusCode }) }
 }
 
@@ -345,6 +368,11 @@ export function noticeText(input: {
     discard: `${input.count ?? 0} deferred tool call${input.count === 1 ? "" : "s"} discarded ${who}.`,
   }[input.action]
   return `${lines.join("\n")}\n\n${text}${input.skipped ? ` ${skippedText(input.skipped)}` : ""}`
+}
+
+/** The line that says what became of a failed step: `reason` is the plugin's, written for a person. */
+export function failureNoticeText(input: { readonly reason: string; readonly pause?: Pick<Info, "at" | "source"> }) {
+  return input.pause ? `${input.reason} /unpause tries it now.` : input.reason
 }
 
 export function skippedText(count: number) {

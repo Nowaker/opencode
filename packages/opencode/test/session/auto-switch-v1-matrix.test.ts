@@ -1,3 +1,4 @@
+import type { StepFailureDecision } from "@opencode-ai/plugin"
 import { expect, test } from "bun:test"
 import path from "node:path"
 import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
@@ -36,10 +37,13 @@ const PluginHeaders = Context.Reference<{ readonly providerID?: string; readonly
 /** Runs while a request to that provider is put together, before it is asked whether it may still go. */
 const BeforeRequest = Context.Reference<(providerID: string) => Effect.Effect<void>>(
   "test/AutoSwitchMatrixBeforeRequest", { defaultValue: () => () => Effect.void })
+/** What a plugin decides about a step that failed for good. */
+const StepDecision = Context.Reference<StepFailureDecision | undefined>("test/AutoSwitchMatrixStepDecision", { defaultValue: () => undefined })
 const plugin = Layer.succeed(Plugin.Service, Plugin.Service.of({
   init: () => Effect.void,
   list: () => Effect.succeed([]),
   trigger: (name, input, output) => Effect.gen(function* () {
+    if (name === "experimental.session.step.failed") return { ...Object.assign(output as object, { decision: yield* StepDecision }), ...output }
     if (name !== "chat.headers") return output
     const added = yield* PluginHeaders
     const { model } = input as { model: { providerID: string } }
@@ -576,6 +580,18 @@ const roomy = { compaction: { auto: true, preserve_recent_tokens: 0 } }
 
 // What a pool answers to the request that used up its last account: one did take it, so nothing says it was not sent.
 const unproven = { anthropic: { ...refusal, claudeFailure: "missing-proof" }, openai: { ...refusal, omitResponseMarker: true } } as const
+
+for (const [where, home, early] of [["on its own side", claude, false], ["on the side it left early for", gpt, true]] as const) {
+  it.instance(`a step that fails ${where} waits as a plugin decides, and is not asked again at once`, () => Effect.gen(function* () {
+    const ctx = yield* setup({ when: early ? "low" : "out", early: (move) => early && move === "leave" })
+    ctx.fixture.enqueue("anthropic", { claudeFailure: "invalid-request" }, "Too early")
+    ctx.fixture.enqueue("openai", "Too early")
+    yield* ctx.submit(submission(ctx.sessionID, home, "First.")).pipe(
+      Effect.provideService(StepDecision, { kind: "wait", reason: "Not now." }))
+    expectPosts(ctx.fixture, [paths.anthropic])
+    expect(yield* (yield* SessionPause.Service).get(ctx.sessionID)).toMatchObject({ source: { client: "step_failed" }, reason: "Not now." })
+  }))
+}
 
 for (const { name, home, away, homeWire, awayWire } of directions) {
   it.instance(`a ${name} session whose own request used up the last account switches in the same turn`, () => Effect.gen(function* () {
@@ -1173,8 +1189,9 @@ for (const { name, home, away, second, homeWire, awayWire } of directions) {
     }))
   }
 
-  it.instance(`a ${name} session waits at home when the first request away is refused as too large`, () => Effect.gen(function* () {
-    const ctx = yield* switched(roomy, { tooLarge: true })
+  for (const [also, decision] of [["", undefined], [", whatever a plugin would do", { kind: "wait", reason: "Not now." }]] as const)
+  it.instance(`a ${name} session waits at home when the first request away is refused as too large${also}`, () => Effect.gen(function* () {
+    const ctx = yield* switched(roomy, { tooLarge: true }).pipe(Effect.provideService(StepDecision, decision))
     const pauses = yield* SessionPause.Service
     expect(yield* pauses.get(ctx.sessionID)).toMatchObject({
       reason: expect.stringContaining("too large"),

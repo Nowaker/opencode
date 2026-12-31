@@ -97,7 +97,7 @@ import { archiveDetails, archiveError, archiveRecord } from "../../prompt/archiv
 import { divergenceNotice, executionHomeDivergence, type ExecutionHomeDivergence } from "../../prompt/execution-home"
 import type { SessionArchive } from "@opencode-ai/schema/session-archive"
 import { useArgs } from "../../context/args"
-import { OPENCODE_BASE_MODE, SLASH_COMMAND, useBindings, useCommandShortcut, useCommandSlashes, useLeaderActive, useOpencodeKeymap } from "../../keymap"
+import { OPENCODE_BASE_MODE, pressKey, SLASH_COMMAND, useBindings, useCommandShortcut, useCommandSlashes, useLeaderActive, useOpencodeKeymap } from "../../keymap"
 import { useTuiConfig } from "../../config"
 import { AdvancedLine } from "./advanced-line"
 import { StatusButton, StatusMessage } from "./status-message"
@@ -128,10 +128,11 @@ import { PromptFrame } from "./frame"
 import { createSessionTitle, SessionTitleField, type SessionTitleDraft } from "./session-title"
 import { InstantPrompt } from "../../instant"
 import { InstantCaret } from "../../instant/caret"
+import type { InstantKeys } from "../../instant/keys"
 import { InstantCache } from "../../instant/cache"
 import { InstantRecord } from "../../instant/record"
 import { awaitsCommit, sameDraft, watchStartupDraft, type StartupDraft, type Transfer } from "../../instant/startup-draft"
-import type { InstantSession } from "../../instant/session"
+import { InstantSession } from "../../instant/session"
 import { createPromptProfile } from "../../plugin/prompt-profile"
 import { copyText, onClick } from "../../ui/click"
 import { usePromptRef } from "../../context/prompt"
@@ -300,6 +301,8 @@ function formatEditorContext(selection: EditorSelection) {
 
 // How long an Enter on slash text waits for the server's commands before the prompt says they did not load.
 const STARTUP_COMMANDS_MS = 15_000
+// How often a command that waits for Vibeterm's last word on a handed-over draft looks whether it has come.
+const STARTUP_ANSWER_CHECK_MS = 200
 // The same for an Enter in a loaded TUI, where a person is waiting for the command.
 const TYPED_COMMANDS_MS = 5_000
 
@@ -315,15 +318,20 @@ type StashedStartup = {
   taken?: InstantSession.Queued
   draft?: StartupDraft
   // Set while Vibeterm may still have a newer text than the draft: the next prompt does not send it either, and takes the
-  // newer one if nobody has changed anything since the draft was handed over.
+  // newer one if nobody has changed anything since the draft was handed over. `held` is the text it is about, also where
+  // the next prompt cannot take it as that draft: in another session, or with an attachment added.
   transfer?: Transfer
+  held?: HeldText
   untouched?: boolean
   // The agent, model and variant the draft was handed over on, once they were known.
   selection?: InstantCache.Selection
 }
+// Text of a handed-over draft in a prompt that cannot take it as that draft. `shown` is what the prompt says if the person
+// changed nothing: the draft's text, or that with a prompt the server turned down put above it.
+type HeldText = { draft: StartupDraft; draftID: string; shown: string }
 type StartupNotice =
   | ({ type: "queued"; mountedEnter?: "early" | "settled" } & InstantSession.Queued)
-  | { type: "changed" | "unseen" | "options" | "commands" | "unknown" | "elsewhere" | "unavailable" | "reading" | "unread" | "unconfirmed" }
+  | { type: "changed" | "unseen" | "options" | "commands" | "unknown" | "elsewhere" | "unavailable" | "reading" | "unread" | "unconfirmed" | "elsewhereNewer" }
   // `final`: Vibeterm's last text came without its Enter; no Enter pressed here was given up.
   | { type: "interrupted"; final?: true }
 let undoDepth = PromptUndoDepthDefault
@@ -992,6 +1000,8 @@ export function Prompt(props: PromptProps) {
     ),
   )
 
+  // A session that waits to try its failed step again is idle, but a Stop ends that wait and its turn.
+  const stoppable = createMemo(() => status().type !== "idle" || status().paused?.source.client === "step_failed")
   const aborting = createMemo(() => !!props.sessionID && store.aborting === props.sessionID)
   let abortTimeout: ReturnType<typeof setTimeout> | undefined
   createEffect(() => {
@@ -1006,7 +1016,7 @@ export function Prompt(props: PromptProps) {
   function abort() {
     const sessionID = props.sessionID
     if (!sessionID) return
-    if (status().type === "idle") {
+    if (!stoppable()) {
       // Several Escapes read at once arrive here too, as alt+escape.
       if (leftRunning.visible()) return leftRunning.quiet() ? leftRunning.stop() : undefined
       toast.show({ message: "Session is not running", variant: "info", duration: 2000 })
@@ -1358,7 +1368,7 @@ export function Prompt(props: PromptProps) {
         name: "session.interrupt",
         category: "Session",
         hidden: true,
-        enabled: status().type !== "idle" || leftRunning.visible(),
+        enabled: stoppable() || leftRunning.visible(),
         run: () => {
           if (auto()?.visible) return
           if (!input.focused) return
@@ -1368,7 +1378,7 @@ export function Prompt(props: PromptProps) {
             return
           }
           if (!props.sessionID) return
-          if (status().type === "idle") return leftRunning.press()
+          if (!stoppable()) return leftRunning.press()
 
           setStore("interrupt", store.interrupt + 1)
 
@@ -1622,10 +1632,10 @@ export function Prompt(props: PromptProps) {
     bindings: tuiConfig.keybinds.gather("prompt.lists", ["prompt.indent", "prompt.outdent"]),
   }))
 
-  // Only while the session runs, so a key shared with the input (ctrl+k deletes to line end) keeps working when idle.
+  // Only while there is something to stop, so a key shared with the input (ctrl+k deletes to line end) keeps working when idle.
   useBindings(() => ({
     mode: OPENCODE_BASE_MODE,
-    enabled: status().type !== "idle",
+    enabled: stoppable(),
     priority: 1,
     bindings: tuiConfig.keybinds.get("session.abort"),
   }))
@@ -2032,9 +2042,12 @@ export function Prompt(props: PromptProps) {
     syncExtmarksWithPromptParts()
     const merged = mergeFailedPrompt(draft, { ...store.prompt, input: input.plainText, mode: store.mode }, place, isServerCommand)
     if (!merged) return "present"
+    const newerText = input.plainText
     const caret = readCaret()
+    const held = heldStartup()
     typing.replace(undefined, "merged_rejected_draft")
     input.setText(merged.prompt.input)
+    if (held) holdStartup({ ...held, shown: held.shown === newerText ? merged.prompt.input : held.shown })
     setStore("prompt", { input: merged.prompt.input, parts: merged.prompt.parts })
     setStore("mode", "normal")
     restoreExtmarksFromParts(merged.prompt.parts)
@@ -2120,6 +2133,7 @@ export function Prompt(props: PromptProps) {
     place: FailedPromptPlace,
   ) {
     const newer = structuredClone(unwrap({ ...store.prompt, input: input.plainText, mode: store.mode, draftID: typing.draftID }))
+    const held = heldStartup()
     giveBack(draft, place)
     const restored = JSON.stringify({ input: input.plainText, parts: unwrap(store.prompt.parts) })
     showArchived(details, async () => {
@@ -2128,6 +2142,7 @@ export function Prompt(props: PromptProps) {
       if (JSON.stringify({ input: input.plainText, parts: unwrap(store.prompt.parts) }) === restored) {
         typing.replace(newer.draftID)
         input.setText(newer.input)
+        if (held) holdStartup(held)
         setStore("prompt", { input: newer.input, parts: newer.parts })
         setStore("mode", newer.mode)
         restoreExtmarksFromParts(newer.parts)
@@ -3163,6 +3178,11 @@ export function Prompt(props: PromptProps) {
   const [startupNotice, setStartupNotice] = createSignal<StartupNotice>()
   const [startupDraft, setStartupDraft] = createSignal<StartupDraft>()
   const [edits, setEdits] = createSignal(0)
+  // The command the instant screen queued, and the edit count of the text it came with.
+  const [startupAction, setStartupAction] = createSignal<{ command: string; edits: number }>()
+  // What the row under the prompt says of the start: why an Enter was not taken, or that a command still waits.
+  const startupLine = (): StartupNotice | { type: "waiting" } | undefined =>
+    startupNotice() ?? (startupAction() ? { type: "waiting" } : undefined)
   const [startupSubmission, setStartupSubmission] = createSignal<number>()
   // The Enter the text of this prompt was taken over with.
   let startupTaken: InstantSession.Queued | undefined
@@ -3178,6 +3198,11 @@ export function Prompt(props: PromptProps) {
   let lastText = ""
   let closeStartup: (() => void) | undefined
   let startupTransfer: Transfer | undefined
+  // Text of a handed-over draft that is here under another draft ID, or came from a prompt that is gone and is no longer
+  // that draft here, and the edit count it was put in at.
+  let moved: (HeldText & { edits: number }) | undefined
+  // What the text came here with, for the prompt it goes to next if the person changes nothing here.
+  let passing: { startup: StashedStartup; unchanged: () => boolean } | undefined
   // Whether the text, mode, options, agent and model are still those the draft was handed over with.
   let startupUntouched: (() => boolean) | undefined
   let startupOwner = 0
@@ -3211,23 +3236,42 @@ export function Prompt(props: PromptProps) {
     }
   }
 
+  /** The text this prompt holds back from sending, because Vibeterm may still have a newer one. */
+  function heldStartup(): HeldText | undefined {
+    if (!awaitsCommit(startupTransfer)) return
+    if (moved) return moved.draftID === typing.draftID ? moved : undefined
+    const draft = startupDraft()
+    if (draft?.draftID === typing.draftID) return { draft, draftID: draft.draftID, shown: draft.text }
+  }
+
+  /** Holds `held` on, now that the prompt has put it in under a draft ID of its own. */
+  function holdStartup(held: HeldText) {
+    // Counted now, not when the textarea tells of it, so that a later change is one of the person's.
+    startupTextChanged(input.plainText)
+    moved = { ...held, draftID: typing.draftID, edits: edits() }
+  }
+
   function mountStartup() {
     const target = startupTarget()
     // A fork opens its session with the forked message already in the box; text kept from before waits for the next one.
     const occupied = !!store.prompt.input || store.prompt.parts.length > 0
     if (occupied && stashed?.startup) keptStartup.push(stashed)
     // --continue closes its placeholder's prompt at once, which would mark the text as typed for another session.
-    const passing = target === InstantPrompt.ContinuePlaceholder
-    const saved = occupied || passing ? undefined : (stashed ?? keptStartup.shift())
-    if (!passing) stashed = undefined
-    const instant = InstantPrompt.claim({ sessionID: target, occupied: occupied || passing || !!saved })
+    const placeholder = target === InstantPrompt.ContinuePlaceholder
+    const saved = occupied || placeholder ? undefined : (stashed ?? keptStartup.shift())
+    if (!placeholder) stashed = undefined
+    const instant = InstantPrompt.claim({ sessionID: target, occupied: occupied || placeholder || !!saved })
     startupTransfer = InstantPrompt.claimDraft(target) ?? saved?.startup?.transfer
     startupFrom = target
     const pristine = !saved?.prompt.input && !store.prompt.input && !store.prompt.parts.length && edits() === 0 &&
       !Object.keys(promptOptions()).length
     if (instant) {
       setStore("placeholder", instant.placeholder)
-      setStartupAction(instant.action)
+      // Given to the TUI's own keymap once this prompt is in place and before another key is read, so that that one counts.
+      const { leader } = instant
+      if (leader) queueMicrotask(() => {
+        if (!renderer.isDestroyed) pressKey(renderer, leader)
+      })
     }
     const offered = instant?.draft
     const restored = !!offered && pristine && ownsStartup(target) && store.mode === "normal"
@@ -3243,10 +3287,14 @@ export function Prompt(props: PromptProps) {
         startupTaken = saved.startup.taken
         startupFrom = saved.startup.from
         if (saved.startup.draft?.sessionID === target) loadStartup(saved.startup.draft, input.plainText, readCaret().offset)
-        setStartupNotice(landedNotice(target, saved.startup.notice))
+        else if (saved.startup.held) moved = { ...saved.startup.held, edits: edits() }
+        const notice = landedNotice(target, saved.startup.notice)
+        // An Enter would not send it yet, so the line must not ask for one.
+        setStartupNotice(notice?.type === "interrupted" && heldStartup() ? { type: "unconfirmed" } : notice)
         startupEdits = edits()
       }
     }
+    if (instant?.action) setStartupAction({ command: instant.action, edits: edits() })
     const initialID = typing.draftID
     let baseline = untrack(handoffRevision)
     let offeredAt = restored && offered.revision === instant.revision ? edits() : undefined
@@ -3260,6 +3308,12 @@ export function Prompt(props: PromptProps) {
     }
     // Not what the prompt shows now: that may have changed while the draft was in none.
     const returnedSelection = returned && !startupDraft()?.profile ? saved?.startup?.selection ?? untrack(startupSelection) : undefined
+    if (saved?.startup && moved) {
+      const { startup } = saved
+      const caught = edits()
+      passing = { startup, unchanged: () => edits() === caught && typing.draftID === moved?.draftID && store.mode === "normal" &&
+        !store.prompt.parts.length && promptOptions() === initialOptions }
+    }
     startupUntouched = () => {
       const current = startupDraft()
       return !!current && edits() === offeredAt && typing.draftID === current.draftID && input.plainText === current.text &&
@@ -3295,13 +3349,27 @@ export function Prompt(props: PromptProps) {
     }, (refused) => {
       // Vibeterm gave up before its last word arrived, or that was refused: if an Enter was pressed there, it is not coming,
       // and what was typed there last is only in Vibeterm's Drafts.
-      const current = startupDraft()
+      const draft = startupDraft()
+      const current = moved ?? (draft && { draft, draftID: draft.draftID, shown: draft.text, edits: offeredAt })
       if (!current || !ownsStartup(target) || input.isDestroyed || submitting || startupSubmission() !== undefined ||
-        startupNotice() || edits() !== offeredAt || typing.draftID !== current.draftID ||
-        input.plainText !== current.text || !current.text.trim()) return
-      setStartupNotice({ type: refused?.text === input.plainText ? "interrupted" : "unconfirmed" })
+        edits() !== current.edits || typing.draftID !== current.draftID ||
+        input.plainText !== current.shown || !current.shown.trim()) return
+      const notice = startupNotice()?.type
+      if (refused?.text === current.draft.text) {
+        if (refused.submit && !notice) setStartupNotice({ type: "interrupted" })
+        return
+      }
+      // That there may be newer text matters more than that this one was typed for another session or waits for an Enter.
+      if (!notice || notice === "elsewhere" || notice === "interrupted") setStartupNotice(newerNotice())
     })
     mounting = false
+    // Text a fork's own message kept out waits for the next empty prompt, also when a permission closed the fork's prompt in
+    // between. Vibeterm need not: nothing here can take its final text, which then stays in Vibeterm's Drafts, and the waiting text says so.
+    const kept = !startupTransfer ? keptStartup.find((stash) => stash.startup?.transfer)?.startup : undefined
+    if (!kept) return
+    closeStartup = watchStartupDraft(kept.transfer, () => "conflict", () => {}, (refused) => {
+      if (refused?.text !== kept.held?.draft.text) kept.notice = { type: "unconfirmed" }
+    })
   }
 
   function takeInstant(target: string | null, instant: InstantPrompt.Handoff) {
@@ -3417,9 +3485,17 @@ export function Prompt(props: PromptProps) {
       setStartupNotice({ type: "interrupted" })
   }
 
-  // What to say about text that comes from a prompt that is gone: first of all, that it was typed for another session.
+  const typedElsewhere = (target: string | null) =>
+    (startupFrom === undefined ? InstantPrompt.continuedSession() : startupFrom) !== target
+
+  // That there may be a newer text than this one, and that this one is for another session if it is.
+  const newerNotice = (): StartupNotice => ({ type: typedElsewhere(startupTarget()) ? "elsewhereNewer" : "unconfirmed" })
+
+  // What to say about text that comes from a prompt that is gone.
   function landedNotice(target: string | null, notice?: StartupNotice): StartupNotice | undefined {
-    if ((startupFrom === undefined ? InstantPrompt.continuedSession() : startupFrom) !== target) return { type: "elsewhere" }
+    const newer = notice?.type === "unconfirmed" || notice?.type === "elsewhereNewer"
+    if (typedElsewhere(target)) return { type: newer ? "elsewhereNewer" : "elsewhere" }
+    if (newer) return { type: "unconfirmed" }
     return notice?.type === "elsewhere" ? { type: "interrupted" } : notice
   }
 
@@ -3430,10 +3506,13 @@ export function Prompt(props: PromptProps) {
   function stashStartup(): StashedStartup | undefined {
     interruptStartup()
     const notice = startupNotice()
+    // Only passing through, it goes on as it came, so that back in its own session it is the draft it was.
+    if (passing?.unchanged()) return { ...passing.startup, notice: notice?.type === "elsewhere" ? passing.startup.notice : notice }
     const request = startupDraft()
     // Once sent or replaced, or with an attachment added, the text is no longer that draft.
     const draft = request?.draftID === typing.draftID && !store.prompt.parts.length ? request : undefined
-    if (!notice && !draft && startupLoaded && startupEdits !== edits()) return
+    const held = heldStartup()
+    if (!notice && !draft && !held && startupLoaded && startupEdits !== edits()) return
     return {
       from: startupFrom,
       notice,
@@ -3445,7 +3524,8 @@ export function Prompt(props: PromptProps) {
         profile: resolvedProfile === draft && (profileConfirmed || refusalShown) ? undefined : draft.profile,
         promptOptions: { ...startupTurnOptions(), ...promptOptions() },
       },
-      transfer: draft && awaitsCommit(startupTransfer) ? startupTransfer : undefined,
+      transfer: held && startupTransfer,
+      held,
       untouched: startupUntouched?.(),
       selection: resolvedProfile === draft ? appliedProfile : undefined,
     }
@@ -3465,9 +3545,10 @@ export function Prompt(props: PromptProps) {
   // Every way of sending what the box holds asks this first: Vibeterm may still replace the text it handed over with what
   // was typed there last. A prompt that brings its own text has another draft ID.
   function startupUnconfirmed() {
-    const request = startupDraft()
-    if (!request || request.draftID !== typing.draftID || !input.plainText.trim() || !awaitsCommit(startupTransfer)) return false
-    setStartupNotice({ type: "unconfirmed" })
+    if (!heldStartup() || !input.plainText.trim()) return false
+    // The textarea tells of the last key a moment after it, which would take the line away again.
+    startupTextChanged(input.plainText)
+    setStartupNotice(newerNotice())
     return true
   }
 
@@ -3536,15 +3617,20 @@ export function Prompt(props: PromptProps) {
 
   function submitTyped() {
     if (enterHeld()) return true
+    setStartupAction(undefined)
     return queueStartupEnter() || submit({ typed: true }, admission.submitKey())
   }
 
-  // As on the instant screen, Escape takes back an Enter that is still waiting.
+  // As on the instant screen, Escape takes back an Enter that is still waiting, and a command.
   useBindings(() => ({
     mode: OPENCODE_BASE_MODE,
-    enabled: (startupNotice()?.type === "queued" || startupNotice()?.type === "reading") && !disabled(),
+    enabled: (startupNotice()?.type === "queued" || startupNotice()?.type === "reading" || !!startupAction()) && !disabled(),
     priority: 2,
-    bindings: [{ key: "escape", desc: "Cancel the waiting Enter", group: "Prompt", cmd: () => setStartupNotice(undefined) }],
+    bindings: [{ key: "escape", desc: "Cancel what waits", group: "Prompt", cmd: () => {
+      const notice = startupNotice()?.type
+      if (notice === "queued" || notice === "reading") setStartupNotice(undefined)
+      setStartupAction(undefined)
+    } }],
   }))
 
   // Options chosen for a handed-over draft go with a prompt; a command would drop them, so it is not run.
@@ -3612,8 +3698,9 @@ export function Prompt(props: PromptProps) {
     onCleanup(() => clearTimeout(timer))
   })
 
+  const startupCalm = () => ["queued", "reading", "waiting"].includes(startupLine()?.type ?? "")
   const startupNoticeView = () => (
-    <Show when={startupNotice()}>
+    <Show when={startupLine()}>
       {(notice) => (
         <Show
           when={notice().type === "queued" || notice().type === "reading"}
@@ -3622,7 +3709,7 @@ export function Prompt(props: PromptProps) {
               title="Startup"
               text={TuiLayout.StartupNotice[notice().type]}
               short={TuiLayout.startupNoticeShort(TuiLayout.StartupNotice[notice().type])}
-              fg={theme.error}
+              fg={notice().type === "waiting" ? theme.text : theme.error}
             />
           }
         >
@@ -3702,7 +3789,7 @@ export function Prompt(props: PromptProps) {
     if (!startupReady() || !ownsStartup(target) || disabled() || dialog.stack.length > 0 ||
       workspace.creating() || move.creating() || auto()?.visible || !input || input.isDestroyed) return
     if (request && (request.draftID !== typing.draftID || store.mode !== "normal"))
-      return notice?.type === "unconfirmed" ? undefined : setStartupNotice(undefined)
+      return notice?.type === "unconfirmed" || notice?.type === "elsewhereNewer" ? undefined : setStartupNotice(undefined)
     const applying = request !== undefined && resolvedProfile !== request
     const profileReady = !request || resolveStartupProfile(request)
     // A waiting Enter says "Not submitted" below; without one, nothing else tells that the choice was not taken.
@@ -3752,6 +3839,7 @@ export function Prompt(props: PromptProps) {
     setStartupSubmission(revision)
     setStartupNotice(undefined)
     void untrack(() => whilePending(async () => {
+      let sent = false
       try {
         await Bun.sleep(0)
         await Bun.sleep(0)
@@ -3768,22 +3856,40 @@ export function Prompt(props: PromptProps) {
         // and the next impatient Enter would pick one. With a space after the name it is sent, as when typed here.
         if (mode === "normal" && /^\/\S+$/.test(expected.input) && !ownCommand(true) &&
           !sync.data.command.some((item) => `/${item.name}` === expected.input)) return setStartupNotice({ type: "unknown" })
-        await submit({ typed: true, expected, startupGuard })
+        sent = await submit({ typed: true, expected, startupGuard })
       } finally {
-        setStartupSubmission(undefined)
+        // In a session a command waiting for this Enter runs now, on the emptied prompt. The home screen gives way to the
+        // new session, and text typed since is the person's.
+        const clear = sent && !!props.sessionID && !input.isDestroyed && !input.plainText
+        if (clear) startupTextChanged("")
+        batch(() => {
+          if (sent) setStartupAction((action) => (action && clear ? { ...action, edits: edits() } : undefined))
+          setStartupSubmission(undefined)
+        })
       }
     }))
   })
-  // A click on the instant startup screen's agent, model, variant, hints or
-  // session title runs its command once the TUI has what that command shows.
-  const [startupAction, setStartupAction] = createSignal<string>()
+  // A click on the instant startup screen's agent, model, variant, hints or session title, and a leader key pressed there,
+  // run their command once the TUI has what that command shows. An Enter that waits goes first. Whatever the person does
+  // meanwhile takes the command back, since it would open over that.
   createEffect(() => {
-    const command = startupAction()
-    if (!command) return
+    const action = startupAction()
+    if (!action) return
+    // A switch of what is shown waits for nothing: pressed again meanwhile, it would be undone by the first one later.
+    const view = InstantSession.switchesView(action.command)
+    const notice = startupNotice()?.type
+    if (!view && (notice === "queued" || notice === "reading" || startupSubmission() !== undefined)) return
+    const failed = props.sessionID && sync.data.history_error[props.sessionID] !== undefined
+    if (failed || action.edits !== edits() || dialog.stack.length > 0 || disabled()) return void setStartupAction(undefined)
     if (!sync.ready || !local.model.ready) return
-    if (props.sessionID && !sync.data.message[props.sessionID]) return
+    if (!view && props.sessionID && !sync.data.message[props.sessionID]) return
+    // An open dialog would refuse what was typed last in Vibeterm. Nothing tells when that has been answered.
+    if (!view && awaitsCommit(startupTransfer)) {
+      const timer = setTimeout(() => setStartupAction((current) => current && { ...current }), STARTUP_ANSWER_CHECK_MS)
+      return onCleanup(() => clearTimeout(timer))
+    }
     setStartupAction(undefined)
-    keymap.dispatchCommand(command)
+    keymap.dispatchCommand(action.command)
   })
 
   const titleModelLabel = () => {
@@ -3945,6 +4051,7 @@ export function Prompt(props: PromptProps) {
             }}
             onSubmit={() => {
               if (disabled()) return
+              setStartupAction(undefined)
               if (queueStartupEnter()) return
               const key = admission.submitKey()
               // IME: double-defer so the last composed character (e.g. Korean
@@ -4399,12 +4506,12 @@ export function Prompt(props: PromptProps) {
                 {admissionNotice()}
               </box>
             </Match>
-            <Match when={!props.sessionID && startupNotice()}>
+            <Match when={!props.sessionID && startupLine()}>
               {/* A refused Enter keeps the cells its short form needs; the hints beside it give way. */}
               <box
                 flexDirection="row"
                 flexShrink={1}
-                minWidth={startupNotice()?.type === "queued" || startupNotice()?.type === "reading" ? undefined : TuiLayout.startupNoticeShort(TuiLayout.StartupNotice.interrupted).length}
+                minWidth={startupCalm() ? undefined : TuiLayout.startupNoticeShort(TuiLayout.StartupNotice.interrupted).length}
                 marginLeft={TuiLayout.Prompt.statusInset}
               >
                 {startupNoticeView()}
@@ -4497,12 +4604,12 @@ export function Prompt(props: PromptProps) {
               paddingLeft={TuiLayout.Prompt.statusGap}
               flexDirection="row"
               flexShrink={0}
-              maxWidth={props.sessionID && startupNotice() ? "100%" : undefined}
+              maxWidth={props.sessionID && startupLine() ? "100%" : undefined}
             >
-              <Show when={props.sessionID && startupNotice()}>{startupNoticeView()}</Show>
+              <Show when={props.sessionID && startupLine()}>{startupNoticeView()}</Show>
               <Show
                 when={
-                  !(props.sessionID && startupNotice()) && editorContextLabelState() !== "none"
+                  !(props.sessionID && startupLine()) && editorContextLabelState() !== "none"
                     ? editorFileLabelDisplay()
                     : undefined
                 }
@@ -4512,7 +4619,7 @@ export function Prompt(props: PromptProps) {
                 )}
               </Show>
               <Switch>
-                <Match when={props.sessionID && startupNotice()}>{null}</Match>
+                <Match when={props.sessionID && startupLine()}>{null}</Match>
                 <Match when={store.mode === "normal"}>
                   <Switch>
                     <Match when={usage()}>
@@ -4554,7 +4661,7 @@ export function Prompt(props: PromptProps) {
           </Show>
         </box>
         {/* The retry error takes the whole row above, and what became of an Enter must not wait for it to end. */}
-        <Show when={props.sessionID && startupNotice() && status().type === "retry"}>
+        <Show when={props.sessionID && startupLine() && status().type === "retry"}>
           <box flexDirection="row" flexShrink={0} marginLeft={TuiLayout.Prompt.statusInset}>
             {startupNoticeView()}
           </box>

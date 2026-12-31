@@ -351,7 +351,7 @@ index 701d70dea2174e98ab56f4d614e678e868561479..55beab812aaef643cc1c97e9bee98852
      this.guard();
      this.lib.textBufferSetDefaultFg(this.bufferPtr, fg2);
 diff --git a/chunk-bun-tkm837n2.js b/chunk-bun-tkm837n2.js
-index e5e5874f758a2e8c622ca8e9301f20c60c245546..4a90b6c560517b8cd02a78348fdd7e5704876e11 100644
+index e5e5874f758a2e8c622ca8e9301f20c60c245546..ea0a73759a67a550a726acc4327c25f48f697625 100644
 --- a/chunk-bun-tkm837n2.js
 +++ b/chunk-bun-tkm837n2.js
 @@ -556,7 +556,7 @@ class Renderable extends BaseRenderable {
@@ -595,7 +595,21 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..4a90b6c560517b8cd02a78348fdd7e57
          this.scheduleRenderTimer();
        }
        return;
-@@ -7622,6 +7694,14 @@ Captured external output:
+@@ -7548,10 +7620,12 @@ Captured external output:
+       this.resolveIdleIfNeeded();
+       return;
+     }
++    // Cleared before the frame, which takes requests of its own: one made right after it, before this goes on, would
++    // find it still set and be dropped.
++    this.updateScheduled = false;
+     try {
+       await this.loop();
+     } finally {
+-      this.updateScheduled = false;
+       this.resolveIdleIfNeeded();
+     }
+   }
+@@ -7622,6 +7696,14 @@ Captured external output:
    get targetFps() {
      return this._targetFps;
    }
@@ -610,7 +624,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..4a90b6c560517b8cd02a78348fdd7e57
    set targetFps(targetFps) {
      this._targetFps = targetFps;
      this.targetFrameTime = 1000 / this._targetFps;
-@@ -8654,6 +8734,8 @@ Captured external output:
+@@ -8654,6 +8736,8 @@ Captured external output:
        startupCursorCprActive
      });
      this.lib.setupTerminal(this.rendererPtr, this._screenMode === "alternate-screen");
@@ -619,7 +633,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..4a90b6c560517b8cd02a78348fdd7e57
      this._capabilities = this.lib.getTerminalCapabilities(this.rendererPtr);
      if (this.debugOverlay.enabled) {
        this.lib.setDebugOverlay(this.rendererPtr, true, this.debugOverlay.corner);
-@@ -8775,16 +8857,34 @@ Captured external output:
+@@ -8775,16 +8859,34 @@ Captured external output:
      if (sequence === "\x1B[I") {
        if (this.shouldRestoreModesOnNextFocus) {
          this.lib.restoreTerminalModes(this.rendererPtr);
@@ -654,7 +668,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..4a90b6c560517b8cd02a78348fdd7e57
        if (this._terminalFocusState !== false) {
          this._terminalFocusState = false;
          this.emit("blur" /* BLUR */);
-@@ -8823,7 +8923,7 @@ Captured external output:
+@@ -8823,7 +8925,7 @@ Captured external output:
          this._keyHandler.processParsedKey(event.key);
          return;
        case "mouse":
@@ -663,7 +677,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..4a90b6c560517b8cd02a78348fdd7e57
            return;
          }
          this.dispatchSequenceHandlers(event.raw);
-@@ -8897,6 +8997,44 @@ Captured external output:
+@@ -8897,6 +8999,44 @@ Captured external output:
      }
      return event;
    }
@@ -708,7 +722,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..4a90b6c560517b8cd02a78348fdd7e57
    processSingleMouseEvent(mouseEvent) {
      if (this._splitHeight > 0) {
        if (mouseEvent.y < this.renderOffset) {
-@@ -8926,16 +9064,49 @@ Captured external output:
+@@ -8926,16 +9066,49 @@ Captured external output:
          const event2 = new MouseEvent(scrollTarget, mouseEvent);
          scrollTarget.processMouseEvent(event2);
        }
@@ -758,7 +772,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..4a90b6c560517b8cd02a78348fdd7e57
          this.dispatchMouseEvent(maybeRenderable, mouseEvent);
          return true;
        }
-@@ -8951,11 +9122,18 @@ Captured external output:
+@@ -8951,11 +9124,18 @@ Captured external output:
        }
        return true;
      }
@@ -779,7 +793,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..4a90b6c560517b8cd02a78348fdd7e57
          });
          maybeRenderable.processMouseEvent(event2);
        }
-@@ -8964,6 +9142,11 @@ Captured external output:
+@@ -8964,6 +9144,11 @@ Captured external output:
      }
      if (mouseEvent.type === "down" && mouseEvent.button === 0 /* LEFT */ && this.currentSelection) {
        if (mouseEvent.modifiers.ctrl) {
@@ -791,7 +805,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..4a90b6c560517b8cd02a78348fdd7e57
          this.currentSelection.isDragging = true;
          this.updateSelection(maybeRenderable, mouseEvent.x, mouseEvent.y);
          return true;
-@@ -9014,7 +9197,7 @@ Captured external output:
+@@ -9014,7 +9199,7 @@ Captured external output:
      }
      let event;
      if (maybeRenderable) {
@@ -800,7 +814,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..4a90b6c560517b8cd02a78348fdd7e57
          this.setCapturedRenderable(maybeRenderable);
        } else {
          this.setCapturedRenderable(undefined);
-@@ -9027,6 +9210,9 @@ Captured external output:
+@@ -9027,6 +9212,9 @@ Captured external output:
      if (!event?.defaultPrevented && mouseEvent.type === "down" && this.currentSelection) {
        this.clearSelection();
      }
@@ -810,7 +824,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..4a90b6c560517b8cd02a78348fdd7e57
      return true;
    }
    recheckHoverState() {
-@@ -9327,6 +9513,7 @@ Captured external output:
+@@ -9327,6 +9515,7 @@ Captured external output:
      }
      this._suspendedMouseEnabled = this._useMouse;
      this.disableMouse();
@@ -818,7 +832,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..4a90b6c560517b8cd02a78348fdd7e57
      this.removeExitListeners();
      this.waitingForPixelResolution = false;
      this.updateStdinParserProtocolContext({
-@@ -9338,6 +9525,8 @@ Captured external output:
+@@ -9338,6 +9527,8 @@ Captured external output:
      this.stdinParser?.reset();
      this.stdin.removeListener("data", this.stdinListener);
      this.themeModeState.cancelRefresh();
@@ -827,7 +841,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..4a90b6c560517b8cd02a78348fdd7e57
      this.lib.suspendRenderer(this.rendererPtr);
      if (this.stdin.setRawMode) {
        this.stdin.setRawMode(false);
-@@ -9364,6 +9553,8 @@ Captured external output:
+@@ -9364,6 +9555,8 @@ Captured external output:
        this.lib.resumeRenderer(this.rendererPtr);
      }
      this.suspendedNonAltSurfacePreserved = false;
@@ -836,7 +850,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..4a90b6c560517b8cd02a78348fdd7e57
      this.flushPendingSplitOutputBeforeTransition(false, { allowSuspended: true, allowPassthrough: true });
      if (this._screenMode === "split-footer" && this._splitHeight > 0) {
        this.syncSplitFooterState();
-@@ -9425,6 +9616,8 @@ Captured external output:
+@@ -9425,6 +9618,8 @@ Captured external output:
      if (this._destroyCleanupPrepared)
        return;
      this._destroyCleanupPrepared = true;
@@ -845,7 +859,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..4a90b6c560517b8cd02a78348fdd7e57
      if (this._usesProcessStdout) {
        process.removeListener("SIGWINCH", this.sigwinchHandler);
      }
-@@ -9639,6 +9832,8 @@ Captured external output:
+@@ -9639,6 +9834,8 @@ Captured external output:
            if (this._useMouse && this.lib.getHitGridDirty(this.rendererPtr)) {
              this.recheckHoverState();
            }
@@ -854,7 +868,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..4a90b6c560517b8cd02a78348fdd7e57
            const overallFrameTime = performance.now() - overallStart;
            this.lib.updateStats(this.rendererPtr, overallFrameTime, this.renderStats.fps, this.renderStats.frameCallbackTime);
            if (this.listenerCount("frame" /* FRAME */) > 0) {
-@@ -9650,7 +9845,7 @@ Captured external output:
+@@ -9650,7 +9847,7 @@ Captured external output:
              this.collectStatSample(overallFrameTime);
            }
            if (this._isRunning || this.immediateRerenderRequested) {
@@ -863,7 +877,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..4a90b6c560517b8cd02a78348fdd7e57
              const delay = Math.max(1, targetFrameTime - Math.floor(overallFrameTime));
              this.immediateRerenderRequested = false;
              this.renderTimeout = this.clock.setTimeout(() => {
-@@ -9664,7 +9859,7 @@ Captured external output:
+@@ -9664,7 +9861,7 @@ Captured external output:
          } else if (nativeStatus === "blocked") {
            const overallFrameTime = performance.now() - overallStart;
            if (this._isRunning || this.immediateRerenderRequested) {
@@ -872,7 +886,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..4a90b6c560517b8cd02a78348fdd7e57
              const delay = Math.max(1, targetFrameTime - Math.floor(overallFrameTime));
              this.immediateRerenderRequested = false;
              this.renderTimeout = this.clock.setTimeout(() => {
-@@ -9792,6 +9987,9 @@ Captured external output:
+@@ -9792,6 +9989,9 @@ Captured external output:
    startSelection(renderable, x, y) {
      if (!renderable.selectable)
        return;
@@ -882,7 +896,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..4a90b6c560517b8cd02a78348fdd7e57
      this.clearSelection();
      this.selectionContainers.push(renderable.parent || this.root);
      this.currentSelection = new Selection(renderable, { x, y }, { x, y });
-@@ -9808,8 +10006,11 @@ Captured external output:
+@@ -9808,8 +10008,11 @@ Captured external output:
        if (this.selectionContainers.length > 0) {
          const currentContainer = this.selectionContainers[this.selectionContainers.length - 1];
          if (!currentRenderable || !this.isWithinContainer(currentRenderable, currentContainer)) {
@@ -896,7 +910,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..4a90b6c560517b8cd02a78348fdd7e57
          } else if (currentRenderable && this.selectionContainers.length > 1) {
            let containerIndex = this.selectionContainers.indexOf(currentRenderable);
            if (containerIndex === -1) {
-@@ -9824,6 +10025,10 @@ Captured external output:
+@@ -9824,6 +10027,10 @@ Captured external output:
        this.notifySelectablesOfSelectionChange();
      }
    }
@@ -907,7 +921,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..4a90b6c560517b8cd02a78348fdd7e57
    requestSelectionUpdate() {
      if (this.currentSelection?.isDragging) {
        const pointer = this._latestPointer;
-@@ -9832,6 +10037,17 @@ Captured external output:
+@@ -9832,6 +10039,17 @@ Captured external output:
        this.updateSelection(maybeRenderable, pointer.x, pointer.y);
      }
    }
@@ -926,7 +940,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..4a90b6c560517b8cd02a78348fdd7e57
      let current = renderable;
      while (current) {
 diff --git a/chunk-node-51kpf0mz.js b/chunk-node-51kpf0mz.js
-index 4a2cb78c73179cc55c06dad549345a3145680120..bedcb69c7ea35fad7183ceeb9acf946f25dbaa0c 100644
+index 4a2cb78c73179cc55c06dad549345a3145680120..2d7750eb7b955526c69be61c4f951e9664c3a849 100644
 --- a/chunk-node-51kpf0mz.js
 +++ b/chunk-node-51kpf0mz.js
 @@ -555,7 +555,7 @@ class Renderable extends BaseRenderable {
@@ -1043,7 +1057,21 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..bedcb69c7ea35fad7183ceeb9acf946f
          this.scheduleRenderTimer();
        }
        return;
-@@ -7621,6 +7650,14 @@ Captured external output:
+@@ -7547,10 +7576,12 @@ Captured external output:
+       this.resolveIdleIfNeeded();
+       return;
+     }
++    // Cleared before the frame, which takes requests of its own: one made right after it, before this goes on, would
++    // find it still set and be dropped.
++    this.updateScheduled = false;
+     try {
+       await this.loop();
+     } finally {
+-      this.updateScheduled = false;
+       this.resolveIdleIfNeeded();
+     }
+   }
+@@ -7621,6 +7652,14 @@ Captured external output:
    get targetFps() {
      return this._targetFps;
    }
@@ -1058,7 +1086,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..bedcb69c7ea35fad7183ceeb9acf946f
    set targetFps(targetFps) {
      this._targetFps = targetFps;
      this.targetFrameTime = 1000 / this._targetFps;
-@@ -8653,6 +8690,8 @@ Captured external output:
+@@ -8653,6 +8692,8 @@ Captured external output:
        startupCursorCprActive
      });
      this.lib.setupTerminal(this.rendererPtr, this._screenMode === "alternate-screen");
@@ -1067,7 +1095,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..bedcb69c7ea35fad7183ceeb9acf946f
      this._capabilities = this.lib.getTerminalCapabilities(this.rendererPtr);
      if (this.debugOverlay.enabled) {
        this.lib.setDebugOverlay(this.rendererPtr, true, this.debugOverlay.corner);
-@@ -8774,16 +8813,34 @@ Captured external output:
+@@ -8774,16 +8815,34 @@ Captured external output:
      if (sequence === "\x1B[I") {
        if (this.shouldRestoreModesOnNextFocus) {
          this.lib.restoreTerminalModes(this.rendererPtr);
@@ -1102,7 +1130,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..bedcb69c7ea35fad7183ceeb9acf946f
        if (this._terminalFocusState !== false) {
          this._terminalFocusState = false;
          this.emit("blur" /* BLUR */);
-@@ -8822,7 +8879,7 @@ Captured external output:
+@@ -8822,7 +8881,7 @@ Captured external output:
          this._keyHandler.processParsedKey(event.key);
          return;
        case "mouse":
@@ -1111,7 +1139,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..bedcb69c7ea35fad7183ceeb9acf946f
            return;
          }
          this.dispatchSequenceHandlers(event.raw);
-@@ -8896,6 +8953,44 @@ Captured external output:
+@@ -8896,6 +8955,44 @@ Captured external output:
      }
      return event;
    }
@@ -1156,7 +1184,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..bedcb69c7ea35fad7183ceeb9acf946f
    processSingleMouseEvent(mouseEvent) {
      if (this._splitHeight > 0) {
        if (mouseEvent.y < this.renderOffset) {
-@@ -8925,16 +9020,49 @@ Captured external output:
+@@ -8925,16 +9022,49 @@ Captured external output:
          const event2 = new MouseEvent(scrollTarget, mouseEvent);
          scrollTarget.processMouseEvent(event2);
        }
@@ -1206,7 +1234,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..bedcb69c7ea35fad7183ceeb9acf946f
          this.dispatchMouseEvent(maybeRenderable, mouseEvent);
          return true;
        }
-@@ -8950,11 +9078,18 @@ Captured external output:
+@@ -8950,11 +9080,18 @@ Captured external output:
        }
        return true;
      }
@@ -1227,7 +1255,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..bedcb69c7ea35fad7183ceeb9acf946f
          });
          maybeRenderable.processMouseEvent(event2);
        }
-@@ -8963,6 +9098,11 @@ Captured external output:
+@@ -8963,6 +9100,11 @@ Captured external output:
      }
      if (mouseEvent.type === "down" && mouseEvent.button === 0 /* LEFT */ && this.currentSelection) {
        if (mouseEvent.modifiers.ctrl) {
@@ -1239,7 +1267,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..bedcb69c7ea35fad7183ceeb9acf946f
          this.currentSelection.isDragging = true;
          this.updateSelection(maybeRenderable, mouseEvent.x, mouseEvent.y);
          return true;
-@@ -9013,7 +9153,7 @@ Captured external output:
+@@ -9013,7 +9155,7 @@ Captured external output:
      }
      let event;
      if (maybeRenderable) {
@@ -1248,7 +1276,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..bedcb69c7ea35fad7183ceeb9acf946f
          this.setCapturedRenderable(maybeRenderable);
        } else {
          this.setCapturedRenderable(undefined);
-@@ -9026,6 +9166,9 @@ Captured external output:
+@@ -9026,6 +9168,9 @@ Captured external output:
      if (!event?.defaultPrevented && mouseEvent.type === "down" && this.currentSelection) {
        this.clearSelection();
      }
@@ -1258,7 +1286,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..bedcb69c7ea35fad7183ceeb9acf946f
      return true;
    }
    recheckHoverState() {
-@@ -9326,6 +9469,7 @@ Captured external output:
+@@ -9326,6 +9471,7 @@ Captured external output:
      }
      this._suspendedMouseEnabled = this._useMouse;
      this.disableMouse();
@@ -1266,7 +1294,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..bedcb69c7ea35fad7183ceeb9acf946f
      this.removeExitListeners();
      this.waitingForPixelResolution = false;
      this.updateStdinParserProtocolContext({
-@@ -9337,6 +9481,8 @@ Captured external output:
+@@ -9337,6 +9483,8 @@ Captured external output:
      this.stdinParser?.reset();
      this.stdin.removeListener("data", this.stdinListener);
      this.themeModeState.cancelRefresh();
@@ -1275,7 +1303,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..bedcb69c7ea35fad7183ceeb9acf946f
      this.lib.suspendRenderer(this.rendererPtr);
      if (this.stdin.setRawMode) {
        this.stdin.setRawMode(false);
-@@ -9363,6 +9509,8 @@ Captured external output:
+@@ -9363,6 +9511,8 @@ Captured external output:
        this.lib.resumeRenderer(this.rendererPtr);
      }
      this.suspendedNonAltSurfacePreserved = false;
@@ -1284,7 +1312,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..bedcb69c7ea35fad7183ceeb9acf946f
      this.flushPendingSplitOutputBeforeTransition(false, { allowSuspended: true, allowPassthrough: true });
      if (this._screenMode === "split-footer" && this._splitHeight > 0) {
        this.syncSplitFooterState();
-@@ -9424,6 +9572,8 @@ Captured external output:
+@@ -9424,6 +9574,8 @@ Captured external output:
      if (this._destroyCleanupPrepared)
        return;
      this._destroyCleanupPrepared = true;
@@ -1293,7 +1321,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..bedcb69c7ea35fad7183ceeb9acf946f
      if (this._usesProcessStdout) {
        process.removeListener("SIGWINCH", this.sigwinchHandler);
      }
-@@ -9638,6 +9788,8 @@ Captured external output:
+@@ -9638,6 +9790,8 @@ Captured external output:
            if (this._useMouse && this.lib.getHitGridDirty(this.rendererPtr)) {
              this.recheckHoverState();
            }
@@ -1302,7 +1330,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..bedcb69c7ea35fad7183ceeb9acf946f
            const overallFrameTime = performance.now() - overallStart;
            this.lib.updateStats(this.rendererPtr, overallFrameTime, this.renderStats.fps, this.renderStats.frameCallbackTime);
            if (this.listenerCount("frame" /* FRAME */) > 0) {
-@@ -9649,7 +9801,7 @@ Captured external output:
+@@ -9649,7 +9803,7 @@ Captured external output:
              this.collectStatSample(overallFrameTime);
            }
            if (this._isRunning || this.immediateRerenderRequested) {
@@ -1311,7 +1339,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..bedcb69c7ea35fad7183ceeb9acf946f
              const delay = Math.max(1, targetFrameTime - Math.floor(overallFrameTime));
              this.immediateRerenderRequested = false;
              this.renderTimeout = this.clock.setTimeout(() => {
-@@ -9663,7 +9815,7 @@ Captured external output:
+@@ -9663,7 +9817,7 @@ Captured external output:
          } else if (nativeStatus === "blocked") {
            const overallFrameTime = performance.now() - overallStart;
            if (this._isRunning || this.immediateRerenderRequested) {
@@ -1320,7 +1348,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..bedcb69c7ea35fad7183ceeb9acf946f
              const delay = Math.max(1, targetFrameTime - Math.floor(overallFrameTime));
              this.immediateRerenderRequested = false;
              this.renderTimeout = this.clock.setTimeout(() => {
-@@ -9791,6 +9943,9 @@ Captured external output:
+@@ -9791,6 +9945,9 @@ Captured external output:
    startSelection(renderable, x, y) {
      if (!renderable.selectable)
        return;
@@ -1330,7 +1358,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..bedcb69c7ea35fad7183ceeb9acf946f
      this.clearSelection();
      this.selectionContainers.push(renderable.parent || this.root);
      this.currentSelection = new Selection(renderable, { x, y }, { x, y });
-@@ -9807,8 +9962,11 @@ Captured external output:
+@@ -9807,8 +9964,11 @@ Captured external output:
        if (this.selectionContainers.length > 0) {
          const currentContainer = this.selectionContainers[this.selectionContainers.length - 1];
          if (!currentRenderable || !this.isWithinContainer(currentRenderable, currentContainer)) {
@@ -1344,7 +1372,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..bedcb69c7ea35fad7183ceeb9acf946f
          } else if (currentRenderable && this.selectionContainers.length > 1) {
            let containerIndex = this.selectionContainers.indexOf(currentRenderable);
            if (containerIndex === -1) {
-@@ -9823,6 +9981,10 @@ Captured external output:
+@@ -9823,6 +9983,10 @@ Captured external output:
        this.notifySelectablesOfSelectionChange();
      }
    }
@@ -1355,7 +1383,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..bedcb69c7ea35fad7183ceeb9acf946f
    requestSelectionUpdate() {
      if (this.currentSelection?.isDragging) {
        const pointer = this._latestPointer;
-@@ -9831,6 +9993,17 @@ Captured external output:
+@@ -9831,6 +9995,17 @@ Captured external output:
        this.updateSelection(maybeRenderable, pointer.x, pointer.y);
      }
    }

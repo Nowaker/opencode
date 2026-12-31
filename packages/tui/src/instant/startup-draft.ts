@@ -80,8 +80,8 @@ export function watchStartupDraft(
   state: Transfer | undefined,
   adopt: (draft: StartupDraft) => Receipt["status"],
   acknowledged: (draft: StartupDraft) => void,
-  // An accepted offer ended without its commit, so the last text and Enter from Vibeterm never came, or a commit with an
-  // Enter was refused or could not be acknowledged. Only the mounted prompt passes this: the loading screen leaves the
+  // An accepted offer ended without its commit, so the last text and Enter from Vibeterm never came, or a commit was
+  // refused, or one with an Enter could not be acknowledged. Only the mounted prompt passes this: the loading screen leaves the
   // handover to it. `refused` is that commit.
   abandoned?: (refused?: StartupDraft) => void,
 ) {
@@ -172,7 +172,7 @@ export function watchStartupDraft(
     }
     if (request.phase === "offer" && status === "accepted") state.offerAcknowledged = true
     if (!repeat && status === "accepted") acknowledged(request)
-    if (request.phase === "commit" && request.submit && status !== "accepted") abandoned?.(request)
+    if (request.phase === "commit" && status !== "accepted") abandoned?.(request)
   }
 
   function armRecheck() {

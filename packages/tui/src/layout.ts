@@ -130,16 +130,21 @@ export const StartupNotice = {
   // The text Vibeterm handed over first, before it says that nothing was typed there since; it keeps all of it in Drafts.
   unconfirmed: "Not submitted: newer text may be in Drafts",
   elsewhere: "Typed for another session, not submitted",
+  elsewhereNewer: "Typed elsewhere: newer text may be in Drafts",
   unknown: "Not run: no such command here",
   unavailable: "Agent/model you chose is not available here",
   reading: "Reading commands…",
+  notRun: "Not run: OpenCode is still loading",
+  waiting: "Opens once loaded",
+  commandFirst: "Not submitted: the command runs first",
   unread: "Commands aren't loaded yet, press Enter again",
   sessionLoading: "Loading session…",
   gap: 1,
 } as const
 
-// For a row too narrow for the whole notice: what comes before the colon already says that nothing was sent.
-export const startupNoticeShort = (notice: string) => notice.split(":")[0]
+// For a row too narrow for the whole notice: that nothing was sent. In all but one the words before the colon say so.
+export const startupNoticeShort = (notice: string) =>
+  notice === StartupNotice.elsewhereNewer ? "Not submitted" : notice.split(":")[0]
 
 export const Spinner = {
   frames: ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"],

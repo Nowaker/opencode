@@ -9,7 +9,7 @@ const sessionFreshness = 15_000
 
 export function createTimelineModel(input: {
   sessionID: Accessor<string | undefined>
-  revertMessageID: Accessor<string | undefined>
+  revert: Accessor<Revert | undefined>
 }) {
   const serverSync = useServerSync()
   const sync = useSync()
@@ -50,7 +50,7 @@ export function createTimelineModel(input: {
   const userMessages = createMemo(() => selectUserMessages(messages()), emptyUserMessages, { equals: same })
   const visibleUserMessages = createMemo(
     () => {
-      return selectVisibleUserMessages(userMessages(), input.revertMessageID())
+      return selectVisibleUserMessages(userMessages(), input.revert())
     },
     emptyUserMessages,
     { equals: same },
@@ -102,10 +102,23 @@ export function isTimelineReady(messages: Message[] | undefined, loading: boolea
   return messages !== undefined && (messages.some((message) => message.role === "user") || !loading)
 }
 
-export function selectVisibleUserMessages(messages: UserMessage[], revertMessageID?: string) {
-  if (!revertMessageID) return messages
-  const boundary = messages.findIndex((message) => message.id === revertMessageID)
-  return boundary < 0 ? messages : messages.slice(0, boundary)
+/** An open undo. `kept` was stored beside it since and is no part of it. */
+type Revert = { readonly messageID: string; readonly kept?: string[] }
+
+export function selectVisibleUserMessages(messages: UserMessage[], revert?: Revert) {
+  const undone = new Set(selectRevertedUserMessages(messages, revert))
+  return undone.size ? messages.filter((message) => !undone.has(message)) : messages
+}
+
+export function selectRevertedUserMessages(messages: UserMessage[], revert?: Revert) {
+  const boundary = messages.findIndex((message) => message.id === revert?.messageID)
+  return boundary < 0 ? [] : messages.slice(boundary).filter((message) => !revert?.kept?.includes(message.id))
+}
+
+/** What the server makes of an undo to `messageID`: one that takes back a kept message leaves the undo where it is. */
+export function revertTo(revert: Revert | undefined, messageID: string): Revert {
+  const at = revert?.kept?.indexOf(messageID) ?? -1
+  return revert && at >= 0 ? { ...revert, kept: revert.kept?.slice(0, at) } : { messageID, kept: revert?.kept }
 }
 
 export async function loadOlderTimeline(input: {

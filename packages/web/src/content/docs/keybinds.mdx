@@ -241,6 +241,20 @@ Change `session_find` in `tui.json` to use a different shortcut. Outside the nor
 
 ---
 
+## Signs on Screen
+
+`tui.json` spells a shortcut in words, such as `ctrl+alt+k`. OpenCode draws it with signs wherever it shows a key, on every system:
+
+| Sign | Key |
+| --- | --- |
+| `^` | ctrl |
+| `⌥` | alt, the option key on a Mac |
+| `⇧` | shift |
+
+So `ctrl+x m` reads `^x m`, `alt+p` reads `⌥p` and `alt+shift+k` reads `⌥⇧K`. After such a sign, enter, tab and the arrow keys are signs too: `⌥⏎`, `⇧⇥`, `⌥←`. A key on its own stays a word, and so does `super`.
+
+---
+
 ## Leader Key
 
 OpenCode uses a `leader` key for many keybinds. This avoids conflicts in your terminal.
@@ -248,6 +262,8 @@ OpenCode uses a `leader` key for many keybinds. This avoids conflicts in your te
 By default, `ctrl+x` is the leader key and many actions require you to first press the leader key and then the shortcut. For example, to start a new session you first press `ctrl+x` and then press `n`.
 
 You don't need to use a leader key for your keybinds but we recommend doing so.
+
+Only one key can be the leader. If `leader` lists several, the first one is used. If it names no key OpenCode knows, `ctrl+x` is used.
 
 Some navigation keybinds intentionally do not use the leader key by default. For subagent sessions, the defaults are `session_child_first` = `<leader>down`, `session_child_cycle` = `right`, `session_child_cycle_reverse` = `left`, and `session_parent` = `up`.
 

@@ -390,7 +390,7 @@ export function RunFooterView(props: RunFooterViewProps) {
   })
   const statusText = createMemo(() => {
     if (exiting()) {
-      return `Press ${clearShortcut() || "ctrl+c"} again to exit`
+      return `Press ${clearShortcut() || "^c"} again to exit`
     }
 
     if (busy()) {

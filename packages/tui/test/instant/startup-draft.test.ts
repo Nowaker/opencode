@@ -220,17 +220,17 @@ test("a commit whose receipt cannot be written keeps the new draft without armin
   expect(unsent).toBe(1)
 })
 
-test.each([true, false])("a refused commit is reported as not sent only if it came with an Enter: %p", async (submit) => {
+test.each([true, false])("a refused commit is handed on, so that the prompt can say what was not sent, with an Enter: %p", async (submit) => {
   await using tmp = await tmpdir()
   const { state, request, receipt } = fixture(tmp.path)
-  let unsent = 0
-  const receive = (status: "accepted" | "conflict") => watchStartupDraft(state, () => status, () => {}, () => unsent++)?.()
+  const refused: (StartupDraft | undefined)[] = []
+  const receive = (status: "accepted" | "conflict") => watchStartupDraft(state, () => status, () => {}, (last) => refused.push(last))?.()
   request(offer)
   receive("accepted")
   request({ ...commit, submit })
   receive("conflict")
   expect(receipt()).toMatchObject({ phase: "commit", status: "conflict" })
-  expect(unsent).toBe(submit ? 1 : 0)
+  expect(refused).toEqual([{ ...commit, submit }])
 })
 
 test.each([true, false])("without an offer the recheck slows down and ends, with a file watcher at work: %p", async (watching) => {

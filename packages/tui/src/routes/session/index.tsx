@@ -2045,6 +2045,14 @@ export function Session(props: {
     return Locale.pluralize(steps, "{} step reverted", "{} steps reverted")
   }
 
+  // What was stored beside the undo, without notices, which the model never sees.
+  const keptLabel = () => {
+    const ids = revertInfo()?.kept
+    const kept = ids && messages().filter(({ id }) =>
+      ids.includes(id) && sync.data.part[id]?.some((part) => part.type !== "text" || !part.ignored)).length
+    return kept ? Locale.pluralize(kept, "{} message below", "{} messages below") + ", not read by the model yet" : undefined
+  }
+
   const revertRevertedMessages = createMemo(() => {
     const messageID = revertMessageID()
     if (!messageID) return []
@@ -2441,6 +2449,7 @@ export function Session(props: {
                                   <text fg={theme.textMuted}>
                                     <span style={{ fg: theme.text }}>{redoShortcut()}</span> or /redo to restore
                                   </text>
+                                  <Show when={keptLabel()}>{(label) => <text fg={theme.textMuted}>{label()}</text>}</Show>
                                   <Show when={revert()!.diffFiles?.length}>
                                     <box marginTop={1}>
                                       <For each={revert()!.diffFiles}>
