@@ -598,8 +598,9 @@ for (const since of ["unqueued one of them", "paused the session"] as const)
       const { sessionID } = ctx
       const [asked, ready] = [yield* Deferred.make<void>(), yield* Deferred.make<void>()]
       plugin.decide = () => ({ kind: "wait", until: Date.now() + HOUR, reason: REASON })
-      yield* ctx.llm.push(broken())
-      yield* ctx.prompt.prompt(ask(sessionID))
+      yield* ctx.llm.push(broken(), reply().text("the held answer").stop(), reply().text("another one").stop())
+      const stopped = ask(sessionID)
+      yield* ctx.prompt.prompt(stopped)
       const held = [ask(sessionID, "from another agent"), ask(sessionID, "from a third one")]
       for (const prompt of held) yield* ctx.prompt.prompt(prompt)
       const hold = Deferred.succeed(asked, undefined).pipe(Effect.andThen(Deferred.await(ready)))
@@ -615,9 +616,20 @@ for (const since of ["unqueued one of them", "paused the session"] as const)
       yield* Fiber.join(lifting)
       yield* idle(sessionID)
       const pause = yield* ctx.pauses.get(sessionID)
-      if (since === "paused the session") expect(pause).toMatchObject({ at: before?.at, source: { kind: "tool", sessionID: "ses_boss" } })
-      else holdsOnly(pause, [held[1]])
+      if (since === "paused the session") {
+        expect(pause).toMatchObject({ at: before?.at, source: { kind: "tool", sessionID: "ses_boss" } })
+        expect(pause?.held?.map(({ messageID }) => messageID)).toEqual(held.map(({ messageID }) => messageID))
+      } else holdsOnly(pause, [held[1]])
       expect(yield* steps(ctx.llm)).toHaveLength(1)
+
+      runner.ready = Effect.void
+      yield* ctx.prompt.unpause({ sessionID, source: { kind: "tui" } })
+      yield* answered(ctx.llm, 2)
+      yield* idle(sessionID)
+      expect(JSON.stringify((yield* steps(ctx.llm)).slice(1))).toContain("from a third one")
+      const messages = replies(yield* ctx.sessions.messages({ sessionID }))
+      expect(messages.filter(({ info }) => info.parentID === stopped.messageID)).toMatchObject([{ info: { error: { name: "MessageAbortedError" } } }])
+      expect(messages.at(-1)).toMatchObject({ info: { parentID: held[1].messageID } })
     }), { git: true }, 30_000)
 
 it.instance("a Stop of the step that a wait's end started puts nothing back", () =>
@@ -1062,6 +1074,17 @@ it.instance("a Stop here keeps the prompts that wait for a subagent's turn in an
     expect(replies(yield* ctx.sessions.messages({ sessionID }))).toMatchObject([
       { info: { parentID: input.messageID, ended: "cancel", error: { name: "MessageAbortedError" } } }])
     expect(counted.runs).toBe(0)
+  }), { git: true }, 30_000)
+
+it.instance("the reply with which a Stop ends a wait is no older than that wait, also once the clock was set back", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const { sessionID, pause } = yield* waitsElsewhere(ctx)
+    const at = Date.now() + HOUR
+    yield* ctx.pauses.write(sessionID, { ...pause, at })
+    yield* ctx.prompt.cancel(sessionID, { requester: "tui", endsTurn: true })
+    // By that the engine that waits knows it for the end of its turn.
+    expect(replies(yield* ctx.sessions.messages({ sessionID })).at(-1)?.info.time.created).toBeGreaterThanOrEqual(at)
   }), { git: true }, 30_000)
 
 it.instance("a parent unpaused here keeps nothing of a subagent whose wait it took over in another engine", () =>

@@ -3387,22 +3387,26 @@ const layer = Layer.effect(
       lifted: () => SessionPause.Info | undefined) => Effect.Effect<void> = Effect.fnUntraced(function* (sessionID, options, lifted) {
       const attempt = Effect.gen(function* () {
         const resting = yield* pauses.get(sessionID)
-        const ended = resting ?? lifted()
-        if (!ended || !SessionPause.waitsOutFailure(ended)) return true
+        const ended = SessionPause.waitsOutFailure(resting) ? resting : lifted()
+        if (!ended) return true
         const messageID = ended.error?.retryMessageID
         const line = messageID && (yield* failureLine(sessionID, messageID))
         const expected = resting && { expectedPauseAt: resting.at, expectedPauseSource: resting.source }
         // One write: with the wait gone and no reply stored, the next prompt would take the stopped input up again.
         const written = yield* pauses.mutate({ sessionID, ...expected }, (current) => Effect.gen(function* () {
-          if (!resting && current) return
-          // Also of a wait that has ended just now: nothing has answered its prompts yet.
-          const left = SessionPause.afterWait(withoutWithdrawn(sessionID, current ?? ended),
+          if (!resting && current) return false
+          // Also of a wait that has ended just now: nothing has answered its prompts yet. A pause set since holds them then.
+          const waited = current && SessionPause.waitsOutFailure(current) ? current : undefined
+          const left = SessionPause.afterWait(withoutWithdrawn(sessionID, waited ?? ended),
             options?.requester?.startsWith("tui") ? { kind: "tui" } : { kind: "api" })
-          if (current || left) yield* pauses.write(sessionID, left)
+          if (current && !waited) {
+            const again = left?.held?.filter(({ messageID }) => !current.held?.some((held) => held.messageID === messageID))
+            if (again?.length) yield* pauses.write(sessionID, { ...current, held: [...again, ...(current.held ?? [])] })
+          } else if (current || left) yield* pauses.write(sessionID, left)
           const asked = messageID
             ? yield* MessageV2.get({ sessionID, messageID }).pipe(Effect.provideService(Database.Service, database), Effect.option)
             : Option.none<SessionV1.WithParts>()
-          if (Option.isNone(asked) || asked.value.info.role !== "user") return
+          if (Option.isNone(asked) || asked.value.info.role !== "user") return true
           const { id: parentID, agent, model } = asked.value.info
           if (line) yield* sessions.updatePart({
             ...line, text: SessionPause.failureNoticeText({ reason: "Stopped. The failed step is not tried again." }), metadata: { stepFailure: parentID },
@@ -3411,9 +3415,12 @@ const layer = Layer.effect(
             providerID: model.providerID, aborted: true,
             abort: { cause: "cancel", ...(options?.requester && { requester: options.requester }) },
           })
+          // No older than the wait, also once the clock was set back: a run that waited in another engine knows it by that.
+          const next = yield* MessageV2.nextTime(sessionID).pipe(Effect.provideService(Database.Service, database))
           yield* errorReply({ sessionID, parentID, agent, model, error, ended: options?.endsTurn ? "cancel" : undefined,
-            created: yield* MessageV2.nextTime(sessionID).pipe(Effect.provideService(Database.Service, database)) })
-        })).pipe(Effect.as(true), Effect.catchTag("PauseChangedError", () => Effect.succeed(false)))
+            created: Math.max(next, ended.at) })
+          return true
+        })).pipe(Effect.catchTag("PauseChangedError", () => Effect.succeed(false)))
         if (written && waitedOut.get(sessionID) === messageID) waitedOut.delete(sessionID)
         if (written && resting) yield* stopTimer(sessionID, resting)
         return written
