@@ -288,6 +288,24 @@ describe("session.retry.retryable", () => {
     }
   })
 
+  test("does not retry a code that says the request itself is wrong, whatever number its event has", () => {
+    const parse = (cause: unknown) => MessageV2.fromError(cause, { providerID: ProviderV2.ID.make("openai") })
+    const next = (code: string, sequence_number: number) => {
+      const error = { code, message: "from the fixture" }
+      return [
+        { type: "error", sequence_number, error },
+        { type: "response.failed", sequence_number, response: { error } },
+      ].map((cause) => SessionRetry.next({ attempt: 1, cause, provider: "openai", parse }))
+    }
+    // 429 and 500 also stand in the patterns for errors that are worth another try.
+    for (const sequence_number of [13, 429, 1500]) {
+      for (const code of ["invalid_image", "bad_request", "authentication_error", "permission_denied", "insufficient_quota"])
+        expect(next(code, sequence_number)).toEqual([undefined, undefined])
+      for (const code of ["server_error", "rate_limit_exceeded", "something_new"])
+        for (const retry of next(code, sequence_number)) expect(retry).toBeDefined()
+    }
+  })
+
   test("retries transport timeout errors", () => {
     const request = MessageV2.fromError(new ProviderError.HeaderTimeoutError(10000), { providerID })
     expect(SessionV1.APIError.isInstance(request)).toBe(true)

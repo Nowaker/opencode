@@ -2162,6 +2162,26 @@ describe("session.message-v2.fromError", () => {
     })
   })
 
+  test("detects context overflow by the code in either event of the Responses API, whatever the sentence", () => {
+    const error = { code: "context_length_exceeded", message: "Too much." }
+    for (const event of [
+      { type: "error", error },
+      { type: "response.failed", response: { error } },
+    ]) {
+      const result = MessageV2.fromError(
+        new APICallError({
+          message: error.message,
+          url: "https://example.com",
+          requestBodyValues: {},
+          statusCode: 400,
+          responseBody: JSON.stringify(event),
+        }),
+        { providerID },
+      )
+      expect(SessionV1.ContextOverflowError.isInstance(result)).toBe(true)
+    }
+  })
+
   test("detects context overflow from APICallError provider messages", () => {
     const cases = [
       "prompt is too long: 213462 tokens > 200000 maximum",

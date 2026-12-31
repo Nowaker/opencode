@@ -160,7 +160,10 @@ export function retryable(error: Err, provider: string) {
 }
 
 function matchesRetryableMessage(value: unknown) {
-  return typeof value === "string" && RETRYABLE_MESSAGE_PATTERNS.some((pattern) => pattern.test(value))
+  if (typeof value !== "string") return false
+  // An event's place in its stream is no status code.
+  const text = value.replace(/"sequence_number":\s*\d+/g, "")
+  return RETRYABLE_MESSAGE_PATTERNS.some((pattern) => pattern.test(text))
 }
 
 function str(value: unknown) {

@@ -102,6 +102,9 @@ export function refusedForBilling(input: unknown) {
   return ["insufficient_quota", "usage_not_included"].includes(errorCode(input))
 }
 
+/** Codes that say the request itself is wrong. The OpenAI SDK reads the same words when the event is the first of its stream. */
+const FINAL_CODE = /invalid|bad_request|authentication|permission/i
+
 export type ParsedStreamError =
   | {
       type: "context_overflow"
@@ -173,7 +176,7 @@ export function parseStreamError(input: unknown): ParsedStreamError | undefined 
   return {
     type: "api_error",
     message: typeof error?.message === "string" ? error.message : "Server error.",
-    isRetryable: true,
+    isRetryable: !(typeof error?.code === "string" && FINAL_CODE.test(error.code)),
     responseBody,
   }
 }
@@ -196,8 +199,7 @@ export type ParsedAPICallError =
 
 export function parseAPICallError(input: { providerID: ProviderV2.ID; error: APICallError }): ParsedAPICallError {
   const m = message(input.providerID, input.error)
-  const body = json(input.error.responseBody)
-  if (isContextOverflow(m) || input.error.statusCode === 413 || body?.error?.code === "context_length_exceeded") {
+  if (isContextOverflow(m) || input.error.statusCode === 413 || errorCode(input.error.responseBody) === "context_length_exceeded") {
     return {
       type: "context_overflow",
       message: m,
