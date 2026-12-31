@@ -98,7 +98,7 @@ import { DialogTimeline } from "./dialog-timeline"
 import { ResubmittedMessage } from "./resubmitted-message"
 import { DialogForkFromTimeline } from "./dialog-fork-from-timeline"
 import { useBackgroundFork } from "./fork-background"
-import { promptTarget } from "./prompt-target"
+import { promptHistoryWarning, promptTarget } from "./prompt-target"
 import { takeDraft } from "../../component/prompt/draft-stash"
 import { DialogSessionRename } from "../../component/dialog-session-rename"
 import {
@@ -866,20 +866,29 @@ export function Session(props: {
   }
 
   const undo = async (files: boolean) => {
-    const select = () => promptTarget(
-      messages(),
-      { cut: session()?.revert?.messageID, gap: sync.session.hidden(route.sessionID) },
-      (item) => item.role === "user",
-    )
-    const warn = () => toast.show({ variant: "warning", message: "Load all hidden messages before undoing another message." })
+    const select = () => {
+      const warning = promptHistoryWarning(sync.session.resident(route.sessionID), sync.data.history_error[route.sessionID])
+      if (warning) {
+        toast.show({ variant: "warning", message: warning })
+        return
+      }
+      const target = promptTarget(
+        messages(),
+        { cut: session()?.revert?.messageID, gap: sync.session.hidden(route.sessionID) },
+        (item) => item.role === "user",
+      )
+      if (typeof target !== "string") return target
+      toast.show({ variant: "warning", message: target === "hidden"
+        ? "Load all hidden messages before undoing another message."
+        : "The reverted message is missing." })
+    }
     const beforeAbort = select()
-    if (beforeAbort === "hidden") return warn()
+    if (!beforeAbort) return
     const status = sync.data.session_status?.[route.sessionID]
     const stopping = status?.type !== "idle"
     if (stopping)
       await sdk.client.session.abort({ sessionID: route.sessionID, requester: "tui-revert" }).catch(() => {})
     const message = stopping ? select() : beforeAbort
-    if (message === "hidden") return warn()
     if (!message) return
     void revertSession({ sync, sdk, toast, sessionID: route.sessionID, messageID: message.id, files }).then(() =>
       toBottom(),

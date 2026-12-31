@@ -9,7 +9,7 @@ import { useToast } from "../../ui/toast"
 import { saveDraft } from "../../component/prompt/draft-stash"
 import { errorMessage } from "../../util/error"
 import { holdsPrompt, messagePrompt } from "./revert"
-import { promptTarget } from "./prompt-target"
+import { promptHistoryWarning, promptTarget } from "./prompt-target"
 
 // Where a background fork cuts the session. "message" keeps an assistant message that is still streaming,
 // settled; "last-message" leaves it out; "last-prompt" stops before the newest prompt and hands it to the
@@ -43,13 +43,18 @@ export function useBackgroundFork() {
   }
 
   async function fork(sessionID: string, point: ForkPoint) {
+    const warning = promptHistoryWarning(sync.session.resident(sessionID), sync.data.history_error[sessionID])
+    if (warning) {
+      toast.show({ variant: "warning", message: warning })
+      return
+    }
     const messages = sync.data.message[sessionID] ?? []
     const eligible = (message: Message): message is UserMessage =>
       message.role === "user" && holdsPrompt(sync.data.part[message.id] ?? [])
     const prompt = point === "last-prompt"
       ? promptTarget(messages, { gap: sync.session.hidden(sessionID) }, eligible)
       : messages.findLast(eligible)
-    if (prompt === "hidden") {
+    if (typeof prompt === "string") {
       toast.show({ variant: "warning", message: "Load all hidden messages before forking from the last prompt." })
       return
     }
