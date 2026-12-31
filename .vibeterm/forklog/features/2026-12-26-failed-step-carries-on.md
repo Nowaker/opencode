@@ -35,7 +35,7 @@ Damian, passed on by the forks coordinator `ses_d63d4bd4cffe1wuhnRs1HsBQAu`:
 - The agent and not the model stays when a session is still set to the other company's model (`ownModel`). A prompt names a model only when it differs from the session's own: every client sends the session's model along. Such a named model wins, and the agent changes, as since `aff13c832e`.
 - The dropped step and its wait are one write, and so are a Stop's end of the wait and the reply that marks the turn aborted. Between two writes a Stop left an input the next prompt took up again.
 - A prompt that comes again under its ID (the inbox sends one twice) still names the model it first came with. `correctedBefore` keeps the stored one.
-- A root session that waits has no run. Its timer looks at the pause every 15 minutes, which is its only database read before its time. Once the session is archived it ends at its next due time; whoever takes that one out again unpauses it. While a prompt is undone it tries nothing, and an undo made after the wait ended but before its run is there stays open (`endedWhole`, kept by session): no run that comes of that end answers anything, however many there are. This holds for a subagent that another engine takes up as well, whose parent then hears that the work was undone. A note a person sends now still ends the undo, as without a wait.
+- A root session that waits has no run. Its timer looks at the pause every 15 minutes, which is its only database read before its time. Once the session is archived it ends at its next due time; whoever takes that one out again unpauses it. While a prompt is undone it tries nothing, and an undo made after the wait ended but before its run is there stays open (`endedWhole`, kept by session): no run that comes of that end answers anything, however many there are, also when a redo follows. A redo alone starts no turn. This holds for a subagent that another engine takes up as well, whose parent then hears that the work was undone. A note a person sends now still ends the undo, as without a wait.
 - A Stop between the end of a wait and the start of its run finds no pause and no run. Whoever ends a wait (its time, an unpause, a prompt) therefore names it in `starting` as its pause goes (`Starting.lifted`), and the Stop stores the turn's end before it returns. A subagent that wakes from its pause waits for a Stop on its way to it (`stopping`).
 - Known: outside a wait, a prompt stopped before its first step gets no reply, as before this branch.
 - Known: a Stop whose write fails after the long wait for the database only logs that, as every Stop does. The session then still shows its wait.
@@ -70,6 +70,7 @@ Damian, passed on by the forks coordinator `ses_d63d4bd4cffe1wuhnRs1HsBQAu`:
 | `368df65dcd` | 2026-12-31 | The same undo in a subagent taken up by another engine | `runLoop`, `resumeOrphan` in `prompt.ts` |
 | `14f261bd80` | 2026-12-31 | That run records why it answered nothing; a note sent now comes first | `runLoop`, `resumeOrphan` in `prompt.ts` |
 | `008694a85e` | 2026-12-31 | The mark is kept by session, for every run that comes of the end of a wait | `endedWhole`, `dropTakingUp`, `endPause`, `runLoop` in `prompt.ts` |
+| `c6f65927c5` | 2026-12-31 | The start of the resume carries that outcome | `Starting.undone`, `runLoop`, `resumeOrphan` in `prompt.ts` |
 
 ## Verification
 
