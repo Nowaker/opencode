@@ -21,8 +21,7 @@ const create = (state?: InstantSession.State) =>
     state,
   )
 const bytes = (text: string) => new TextEncoder().encode(text)
-const bound = (keybinds: Record<string, unknown>) => {
-  const init = create().init
+const bound = (keybinds: Record<string, unknown>, init = create().init) => {
   return InstantSession.create({ ...init, config: { ...init.config, keybinds } })
 }
 const shown = (session: InstantSession.Session) =>
@@ -303,12 +302,19 @@ describe("instant session", () => {
   test("every other command of a leader key waits, and what a person binds there does not if it acts", () => {
     const defaults = InstantEditor.leaderBindings().map((binding) => binding.command)
     const waits = (key: string, keybinds = {}) => {
-      const session = bound(keybinds)
+      const session = bound(keybinds, createSession().init)
       session.input(bytes("hello\x18" + key))
       return session.action
     }
     expect([..."abfgjlmpst"].map((key) => waits(key))).toEqual(["agent.list", "session.sidebar.toggle", "session.transcript_filter",
       "session.timeline", "background.activity", "session.list", "model.list", "session.toggle.provenance", "opencode.status", "theme.switch"])
+    // On the home screen, one that only a session has would never open.
+    const home = create()
+    expect([..."abfgjlmpst"].filter((key) => {
+      home.input(bytes("\x1b[27u\x18" + key))
+      if (!home.action) expect(shown(home)).toContain(TuiLayout.StartupNotice.notRun)
+      return home.action
+    }).join("")).toBe("almst")
     expect(defaults).toContain("session.compact")
     for (const name of ["session_share", "session_interrupt", "session_pause", "input_clear", "prompt_stash", "prompt_submit", "terminal_suspend"])
       expect(waits("z", { [name]: "<leader>z" })).toBeUndefined()
@@ -336,8 +342,8 @@ describe("instant session", () => {
       session.input(bytes("send it"))
       session.input(bytes(pick(session)))
       session.input(bytes("\r"))
-      expect([!!session.queued, session.action, session.notice]).toEqual([false, "model.list", "interrupted"])
-      expect(shown(session)).toContain(TuiLayout.StartupNotice.interrupted)
+      expect([!!session.queued, session.action, session.notice]).toEqual([false, "model.list", "commandFirst"])
+      expect(shown(session)).toContain(TuiLayout.StartupNotice.commandFirst)
     }
   })
 

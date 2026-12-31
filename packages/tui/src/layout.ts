@@ -135,6 +135,7 @@ export const StartupNotice = {
   reading: "Reading commands…",
   notRun: "Not run: OpenCode is still loading",
   waiting: "Opens once loaded",
+  commandFirst: "Not submitted: the command runs first",
   unread: "Commands aren't loaded yet, press Enter again",
   sessionLoading: "Loading session…",
   gap: 1,

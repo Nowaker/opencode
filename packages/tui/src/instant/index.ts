@@ -43,7 +43,7 @@ export type Handoff = {
   selection?: { start: number; end: number }
   placeholder: number
   queued?: InstantSession.Queued
-  notice?: InstantSession.Notice
+  notice?: Exclude<InstantSession.Notice, "commandFirst">
   draft?: InstantSession.AdoptedDraft
   revision: number
   cachedSelection?: InstantCache.Selection
@@ -560,7 +560,8 @@ export function claim(target?: { sessionID: string | null; occupied?: boolean })
     selection: self.core.editor.selection(),
     placeholder: self.init.placeholder,
     queued: state.queued,
-    notice: state.notice,
+    // In the loaded prompt an Enter goes before a command that still waits.
+    notice: state.notice === "commandFirst" ? "interrupted" : state.notice,
     draft: elsewhere ? undefined : state.draft,
     revision: state.revision,
     cachedSelection: self.core.selection(),

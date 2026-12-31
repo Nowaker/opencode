@@ -301,6 +301,8 @@ function formatEditorContext(selection: EditorSelection) {
 
 // How long an Enter on slash text waits for the server's commands before the prompt says they did not load.
 const STARTUP_COMMANDS_MS = 15_000
+// How often a command that waits for Vibeterm's last word on a handed-over draft looks whether it has come.
+const STARTUP_ANSWER_CHECK_MS = 200
 // The same for an Enter in a loaded TUI, where a person is waiting for the command.
 const TYPED_COMMANDS_MS = 5_000
 
@@ -3807,6 +3809,11 @@ export function Prompt(props: PromptProps) {
     if (failed || action.edits !== edits() || dialog.stack.length > 0 || disabled()) return void setStartupAction(undefined)
     if (!sync.ready || !local.model.ready) return
     if (props.sessionID && !sync.data.message[props.sessionID]) return
+    // An open dialog would refuse what was typed last in Vibeterm. Nothing tells when that has been answered.
+    if (awaitsCommit(startupTransfer)) {
+      const timer = setTimeout(() => setStartupAction((current) => current && { ...current }), STARTUP_ANSWER_CHECK_MS)
+      return onCleanup(() => clearTimeout(timer))
+    }
     setStartupAction(undefined)
     keymap.dispatchCommand(action.command)
   })
@@ -3970,6 +3977,7 @@ export function Prompt(props: PromptProps) {
             }}
             onSubmit={() => {
               if (disabled()) return
+              setStartupAction(undefined)
               if (queueStartupEnter()) return
               const key = admission.submitKey()
               // IME: double-defer so the last composed character (e.g. Korean

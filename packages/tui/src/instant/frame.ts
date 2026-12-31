@@ -50,7 +50,7 @@ export type Input = {
   scroll: number
   queued: boolean
   // Why an Enter was not taken, shown in place of the hints until the text changes.
-  notice?: "unconfirmed" | "interrupted"
+  notice?: "unconfirmed" | "interrupted" | "commandFirst"
   // A command pressed after the leader was not run. It is said for a moment, whatever else the row shows.
   notRun?: boolean
   // The command in `action` is on no cell that could be shown pressed.

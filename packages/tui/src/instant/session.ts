@@ -31,7 +31,7 @@ export type Init = {
 // screen showed then (undefined when it showed none).
 export type Queued = { selection?: InstantCache.Selection; inherited?: true }
 // Why an Enter on a handed-over draft was not taken; see TuiLayout.StartupNotice.
-export type Notice = "unconfirmed" | "interrupted"
+export type Notice = "unconfirmed" | "interrupted" | "commandFirst"
 export type AdoptedDraft = { readonly draft: StartupDraft; readonly revision: number }
 
 export type State = {
@@ -203,7 +203,7 @@ export function create(init: Init, state?: State, host: Host = {}) {
     if (!commands.length) return
     if (commands.includes("app.exit") && !editor.text) return "quit"
     const command = commands.find((command) => command.startsWith("session.") === !!init.session) ?? commands[0]
-    if (WAITING_COMMANDS.has(command) && !commands.includes("app.exit")) {
+    if ((WAITING_COMMANDS.has(command) || (init.session && SESSION_COMMANDS.has(command))) && !commands.includes("app.exit")) {
       clicked = command
       return "done"
     }
@@ -268,8 +268,8 @@ export function create(init: Init, state?: State, host: Host = {}) {
     if (action === "submit") {
       if (!(init.screen || draft) || !editor.text.trim()) return
       if (draft && host.awaitsCommit?.()) return void (notice = "unconfirmed")
-      // The command comes first and may change what the prompt is sent on, so an Enter after it has to be pressed again.
-      if (clicked) return void (notice = "interrupted")
+      // The command comes first and may change what the prompt is sent on, so an Enter after it is for the loaded prompt.
+      if (clicked) return void (notice = "commandFirst")
       notice = undefined
       queued = { selection: selection() }
       return
@@ -390,7 +390,7 @@ export function create(init: Init, state?: State, host: Host = {}) {
         { lineDiscard: init.config.lineDiscard },
       )
       draft = { draft: request, revision }
-      if (request.phase === "commit") notice = request.text.trim() ? "interrupted" : undefined
+      if (request.phase === "commit") notice = !request.text.trim() ? undefined : clicked ? "commandFirst" : "interrupted"
       dirty = true
       saveDraft()
       return "accepted" as const
@@ -454,7 +454,6 @@ export function create(init: Init, state?: State, host: Host = {}) {
 // undoes or copies something meant what was there when the key was pressed.
 const WAITING_COMMANDS = new Set([
   "agent.list",
-  "background.activity",
   "command.palette.show",
   "help.show",
   "mcp.list",
@@ -464,6 +463,13 @@ const WAITING_COMMANDS = new Set([
   "prompt.skills",
   "prompt.stash.list",
   "session.list",
+  "theme.switch",
+  "tips.toggle",
+  "variant.list",
+])
+// The same, of commands that only a session has.
+const SESSION_COMMANDS = new Set([
+  "background.activity",
   "session.queued_prompts",
   "session.sidebar.toggle",
   "session.timeline",
@@ -478,9 +484,6 @@ const WAITING_COMMANDS = new Set([
   "session.toggle.turn_duration",
   "session.toggle.turn_time",
   "session.transcript_filter",
-  "theme.switch",
-  "tips.toggle",
-  "variant.list",
 ])
 const NOT_RUN_MS = 3_000
 

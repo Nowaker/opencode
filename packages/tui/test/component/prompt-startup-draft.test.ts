@@ -450,8 +450,41 @@ test.each([
     await reaches(rig, "the text", () => rig.api.prompt.read().input === text)
     await history.answer(failed ? Response.json({ name: "UnknownError", data: { message: "gone" } }, { status: 500 }) : Response.json([]))
     for (let turns = 0; turns < 40; turns++) await rig.advance(0)
+    if (failed) {
+      rig.api.keymap.dispatchCommand("session.history.retry")
+      await (await rig.history()).answer(Response.json([]))
+      for (let turns = 0; turns < 40; turns++) await rig.advance(0)
+    }
     expect(await rig.show()).not.toContain("Select model")
     expect([rig.api.prompt.read().input, rig.prompts.length]).toEqual([text, text ? 0 : 1])
+  })
+})
+
+test.each([true, false])("a command from the instant screen waits for the final text of a handed-over draft, then opens (with its Enter: %p)", async (submit) => {
+  await handedOver({ draft: drafted("an older text"), instant: true, action: "model.list" }, async (rig, commit) => {
+    for (let turns = 0; turns < 20; turns++) await rig.advance(250)
+    expect(await rig.show()).not.toContain("Select model")
+    const text = "an older text, finished"
+    expect(await commit(submit, { text, caret: text.length })).toBe("accepted")
+    if (submit) expect(typed((await rig.post()).sent)?.text).toBe(text)
+    await rig.advance(250)
+    await shows(rig, "Select model")
+    expect([rig.api.prompt.read().input, rig.prompts.length]).toEqual(submit ? ["", 1] : [text, 0])
+    rig.input.pressKey(ESCAPE)
+    await hides(rig, "Select model")
+  })
+})
+
+test("an Enter on a handed-over draft drops a command from the instant screen that still waits", async () => {
+  await handedOver({ draft: drafted("a text"), instant: true, hydrate: true, action: "model.list" }, async (rig, commit) => {
+    const history = await rig.history()
+    expect(await commit(false)).toBe("accepted")
+    rig.input.pressEnter()
+    await shows(rig, TuiLayout.StartupNotice.queued)
+    await history.answer(Response.json([]))
+    expect(typed((await rig.post()).sent)?.text).toBe("a text")
+    for (let turns = 0; turns < 20; turns++) await rig.advance(250)
+    expect(await rig.show()).not.toContain("Select model")
   })
 })
 
@@ -467,7 +500,7 @@ test("a leader key read last by the instant screen counts for the first key afte
 
 // Vibeterm hands over a draft in two messages: the text first, then, once its own input has settled, whether to send it.
 async function handedOver(
-  input: { draft: StartupDraft; instant?: boolean; hydrate?: boolean; secondAgent?: boolean; session?: () => Promise<Response>; commands?: () => Response | Promise<Response>; onCommand?: (body: string) => void },
+  input: { draft: StartupDraft; instant?: boolean; action?: string; hydrate?: boolean; secondAgent?: boolean; session?: () => Promise<Response>; commands?: () => Response | Promise<Response>; onCommand?: (body: string) => void },
   body: (rig: Rig, commit: (submit: boolean, last?: Partial<StartupDraft>) => Promise<unknown>, handover: { directory: string; ended: () => boolean }) => Promise<void>,
 ) {
   await using tmp = await tmpdir()
@@ -476,7 +509,7 @@ async function handedOver(
   const receipt = { version: 1, handoffID: draft.handoffID, phase: "offer", revision: draft.revision, status: "accepted" } as const
   if (state && input.instant) Object.assign(state, { offer: { receipt, fingerprint: "" }, offerAcknowledged: true })
   const claims = input.instant
-    ? [{ screen: true, text: draft.text, caret: draft.caret, placeholder: 0, revision: 0, homeBottomRows: 3, draft: { draft, revision: 0 } }]
+    ? [{ screen: true, text: draft.text, caret: draft.caret, placeholder: 0, revision: 0, homeBottomRows: 3, action: input.action, draft: { draft, revision: 0 } }]
     : []
   const claim = spyOn(InstantPrompt, "claim").mockImplementation((target) => (target ? claims.shift() : undefined))
   const transfers = [state]
