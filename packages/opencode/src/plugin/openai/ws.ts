@@ -311,9 +311,9 @@ export function streamResponsesWebSocket(options: StreamResponsesWebSocketOption
     }
     const { stream: _stream, background: _background, ...payload } = options.body
     resetIdleTimeout("idle timeout sending websocket request")
-    const frame = JSON.stringify({ type: "response.create", ...payload })
-    codexFrame(frame)
-    socket.send(frame, (error) => {
+    const frame = { type: "response.create", ...payload }
+    codexFrame(socket.url, frame)
+    socket.send(JSON.stringify(frame), (error) => {
       if (completed) return
       resetIdleTimeout("idle timeout waiting for websocket")
       if (error) invalidate(new ProviderError.ResponseStreamError(error.message, { cause: error }))

@@ -9751,6 +9751,7 @@ const stalledStep = Effect.fn("test.stalledStep")(function* (input: {
   delivers: "nothing" | "its end" | "a late result"
   noHalf?: boolean
   inputEnds?: boolean
+  dispatch?: "hosted" | "unknown"
   /** The command goes on in the background at its timeout. */
   moves?: boolean
   /** The call is announced only after its end and after these events, or never. */
@@ -9796,7 +9797,7 @@ const stalledStep = Effect.fn("test.stalledStep")(function* (input: {
   let offered: Parameters<LLM.Interface["stream"]>[0]["tools"] = {}
   let cutAt = 0
   const stream = spyOn(llm, "stream").mockImplementation(({ tools, messages, onDispatch }) => {
-    onDispatch?.(false)
+    if (input.dispatch !== "unknown") onDispatch?.(input.dispatch === "hosted")
     if (!requests.length) offered = tools
     requests.push(structuredClone(messages))
     if (requests.length > 1)
@@ -10261,6 +10262,7 @@ it.instance("a stalled stream is kept while a call it never announced still runs
     yield* Effect.addFinalizer(() => Effect.sync(() => Reflect.deleteProperty(globalThis, "gatedToolResult")))
     const { clock, givenUpAfter, besideEnded, call, requests, executed, settled } = yield* stalledStep({
       delivers: "nothing",
+      noHalf: true,
       beside: { tool: "gated", args: {} },
     })
     expect(executed).toEqual(["ended", "beside"])
@@ -10401,10 +10403,28 @@ it.instance("a person who is asked about a repeated call uses up none of the tim
   60_000,
 )
 
+for (const dispatch of ["hosted", "unknown"] as const) {
+  it.instance(`the legacy limit watchdog cuts half-sent input when the route is ${dispatch}`, () =>
+    Effect.gen(function* () {
+      const { givenUpAfter, call, requests } = yield* stalledStep({ delivers: "its end", dispatch })
+      expect(yield* givenUpAfter).toBeGreaterThanOrEqual(300_000)
+      expect((yield* call("ended"))?.state.status).toBe("error")
+      expect(requests).toHaveLength(2)
+    }),
+    60_000,
+  )
+}
+
 it.instance("a stalled stream is kept while the provider runs a call of its own", () =>
   Effect.gen(function* () {
+    Object.assign(globalThis, { gatedToolResult: "all well" })
+    yield* Effect.addFinalizer(() => Effect.sync(() => Reflect.deleteProperty(globalThis, "gatedToolResult")))
     const found = yield* Deferred.make<void>()
-    const { clock, givenUpAfter, call, requests } = yield* stalledStep({ delivers: "its end", hosted: Deferred.await(found) })
+    const { clock, givenUpAfter, call, requests } = yield* stalledStep({
+      delivers: "its end",
+      overdue: { tool: "gated", args: {} },
+      hosted: Deferred.await(found),
+    })
     yield* clock.adjust("20 minutes")
     expect(requests).toHaveLength(1)
     yield* Deferred.succeed(found, undefined)

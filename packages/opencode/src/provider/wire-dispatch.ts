@@ -1,6 +1,8 @@
 import { AsyncLocalStorage } from "node:async_hooks"
 import { Option, Schema } from "effect"
 import { isRecord } from "@/util/record"
+import type { MeridianRouting } from "./meridian-routing"
+import { MeridianAttribution } from "./meridian-attribution"
 
 export type DispatchObserver = (longRunningHostedWorkPossible: boolean) => void
 type Fetch = typeof globalThis.fetch
@@ -8,21 +10,37 @@ type FetchCall = (input: RequestInfo | URL, init?: RequestInit) => Promise<Respo
 type Protocol = "messages" | "responses" | "chat/completions"
 const decode = Schema.decodeUnknownOption(Schema.UnknownFromJsonString)
 const current = new AsyncLocalStorage<DispatchObserver>()
+const decoded = new AsyncLocalStorage<{ text: string; value: unknown }>()
 const owned = new WeakSet<FetchCall>()
 
-function protocol(url: RequestInfo | URL, adapter: string): Protocol | undefined {
-  const value = url instanceof Request ? url.url : url.toString()
-  if (!URL.canParse(value)) return undefined
-  const path = new URL(value).pathname
-  if (adapter === "@ai-sdk/anthropic" && path.endsWith("/messages")) return "messages"
-  if (adapter === "@ai-sdk/openai" && path.endsWith("/responses")) return "responses"
-  if ((adapter === "@ai-sdk/openai" || adapter === "@ai-sdk/openai-compatible") && path.endsWith("/chat/completions"))
-    return "chat/completions"
+export const CODEX_API_ENDPOINT = "https://chatgpt.com/backend-api/codex/responses"
+
+function protocol(input: RequestInfo | URL, init?: RequestInit, transport?: MeridianRouting.Transport): Protocol | undefined {
+  const url = URL.parse(input instanceof Request ? input.url : input.toString())
+  if (!url) return
+  if (transport && url.href === transport.endpoint.href &&
+    (url.protocol !== "http:" || MeridianAttribution.directCleartext(url, init)))
+    return transport.type === "claude" ? "messages" : "responses"
+  if (url.href === "https://api.anthropic.com/v1/messages") return "messages"
+  if (url.href === "https://api.openai.com/v1/chat/completions") return "chat/completions"
+  if (url.href === "https://api.openai.com/v1/responses" || url.href === CODEX_API_ENDPOINT) return "responses"
+  if (MeridianAttribution.allowsInference(url, init)) {
+    if (url.pathname.endsWith("/messages")) return "messages"
+    if (url.pathname.endsWith("/responses")) return "responses"
+    if (url.pathname.endsWith("/chat/completions")) return "chat/completions"
+  }
 }
 
-function possible(protocol: Protocol | undefined, text: unknown): boolean {
+export function decodeWireBody(text: unknown): unknown {
+  return Option.getOrUndefined(decode(text instanceof Uint8Array ? new TextDecoder().decode(text) : text))
+}
+
+export function withDecodedWireBody<T>(text: string, value: unknown, send: () => T): T {
+  return decoded.run({ text, value }, send)
+}
+
+export function hostedWorkPossible(protocol: Protocol | undefined, value: unknown): boolean {
   if (!protocol) return true
-  const value = Option.getOrUndefined(decode(text instanceof Uint8Array ? new TextDecoder().decode(text) : text))
   if (!isRecord(value) || typeof value.model !== "string") return true
   if (protocol === "responses" ? !(Array.isArray(value.input) || typeof value.input === "string") : !Array.isArray(value.messages)) return true
   if (protocol === "messages" && value.mcp_servers !== undefined &&
@@ -51,28 +69,38 @@ export function ownedFetch<F extends FetchCall>(fetch: F): F {
   return fetch
 }
 
-export function observeFetch<F extends FetchCall>(fetch: F, input: { observer?: DispatchObserver; adapter: string; custom?: boolean }): F {
+export function observeFetch<F extends FetchCall>(fetch: F, input: { observer?: DispatchObserver; transport?: MeridianRouting.Transport; custom?: boolean }): F {
   if (!input.observer) return fetch
   const observer = input.observer
   return Object.assign((url: RequestInfo | URL, init?: RequestInit) => {
     const signal = init?.signal ?? (url instanceof Request ? url.signal : undefined)
     if (signal?.aborted) return Promise.reject(signal.reason)
     if (input.custom && owned.has(fetch)) return current.run(observer, () => fetch(url, init))
-    observer(possible(input.custom ? undefined : protocol(url, input.adapter), init?.body))
+    const known = !input.custom && init?.method === "POST" ? protocol(url, init, input.transport) : undefined
+    const body = decoded.getStore()
+    observer(!known || hostedWorkPossible(known, body && body.text === init?.body ? body.value : decodeWireBody(init?.body)))
     return fetch(url, init)
   }, fetch)
 }
 
-export function codexFetch(fetch: Fetch): Fetch {
-  return Object.assign((url: RequestInfo | URL, init?: RequestInit) => {
+export function codexFetch(fetch: Fetch) {
+  return Object.assign((url: RequestInfo | URL, init?: RequestInit, decoded?: { value: unknown }) => {
+    const observer = current.getStore()
     const signal = init?.signal ?? (url instanceof Request ? url.signal : undefined)
     if (signal?.aborted) return Promise.reject(signal.reason)
-    const observer = current.getStore()
-    observer?.(possible(protocol(url, "@ai-sdk/openai"), init?.body))
+    if (observer) {
+      const known = init?.method === "POST" ? protocol(url, init) : undefined
+      observer(!known || hostedWorkPossible(known, decoded ? decoded.value : decodeWireBody(init?.body)))
+    }
     return fetch(url, init)
   }, fetch)
 }
 
-export function codexFrame(text: string) {
-  current.getStore()?.(possible("responses", text))
+export function codexFrame(url: string, value: unknown) {
+  const observer = current.getStore()
+  if (!observer) return
+  const endpoint = URL.parse(url)
+  const secure = endpoint?.protocol === "wss:"
+  if (secure) endpoint.protocol = "https:"
+  observer(hostedWorkPossible(secure && protocol(endpoint) === "responses" && isRecord(value) && value.type === "response.create" ? "responses" : undefined, value))
 }
