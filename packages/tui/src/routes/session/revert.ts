@@ -209,11 +209,12 @@ function showRevert(sync: Sync, sessionID: string, revert: Session["revert"]) {
     )
   assign(index, next)
   const shown = sync.data.session[index].revert
+  const shownState = JSON.stringify(shown)
   return (confirmed?: Session) => {
     const at = find()
     if (at === -1) return
     const current = sync.data.session[at]
-    if (current.revert !== shown || current.time.updated !== updated) return
+    if (current.revert !== shown || current.time.updated !== updated || JSON.stringify(current.revert) !== shownState) return
     if (confirmed && confirmed.id !== sessionID) return
     assign(at, confirmed ? confirmed.revert : previous)
   }
