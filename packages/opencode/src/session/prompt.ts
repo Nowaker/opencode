@@ -2600,6 +2600,8 @@ const layer = Layer.effect(
       elsewhere?: boolean
       // The input the next read is held to, although newer ones wait.
       nextInput?: MessageID
+      /** The input whose failed step it waited out, until its next read: a Stop in another engine may have ended that turn. */
+      waitedFor?: { readonly messageID: MessageID; readonly since: number }
       // Messages stored since the run's last read, and the signal that another one came.
       readonly arrivals: Map<MessageID, ToolBackground.Arrival>
       arrived: Deferred.Deferred<void>
@@ -3393,8 +3395,10 @@ const layer = Layer.effect(
         // One write: with the wait gone and no reply stored, the next prompt would take the stopped input up again.
         const written = yield* pauses.mutate({ sessionID, ...expected }, (current) => Effect.gen(function* () {
           if (!resting && current) return
-          if (current) yield* pauses.write(sessionID, SessionPause.afterWait(withoutWithdrawn(sessionID, current),
-            options?.requester?.startsWith("tui") ? { kind: "tui" } : { kind: "api" }))
+          // Also of a wait that has ended just now: nothing has answered its prompts yet.
+          const left = SessionPause.afterWait(withoutWithdrawn(sessionID, current ?? ended),
+            options?.requester?.startsWith("tui") ? { kind: "tui" } : { kind: "api" })
+          if (current || left) yield* pauses.write(sessionID, left)
           const asked = messageID
             ? yield* MessageV2.get({ sessionID, messageID }).pipe(Effect.provideService(Database.Service, database), Effect.option)
             : Option.none<SessionV1.WithParts>()
@@ -4097,7 +4101,10 @@ const layer = Layer.effect(
       const orphans: Starting[] = []
       let alone = false
       for (const { sessionID, pause, over, start } of cleared) {
-        if (pause.held?.length) releasing.set(sessionID, [...(releasing.get(sessionID) ?? []), ...pause.held])
+        // A Stop may have put prompts back that an earlier unpause had let through.
+        const { held } = pause
+        if (held?.length) releasing.set(sessionID, [
+          ...(releasing.get(sessionID) ?? []).filter(({ messageID }) => !held.some((again) => again.messageID === messageID)), ...held])
         yield* stopTimer(sessionID, pause)
         const waits = waiting.get(sessionID)
         const signal = sessionID === input.sessionID && waits !== waiter ? undefined : waits?.signal
@@ -4777,6 +4784,8 @@ const layer = Layer.effect(
       const localOwner = ParkedChildRecovery.localOwner()
       const signal = yield* Deferred.make<void>()
       const run = runs.get(sessionID)
+      const waitedFor = SessionPause.waitsOutFailure(pause) ? pause.error?.retryMessageID : undefined
+      if (run && waitedFor) run.waitedFor = { messageID: waitedFor, since: pause.at }
       const registered = {
         id: crypto.randomUUID(),
         signal,
@@ -5801,6 +5810,15 @@ const layer = Layer.effect(
           // rows, the turn would never look over, and its prompt would be sent and paid for again and again.
           abort.newest = storedHistory.reduce((newest, { info }) => Math.max(newest, info.time.created), 0)
           const nextTime = () => (abort.newest = MessageV2.timeAfter(abort.newest))
+          // That engine may have answered prompts held in the wait since, so the newest reply does not tell.
+          const { waitedFor } = run
+          run.waitedFor = undefined
+          const stopped = waitedFor && storedHistory.findLast(({ info }) => info.role === "assistant" &&
+            info.parentID === waitedFor.messageID && info.time.created >= waitedFor.since && SessionV1.AbortedError.isInstance(info.error))
+          if (stopped) {
+            handoffResult = stopped
+            break
+          }
           const rule = queueRule(yield* config.get())
           const paused = yield* pauses.get(sessionID)
           if (resume !== run?.resume || released !== releasedInput.get(sessionID)) continue
