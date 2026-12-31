@@ -1,4 +1,4 @@
-import type { StepFailure, StepFailureDecision } from "@opencode-ai/plugin"
+import type { StepFailure, StepFailureDecision, StepRetry } from "@opencode-ai/plugin"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { Database } from "@opencode-ai/core/database/database"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
@@ -42,7 +42,10 @@ const plugin: {
   /** Runs before every message opencode stores, its own notices too. */
   message: Effect.Effect<void>
   asked: StepFailure[]
+  /** Answers before a wait's time ends it. */
+  retry: (input: StepRetry, output: { postpone?: string }) => void
 } = {
+  retry: () => {},
   decide: () => undefined,
   message: Effect.void,
   ready: Effect.void,
@@ -64,6 +67,7 @@ beforeEach(() => {
   plugin.after = Effect.void
   plugin.message = Effect.void
   plugin.asked = []
+  plugin.retry = () => {}
 })
 const decidingPlugin = LayerNode.make({
   service: Plugin.Service,
@@ -74,7 +78,10 @@ const decidingPlugin = LayerNode.make({
       return Plugin.Service.of({
         ...real,
         trigger: (name, input, output) =>
-          name !== "experimental.session.step.failed"
+          name === "experimental.session.step.retry" ? Effect.sync(() => {
+            plugin.retry(input as StepRetry, output as { postpone?: string })
+            return output
+          }) : name !== "experimental.session.step.failed"
             ? Effect.suspend(() => (name === "chat.message" ? plugin.message : Effect.void)).pipe(Effect.andThen(real.trigger(name, input, output)))
             : Effect.gen(function* () {
                 const failure = input as StepFailure
@@ -584,6 +591,51 @@ it.instance("a note sent now beside an undo is answered, also when a wait ended 
     yield* pollWithTimeout(ctx.sessions.messages({ sessionID }).pipe(Effect.map((all) =>
       replies(all).some(({ text }) => text === "answer to the note") || undefined)), "the note was never answered", "10 seconds")
     yield* Deferred.succeed(ready, undefined)
+  }), { git: true }, 30_000)
+
+it.instance("a plugin puts off the try whose time has come: the wait stays as it is, and a person still ends it at once", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const { sessionID } = ctx
+    const asked = yield* Deferred.make<StepRetry>()
+    plugin.retry = (input, output) => {
+      output.postpone = "the session is being moved"
+      Deferred.doneUnsafe(asked, Effect.succeed(input))
+    }
+    plugin.decide = () => ({ kind: "wait", until: Date.now() + 1_500, reason: REASON })
+    yield* ctx.llm.push(broken())
+    const input = ask(sessionID)
+    yield* ctx.prompt.prompt(input)
+    const pause = yield* ctx.pauses.get(sessionID)
+    guarded.tries = 0
+    expect(yield* awaitWithTimeout(Deferred.await(asked), "the plugin was never asked", "10 seconds")).toEqual({ version: 1, sessionID, messageID: input.messageID })
+    // Another session's whole turn takes longer than the try would.
+    const { id: another } = yield* ctx.sessions.create({ title: "Another" })
+    yield* ctx.llm.push(reply().text("another").stop())
+    yield* ctx.prompt.prompt(ask(another))
+    expect(guarded.tries).toBe(0)
+    expect(yield* ctx.pauses.get(sessionID)).toEqual(pause)
+
+    yield* ctx.llm.push(reply().text("done").stop())
+    yield* ctx.prompt.unpause({ sessionID, source: { kind: "tui" } })
+    yield* answered(ctx.llm, 3)
+    yield* idle(sessionID)
+    expect(replies(yield* ctx.sessions.messages({ sessionID })).at(-1)).toMatchObject({ info: { parentID: input.messageID, finish: "stop" } })
+  }), { git: true }, 30_000)
+
+it.instance("a plugin that breaks when asked puts nothing off", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    plugin.retry = (_, output) => {
+      output.postpone = "half an answer"
+      throw new Error("the plugin broke")
+    }
+    plugin.decide = () => ({ kind: "wait", until: Date.now() + 40, reason: REASON })
+    yield* ctx.llm.push(broken(), reply().text("done").stop())
+    yield* ctx.prompt.prompt(ask(ctx.sessionID))
+    yield* answered(ctx.llm, 2)
+    yield* idle(ctx.sessionID)
+    expect(replies(yield* ctx.sessions.messages({ sessionID: ctx.sessionID }))).toMatchObject([{ text: "done" }])
   }), { git: true }, 30_000)
 
 // An undo that takes back what a wait ended for, between that end and its run.

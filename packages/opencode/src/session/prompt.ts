@@ -3352,6 +3352,14 @@ const layer = Layer.effect(
             yield* Effect.sleep(RESUME_AGAIN_MS)
             continue
           }
+          const messageID = pause.error?.retryMessageID
+          const postponed = yield* StepFailure.postponed(plugin, { version: 1, sessionID, ...(messageID && { messageID }) })
+          if (timer.stopped) return
+          if (postponed) {
+            yield* Effect.logInfo("a failed step is not tried again yet: a plugin put it off", { "session.id": sessionID, reason: postponed })
+            yield* Effect.sleep(RESUME_AGAIN_MS)
+            continue
+          }
           timer.ends = true
           const exit = yield* lift.pipe(Effect.exit)
           if (Exit.isSuccess(exit)) return

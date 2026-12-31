@@ -373,6 +373,14 @@ export type StepFailureDecision =
       readonly reason: string
     }
 
+/** A wait after a failed step whose time has come. */
+export type StepRetry = {
+  readonly version: 1
+  readonly sessionID: string
+  /** The user message whose step is tried again. */
+  readonly messageID?: string
+}
+
 export interface Hooks {
   /** Supplies the model picked for a subtask, asked from inside a tool that opted in with `taskModelDefault`. */
   "experimental.task.modelPick.resolve"?: (
@@ -394,6 +402,11 @@ export interface Hooks {
     input: StepFailure,
     output: { decision?: StepFailureDecision },
   ) => Promise<void>
+  /**
+   * Asked right before the time of a `wait` ends it. With `postpone`, a reason for the log, the session stays paused and
+   * opencode asks again a minute later. An unpause does not ask.
+   */
+  "experimental.session.step.retry"?: (input: StepRetry, output: { postpone?: string }) => Promise<void>
   "experimental.chat.autoSwitch.prepare"?: (
     input: {
       readonly version: 1

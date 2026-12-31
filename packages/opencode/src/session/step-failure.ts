@@ -1,5 +1,5 @@
 import { SessionV1 } from "@opencode-ai/core/v1/session"
-import type { StepFailure as Failure, StepFailureDecision as Decision } from "@opencode-ai/plugin"
+import type { StepFailure as Failure, StepFailureDecision as Decision, StepRetry } from "@opencode-ai/plugin"
 import { Cause, Effect, Option, Schema } from "effect"
 import { Plugin } from "@/plugin"
 import { NonNegativeInt } from "@opencode-ai/core/schema"
@@ -49,6 +49,22 @@ export const ask = Effect.fn("StepFailure.ask")(function* (plugin: Plugin.Interf
   const decision = Option.getOrUndefined(decode(output.decision))
   if (!decision) yield* Effect.logWarning("plugin's decision on a failed step is malformed", { "session.id": failure.sessionID })
   return decision
+})
+
+/** Why a plugin puts off the try whose time has come, or none: also when it throws or hangs, or a wait could last for good. */
+export const postponed = Effect.fn("StepFailure.postponed")(function* (plugin: Plugin.Interface, retry: StepRetry) {
+  const output: { postpone?: string } = {}
+  return yield* plugin.trigger("experimental.session.step.retry", retry, output).pipe(
+    Effect.timeout(ANSWER_LIMIT),
+    Effect.map(() => (typeof output.postpone === "string" && output.postpone ? output.postpone : undefined)),
+    Effect.catchCause((cause) =>
+      Cause.hasInterruptsOnly(cause)
+        ? Effect.failCause(cause)
+        : Effect.logWarning("plugin did not say whether to try a failed step again", {
+            "session.id": retry.sessionID, cause: Cause.pretty(cause),
+          }).pipe(Effect.as(undefined))),
+    Effect.orDie,
+  )
 })
 
 /** What the pause keeps of a failure it waits out. */
