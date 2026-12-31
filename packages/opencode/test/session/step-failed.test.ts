@@ -55,6 +55,7 @@ beforeEach(() => {
   runner.ready = Effect.void
   runner.over = Effect.void
   release.ready = Effect.void
+  history.look = Effect.void
   release.look = Effect.void
   release.looked = Effect.void
   guarded.tries = 0
@@ -129,6 +130,21 @@ const gatedRunState = LayerNode.make({
   deps: [BackgroundJob.node, ShellAdoption.node, SessionStatus.node, Session.node, Database.node],
 })
 
+// `look` runs once, before the history is next searched for a message.
+const history: { look: Effect.Effect<void> } = { look: Effect.void }
+const gatedSession = LayerNode.make({
+  service: Session.Service,
+  layer: Layer.effect(Session.Service, Effect.map(Session.Service, (real) => Session.Service.of({
+    ...real,
+    findMessage: (...args) => Effect.suspend(() => {
+      const { look } = history
+      history.look = Effect.void
+      return look
+    }).pipe(Effect.andThen(real.findMessage(...args))),
+  }))).pipe(Layer.provide(Session.node.implementation as Layer.Layer<Session.Service>)),
+  deps: [BackgroundJob.node, RuntimeFlags.node, Database.node, EventV2Bridge.node, LiveEvents.node],
+})
+
 const summary = Layer.succeed(
   SessionSummary.Service,
   SessionSummary.Service.of({
@@ -154,6 +170,7 @@ const replacements = [
   [Plugin.node, decidingPlugin],
   [SessionRunState.node, gatedRunState],
   [SessionPause.node, gatedPause],
+  [Session.node, gatedSession],
   [RuntimeFlags.node, RuntimeFlags.layer({ experimentalEventSystem: true, experimentalBackgroundSubagents: true })],
 ] as const
 const it = testEffect(LayerNode.compile(root, replacements))
@@ -567,6 +584,54 @@ it.instance("a note sent now beside an undo is answered, also when a wait ended 
     yield* pollWithTimeout(ctx.sessions.messages({ sessionID }).pipe(Effect.map((all) =>
       replies(all).some(({ text }) => text === "answer to the note") || undefined)), "the note was never answered", "10 seconds")
     yield* Deferred.succeed(ready, undefined)
+  }), { git: true }, 30_000)
+
+// An undo that takes back what a wait ended for, between that end and its run.
+const undoneAfterWait = Effect.fnUntraced(function* (ctx: Context, lift: (sessionID: SessionID) => Effect.Effect<unknown, unknown>) {
+  const { sessionID } = ctx
+  const [asked, ready] = [yield* Deferred.make<void>(), yield* Deferred.make<void>()]
+  yield* ctx.llm.push(reply().text("an older answer").stop())
+  yield* ctx.prompt.prompt(ask(sessionID, "earlier work"))
+  plugin.decide = () => ({ kind: "wait", until: Date.now() + HOUR, reason: REASON })
+  yield* ctx.llm.push(broken())
+  const input = ask(sessionID)
+  yield* ctx.prompt.prompt(input)
+  runner.ready = Effect.suspend(() => {
+    runner.ready = Effect.void
+    return Deferred.succeed(asked, undefined).pipe(Effect.andThen(Deferred.await(ready)))
+  })
+  const lifting = yield* lift(sessionID).pipe(Effect.forkChild)
+  yield* awaitWithTimeout(Deferred.await(asked), "the wait never ended", "10 seconds")
+  yield* (yield* SessionRevert.Service).revert({ sessionID, messageID: input.messageID })
+  return { lifting, ready }
+})
+
+it.instance("a prompt that joins a run which leaves an undo open is answered", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const { sessionID } = ctx
+    const { ready } = yield* undoneAfterWait(ctx, (id) => ctx.prompt.unpause({ sessionID: id, source: { kind: "tui" } }))
+    const [left, joined] = [yield* Deferred.make<void>(), yield* Deferred.make<void>()]
+    // The run has decided to leave the undo, and looks for the answer it returns.
+    history.look = Deferred.succeed(left, undefined).pipe(Effect.andThen(Deferred.await(joined)))
+    yield* Deferred.succeed(ready, undefined)
+    yield* awaitWithTimeout(Deferred.await(left), "the run never left the undo", "10 seconds")
+    runner.ready = Effect.asVoid(Deferred.succeed(joined, undefined).pipe(Effect.delay("50 millis"), Effect.forkIn(yield* Effect.scope)))
+    yield* ctx.llm.push(reply().text("the next answer").stop())
+    const next = ask(sessionID, "something else")
+    expect(replies([yield* awaitWithTimeout(ctx.prompt.prompt(next), "the prompt never came back", "10 seconds")])).toMatchObject([
+      { text: "the next answer", info: { parentID: next.messageID } }])
+  }), { git: true }, 30_000)
+
+it.instance("a prompt that ended a wait and was undone before its run comes back itself, not an older answer", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const prompt = ask(ctx.sessionID, "go on", { unpause: true })
+    const { lifting, ready } = yield* undoneAfterWait(ctx, () => ctx.prompt.prompt(prompt))
+    yield* Deferred.succeed(ready, undefined)
+    expect(yield* awaitWithTimeout(Fiber.join(lifting), "the prompt never came back", "10 seconds")).toMatchObject({
+      info: { id: prompt.messageID, role: "user" } })
+    expect((yield* ctx.sessions.get(ctx.sessionID)).revert).toBeDefined()
   }), { git: true }, 30_000)
 
 const child = Effect.fnUntraced(function* (ctx: Context) {

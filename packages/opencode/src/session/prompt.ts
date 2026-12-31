@@ -5292,7 +5292,12 @@ const layer = Layer.effect(
         if (linked && Exit.isSuccess(linked) && linked.value.info.role === "assistant" &&
           (MessageV2.isCanceled(linked.value.info) || linked.value.info.ended === "cancel") &&
           compareMessageTime(linked.value.info, info) > 0) return linked.value
-        return yield* drive(sessionID, info.id, undefined, false, start)
+        const answer = yield* drive(sessionID, info.id, undefined, false, start)
+        // Undone before its run, it was not answered. As for a prompt that is held, its sender gets the prompt itself.
+        return start.undone && !(answer.info.role === "assistant" && answer.info.parentID === info.id)
+          ? yield* MessageV2.get({ sessionID, messageID: info.id }).pipe(
+              Effect.provideService(Database.Service, database), Effect.orElseSucceed(() => answer))
+          : answer
       }).pipe(
         Effect.mapError(MachineProvenance.afterAdmission),
         Effect.onExit((exit) => driven ? dropUnlessLeft(exit) : dropTakingUp(sessionID, cleared)),
@@ -5667,7 +5672,7 @@ const layer = Layer.effect(
           // A redo gives it its turn, or brings it back for the next prompt.
           const ended = endedWhole.get(sessionID)
           if (!requested.has(sessionID) && (ended || (!session.parentID && (yield* keptOnly(sessionID, session.revert, takesUp))))) {
-            for (const start of starting) if (ended && start.lifted === ended) Object.assign(start, { stopped: true, undone: true })
+            for (const start of starting) if (ended && start.lifted === ended) start.undone = true
             releasedInput.delete(sessionID)
             return yield* lastAssistant(sessionID)
           }
@@ -7646,16 +7651,17 @@ const layer = Layer.effect(
       messageID?: MessageID,
       again?: () => boolean,
       executionRecorded = false,
-      start?: { stopped: boolean },
+      start?: Pick<Starting, "stopped" | "undone">,
       asked: readonly MessageID[] = messageID ? [messageID] : [],
       onRequest = false,
     ) {
       // A dead engine's open receipt is settled first, also for a start a Stop ended: returned early, nobody would settle
       // it. It never takes a live child's: a run, a held loop or a released input this engine still hands over is current.
       yield* reconcileChild(sessionID)
-      if (start?.stopped) return yield* lastAssistant(sessionID)
+      if (start?.stopped || start?.undone) return yield* lastAssistant(sessionID)
       const unanswered = again ?? (messageID ? unread(sessionID, messageID) : undefined)
       let checked = false
+      let begun = false
       return yield* state.ensureRunning(
         sessionID,
         lastAssistant(sessionID),
@@ -7665,13 +7671,17 @@ const layer = Layer.effect(
           Effect.provideService(AutoSwitch.Providers, provider),
           Busy.track("session.turn", { session: sessionID, root: true }),
         )),
-        unanswered && (() => !start?.stopped && unanswered()),
+        unanswered && (() => !start?.stopped && !start?.undone && unanswered()),
         executionRecorded,
         () => {
           if (start?.stopped) {
             start.stopped = false
             return true
           }
+          // Any later pass is for a caller that joined this one.
+          const own = !begun
+          begun = true
+          if (own && start?.undone) return true
           if (checked || !asked.length || !asked.every((id) => withdrawn(sessionID).has(id))) return false
           checked = true
           return true
