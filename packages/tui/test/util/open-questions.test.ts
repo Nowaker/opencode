@@ -32,6 +32,14 @@ test("numbers line up once there are ten", () => {
   expect(shown?.split("\n")[9]).toBe("10. qst_9 T")
 })
 
+test("an indexed list entry keeps the drawn reference and looks up the matching question state", () => {
+  const text = block.replace("- qst_a Which port", "- qst_a#2 Which port")
+  expect(splitOpenQuestions(text).questions?.[0]).toEqual({
+    lead: "1. ", text: "qst_a#2 Which port", request: "qst_a", number: 2,
+  })
+  expect(shownOpenQuestions(text)).toContain("1. qst_a#2 Which port")
+})
+
 test("anything else stays as written", () => {
   const lines = (...items: string[]) =>
     ["<!-- vibeterm-questions:begin -->", ...items, "<!-- vibeterm-questions:end -->"].join("\n")

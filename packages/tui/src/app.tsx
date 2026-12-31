@@ -502,10 +502,15 @@ function App(props: { instant: Accessor<boolean>; onSnapshot?: () => Promise<str
     const sessionID = route.data.type === "session" ? route.data.sessionID : undefined
     const ours =
       found.value === sessionID || (sessionID && sync.data.message[sessionID]?.some((x) => x.id === found.value))
-    const target = { kind: found.kind, value: found.value, ...("before" in found ? { before: found.before } : {}) }
+    const target = {
+      kind: found.kind,
+      value: found.value,
+      ...("before" in found ? { before: found.before } : {}),
+      ...("reference" in found && found.reference !== undefined ? { reference: found.reference } : {}),
+    }
     if (found.kind === "commit") return ids.run({ target, context: { sessionID } })
     if ((found.own && ours) || !ids.run({ target, context: { sessionID } }))
-      copyText(clipboard, toast.show, found.value)
+      copyText(clipboard, toast.show, target.reference ?? target.value)
     return true
   })
 

@@ -638,7 +638,7 @@ export type TuiWorkspace = {
   set: (workspaceID?: string) => void
 }
 
-/** A session (`ses_`) or message (`msg_`) ID the user clicked. */
+/** An ID or commit hash the user clicked. */
 export type TuiClickEvent = {
   target: {
     /**
@@ -648,6 +648,8 @@ export type TuiClickEvent = {
      */
     kind: "session" | "message" | "id" | "commit"
     value: string
+    /** The full indexed question reference, when present. `value` still holds the bare ID. */
+    reference?: string
     /** For `id`: what the row shows left of the ID, which says what an unprefixed one is. */
     before?: string
   }
