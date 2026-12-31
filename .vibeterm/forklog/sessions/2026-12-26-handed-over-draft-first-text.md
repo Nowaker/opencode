@@ -68,6 +68,7 @@ TBD - no single user prompt. The work follows from a review finding of the coord
 - `a5675cf8e3` was read and cleared by the reviewer `ses_d63d4bd4cffe1wuhnRs1HsBQAu` named, with three follow-ups, which `97159689f2` does: the hold goes over to a text that a turned-down prompt was put above, the text is the draft it was once it is back in its own session, and Vibeterm gets its answer while a fork's own message is in the box.
 - `97159689f2`, desktop: types of `plugin`, `tui` and `opencode` clean; the whole of `packages/tui` 2451 passed, 1 skipped, 0 failed. Of its seven new tests six fail on the code before; the one for the two minutes in another session passes there too.
 - `cd933b8a8e` adds two small ones after the second review: the line in another session also says that there may be a newer text, and a fork's prompt that a permission had closed answers Vibeterm's final text again. Desktop: types of `plugin`, `tui` and `opencode` clean; the whole of `packages/tui` 2452 passed, 1 skipped, 0 failed.
+- `cd933b8a8e` was read and cleared by the reviewer `ses_d63d4bd4cffe1wuhnRs1HsBQAu` named. `95d8877f32` does the one thing asked for: on a row too narrow for the whole line, the one about a newer text in another session reads "Not submitted", not "Typed elsewhere". Its test fails on the code before. Desktop: `prompt-startup-draft` and `test/instant/startup-draft` 122 passed, 0 failed; types of `tui` clean.
 
 ## Build and install
 
