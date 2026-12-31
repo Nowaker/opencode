@@ -865,12 +865,16 @@ export function Session(props: {
     )
   }
 
+  let undoViewOpen = true
+  onCleanup(() => { undoViewOpen = false })
   const undo = async (files: boolean) => {
+    const sessionID = route.sessionID
+    const current = () => undoViewOpen && route.sessionID === sessionID
     const select = () => {
-      if (!requirePromptHistory(sync, toast, route.sessionID)) return
+      if (!requirePromptHistory(sync, toast, sessionID)) return
       const target = promptTarget(
-        messages(),
-        { cut: session()?.revert?.messageID, gap: sync.session.hidden(route.sessionID) },
+        sync.data.message[sessionID] ?? [],
+        { cut: sync.session.get(sessionID)?.revert?.messageID, gap: sync.session.hidden(sessionID) },
         (item) => item.role === "user",
       )
       if (typeof target !== "string") return target
@@ -880,15 +884,16 @@ export function Session(props: {
     }
     const beforeAbort = select()
     if (!beforeAbort) return
-    const status = sync.data.session_status?.[route.sessionID]
+    const status = sync.data.session_status?.[sessionID]
     const stopping = status?.type !== "idle"
     if (stopping)
-      await sdk.client.session.abort({ sessionID: route.sessionID, requester: "tui-revert" }).catch(() => {})
+      await sdk.client.session.abort({ sessionID, requester: "tui-revert" }).catch(() => {})
+    if (!current()) return
     const message = stopping ? select() : beforeAbort
     if (!message) return
-    void revertSession({ sync, sdk, toast, sessionID: route.sessionID, messageID: message.id, files }).then(() =>
-      toBottom(),
-    )
+    void revertSession({ sync, sdk, toast, sessionID, messageID: message.id, files }).then(() => {
+      if (current()) toBottom()
+    })
     prompt?.set(messagePrompt(sync.data.part[message.id] ?? []), { holdEnter: true })
     dialog.clear()
   }
