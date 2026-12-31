@@ -14,12 +14,13 @@ test.each([
   { name: "failed history read", live: true, fails: true, warning: /Retry loading the session history/i },
   { name: "loaded history with no prompts while running", answers: true, busy: true },
   { name: "loaded history with a prompt", target: "msg_0003" },
-])("prompt selection: $name", async (scenario) => {
+].flatMap((scenario) => [false, true].map((bound) => ({ ...scenario, bound }))))("prompt selection: $name (bounded=$bound)", async (scenario) => {
   const pending = Promise.withResolvers<Response>()
   const started = Promise.withResolvers<void>()
   const observed = { warned: false, confirm: false }
   const rig = await withApp({
     width: 110,
+    config: { transcript: { bound_offscreen_history: scenario.bound } },
     history: (_url, rows) => {
       started.resolve()
       if (scenario.live) return pending.promise
@@ -52,7 +53,8 @@ test.each([
     const revert = rig.gate(revertPath)
     const warning = () => scenario.warning?.test(rig.frame()) === true
     const confirmation = () => rig.frame().includes("Fork this session from the last prompt")
-    rig.api.keymap.dispatchCommand(scenario.fork ? "session.fork.background.last-prompt" : "session.undo")
+    if (scenario.fork) rig.api.keymap.dispatchCommand("session.fork.background.last-prompt")
+    else await rig.press("\x18u")
     await rig.until("a warning or an attempted operation", () => warning() || confirmation() ||
       rig.posts(abortPath) + rig.posts(revertPath) > 0 || scenario.answers === true)
     observed.warned = warning()

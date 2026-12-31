@@ -101,7 +101,7 @@ import { DialogTimeline } from "./dialog-timeline"
 import { ResubmittedMessage } from "./resubmitted-message"
 import { DialogForkFromTimeline } from "./dialog-fork-from-timeline"
 import { useBackgroundFork } from "./fork-background"
-import { promptHistoryWarning, promptTarget } from "./prompt-target"
+import { promptTarget, requirePromptHistory } from "./prompt-target"
 import { takeDraft } from "../../component/prompt/draft-stash"
 import { DialogSessionRename } from "../../component/dialog-session-rename"
 import {
@@ -883,11 +883,7 @@ export function Session(props: {
     dialog.clear()
     void queueRevert({ sync, toast, sessionID }, async (lifetime) => {
       const select = () => {
-        const warning = promptHistoryWarning(sync.session.resident(sessionID), sync.data.history_error[sessionID])
-        if (warning) {
-          toast.show({ variant: "warning", message: warning })
-          return
-        }
+        if (!requirePromptHistory(sync, toast, sessionID)) return
         const target = promptTarget(
           sync.data.message[sessionID] ?? [],
           { cut: sync.session.get(sessionID)?.revert?.messageID, gap: sync.session.hidden(sessionID) },

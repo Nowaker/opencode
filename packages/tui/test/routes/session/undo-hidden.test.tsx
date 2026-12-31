@@ -33,11 +33,11 @@ const cases: readonly {
   { name: "a prompt and cut both loaded above the divider", large: true, loadAbove: true, cut: "msg_0004", target: "msg_0003" },
 ]
 
-test.each(cases)("Undo checks hidden history: $name", async (scenario) => {
+test.each(cases.flatMap((scenario) => [false, true].map((bound) => ({ ...scenario, bound }))))("Undo checks hidden history: $name (bounded=$bound)", async (scenario) => {
   let warned = false
   const rig = await withApp({
     width: 110,
-    config: { transcript: { max_messages: scenario.limit, keep_first_prompt: scenario.pinned } },
+    config: { transcript: { max_messages: scenario.limit, keep_first_prompt: scenario.pinned, bound_offscreen_history: scenario.bound } },
     history: (url, rows) => {
       const replies = scenario.large ? Array.from({ length: 225 }, (_, index) => {
         const id = `msg_reply_${String(index).padStart(3, "0")}`
