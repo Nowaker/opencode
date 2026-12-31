@@ -329,7 +329,10 @@ export type TuiComposerApi = {
    */
   seal(): TuiComposerSealResult
   snapshot(): TuiComposerSnapshot
-  /** The composer's text and parts. Nothing is hashed, so it is cheap to poll by revision. */
+  /**
+   * The composer's text and parts. Nothing is hashed, so it is cheap to poll by revision. While plugins shut down with
+   * the TUI, it is what the composer held as the TUI closed, with `reason: "unmounted"`.
+   */
   read(): TuiComposerDraft
   /**
    * `promptParts` defaults to none; given, they must describe ranges of `text`.
