@@ -883,7 +883,7 @@ export function Session(props: {
         const history = sync.data.message[sessionID] ?? []
         const cut = sync.session.get(sessionID)?.revert?.messageID
         const at = history.findIndex((item) => item.id === cut)
-        if (cut && at < 0 && sync.session.hidden(sessionID).count > 0) {
+        if (cut && at < 0 && (sync.session.hidden(sessionID)?.count ?? 0) > 0) {
           toast.show({ variant: "warning", message: "Load the hidden messages before undoing another message." })
           return
         }
