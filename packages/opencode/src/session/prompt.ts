@@ -1064,6 +1064,7 @@ const layer = Layer.effect(
     // `lifting`: an unpause that has not ended its pause yet. A Stop ends the turn that rests there instead (`lifts`).
     // `lifted`: the wait to try a failed step again that this start ended. No step tells of it before the run has one
     // (`stepped`), so a Stop ends its turn.
+    // `undone`: what it was to go on with was undone since, and a run has left it so. No run of this start follows.
     type Starting = {
       readonly sessionID: SessionID
       readonly shell?: true
@@ -1076,6 +1077,7 @@ const layer = Layer.effect(
       lifting?: true
       lifted?: SessionPause.Info
       stepped?: boolean
+      undone?: true
     }
     const starting = new Set<Starting>()
     const announce = (sessionID: SessionID, kind: Partial<Omit<Starting, "sessionID">> = {}) => {
@@ -3098,12 +3100,12 @@ const layer = Layer.effect(
     // An entry is for the run of the unpause that made it: left behind, it would start a turn at a later compaction.
     const takingUp = new Map<SessionID, SessionPause.Info>()
     // Sessions whose wait to try a failed step again ended while no undo was open. One made since is newer, so every run that
-    // comes of that end leaves it open, whichever is first (`undone`). Until a run goes on, or whoever ended the wait is done.
-    const endedWhole = new Map<SessionID, { readonly pause: SessionPause.Info; undone: boolean }>()
+    // comes of that end leaves it open, whichever is first (`Starting.undone`). Until a run goes on, or whoever ended the wait is done.
+    const endedWhole = new Map<SessionID, SessionPause.Info>()
     const dropTakingUp = (sessionID: SessionID, pause: SessionPause.Info | undefined) =>
       Effect.sync(() => {
         if (takingUp.get(sessionID) === pause) takingUp.delete(sessionID)
-        if (endedWhole.get(sessionID)?.pause === pause) endedWhole.delete(sessionID)
+        if (endedWhole.get(sessionID) === pause) endedWhole.delete(sessionID)
       })
     // Subagent sessions holding their loop at a step boundary until the pause they inherited ends.
     const waiting = new Map<SessionID, {
@@ -3769,7 +3771,7 @@ const layer = Layer.effect(
       if (waiting.has(sessionID) || (pause.stoppedAt === undefined && (!pause.held?.length || (run && !run.drained)))) return
       yield* DatabaseTransaction.afterCommit(Effect.sync(() => {
         takingUp.set(sessionID, pause)
-        if (whole) endedWhole.set(sessionID, { pause, undone: false })
+        if (whole) endedWhole.set(sessionID, pause)
         else endedWhole.delete(sessionID)
       }))
     })
@@ -4208,22 +4210,20 @@ const layer = Layer.effect(
       const listed = record && (yield* listedBackgroundItem(record.parentSessionID, sessionID))
       const answer = (msg: SessionV1.WithParts) => msg.info.role === "assistant"
       const before = Option.getOrUndefined(yield* sessions.findMessage(sessionID, answer).pipe(Effect.orDie))
-      const ended = endedWhole.get(sessionID)
       const exit = yield* drive(sessionID, undefined, () => true, executionRecorded, start).pipe(Effect.exit)
       if (!record || (Exit.isFailure(exit) && (
         Cause.hasInterruptsOnly(exit.cause) || MachineProvenance.isExecutionError(Cause.squash(exit.cause))
       ))) return
       if (start.withParent) return
-      // A person stopped it and nothing came in since, so the parent has no result to go on with.
-      if (Exit.isSuccess(exit) && exit.value.info.role === "assistant" && exit.value.info.ended === "cancel") return
       // Stopped or undone before its first step, it comes back with an answer from before the pause, or with its own prompt. A person
       // knows that they stopped it. After a program's abort only this tells the parent that no result will come.
-      const undone = ended?.undone === true
-      const old = (start.reached !== false || undone) && Exit.isSuccess(exit) &&
+      const old = (start.reached !== false || start.undone) && Exit.isSuccess(exit) &&
         (!answer(exit.value) || exit.value.info.id === before?.info.id)
+      // A person stopped it and nothing came in since, so the parent has no result to go on with.
+      if (!(old && start.undone) && Exit.isSuccess(exit) && exit.value.info.role === "assistant" && exit.value.info.ended === "cancel") return
       if (old && start.reached === "end") return
       const outcome = old
-        ? { state: "error" as const, text: `${undone ? "Undone" : "Stopped"} before it was finished`, messageID: undefined }
+        ? { state: "error" as const, text: `${start.undone ? "Undone" : "Stopped"} before it was finished`, messageID: undefined }
         : Exit.isSuccess(exit)
         ? { ...BackgroundTask.outcome(exit.value), messageID: exit.value.info.id }
         : { state: "error" as const, text: Cause.pretty(exit.cause), messageID: undefined }
@@ -4270,8 +4270,7 @@ const layer = Layer.effect(
             Effect.catchCause((cause) =>
               Effect.logWarning("orphaned subagent not resumed", { "session.id": sessionID, cause: Cause.pretty(cause) }),
             ),
-            // Another run may have taken the pause up already.
-            Effect.ensuring(dropTakingUp(sessionID, takingUp.get(sessionID) ?? endedWhole.get(sessionID)?.pause)),
+            Effect.ensuring(dropTakingUp(sessionID, start.lifted ?? takingUp.get(sessionID))),
             Effect.ensuring(leaveStart(start)),
           ),
           (work) => OwnerQuiescence.fork(work, scope, false, true).pipe(OwnerQuiescence.subject(sessionID)),
@@ -5668,7 +5667,7 @@ const layer = Layer.effect(
           // A redo gives it its turn, or brings it back for the next prompt.
           const ended = endedWhole.get(sessionID)
           if (!requested.has(sessionID) && (ended || (!session.parentID && (yield* keptOnly(sessionID, session.revert, takesUp))))) {
-            if (ended) ended.undone = true
+            for (const start of starting) if (ended && start.lifted === ended) Object.assign(start, { stopped: true, undone: true })
             releasedInput.delete(sessionID)
             return yield* lastAssistant(sessionID)
           }

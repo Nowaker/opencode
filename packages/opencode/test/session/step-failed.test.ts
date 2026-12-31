@@ -747,14 +747,16 @@ it.instance("a prompt that ends an undo of what a wait in another engine was abo
     expect(yield* steps(ctx.llm)).toHaveLength(1)
   }), { git: true }, 30_000)
 
-for (const [redone, joined, also] of [
-  [false, false, ""], [true, false, ", also when a redo follows at once"], [false, true, ", also when another run comes first"],
+for (const [redone, joined, stopped, also] of [
+  [false, false, false, ""], [true, false, false, ", also when a redo follows at once"], [false, true, false, ", also when another run comes first"],
+  [true, true, false, ", also when a redo follows another run"], [false, false, true, ", also when its turn before was stopped"],
 ] as const) it.instance(`an undo just as a subagent of an engine that is gone goes on here stays open, and its parent hears that nothing comes${also}`, () =>
   Effect.gen(function* () {
     const ctx = yield* setup()
     const sessionID = yield* child(ctx)
     yield* ctx.llm.push(reply().text("an older answer").stop())
-    yield* ctx.prompt.prompt(ask(sessionID, "earlier work"))
+    const earlier = yield* ctx.prompt.prompt(ask(sessionID, "earlier work"))
+    if (stopped && earlier.info.role === "assistant") yield* ctx.sessions.updateMessage({ ...earlier.info, ended: "cancel" })
     yield* BackgroundTask.write(ctx.sessions, (yield* Database.Service).db, sessionID, { parentSessionID: ctx.sessionID, description: "the work" })
     const { input, pause } = yield* waitsElsewhere(ctx, sessionID)
     // No process has this number.
@@ -770,7 +772,9 @@ for (const [redone, joined, also] of [
     yield* undo.revert({ sessionID, messageID: input.messageID })
     if (joined) yield* ctx.prompt.loop({ sessionID })
     // Right as the run has ended, before anybody looks at what came of it.
-    if (redone) runner.over = undo.unrevert({ sessionID }).pipe(Effect.orDie, Effect.asVoid)
+    const redo = undo.unrevert({ sessionID }).pipe(Effect.orDie, Effect.asVoid)
+    if (redone && joined) yield* redo
+    else if (redone) runner.over = redo
     yield* Deferred.succeed(ready, undefined)
     const told = yield* pollWithTimeout(ctx.sessions.messages({ sessionID: ctx.sessionID }).pipe(Effect.map((messages) =>
       messages.flatMap(({ parts }) => parts.flatMap((part) => part.type === "text" && part.text.includes("Background task") ? [part.text] : []))[0])),
@@ -778,6 +782,9 @@ for (const [redone, joined, also] of [
     expect(told).toContain("Background task failed: the work")
     expect(told).toContain("Undone before it was finished")
     expect(told).not.toContain("an older answer")
+    // The parent, told by now, may have asked the model itself.
+    const own = (yield* steps(ctx.llm)).filter((request) => !JSON.stringify(request).includes("Background task failed"))
+    expect(own).toHaveLength(2)
     if (!redone) expect((yield* ctx.sessions.get(sessionID)).revert).toMatchObject({ messageID: input.messageID })
     expect((yield* ctx.sessions.messages({ sessionID })).some(({ info }) => info.id === input.messageID)).toBe(true)
   }), { git: true }, 30_000)
