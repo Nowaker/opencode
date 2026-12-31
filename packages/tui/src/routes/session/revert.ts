@@ -145,14 +145,29 @@ export function unrevertSession(input: {
   return settle(request(), update, input.toast, "Failed to redo")
 }
 
-export async function applyRevertSession(input: { sync: Sync; sdk: SDK; toast: Toast; sessionID: string }) {
+/**
+ * Makes the pending revert permanent. The transcript follows only the server's events. `confirmed` is called before the
+ * result is known, and only when the server answered that nothing in this session is reverted any more.
+ */
+export async function applyRevertSession(input: {
+  sync: Sync
+  sdk: SDK
+  toast: Toast
+  sessionID: string
+  confirmed: () => void
+}) {
   if (!input.sync.data.session.find((session) => session.id === input.sessionID)?.revert) return false
   if ((input.sync.data.session_status[input.sessionID]?.type ?? "idle") !== "idle") {
     input.toast.show({ variant: "error", message: "Cannot apply revert while the session is busy" })
     return false
   }
+  const request = async () => {
+    const result = await input.sdk.client.session.applyRevert({ sessionID: input.sessionID })
+    if (result.data?.id === input.sessionID && !result.data.revert) input.confirmed()
+    return result
+  }
   return settle(
-    input.sdk.client.session.applyRevert({ sessionID: input.sessionID }),
+    request(),
     () => {},
     input.toast,
     "Failed to apply revert",

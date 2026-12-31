@@ -4,6 +4,7 @@ import {
   ENTER,
   applyPath,
   cardText,
+  forkID,
   revertPath,
   session,
   sessionID,
@@ -126,6 +127,52 @@ test("Apply revert is unavailable while the session is busy and once nothing is 
     await rig.closePalette()
   })
   expect(rig.posts(applyPath)).toBe(0)
+})
+
+const undone = { ...session, revert: { messageID: "msg_0003" } }
+
+// Once the apply went through, the undone prompt in the composer is the only copy left of it. Until the events arrive,
+// the card is still there to redo, and the server answers that redo as if it had restored something.
+test.each([
+  { redo: "during", answer: "confirmed", apply: () => json(session), left: "second question" },
+  { redo: "after", answer: "confirmed", apply: () => json(session), left: "second question" },
+  { redo: "during", answer: "failed", apply: () => json({ message: "apply exploded" }, { status: 500 }), left: "" },
+  { redo: "during", answer: "still reverted", apply: () => json(undone), left: "" },
+  { redo: "during", answer: "for another session", apply: () => json({ ...session, id: forkID }), left: "" },
+])("Redo pressed $redo an apply whose answer is $answer leaves $left in the composer", async ({ redo, apply, left }) => {
+  await withApp({ width: 100 }, async (rig: Rig) => {
+    await rig.ready("second answer")
+    const reverted = rig.gate(revertPath)
+    await rig.press("\x18u")
+    await rig.until("the undo request", () => rig.posts(revertPath) === 1)
+    rig.updated(undone.revert)
+    reverted.resolve(json(undone))
+    await rig.until("the undone prompt", () => rig.draft().input === "second question")
+
+    const applied = rig.gate(applyPath)
+    rig.api.keymap.dispatchCommand("session.revert.apply")
+    await rig.until("the apply request", () => rig.posts(applyPath) === 1)
+    const restored = rig.gate(unrevertPath)
+    if (redo === "during") await rig.press("\x18r")
+    expect(rig.posts(unrevertPath)).toBe(0)
+    applied.resolve(apply())
+    if (redo === "after") {
+      await rig.until("the apply to settle", () => !rig.frame().includes("Applying revert"))
+      expect(rig.frame()).toContain("1 message reverted")
+      await rig.press("\x18r")
+    }
+    await rig.until("the redo request", () => rig.posts(unrevertPath) === 1)
+
+    // An undo waits for the redo before it, so its request says that the redo's answer was taken in.
+    const next = rig.gate(revertPath)
+    await rig.press("\x18u")
+    expect(rig.posts(revertPath)).toBe(1)
+    restored.resolve(json(session))
+    await rig.until("the undo behind the redo", () => rig.posts(revertPath) === 2)
+    expect(rig.draft().input).toBe(left)
+    next.resolve(json({ message: "engine refused" }, { status: 409 }))
+    await rig.until("its refusal", () => rig.frame().includes("engine refused"))
+  })
 })
 
 test("the card says how many messages below it the model has not read yet", async () => {

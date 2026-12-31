@@ -867,7 +867,7 @@ export function Session(props: {
         toast.show({ variant: "warning", message: "The undo changed. Review it before applying it." })
         return false
       }
-      return applyRevertSession({ sync, sdk, toast, sessionID })
+      return applyRevertSession({ sync, sdk, toast, sessionID, confirmed: revertComposer.applied })
     }).then((applied) => setRevertApply(sessionID, applied ? undefined : { status: "failed", messageID }))
   }
 

@@ -81,6 +81,13 @@ export function createRevertComposer(input: { sync: Sync; sessionID: string; pro
       }
     },
     /**
+     * Call it once the revert was made permanent, before a redo waiting behind that: the undone prompt is no longer in the
+     * history then, so its text is the person's. The events that take the message out of the transcript can come later.
+     */
+    applied() {
+      undone.delete(input.sessionID)
+    },
+    /**
      * Call it once the composer is back with its text, before a key can reach it. Only a press made while a permission or a
      * question stood in for the composer has nothing held yet. Nothing could be typed since, so this is what it held.
      */
