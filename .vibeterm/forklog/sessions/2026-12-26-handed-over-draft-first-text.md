@@ -8,8 +8,8 @@
 - Repository: `vibeterm/opencode`
 - Integration branch: `dev-nowaker`
 - Development branch(es): `hold-early-enter`, then `hold-early-enter-on-startup-prompt`
-- Upstream base: `v1.19.6`; the first branch is cut from `dev-nowaker` at `e351c93275`, the second from `startup-prompt-sent` at `f71190c592`
-- Source result commit(s): `12a8e8efe5`, `a81fce162b`, `bcc632f89a`, `5d1815df06`, `618b101d72`, `f16c899d2f`, `24b05ec0e4`, `ef98571fa2`; before the move to `f71190c592`: `f3d221d636`, `48121287d9`, `b290a96ca9`, `b322e245a2`, `3909cb5615`, `4f4500d2cf`, `ca8403e204`
+- Upstream base: `v1.19.6`; the first branch is cut from `dev-nowaker` at `e351c93275`, the second from `startup-prompt-sent` at `f71190c592`, then moved to `ed794d2a3f`
+- Source result commit(s): `7272a87dfe`, `891356683f`, `caaa941cfc`, `342ca91e58`, `426e22f1e3`, `d931db2f3d`, `2663ebc944`, `8fd8f57a0d`; before the move to `ed794d2a3f`: `f3d221d636`, `48121287d9`, `b290a96ca9`, `b322e245a2`, `3909cb5615`, `4f4500d2cf`, `ca8403e204`
 - Forklog commit: this file's introducing commit
 
 ## User requests
@@ -51,6 +51,12 @@ TBD - no single user prompt. The work follows from a review finding of the coord
 - A start with `--prompt` opens no channel for a draft (`classify()` in `packages/tui/src/instant/index.ts`), so the two don't meet while OpenCode loads. `home-startup-prompt.test.tsx` makes them meet: on the home screen `--prompt` is sent and the draft stays with Vibeterm, in an existing session both stay in the box and wait for an Enter.
 - `awaitsCommit()` ends at the deadline through `expired`, not `finished`: the message that Vibeterm gave up is skipped for a handover that is `finished`.
 - Not tested: `holdCommand()` refuses an unconfirmed text before it remembers the command. No way was found to open the popup on a handed-over text without editing it.
+
+### On `ed794d2a3f` (2026-12-30)
+
+- Only `test/routes/home-startup-prompt.test.tsx` clashed; both sides had added tests and both stayed. No product code changed for it.
+- What an Enter during a send counts for (`enteredMeanwhile` in `component/prompt/index.tsx`) and the hold on an unconfirmed text don't meet: a draft is refused while a send runs, and an unconfirmed text starts none.
+- `dd044ee3a3`, desktop: types of `plugin`, `tui` and `opencode` clean; the whole of `packages/tui` 2434 passed, 1 skipped, 0 failed.
 
 ## Build and install
 
