@@ -6508,6 +6508,41 @@ const layer = Layer.effect(
                 releasing.delete(sessionID)
                 yield* events.publish(SessionPause.Event.Released, { sessionID, held: released })
               }
+              const observeTail = !isLastStep && (yield* plugin.list()).some((hooks) => hooks["experimental.chat.request.tail"])
+              const tail = observeTail ? modelMsgs.at(-1) : undefined
+              const resultIDs = tail?.role === "tool" ? new Set(tail.content.flatMap((part) =>
+                part.type === "tool-result" ? [part.toolCallId] : [],
+              )) : undefined
+              const priorWave = resultIDs?.size ? requestMessages.findLast(({ info, parts }) =>
+                info.role === "assistant" && info.parentID === lastUser.id &&
+                parts.some((part) => part.type === "tool" && resultIDs.has(part.callID)),
+              ) : undefined
+              const toolCallCount = priorWave?.parts.filter((part) => part.type === "tool" &&
+                resultIDs?.has(part.callID) && (part.state.status === "completed" || part.state.status === "error")).length ?? 0
+              const wave = priorWave && toolCallCount ? {
+                messageID: priorWave.info.id,
+                toolCallCount,
+                hasPublicText: priorWave.parts.some((part) =>
+                  part.type === "text" && !part.ignored && !part.synthetic && !!part.text.trim()),
+              } : undefined
+              const tailBudgetMs = 40
+              const tailStarted = observeTail ? performance.now() : 0
+              const tailText = !observeTail ? undefined : yield* plugin.trigger("experimental.chat.request.tail", {
+                sessionID,
+                parentSessionID: session.parentID,
+                agent: agent.name,
+                model: { providerID: model.providerID, modelID: model.id },
+                turnID: lastUser.id,
+                wave,
+              }, {} as { text?: string }).pipe(
+                // Snapshot the primitive only. The plugin never holds a reference to the model request.
+                Effect.map(({ text }) => typeof text === "string" && text.length <= 1024 ? text.trim() : undefined),
+                Effect.timeoutOrElse({ duration: tailBudgetMs, orElse: () => Effect.succeed(undefined) }),
+                Effect.catchCauseIf((cause) => !Cause.hasInterrupts(cause), () => Effect.succeed(undefined)),
+              )
+              const reminder = wave && tailText && performance.now() - tailStarted < tailBudgetMs
+                ? /^\[vibeterm\](?:\s|$)/.test(tailText) ? tailText : `[vibeterm] ${tailText}`
+                : undefined
               const result = yield* handle.process({
                 user,
                 agent,
@@ -6519,6 +6554,7 @@ const layer = Layer.effect(
                 system,
                 messages: [
                   ...modelMsgs,
+                  ...(reminder ? [{ role: "user" as const, content: reminder }] : []),
                   ...(isLastStep ? [{ role: "assistant" as const, content: MAX_STEPS_PROMPT }] : []),
                 ],
                 tools,

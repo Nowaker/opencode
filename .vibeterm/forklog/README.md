@@ -40,6 +40,7 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Active features
 
+- [A plugin can add a reminder to one chat request after tool results](./features/2026-12-31-chat-request-tail.md)
 - [A numbered question reference is one click target](./features/2026-12-30-indexed-question-links.md)
 - [A long prompt is priced by the model's own rates, and a fast one by fast rates](./features/2026-12-30-long-prompt-price.md)
 - [A note that lands in a turn's last step waits for the next turn](./features/2026-12-24-queued-notes-wait.md)

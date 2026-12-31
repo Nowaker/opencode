@@ -521,9 +521,11 @@ const layer = Layer.effect(
         const fn = hook[name] as any
         if (!fn) continue
         const invoke = async () => fn(input, output)
-        yield* OwnerQuiescence.promise(
+        // The tail observer has a request deadline and owns no workspace resources. A late callback
+        // must not keep owner quiescence held after the request has stopped waiting for it.
+        yield* (name === "experimental.chat.request.tail" ? Effect.promise(invoke) : OwnerQuiescence.promise(
           worktree === undefined ? invoke : () => snapshotWriters.runPromise(worktree, invoke),
-        ).pipe(Busy.track("plugin.hook", { detail: `${name} · ${pluginNames.get(hook) ?? "plugin"}` }))
+        )).pipe(Busy.track("plugin.hook", { detail: `${name} · ${pluginNames.get(hook) ?? "plugin"}` }))
       }
       return output
     })
