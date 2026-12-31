@@ -10717,6 +10717,9 @@ for (const [breaks, message, running] of [
   it.instance(`a request in which the provider ran a call is not sent again after ${breaks}, and its result stays`, () =>
     Effect.gen(function* () {
       yield* useServerConfig(providerCfg)
+      const plugin = yield* Plugin.Service
+      const trigger = spyOn(plugin, "trigger")
+      yield* Effect.addFinalizer(() => Effect.sync(() => trigger.mockRestore()))
       const prompt = yield* SessionPrompt.Service
       const sessions = yield* Session.Service
       const llm = yield* LLM.Service
@@ -10743,6 +10746,7 @@ for (const [breaks, message, running] of [
       const passing = clock.adjust("1 second").pipe(Effect.forever)
       const step = yield* awaitWithTimeout(Effect.raceFirst(Fiber.join(run), passing), "the turn never ended", "30 seconds")
       expect(requests).toHaveLength(1)
+      expect(trigger.mock.calls.filter(([name]) => name === "experimental.session.step.failed")).toEqual([])
       expect(yield* (yield* SessionPause.Service).get(chat.id)).toBeUndefined()
       expect(step.info.role === "assistant" && step.info.error).toMatchObject({
         data: { message: expect.stringContaining(message ?? "silent for 5m") },
