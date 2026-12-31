@@ -67,6 +67,7 @@ TBD - no single user prompt. The work follows from a review finding of the coord
 - `16221c3315`, desktop: types of `plugin`, `tui` and `opencode` clean; the whole of `packages/tui` 2444 passed, 1 skipped, 0 failed.
 - `a5675cf8e3` was read and cleared by the reviewer `ses_d63d4bd4cffe1wuhnRs1HsBQAu` named, with three follow-ups, which `97159689f2` does: the hold goes over to a text that a turned-down prompt was put above, the text is the draft it was once it is back in its own session, and Vibeterm gets its answer while a fork's own message is in the box.
 - `97159689f2`, desktop: types of `plugin`, `tui` and `opencode` clean; the whole of `packages/tui` 2451 passed, 1 skipped, 0 failed. Of its seven new tests six fail on the code before; the one for the two minutes in another session passes there too.
+- `cd933b8a8e` adds two small ones after the second review: the line in another session also says that there may be a newer text, and a fork's prompt that a permission had closed answers Vibeterm's final text again. Desktop: types of `plugin`, `tui` and `opencode` clean; the whole of `packages/tui` 2452 passed, 1 skipped, 0 failed.
 
 ## Build and install
 
