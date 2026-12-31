@@ -112,6 +112,7 @@ import {
   changedSessionOptions,
   promptOptionsRequest,
   readPromptOptions,
+  savedOptionValues,
   showsOptionsSummary,
   withEngineSessionRows,
 } from "./prompt-options"
@@ -597,7 +598,18 @@ export function Prompt(props: PromptProps) {
       optionsTimer = setTimeout(readSessionOptions, OPTIONS_READ_DELAY_MS)
     }),
   )
-  createEffect(on(() => autoSwitch.state.status?.revision, () => props.sessionID && readSessionOptions(), { defer: true }))
+  // An open session's options follow what is saved on its row and its auto-switch. Both arrive anew with every model
+  // step, mostly unchanged, and each read starts a worker (0.3 CPU-s, 2026-12-31): so their values are compared.
+  const savedOptions = createMemo(() =>
+    props.sessionID ? savedOptionValues(sync.session.get(props.sessionID)?.metadata) : undefined)
+  createEffect(on(savedOptions, () => props.sessionID && readSessionOptions(), { defer: true }))
+  const switchValues = createMemo<string | undefined>((last) => {
+    const status = autoSwitch.state.status
+    // No answer yet, or none this time: the options were read without it, or still hold.
+    if (!status) return last
+    return JSON.stringify([status.sessionID, status.revision, status.preference, status.enabled, status.returnPreference, status.returnEnabled])
+  })
+  createEffect(on(switchValues, (_, last) => last !== undefined && props.sessionID && readSessionOptions(), { defer: true }))
   const subtaskModels = createSubtaskModels({
     target: optionsTarget,
     // The other catalog says whether anything is picked, and now differs too.

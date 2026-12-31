@@ -168,6 +168,55 @@ test("session.updated rereads the owner's status", async () => {
   })
 })
 
+test("an open session asks for its options again only when something they depend on changed", async () => {
+  const server = { status: status() }
+  await withApp({ width: 100, autoSwitch: () => json(server.status) }, async (rig) => {
+    const reads = { count: 0 }
+    rig.api.sessionOptions.register({
+      read: async () => {
+        reads.count++
+        return { sessionID, rows: [] }
+      },
+    })
+    await rig.ready("second answer")
+    // The dialog shows when the owner's status has arrived; opening it asks once more.
+    await rig.press(CTRL_O)
+    await rig.until("the session row", () => switchRow(rig.frame()).includes("On · default"))
+    const session = rig.api.state.session.get(sessionID)!
+    const count = { updates: 0 }
+    const update = (vibeterm: Record<string, unknown>) => {
+      const info = { ...session, metadata: { vibeterm } }
+      rig.emit({ id: `evt_options_${++count.updates}`, type: "session.updated", properties: { sessionID, info } })
+    }
+    // `detail` is what the row says by then, which shows that the status asked for after the update was taken in.
+    const shows = async (vibeterm: Record<string, unknown>, detail: string, patch: Partial<AutoSwitchStatus>) => {
+      server.status = status(patch)
+      update(vibeterm)
+      await rig.until(detail, () => switchRow(rig.frame()).includes(detail))
+    }
+    const asked = async (text: string, before: number) => {
+      await rig.until(text, () => reads.count > before)
+      expect(reads.count).toBe(before + 1)
+    }
+
+    // What every model step does to the row, and what a turn does to the status, leave the options as they are.
+    const start = reads.count
+    await shows({ lastExecution: { at: 1 }, continuationOrder: { at: 1 } }, "busy", { reason: "busy" })
+    await shows({ lastExecution: { at: 2 }, continuationOrder: { at: 2 } }, "On · default", {})
+    await shows({ lastExecution: { at: 3 }, todoListVersion: 4 }, "busy", { reason: "busy" })
+    expect(reads.count).toBe(start)
+
+    update({ lastExecution: { at: 4 }, priority: { value: "low" } })
+    await asked("a saved priority to be read", start)
+    await shows({ lastExecution: { at: 5 }, priority: { value: "low" } }, "Off · by rule", { enabled: false, reason: "rule-off" })
+    await asked("a changed rule to be read", start + 1)
+    await shows({ priority: { value: "low" } }, "On · by rule", { enabled: true, reason: "rule-on", revision: 4 })
+    await asked("a saved auto-switch to be read", start + 2)
+    update({})
+    await asked("a removed priority to be read", start + 3)
+  })
+})
+
 const automatic = {
   returnPreference: "inherit",
   returnEnabled: true,
