@@ -605,30 +605,84 @@ it.instance("a Stop just after a subagent's wait was ended, before it hears of t
       { info: { parentID: input.messageID, error: { name: "MessageAbortedError" } } }])
   }), { git: true }, 30_000)
 
-it.instance("a subagent that waits in another engine is left to that one when it is unpaused here", () =>
+// A subagent whose turn waits in an engine that lives and is not this one: the parent process stands for it.
+const waitsElsewhere = Effect.fnUntraced(function* (ctx: Context) {
+  const sessionID = yield* child(ctx)
+  plugin.decide = () => ({ kind: "wait", until: Date.now() + HOUR, reason: REASON })
+  yield* ctx.llm.push(broken())
+  const input = ask(sessionID)
+  const turn = yield* ctx.prompt.prompt(input).pipe(Effect.forkChild)
+  const pause = yield* waits(ctx, sessionID)
+  yield* Fiber.interrupt(turn)
+  yield* ctx.prompt.cancel(sessionID)
+  for (const { info } of yield* ctx.sessions.messages({ sessionID }))
+    if (info.role === "assistant") yield* ctx.sessions.removeMessage({ sessionID, messageID: info.id })
+  yield* ctx.pauses.write(sessionID, { ...pause, waiter: { owner: "another", pid: process.ppid, host: hostname() } })
+  const counted = { runs: 0 }
+  runner.ready = Effect.sync(() => { counted.runs++ })
+  return { sessionID, input, pause, counted }
+})
+
+it.instance("a wait in another engine is made due by an unpause here, and stays until that engine takes it up", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const { sessionID, pause, counted } = yield* waitsElsewhere(ctx)
+    expect(yield* ctx.prompt.unpause({ sessionID, source: { kind: "tui" } })).toMatchObject({ changed: true })
+    const due = yield* ctx.pauses.get(sessionID)
+    expect(due).toMatchObject({ at: pause.at, source: pause.source, waiter: { owner: "another" } })
+    expect(due?.resumeAt).toBeLessThanOrEqual(Date.now())
+
+    // Prompts wait for that engine too, also one that asks to go on: a run here would take the same input up.
+    const prompts = [ask(sessionID, "more"), ask(sessionID, "go on", { unpause: true })]
+    for (const prompt of prompts) expect(yield* ctx.prompt.prompt(prompt)).toMatchObject({ info: { id: prompt.messageID } })
+    expect((yield* ctx.pauses.get(sessionID))?.held?.map(({ messageID }) => messageID)).toEqual(prompts.map(({ messageID }) => messageID))
+    expect(counted.runs).toBe(0)
+    expect(yield* steps(ctx.llm)).toHaveLength(1)
+  }), { git: true }, 30_000)
+
+it.instance("a Stop here just after an unpause here still ends a wait in another engine", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const { sessionID, input } = yield* waitsElsewhere(ctx)
+    yield* ctx.prompt.unpause({ sessionID, source: { kind: "tui" } })
+    yield* ctx.prompt.cancel(sessionID, { requester: "tui", endsTurn: true })
+    expect(yield* ctx.pauses.get(sessionID)).toBeUndefined()
+    expect(replies(yield* ctx.sessions.messages({ sessionID }))).toMatchObject([
+      { info: { parentID: input.messageID, ended: "cancel", error: { name: "MessageAbortedError" } } }])
+  }), { git: true }, 30_000)
+
+it.instance("a parent unpaused here keeps nothing of a subagent whose wait it took over in another engine", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const { sessionID, counted } = yield* waitsElsewhere(ctx)
+    yield* ctx.prompt.pause({ sessionID: ctx.sessionID, source: { kind: "tui" } })
+    expect(yield* ctx.pauses.get(sessionID)).toMatchObject({ root: ctx.sessionID, waiter: { owner: "another" } })
+    yield* ctx.prompt.unpause({ sessionID: ctx.sessionID, source: { kind: "tui" } })
+    expect(yield* ctx.pauses.get(sessionID)).toBeUndefined()
+    expect(counted.runs).toBe(0)
+    // Left behind, the input of that wait would get a request of its own before the next prompt here.
+    yield* ctx.llm.push(reply().text("the next answer").stop())
+    const next = ask(sessionID, "something else")
+    expect(replies([yield* ctx.prompt.prompt(next)])).toMatchObject([{ text: "the next answer", info: { parentID: next.messageID } }])
+    expect(yield* steps(ctx.llm)).toHaveLength(2)
+  }), { git: true }, 30_000)
+
+it.instance("a subagent that waits here takes its turn up within seconds once another engine made its wait due", () =>
   Effect.gen(function* () {
     const ctx = yield* setup()
     const sessionID = yield* child(ctx)
     plugin.decide = () => ({ kind: "wait", reason: REASON })
-    yield* ctx.llm.push(broken())
+    yield* ctx.llm.push(broken(), reply().text("done").stop())
     const turn = yield* ctx.prompt.prompt(ask(sessionID)).pipe(Effect.forkChild)
     const pause = yield* waits(ctx, sessionID)
-    yield* Fiber.interrupt(turn)
-    yield* ctx.prompt.cancel(sessionID)
-    // The parent process stands for the engine that waits: it lives, and is not this one.
-    yield* ctx.pauses.write(sessionID, { ...pause, waiter: { owner: "another", pid: process.ppid, host: hostname() } })
-    let runs = 0
-    runner.ready = Effect.sync(() => { runs++ })
-    yield* ctx.prompt.unpause({ sessionID, source: { kind: "tui" } })
+    // All that an unpause in another engine does here.
+    yield* ctx.pauses.write(sessionID, { ...pause, resumeAt: Date.now() })
+    expect(replies([yield* awaitWithTimeout(Fiber.join(turn), "the subagent never went on", "10 seconds")])).toMatchObject([{ text: "done" }])
     expect(yield* ctx.pauses.get(sessionID)).toBeUndefined()
-    expect(runs).toBe(0)
-    // Nor is what it released kept for a later prompt here.
-    yield* ctx.llm.push(reply().text("the next answer").stop())
-    const next = ask(sessionID, "something else")
-    expect(yield* ctx.prompt.prompt(next)).toMatchObject({ info: { parentID: next.messageID } })
+    expect(yield* steps(ctx.llm)).toHaveLength(2)
   }), { git: true }, 30_000)
 
-it.instance("a subagent that waits here goes on within seconds once another engine ends its wait", () =>
+it.instance("a subagent that waits here goes on within seconds once its pause is gone", () =>
   Effect.gen(function* () {
     const ctx = yield* setup()
     const sessionID = yield* child(ctx)
@@ -636,7 +690,6 @@ it.instance("a subagent that waits here goes on within seconds once another engi
     yield* ctx.llm.push(broken(), reply().text("done").stop())
     const turn = yield* ctx.prompt.prompt(ask(sessionID)).pipe(Effect.forkChild)
     yield* waits(ctx, sessionID)
-    // All that an unpause in another engine does here.
     yield* ctx.pauses.write(sessionID, undefined)
     expect(replies([yield* awaitWithTimeout(Fiber.join(turn), "the subagent never went on", "10 seconds")])).toMatchObject([{ text: "done" }])
     expect(yield* steps(ctx.llm)).toHaveLength(2)

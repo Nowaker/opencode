@@ -2473,7 +2473,8 @@ const layer = Layer.effect(
           }
           // Not before: a retry of a note that is stored under another ID stores nothing under this one.
           if (beside) yield* revert.keep(current, admittedInfo.id)
-          const cleared = input.noReply === true || waits ? undefined : yield* clearPromptPause(input, current, admittedInfo)
+          const left = input.noReply !== true && !waits && input.unpause === true && (yield* leavePromptToWaiter(input.sessionID))
+          const cleared = input.noReply === true || waits || left ? undefined : yield* clearPromptPause(input, current, admittedInfo)
           const pauseNotice =
             input.noReply === true &&
             MessageV2.isNotice(message) &&
@@ -2542,7 +2543,7 @@ const layer = Layer.effect(
             yield* sessions.updatePart(receipt.part)
           }
           // A pause gets it from the redo: an unpause that ran it now would end the undo.
-          const held = input.noReply !== true && !waits && heldWhilePaused(input) && (yield* hold(input.sessionID, message))
+          const held = input.noReply !== true && !waits && (left || heldWhilePaused(input)) && (yield* hold(input.sessionID, message))
           // Written here rather than after the commit, where a wait for the writer left an accepted prompt with no run
           // to show or stop. A new profile, a pause action or a held prompt has already updated the session's time.
           const permission = Object.entries(input.tools ?? {}).map(
@@ -3844,10 +3845,43 @@ const layer = Layer.effect(
       )
     })
 
+    /*
+     * A subagent that waits out a failed step in another engine goes on there: only that engine can answer its caller. An
+     * unpause here makes the wait due instead of ending it (`waitForUnpause` sees that within seconds). Until that engine
+     * takes the turn up, the pause holds every prompt, and a Stop here still ends the wait. Answers whether it is so.
+     */
+    const leaveToWaiter = Effect.fnUntraced(function* (input: Omit<UnpauseInput, "notice">) {
+      const elsewhere = (pause: SessionPause.Info | undefined) => pause?.waiter !== undefined && SessionPause.waitsOutFailure(pause) &&
+        !waiting.has(input.sessionID) && !ParkedChildRecovery.pauseEngineGone(pause.waiter, true)
+      if (!elsewhere(yield* pauses.get(input.sessionID))) return false
+      const selection = input.selection && { ...input.selection, agent: yield* effectivePrimaryAgent(input.selection) }
+      return yield* pauses.mutate(input, (pause) => Effect.gen(function* () {
+        const session = yield* sessions.requireExecutionHome(input.sessionID)
+        if (!pause || !elsewhere(pause) || session.time.archived !== undefined) return false
+        // Only a person ends an open undo, and that engine would wait for its end.
+        if (session.revert && !SessionPause.byPerson(sourceOf(input.source)) && hasPauseExpectation(input))
+          return yield* new SessionPause.ChangedError({ sessionID: input.sessionID })
+        yield* revert.cleanup(session)
+        const messageID = pause.error?.retryMessageID
+        if (selection && messageID) {
+          const asked = yield* MessageV2.get({ sessionID: input.sessionID, messageID }).pipe(
+            Effect.provideService(Database.Service, database), Effect.option)
+          if (Option.isSome(asked) && asked.value.info.role === "user") yield* applyResumeSelection(asked.value.info, selection, true)
+        }
+        const now = Date.now()
+        if (pause.resumeAt === undefined || pause.resumeAt > now) yield* pauses.write(input.sessionID, { ...pause, resumeAt: now })
+        return true
+      }))
+    })
+
     // Nothing lifts a final recovery pause, so a prompt held there would never run and its sender never hear.
     const refuseFinal = (pause: SessionPause.Info | undefined) => pause && ParkedChildRecovery.isFinal(pause)
       ? Effect.fail(new AdmissionRejected({ message: pause.reason ?? "Relaunch the subagent." }))
       : Effect.void
+
+    const leavePromptToWaiter = (sessionID: SessionID) =>
+      leaveToWaiter({ sessionID, source: { kind: "api", client: "prompt" } }).pipe(
+        Effect.catchTag("PauseChangedError", () => Effect.succeed(false)))
 
     const clearPromptPause = Effect.fnUntraced(function* (input: PromptInput, session: Session.Info, message: SessionV1.User) {
       const pause = yield* pauses.get(input.sessionID)
@@ -4121,6 +4155,8 @@ const layer = Layer.effect(
         reopening.has(sessionID) || (!runs.has(sessionID) && (!over || (yield* awaitsReceipt(sessionID))))
       const run = runs.get(sessionID)
       if (left) {
+        // The input is that engine's to send. Kept here, it would come before a later prompt.
+        if (pause.waiter && !waiting.has(sessionID) && releasedInput.get(sessionID) === pause.error?.retryMessageID) releasedInput.delete(sessionID)
         if (start) yield* leaveStart(start)
         return yield* dropTakingUp(sessionID, pause)
       }
@@ -4331,13 +4367,19 @@ const layer = Layer.effect(
     }, handingOver, (work, input) => input.selection ? expectingRun(input.sessionID, work) : work, Effect.uninterruptible)
 
     const liftPause = Effect.fnUntraced(function* (request: UnpauseInput, start: Starting) {
-      const { input, guarded, current } = yield* Effect.gen(function* () {
+      const lifted = yield* Effect.gen(function* () {
         yield* retireUnsendable(request.sessionID)
         // The TUI sends its current model with every unpause; a linked turn stays on the route its parent chose.
         const input = request.selection && (yield* storedLinkedTurn(request.sessionID)) ? { ...request, selection: undefined } : request
+        if (yield* leaveToWaiter(input)) return undefined
         const guarded = hasPauseExpectation(input) ? yield* releaseGuarded(input, start) : undefined
         return { input, guarded, current: guarded ? guarded.pause : yield* release(input, start) }
       }).pipe(orLeave(() => [start]))
+      if (!lifted) {
+        yield* leaveStart(start)
+        return { sessionID: request.sessionID, changed: true, deferred: 0 }
+      }
+      const { input, guarded, current } = lifted
       if (!current) {
         lifts(start, undefined)
         return yield* Effect.gen(function* () {
@@ -4722,10 +4764,17 @@ const layer = Layer.effect(
       waiting.set(sessionID, registered)
       // A different process cannot signal this waiter. A guarded release publishes the clear only with this child's
       // execution claim, including when the child inherits the pause from its parent.
+      let { resumeAt } = pause
       const cleared = Effect.gen(function* () {
         while (true) {
           const current = yield* pauses.get(sessionID)
           if (!current || ParkedChildRecovery.isFinal(current)) return
+          // Another engine made the wait due for this one to end (`leaveToWaiter`).
+          if (SessionPause.waitsOutFailure(current) && current.resumeAt !== undefined && current.resumeAt !== resumeAt) {
+            resumeAt = current.resumeAt
+            yield* stopTimer(sessionID)
+            yield* startWait(sessionID, current, resumeAt)
+          }
           // Such a wait can take hours, so it reads less often. Whoever ended it takes a while to be told of here, though: a
           // Stop or a prompt in that engine would not reach this run meanwhile.
           yield* Effect.sleep(SessionPause.waitsOutFailure(current) ? "5 seconds" : "2 seconds")
@@ -5128,6 +5177,7 @@ const layer = Layer.effect(
           yield* refuseFinal(pause)
           if (pause && heldWhilePaused(input) && !liftedByRoute(owner, pause, info)) return { held: true } as const
           yield* SessionArchive.admit(sessions, input)
+          if (input.unpause === true && (yield* leavePromptToWaiter(input.sessionID))) return { held: true } as const
           const cleared = yield* clearPromptPause(input, owner, info)
           return { held: false, cleared } as const
         })).pipe(Effect.catchTag("SqlError", Effect.die)))
