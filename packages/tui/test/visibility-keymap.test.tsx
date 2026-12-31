@@ -96,7 +96,7 @@ test.each([
     expect(rig.ran).toEqual(["session.transcript_filter", "prompt.paste.raw"])
     expect(rig.hints()).toEqual(
       new Map([
-        ["session.transcript_filter", "ctrl+x f"],
+        ["session.transcript_filter", "^x f"],
         ["session.toggle.machine_messages", undefined],
         ["session.toggle.actions", undefined],
         ["session.toggle.thinking", undefined],
@@ -119,7 +119,7 @@ test.each([
     expect(rig.editor.plainText).toBe("v")
     expect(rig.hints()).toEqual(
       new Map([
-        ["session.transcript_filter", `ctrl+x f, ${prefix} f`],
+        ["session.transcript_filter", `^x f, ${prefix} f`],
         ["session.toggle.machine_messages", `${prefix} v`],
         ["session.toggle.actions", `${prefix} t`],
         ["session.toggle.thinking", `${prefix} r`],

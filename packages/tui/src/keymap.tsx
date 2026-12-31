@@ -17,6 +17,7 @@ import { createMemo, type Accessor } from "solid-js"
 import { useTuiConfig } from "./config"
 import { TuiKeybind } from "./config/keybind"
 import { gotoLineEdge } from "./util/line-edge"
+import { drawShortcut } from "./util/shortcut-signs"
 import { discardLine, type LineDiscard } from "./util/line-discard"
 import type { InstantKeys } from "./instant/keys"
 
@@ -271,11 +272,11 @@ function formatOptions(config: FormatConfig) {
 }
 
 export function formatKeySequence(parts: Parameters<typeof formatKeySequenceExtra>[0], config: FormatConfig) {
-  return formatKeySequenceExtra(parts, formatOptions(config))
+  return drawShortcut(formatKeySequenceExtra(parts, formatOptions(config)))
 }
 
 export function formatKeyBindings(bindings: Parameters<typeof formatCommandBindingsExtra>[0], config: FormatConfig) {
-  return formatCommandBindingsExtra(bindings, formatOptions(config))
+  return drawShortcut(formatCommandBindingsExtra(bindings, formatOptions(config)))
 }
 
 function visibilityLeaderKey(keymap: OpenTuiKeymap, config: ResolvedKeymapConfig) {

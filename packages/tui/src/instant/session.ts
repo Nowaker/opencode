@@ -9,6 +9,7 @@ import { InstantEditor } from "./editor"
 import { InstantFrame } from "./frame"
 import { InstantKeys } from "./keys"
 import type { StartupDraft } from "./startup-draft"
+import { drawShortcut } from "../util/shortcut-signs"
 
 // The instant startup prompt's state and input handling, without any process
 // I/O, so the same code runs in the worker thread that serves the prompt while
@@ -116,8 +117,12 @@ export function create(init: Init, state?: State, host: Host = {}) {
   const selected = () => (init.session?.entry?.agent ? init.session.entry : init.entry)
   const selection = () => InstantCache.selection(selected())
 
+  // Drawn here too: the last run's cache can still hold the words.
   const shortcuts = () => {
-    if (init.cache?.shortcuts) return init.cache.shortcuts
+    const { agents, commands } = init.cache?.shortcuts ?? configuredShortcuts()
+    return { agents: drawShortcut(agents), commands: drawShortcut(commands) }
+  }
+  const configuredShortcuts = () => {
     const first = (name: string, fallback: string) => {
       const value = init.config.keybinds[name]
       return typeof value === "string" && value !== "none" ? value.split(",")[0].trim() : fallback
@@ -128,7 +133,7 @@ export function create(init: Init, state?: State, host: Host = {}) {
   const optionsKey = () => {
     const value = init.config.keybinds.prompt_options
     if (value === "none") return undefined
-    return typeof value === "string" ? value.split(",")[0].trim() : "ctrl+o"
+    return drawShortcut(typeof value === "string" ? value.split(",")[0].trim() : "ctrl+o")
   }
 
   // The renderer asks for a frame on every spinner tick; the grid is rebuilt

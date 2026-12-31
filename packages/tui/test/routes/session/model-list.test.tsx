@@ -565,8 +565,8 @@ test("Select model: the actions below the list keep whole words and a space befo
     return lines.slice(lines.findIndex((line) => line.startsWith("Connect"))).slice(0, 3)
   }
   for (const [width, expected] of [
-    [60, ["Connect provider ctrl+a", "Favorite ctrl+f", "Cybersec: inherit ctrl+o"]],
-    [120, [expect.stringMatching(/^Connect provider ctrl\+a  Favorite ctrl\+f {3,}Cybersec: inherit ctrl\+o$/), "", ""]],
+    [60, ["Connect provider ^a", "Favorite ^f", "Cybersec: inherit ^o"]],
+    [120, [expect.stringMatching(/^Connect provider \^a  Favorite \^f {3,}Cybersec: inherit \^o$/), "", ""]],
   ] as const)
     await withApp({ width, height: 60, providers, cybersecPreservation }, async (rig) => {
       await open(rig, MAIN)
