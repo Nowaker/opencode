@@ -355,6 +355,15 @@ export function promise<A>(work: () => PromiseLike<A>): Effect.Effect<A> {
  * logged when its work is still running at that point.
  */
 export function toolCall<A>(work: () => PromiseLike<A>, label: string): Effect.Effect<A> {
+  return releasable(work, "owner admission released for a tool call still running after it was ended", { call: label })
+}
+
+/** A plugin hook that is waited for only up to a limit, or until the turn is stopped. Its admission ends like a tool call's. */
+export function limitedHook<A>(work: () => PromiseLike<A>, label: string): Effect.Effect<A> {
+  return releasable(work, "owner admission released for a plugin hook that may still be running", { hook: label })
+}
+
+function releasable<A>(work: () => PromiseLike<A>, warning: string, details: Record<string, string>): Effect.Effect<A> {
   return afterExclusive(() =>
     Effect.gen(function* () {
       const admission = enter(false, yield* Subject)
@@ -373,9 +382,7 @@ export function toolCall<A>(work: () => PromiseLike<A>, label: string): Effect.E
           Effect.suspend(() => {
             if (state.settled) return Effect.void
             release()
-            return Effect.logWarning("owner admission released for a tool call still running after it was ended", {
-              call: label,
-            })
+            return Effect.logWarning(warning, details)
           }),
         ),
       )
