@@ -132,7 +132,7 @@ import type { InstantKeys } from "../../instant/keys"
 import { InstantCache } from "../../instant/cache"
 import { InstantRecord } from "../../instant/record"
 import { awaitsCommit, sameDraft, watchStartupDraft, type StartupDraft, type Transfer } from "../../instant/startup-draft"
-import type { InstantSession } from "../../instant/session"
+import { InstantSession } from "../../instant/session"
 import { createPromptProfile } from "../../plugin/prompt-profile"
 import { copyText, onClick } from "../../ui/click"
 import { usePromptRef } from "../../context/prompt"
@@ -3168,6 +3168,9 @@ export function Prompt(props: PromptProps) {
   const [edits, setEdits] = createSignal(0)
   // The command the instant screen queued, and the edit count of the text it came with.
   const [startupAction, setStartupAction] = createSignal<{ command: string; edits: number }>()
+  // What the row under the prompt says of the start: why an Enter was not taken, or that a command still waits.
+  const startupLine = (): StartupNotice | { type: "waiting" } | undefined =>
+    startupNotice() ?? (startupAction() ? { type: "waiting" } : undefined)
   const [startupSubmission, setStartupSubmission] = createSignal<number>()
   // The Enter the text of this prompt was taken over with.
   let startupTaken: InstantSession.Queued | undefined
@@ -3627,8 +3630,9 @@ export function Prompt(props: PromptProps) {
     onCleanup(() => clearTimeout(timer))
   })
 
+  const startupCalm = () => ["queued", "reading", "waiting"].includes(startupLine()?.type ?? "")
   const startupNoticeView = () => (
-    <Show when={startupNotice()}>
+    <Show when={startupLine()}>
       {(notice) => (
         <Show
           when={notice().type === "queued" || notice().type === "reading"}
@@ -3637,7 +3641,7 @@ export function Prompt(props: PromptProps) {
               title="Startup"
               text={TuiLayout.StartupNotice[notice().type]}
               short={TuiLayout.startupNoticeShort(TuiLayout.StartupNotice[notice().type])}
-              fg={theme.error}
+              fg={notice().type === "waiting" ? theme.text : theme.error}
             />
           }
         >
@@ -3803,14 +3807,16 @@ export function Prompt(props: PromptProps) {
   createEffect(() => {
     const action = startupAction()
     if (!action) return
+    // A switch of what is shown waits for nothing: pressed again meanwhile, it would be undone by the first one later.
+    const view = InstantSession.switchesView(action.command)
     const notice = startupNotice()?.type
-    if (notice === "queued" || notice === "reading" || startupSubmission() !== undefined) return
+    if (!view && (notice === "queued" || notice === "reading" || startupSubmission() !== undefined)) return
     const failed = props.sessionID && sync.data.history_error[props.sessionID] !== undefined
     if (failed || action.edits !== edits() || dialog.stack.length > 0 || disabled()) return void setStartupAction(undefined)
     if (!sync.ready || !local.model.ready) return
-    if (props.sessionID && !sync.data.message[props.sessionID]) return
+    if (!view && props.sessionID && !sync.data.message[props.sessionID]) return
     // An open dialog would refuse what was typed last in Vibeterm. Nothing tells when that has been answered.
-    if (awaitsCommit(startupTransfer)) {
+    if (!view && awaitsCommit(startupTransfer)) {
       const timer = setTimeout(() => setStartupAction((current) => current && { ...current }), STARTUP_ANSWER_CHECK_MS)
       return onCleanup(() => clearTimeout(timer))
     }
@@ -4432,12 +4438,12 @@ export function Prompt(props: PromptProps) {
                 {admissionNotice()}
               </box>
             </Match>
-            <Match when={!props.sessionID && startupNotice()}>
+            <Match when={!props.sessionID && startupLine()}>
               {/* A refused Enter keeps the cells its short form needs; the hints beside it give way. */}
               <box
                 flexDirection="row"
                 flexShrink={1}
-                minWidth={startupNotice()?.type === "queued" || startupNotice()?.type === "reading" ? undefined : TuiLayout.startupNoticeShort(TuiLayout.StartupNotice.interrupted).length}
+                minWidth={startupCalm() ? undefined : TuiLayout.startupNoticeShort(TuiLayout.StartupNotice.interrupted).length}
                 marginLeft={TuiLayout.Prompt.statusInset}
               >
                 {startupNoticeView()}
@@ -4530,12 +4536,12 @@ export function Prompt(props: PromptProps) {
               paddingLeft={TuiLayout.Prompt.statusGap}
               flexDirection="row"
               flexShrink={0}
-              maxWidth={props.sessionID && startupNotice() ? "100%" : undefined}
+              maxWidth={props.sessionID && startupLine() ? "100%" : undefined}
             >
-              <Show when={props.sessionID && startupNotice()}>{startupNoticeView()}</Show>
+              <Show when={props.sessionID && startupLine()}>{startupNoticeView()}</Show>
               <Show
                 when={
-                  !(props.sessionID && startupNotice()) && editorContextLabelState() !== "none"
+                  !(props.sessionID && startupLine()) && editorContextLabelState() !== "none"
                     ? editorFileLabelDisplay()
                     : undefined
                 }
@@ -4545,7 +4551,7 @@ export function Prompt(props: PromptProps) {
                 )}
               </Show>
               <Switch>
-                <Match when={props.sessionID && startupNotice()}>{null}</Match>
+                <Match when={props.sessionID && startupLine()}>{null}</Match>
                 <Match when={store.mode === "normal"}>
                   <Switch>
                     <Match when={usage()}>
@@ -4587,7 +4593,7 @@ export function Prompt(props: PromptProps) {
           </Show>
         </box>
         {/* The retry error takes the whole row above, and what became of an Enter must not wait for it to end. */}
-        <Show when={props.sessionID && startupNotice() && status().type === "retry"}>
+        <Show when={props.sessionID && startupLine() && status().type === "retry"}>
           <box flexDirection="row" flexShrink={0} marginLeft={TuiLayout.Prompt.statusInset}>
             {startupNoticeView()}
           </box>

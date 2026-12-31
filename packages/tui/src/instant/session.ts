@@ -485,6 +485,8 @@ const SESSION_COMMANDS = new Set([
   "session.toggle.turn_time",
   "session.transcript_filter",
 ])
+// Those of them that switch what is shown, and open nothing.
+export const switchesView = (command: string) => command.endsWith(".toggle") || command.startsWith("session.toggle.")
 const NOT_RUN_MS = 3_000
 
 export type Session = ReturnType<typeof create>

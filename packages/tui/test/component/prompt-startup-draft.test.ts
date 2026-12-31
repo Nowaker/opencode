@@ -463,6 +463,7 @@ test.each([
 test.each([true, false])("a command from the instant screen waits for the final text of a handed-over draft, then opens (with its Enter: %p)", async (submit) => {
   await handedOver({ draft: drafted("an older text"), instant: true, action: "model.list" }, async (rig, commit) => {
     for (let turns = 0; turns < 20; turns++) await rig.advance(250)
+    await shows(rig, TuiLayout.StartupNotice.waiting)
     expect(await rig.show()).not.toContain("Select model")
     const text = "an older text, finished"
     expect(await commit(submit, { text, caret: text.length })).toBe("accepted")
@@ -472,6 +473,18 @@ test.each([true, false])("a command from the instant screen waits for the final 
     expect([rig.api.prompt.read().input, rig.prompts.length]).toEqual(submit ? ["", 1] : [text, 0])
     rig.input.pressKey(ESCAPE)
     await hides(rig, "Select model")
+  })
+})
+
+test("a switch from the instant screen waits neither for the final text of a handed-over draft nor for the history", async () => {
+  await handedOver({ draft: drafted("an older text"), instant: true, hydrate: true, action: "session.toggle.timestamps" }, async (rig, commit) => {
+    const history = await rig.history()
+    await reaches(rig, "the switch", () => rig.api.kv.get("timestamps") === "show")
+    expect(await rig.show()).not.toContain(TuiLayout.StartupNotice.waiting)
+    await history.answer(Response.json([]))
+    expect(await commit(false)).toBe("accepted")
+    for (let turns = 0; turns < 20; turns++) await rig.advance(250)
+    expect(rig.api.kv.get<string>("timestamps")).toBe("show")
   })
 })
 
