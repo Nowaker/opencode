@@ -33,7 +33,8 @@ Assigned by the forks coordinator (`ses_d63d4bd4cffe1wuhnRs1HsBQAu`, 2026-12-31 
 | Commit | Workday | Change | Stable seam |
 |---|---|---|---|
 | `ec3149d90b` | 2026-12-31 | see the release note | `nobodyTyped` in `packages/opencode/src/session/sender.ts`; `waits` in `createUserMessage`, `admit` and `retryMoved`, and `answerKept`, in `prompt.ts`; `closed` of `unrevert` and `keep` in `revert.ts`; `unrevert` and `summarize` in `handlers/session.ts`; "input nobody typed while an undo is open" in `prompt.test.ts` |
-| the commit that adds this row | 2026-12-31 | after the review: input that arrives while the undo is still putting files back leaves it open too; `vibeterm carry-on` counts as a machine | `keptOnly` and the start of `runLoop` in `prompt.ts`; `packages/tui/src/util/content-class/deliveries.ts`, again the byte copy; "... while the undo is still at work ..." in `prompt.test.ts` |
+| `179a40550a` | 2026-12-31 | after the review: input that arrives while the undo is still putting files back leaves it open too; `vibeterm carry-on` counts as a machine | `keptOnly` and the start of `runLoop` in `prompt.ts`; `packages/tui/src/util/content-class/deliveries.ts`, again the byte copy; "... while the undo is still at work ..." in `prompt.test.ts` |
+| the commit that adds this row | 2026-12-31 | an undo that takes back what a run was asked for, before that run begins, no longer deletes the undone turn; found by `ses_d3a0adb81ffeHTKcNzq6lvIRc6` | `keptOnly` in `prompt.ts`; "an undo that ... loses no message" and "an undo in a paused session ..." in `prompt.test.ts` |
 
 ## Verification
 
@@ -47,6 +48,7 @@ Assigned by the forks coordinator (`ses_d63d4bd4cffe1wuhnRs1HsBQAu`, 2026-12-31 
 - Complete GitHub run on `ec3149d90b`, nothing red beyond the 31 known files: https://github.com/Nowaker/opencode/actions/runs/52892583266
 - The cases for an undo still at work and for carry-on fail on `ec3149d90b` and pass three times with the repair; a person's prompt in the same moment ends the undo with and without it.
 - `revert-compact.test.ts` 81, `task.test.ts` 24 and `test/background` 43 pass whole.
+- An undo right behind a redo, in two ways: on `179a40550a` and `0e35059fd7` the undo reported success, and then the session was empty. The five new cases fail there and pass three times with the repair.
 
 ## Next step
 
@@ -54,6 +56,8 @@ Assigned by the forks coordinator (`ses_d63d4bd4cffe1wuhnRs1HsBQAu`, 2026-12-31 
 
 ## Current maintenance notes
 
+- Between the moment a run is asked for and its start the session is not busy, so an undo goes through. The same holds in a paused session for all that the pause holds. The run then found an open undo and ended it, which deleted the undone turn with the input in it. Now it leaves the undo open and starts no turn; after the next redo that input waits for the next prompt.
+- By reading, the other places that ask whether a session is busy need nothing: a second redo, "Apply revert", the removal of a message, `/cut` and Stop delete nothing that a run right behind a redo still needs. A subagent's session still ends its undo there, since its parent waits for an answer.
 - A new way to store input goes through `createUserMessage`, or it has to ask `nobodyTyped` itself.
 - Known limits: a machine's message with a file attached counts as a person's, and a person who quotes OMO's marker in `opencode run`, an editor or the web app counts as a machine and gets no answer until the next prompt. A caller that goes away between the end of a redo and `answerKept` leaves the message for the next prompt. The web app's redo doesn't know `kept`.
 - Also: an unpause of a session whose turn a pause had cut still ends an open undo, whoever sends it. If OpenCode is killed between the end of a redo and the turn it starts, the message stays stored and is read with the next prompt.
