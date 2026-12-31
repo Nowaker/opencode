@@ -54,15 +54,17 @@ const deferredCall = {
 
 function whilePaused(
   body: (rig: PromptRig) => Promise<void>,
-  options: { width: number; height?: number; reason?: string; deferred?: boolean; copied?: string[] },
+  options: { width: number; height?: number; reason?: string; deferred?: boolean; copied?: string[]; client?: string },
 ) {
-  const paused = { at: 1, mode: "soft", state: "paused", source: { kind: "api" }, reason: options.reason ?? reason }
+  const source = { kind: "api", ...(options.client && { client: options.client }) }
+  const paused = { at: 1, mode: "soft", state: "paused", source, reason: options.reason ?? reason }
   return withPrompt(body, {
     width: options.width,
     height: options.height,
     clipboard: { write: async (text) => void options.copied?.push(text) },
     fetch: async (url) => {
       if (url.pathname === "/session/status") return json({ [sessionID]: { type: "idle", paused } })
+      if (url.pathname === `/session/${sessionID}/abort`) return json(true)
       if (url.pathname === `/session/${sessionID}/unpause`) return json({ sessionID, changed: true, deferred: 0 })
       if (options.deferred && url.pathname === `/session/${sessionID}/message` && url.searchParams.has("limit"))
         return json([asked, deferredCall])
@@ -87,6 +89,26 @@ const clickOn = (rig: PromptRig, text: string) => {
   return rig.click(x + 1, rowOf(rig.frame()))
 }
 const unpauses = (rig: PromptRig) => rig.paths.filter((path) => path.endsWith("/unpause")).length
+
+for (const [name, client, stops] of [
+  ["stops a session that waits to try a failed step again", "step_failed", 1],
+  ["does nothing in a session paused for another reason", "vibeterm", 0],
+] as const) {
+  test(`Esc twice ${name}`, async () => {
+    await whilePaused(
+      async (rig) => {
+        await rig.settle()
+        await rig.press("\x1b")
+        await rig.press("\x1b")
+        // Sent after the two, so a stop of theirs has arrived before it.
+        await clickOn(rig, button)
+        await wait(() => unpauses(rig) > 0)
+        expect(rig.paths.filter((path) => path.endsWith("/abort"))).toHaveLength(stops)
+      },
+      { width: 240, client },
+    )
+  })
+}
 
 /*
  * 2026-12-23: Damian clicked the reason of a paused session to read it, and the click unpaused the session: the whole

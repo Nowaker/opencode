@@ -781,7 +781,7 @@ export type SessionPauseHeld = {
 }
 
 export type SessionPauseRefusal = {
-  code: "no_routable_account" | "loaner_tier_unavailable"
+  code: "no_routable_account" | "loaner_tier_unavailable" | "step_failed"
   message: string
   incident_id?: string
   request_id?: string
@@ -803,6 +803,7 @@ export type SessionPause = {
   reason?: string
   until?: number
   stoppedAt?: number
+  resumeAt?: number
   cutTurn?: boolean
   root?: string
   replaced?: {

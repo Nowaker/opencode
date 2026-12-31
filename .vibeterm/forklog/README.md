@@ -40,6 +40,7 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Active features
 
+- [A session carries on by itself after a failed step](./features/2026-12-26-failed-step-carries-on.md)
 - [A long prompt is priced by the model's own rates, and a fast one by fast rates](./features/2026-12-30-long-prompt-price.md)
 - [A note that lands in a turn's last step waits for the next turn](./features/2026-12-24-queued-notes-wait.md)
 - [What runs in the background is listed above the prompt](./features/2026-12-24-background-section.md)

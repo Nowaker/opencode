@@ -449,6 +449,35 @@ A refusal prevents only that: the prompt is not stored, and no turn starts. It u
 
 Any other error a `chat.message` hook throws also keeps the prompt from being stored, but it is reported as an unexpected server error.
 
+### Failed steps
+
+Decide what becomes of a step that failed for good, instead of ending the turn with its error:
+
+```ts title=".opencode/plugins/carry-on.ts"
+import type { Plugin } from "@opencode-ai/plugin"
+
+export const CarryOnPlugin: Plugin = async () => {
+  return {
+    "experimental.session.step.failed": async (input, output) => {
+      const data = input.error.data as { statusCode?: number } | undefined
+      if (data?.statusCode !== 503) return
+      output.decision = {
+        kind: "wait",
+        until: Date.now() + 60_000,
+        reason: "The provider is down. Next try in a minute.",
+      }
+    },
+  }
+}
+```
+
+The `experimental.session.step.failed` hook runs once opencode's own retries are used up, before the error is stored or published. Without a decision the turn ends with the error. `input` names the session, the user message, the route the step ran on, the error, whether the step called a tool, and when the newest step that did not break off was over. The plugin has 15 seconds to answer.
+
+- `wait` pauses the session and tries the step again at `until`, in epoch milliseconds, or once somebody unpauses it when `until` is absent. Stopping the session ends the wait.
+- `reroute` goes on at once with another `model` or `variant`, which the message and the session then name. It is limited to four in a row and not possible while an automatic switch moved the step.
+
+`reason` is shown in the conversation. A step that called a tool is kept, and the turn goes on from its results.
+
 ### Compaction hooks
 
 Customize the context included when a session is compacted:

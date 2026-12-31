@@ -1,0 +1,667 @@
+import type { StepFailure, StepFailureDecision } from "@opencode-ai/plugin"
+import { SessionV1 } from "@opencode-ai/core/v1/session"
+import { Database } from "@opencode-ai/core/database/database"
+import { LayerNode } from "@opencode-ai/core/effect/layer-node"
+import { SessionProjector } from "@opencode-ai/core/session/projector"
+import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
+import { FSUtil } from "@opencode-ai/core/fs-util"
+import { ProviderV2 } from "@opencode-ai/core/provider"
+import { ModelV2 } from "@opencode-ai/core/model"
+import { DatabaseTransaction } from "@opencode-ai/core/database/transaction"
+import { Database as Sqlite } from "bun:sqlite"
+import { beforeEach, expect } from "bun:test"
+import { Deferred, Effect, Fiber, Layer } from "effect"
+import { hostname } from "os"
+import path from "path"
+import { GlobalBus, type GlobalEvent } from "@/bus/global"
+import { Config } from "@/config/config"
+import { EventV2Bridge } from "@/event-v2-bridge"
+import { RuntimeFlags } from "@/effect/runtime-flags"
+import { BackgroundJob } from "@/background/job"
+import { Session } from "@/session/session"
+import { ShellAdoption } from "@/tool/shell/adoption"
+import { LiveEvents } from "../../src/session/live-events"
+import { Plugin } from "../../src/plugin"
+import { SessionPause } from "../../src/session/pause"
+import { SessionPrompt } from "../../src/session/prompt"
+import { MessageID, SessionID } from "../../src/session/schema"
+import { SessionRunState } from "../../src/session/run-state"
+import { SessionStatus } from "../../src/session/status"
+import { SessionSummary } from "../../src/session/summary"
+import { TestInstance, tmpdirScoped } from "../fixture/fixture"
+import { awaitWithTimeout, pollWithTimeout, testEffect } from "../lib/effect"
+import { httpError, reply, TestLLMServer } from "../lib/llm-server"
+
+// The plugin under test: `decide` answers for it, once `ready` lets it, and `asked` keeps what opencode told it.
+const plugin: {
+  decide: (failure: StepFailure) => StepFailureDecision | undefined
+  ready: Effect.Effect<void>
+  after: Effect.Effect<void>
+  /** Runs before every message opencode stores, its own notices too. */
+  message: Effect.Effect<void>
+  asked: StepFailure[]
+} = {
+  decide: () => undefined,
+  message: Effect.void,
+  ready: Effect.void,
+  after: Effect.void,
+  asked: [],
+}
+// Runs between a run being asked for and its runner being there.
+const runner: { ready: Effect.Effect<void> } = { ready: Effect.void }
+beforeEach(() => {
+  runner.ready = Effect.void
+  release.ready = Effect.void
+  release.look = Effect.void
+  plugin.decide = () => undefined
+  plugin.ready = Effect.void
+  plugin.after = Effect.void
+  plugin.message = Effect.void
+  plugin.asked = []
+})
+const decidingPlugin = LayerNode.make({
+  service: Plugin.Service,
+  layer: Layer.effect(
+    Plugin.Service,
+    Effect.gen(function* () {
+      const real = yield* Plugin.Service
+      return Plugin.Service.of({
+        ...real,
+        trigger: (name, input, output) =>
+          name !== "experimental.session.step.failed"
+            ? Effect.suspend(() => (name === "chat.message" ? plugin.message : Effect.void)).pipe(Effect.andThen(real.trigger(name, input, output)))
+            : Effect.gen(function* () {
+                const failure = input as StepFailure
+                plugin.asked.push(failure)
+                yield* plugin.ready
+                const decision = plugin.decide(failure)
+                Object.assign(output as object, decision && { decision })
+                yield* plugin.after
+                return output
+              }),
+      })
+    }),
+  ).pipe(Layer.provide(Plugin.node.implementation as Layer.Layer<Plugin.Service>)),
+  deps: [EventV2Bridge.node, Config.node, RuntimeFlags.node, Session.node, LiveEvents.node, SessionStatus.node, Database.node],
+})
+
+// `ready` runs between the end of a session's pause and the release of whoever waits in it, `look` once, as a pause is
+// read next: set as a run is asked for, that is the run's own first look, before it has a step.
+const release: { ready: Effect.Effect<void>; look: Effect.Effect<void> } = { ready: Effect.void, look: Effect.void }
+const gatedPause = LayerNode.make({
+  service: SessionPause.Service,
+  layer: Layer.effect(SessionPause.Service, Effect.map(SessionPause.Service, (real) => SessionPause.Service.of({
+    ...real,
+    get: (sessionID) => Effect.suspend(() => {
+      const { look } = release
+      release.look = Effect.void
+      return look
+    }).pipe(Effect.andThen(real.get(sessionID))),
+    inherited: (...args) => Effect.suspend(() => release.ready).pipe(Effect.andThen(real.inherited(...args))),
+  }))).pipe(Layer.provide(SessionPause.node.implementation as Layer.Layer<SessionPause.Service>)),
+  deps: [Session.node, SessionStatus.node, LiveEvents.node, EventV2Bridge.node, Database.node],
+})
+
+const gatedRunState = LayerNode.make({
+  service: SessionRunState.Service,
+  layer: Layer.effect(SessionRunState.Service, Effect.map(SessionRunState.Service, (real) => SessionRunState.Service.of({
+    ...real,
+    ensureRunning: (...args) => Effect.suspend(() => runner.ready).pipe(Effect.andThen(real.ensureRunning(...args))),
+  }))).pipe(Layer.provide(SessionRunState.node.implementation as Layer.Layer<SessionRunState.Service>)),
+  deps: [BackgroundJob.node, ShellAdoption.node, SessionStatus.node, Session.node, Database.node],
+})
+
+const summary = Layer.succeed(
+  SessionSummary.Service,
+  SessionSummary.Service.of({
+    summarize: () => Effect.void,
+    diff: () => Effect.succeed([]),
+    computeDiff: () => Effect.succeed([]),
+  }),
+)
+
+const root = LayerNode.group([
+  SessionPrompt.node,
+  SessionPause.node,
+  Session.node,
+  SessionProjector.node,
+  SessionStatus.node,
+  Database.node,
+  FSUtil.node,
+  LayerNode.make({ service: TestLLMServer, layer: TestLLMServer.layer, deps: [] }),
+])
+const replacements = [
+  [SessionSummary.node, summary],
+  [Plugin.node, decidingPlugin],
+  [SessionRunState.node, gatedRunState],
+  [SessionPause.node, gatedPause],
+  [RuntimeFlags.node, RuntimeFlags.layer({ experimentalEventSystem: true, experimentalBackgroundSubagents: true })],
+] as const
+const it = testEffect(LayerNode.compile(root, replacements))
+const fileBacked = testEffect(LayerNode.compile(root, [
+  ...replacements,
+  [Database.node, Layer.unwrap(tmpdirScoped().pipe(Effect.map((dir) => Database.layerFromPath(path.join(dir, "held.sqlite")))))
+    .pipe(Layer.provide(LayerNode.compile(CrossSpawnSpawner.node)), Layer.orDie)],
+]))
+
+const ref = { providerID: ProviderV2.ID.make("test"), modelID: ModelV2.ID.make("test-model") }
+const other = { ...ref, modelID: ModelV2.ID.make("other-model") }
+const HOUR = 3_600_000
+const REASON = "The connection to the provider failed."
+
+const setup = Effect.fn("test.setup")(function* () {
+  const { directory } = yield* TestInstance
+  const llm = yield* TestLLMServer
+  const fs = yield* FSUtil.Service
+  const model = (id: string) => ({
+    id, name: id, attachment: false, reasoning: false, temperature: false, tool_call: true, release_date: "2025-01-01",
+    limit: { context: 100_000, output: 10_000 }, cost: { input: 0, output: 0 }, options: {}, variants: { high: {} },
+  })
+  yield* fs.writeWithDirs(path.join(directory, "opencode.json"), JSON.stringify({
+    $schema: "https://opencode.ai/config.json",
+    provider: {
+      test: {
+        name: "Test", id: "test", env: [], npm: "@ai-sdk/openai-compatible",
+        models: { "test-model": model("test-model"), "other-model": model("other-model") },
+        options: { apiKey: "test-key", baseURL: llm.url },
+      },
+    },
+  }))
+  const sessions = yield* Session.Service
+  const chat = yield* sessions.create({ title: "Failing", permission: [{ permission: "*", pattern: "*", action: "allow" }] })
+  return { directory, llm, sessions, sessionID: chat.id, prompt: yield* SessionPrompt.Service, pauses: yield* SessionPause.Service }
+})
+type Context = Effect.Success<ReturnType<typeof setup>>
+
+const ask = (sessionID: SessionID, value = "do the work", extra?: Partial<SessionPrompt.PromptInput>) => ({
+  sessionID, messageID: MessageID.ascending(), agent: "build", model: ref,
+  parts: [{ type: "text" as const, text: value }], ...extra,
+})
+// Nothing opencode tries again by itself.
+const broken = () => httpError(400, { error: { message: "the upstream is gone" } })
+
+const steps = (llm: Context["llm"]) => llm.inputs.pipe(Effect.map((inputs) =>
+  inputs.filter((input) => !JSON.stringify(input).includes("Generate a title for this conversation"))))
+const answered = (llm: Context["llm"], count: number) => pollWithTimeout(
+  steps(llm).pipe(Effect.map((inputs) => inputs.length >= count || undefined)), `the model was not called ${count} times`, "10 seconds")
+const idle = (sessionID: SessionID) => pollWithTimeout(
+  SessionStatus.Service.use((status) => status.get(sessionID)).pipe(Effect.map((status) => status.type === "idle" || undefined)),
+  `session ${sessionID} never became idle`, "10 seconds")
+const waits = (ctx: Context, sessionID = ctx.sessionID) => pollWithTimeout(
+  ctx.pauses.get(sessionID).pipe(Effect.map((pause) => (pause?.stoppedAt !== undefined ? pause : undefined))),
+  "the session never waited", "10 seconds")
+const replies = (messages: SessionV1.WithParts[]) => messages.flatMap(({ info, parts }) =>
+  info.role === "assistant" ? [{ info, text: parts.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("") }] : [])
+const lines = (messages: SessionV1.WithParts[]) => messages.flatMap(({ parts }) =>
+  parts.flatMap((part) => (part.type === "text" && part.ignored ? [part.text] : [])))
+
+const errorsOf = Effect.fnUntraced(function* () {
+  const errors: unknown[] = []
+  const on = (event: GlobalEvent) => { if (event.payload.type === "session.error") errors.push(event.payload.properties) }
+  GlobalBus.on("event", on)
+  yield* Effect.addFinalizer(() => Effect.sync(() => GlobalBus.off("event", on)))
+  return errors
+})
+
+it.instance("a failed step without a decision ends its turn with the error, as before", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const errors = yield* errorsOf()
+    yield* ctx.llm.push(broken())
+    const input = ask(ctx.sessionID)
+    yield* ctx.prompt.prompt(input)
+    expect(plugin.asked).toMatchObject([{
+      version: 1, sessionID: ctx.sessionID, messageID: input.messageID, toolCalled: false,
+      route: { agent: "build", ...ref, variant: null }, error: { name: "APIError" },
+    }])
+    expect(plugin.asked[0]).not.toHaveProperty("lastStepAt")
+    expect(yield* ctx.pauses.get(ctx.sessionID)).toBeUndefined()
+    expect(replies(yield* ctx.sessions.messages({ sessionID: ctx.sessionID }))[0]?.info.error?.name).toBe("APIError")
+    expect(errors).toHaveLength(1)
+  }), { git: true }, 30_000)
+
+for (const [name, decide] of [
+  ["throws", () => { throw new Error("the plugin broke") }],
+  ["answers nonsense", () => ({ kind: "wait", reason: "" }) as const],
+  ["names a model opencode does not have", () => ({ kind: "reroute", model: { providerID: "test", modelID: "gone" }, reason: "moved" }) as const],
+  ["names an effort the model does not have", () => ({ kind: "reroute", model: { ...other, variant: "huge" }, reason: "moved" }) as const],
+  ["names the model that failed", () => ({ kind: "reroute", model: ref, reason: "moved" }) as const],
+] as const) {
+  it.instance(`a plugin that ${name} leaves the turn to end with its error`, () =>
+    Effect.gen(function* () {
+      const ctx = yield* setup()
+      plugin.decide = decide
+      yield* ctx.llm.push(broken())
+      yield* ctx.prompt.prompt(ask(ctx.sessionID))
+      expect(yield* ctx.pauses.get(ctx.sessionID)).toBeUndefined()
+      expect(replies(yield* ctx.sessions.messages({ sessionID: ctx.sessionID }))[0]?.info.error?.name).toBe("APIError")
+      expect(yield* steps(ctx.llm)).toHaveLength(1)
+    }), { git: true }, 30_000)
+}
+
+it.instance("a decision of a plugin that breaks afterwards does not count", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    plugin.decide = () => ({ kind: "wait", until: Date.now() + HOUR, reason: REASON })
+    plugin.after = Effect.die(new Error("the plugin broke"))
+    yield* ctx.llm.push(broken())
+    yield* ctx.prompt.prompt(ask(ctx.sessionID))
+    expect(yield* ctx.pauses.get(ctx.sessionID)).toBeUndefined()
+    expect(replies(yield* ctx.sessions.messages({ sessionID: ctx.sessionID }))[0]?.info.error?.name).toBe("APIError")
+  }), { git: true }, 30_000)
+
+it.instance("a wait drops the step without telling anybody of an error, and tries the same request at its time", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const errors = yield* errorsOf()
+    const { sessionID } = ctx
+    const tries: number[] = []
+    plugin.decide = () => ({ kind: "wait", until: Date.now() + 40, reason: `${REASON} Try ${tries.push(Date.now())}.` })
+    yield* ctx.llm.push(broken(), broken(), reply().text("done").stop())
+    yield* ctx.prompt.prompt(ask(sessionID))
+    yield* answered(ctx.llm, 3)
+    yield* pollWithTimeout(ctx.sessions.messages({ sessionID }).pipe(Effect.map((all) => replies(all).some(({ text }) => text === "done") || undefined)),
+      "the third try was not answered", "10 seconds")
+    yield* idle(sessionID)
+
+    expect(errors).toEqual([])
+    expect(yield* ctx.pauses.get(sessionID)).toBeUndefined()
+    const inputs = yield* steps(ctx.llm)
+    expect(inputs[1]?.messages).toEqual(inputs[0]?.messages)
+    expect(inputs[2]?.messages).toEqual(inputs[0]?.messages)
+    const messages = yield* ctx.sessions.messages({ sessionID })
+    expect(replies(messages)).toMatchObject([{ text: "done", info: { finish: "stop" } }])
+    // One line for both failures, and none for the wait's end.
+    expect(lines(messages)).toEqual([`${REASON} Try 2. /unpause tries it now.`])
+  }), { git: true }, 30_000)
+
+it.instance("a waiting session shows why and until when, and a person's unpause tries at once", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const until = Date.now() + HOUR
+    plugin.decide = () => ({ kind: "wait", until, reason: REASON })
+    yield* ctx.llm.push(broken(), reply().text("done").stop())
+    const input = ask(ctx.sessionID)
+    yield* ctx.prompt.prompt(input)
+    const pause = yield* ctx.pauses.get(ctx.sessionID)
+    expect(pause).toMatchObject({
+      state: "paused", resumeAt: until, reason: REASON, source: { kind: "api", client: "step_failed" },
+      error: { code: "step_failed", message: REASON, retryMessageID: input.messageID, api_error: { name: "APIError", statusCode: 400 } },
+    })
+    expect(pause?.error).not.toHaveProperty("model")
+    expect((yield* SessionStatus.Service.use((status) => status.get(ctx.sessionID))).paused?.resumeAt).toBe(until)
+
+    yield* ctx.prompt.unpause({ sessionID: ctx.sessionID, source: { kind: "tui" } })
+    yield* answered(ctx.llm, 2)
+    yield* idle(ctx.sessionID)
+    expect(replies(yield* ctx.sessions.messages({ sessionID: ctx.sessionID }))).toMatchObject([{ text: "done" }])
+  }), { git: true }, 30_000)
+
+it.instance("a step that called a tool is kept: the tool never runs again, and the turn goes on from its result", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const { sessionID } = ctx
+    plugin.decide = () => ({ kind: "wait", until: Date.now() + 40, reason: REASON })
+    const gate = yield* Deferred.make<void>()
+    const step = reply().tool("bash", { command: "echo ran >> marker; printf 'ran once'", description: "run" }).item()
+    if (step.type !== "sse") throw new Error("expected a streamed step")
+    yield* ctx.llm.push(
+      { ...step, head: [...step.head, ...step.tail.slice(0, 2)], wait: Effect.runPromise(Deferred.await(gate)), tail: [{ error: { message: "the upstream is gone" } }] },
+      reply().text("done").stop(),
+    )
+    const turn = yield* ctx.prompt.prompt(ask(sessionID)).pipe(Effect.forkChild)
+    yield* pollWithTimeout(ctx.sessions.messages({ sessionID }).pipe(Effect.map((all) => all.flatMap(({ parts }) => parts)
+      .some((part) => part.type === "tool" && part.state.status === "completed") || undefined)), "the tool never completed", "10 seconds")
+    yield* Deferred.succeed(gate, undefined)
+    yield* Fiber.join(turn)
+    yield* answered(ctx.llm, 2)
+    yield* idle(sessionID)
+
+    expect(plugin.asked).toMatchObject([{ toolCalled: true }])
+    expect(yield* Effect.promise(() => Bun.file(path.join(ctx.directory, "marker")).text())).toBe("ran\n")
+    expect(JSON.stringify((yield* steps(ctx.llm))[1]?.messages)).toContain("ran once")
+    expect(replies(yield* ctx.sessions.messages({ sessionID })).map(({ info }) => [info.finish, info.error?.name])).toEqual([
+      ["tool-calls", undefined], ["stop", undefined],
+    ])
+  }), { git: true }, 30_000)
+
+it.instance("a step tried again after a wait is sent once a try, without opencode's own quick retries", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const { sessionID } = ctx
+    plugin.decide = () => plugin.asked.length === 1 ? { kind: "wait", until: Date.now() + 40, reason: REASON } : undefined
+    // By itself opencode repeats a 502 five times.
+    yield* ctx.llm.push(broken(), httpError(502, { error: { message: "Bad Gateway" } }))
+    yield* ctx.prompt.prompt(ask(sessionID))
+    yield* pollWithTimeout(ctx.sessions.messages({ sessionID }).pipe(Effect.map((all) => replies(all).some(({ info }) => info.error) || undefined)),
+      "the second try did not end the turn", "10 seconds")
+    expect(yield* steps(ctx.llm)).toHaveLength(2)
+    expect(plugin.asked).toHaveLength(2)
+  }), { git: true }, 30_000)
+
+fileBacked.instance("while another process holds the database, the failed step is kept in memory and waits once it is free", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const { sessionID } = ctx
+    const { db } = yield* Database.Service
+    const file = (yield* db.all<{ file: string }>("PRAGMA database_list").pipe(Effect.orDie))[0]!.file
+    // opencode then waits in Effect and does not block the thread that also holds the other connection.
+    yield* db.run("PRAGMA busy_timeout = 0").pipe(Effect.orDie)
+    const holder = new Sqlite(file)
+    yield* Effect.addFinalizer(() => Effect.sync(() => holder.close()))
+    const blocked = yield* Deferred.make<void>()
+    yield* Effect.acquireRelease(
+      Effect.sync(() => DatabaseTransaction.observeWait(() => {
+        Deferred.doneUnsafe(blocked, Effect.void)
+        return () => {}
+      })),
+      (stop) => Effect.sync(stop),
+    )
+    plugin.decide = () => {
+      holder.run("BEGIN IMMEDIATE")
+      return { kind: "wait", until: Date.now() + HOUR, reason: REASON }
+    }
+    yield* ctx.llm.push(broken(), reply().text("done").stop())
+    const turn = yield* ctx.prompt.prompt(ask(sessionID)).pipe(Effect.forkChild)
+    yield* awaitWithTimeout(Deferred.await(blocked), "the failed step never waited for the database", "10 seconds")
+    expect(yield* ctx.pauses.get(sessionID)).toBeUndefined()
+    holder.run("ROLLBACK")
+    yield* Fiber.join(turn)
+    expect(yield* ctx.pauses.get(sessionID)).toMatchObject({ reason: REASON })
+
+    yield* ctx.prompt.unpause({ sessionID, source: { kind: "tui" } })
+    yield* answered(ctx.llm, 2)
+    yield* idle(sessionID)
+    expect(replies(yield* ctx.sessions.messages({ sessionID }))).toMatchObject([{ text: "done" }])
+  }), { git: true }, 30_000)
+
+it.instance("no program pushes a waiting session: its prompt is held, whatever model it names", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    plugin.decide = () => ({ kind: "wait", until: Date.now() + HOUR, reason: REASON })
+    yield* ctx.llm.push(broken())
+    yield* ctx.prompt.prompt(ask(ctx.sessionID))
+    const pushed = [ask(ctx.sessionID, "continue"), ask(ctx.sessionID, "continue elsewhere", { model: other })]
+    for (const input of pushed) yield* ctx.prompt.prompt(input)
+    yield* ctx.prompt.loop({ sessionID: ctx.sessionID })
+    expect((yield* ctx.pauses.get(ctx.sessionID))?.held?.map(({ messageID }) => messageID)).toEqual(pushed.map(({ messageID }) => messageID))
+    expect(yield* steps(ctx.llm)).toHaveLength(1)
+  }), { git: true }, 30_000)
+
+it.instance("a Stop ends the wait and its turn, and the next prompt is answered alone", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const { sessionID } = ctx
+    plugin.decide = () => ({ kind: "wait", until: Date.now() + HOUR, reason: REASON })
+    yield* ctx.llm.push(broken(), reply().text("the next answer").stop())
+    const stopped = ask(sessionID)
+    yield* ctx.prompt.prompt(stopped)
+    yield* ctx.prompt.cancel(sessionID, { requester: "tui", endsTurn: true })
+    expect(yield* ctx.pauses.get(sessionID)).toBeUndefined()
+    const messages = yield* ctx.sessions.messages({ sessionID })
+    expect(replies(messages)).toMatchObject([{ info: { parentID: stopped.messageID, error: { name: "MessageAbortedError" } } }])
+    expect(lines(messages)).toEqual(["Stopped. The failed step is not tried again."])
+
+    const next = ask(sessionID, "something else")
+    yield* ctx.prompt.prompt(next)
+    expect(yield* steps(ctx.llm)).toHaveLength(2)
+    expect(replies(yield* ctx.sessions.messages({ sessionID })).at(-1)).toMatchObject({ text: "the next answer", info: { parentID: next.messageID } })
+  }), { git: true }, 30_000)
+
+for (const [when, by, gate] of [
+  ["a wait's time came, before its run is there", "time", "run"],
+  ["an unpause ended a wait, before its run is there", "unpause", "run"],
+  ["an unpause ended a wait, before a run is asked for", "unpause", "release"],
+  ["another prompt ended a wait, before a run is asked for", "prompt", "release"],
+  ["another prompt ended a wait, before its run has a step", "prompt", "step"],
+] as const) {
+  it.instance(`a Stop just after ${when}, still ends the turn`, () =>
+    Effect.gen(function* () {
+      const ctx = yield* setup()
+      const { sessionID } = ctx
+      const [asked, ready] = [yield* Deferred.make<void>(), yield* Deferred.make<void>()]
+      const hold = () => {
+        const held = Deferred.succeed(asked, undefined).pipe(Effect.andThen(Deferred.await(ready)))
+        if (gate === "run") runner.ready = held
+        else if (gate === "step") runner.ready = Effect.sync(() => { release.look = held })
+        else release.ready = held
+      }
+      plugin.decide = () => {
+        // Long enough for the run to stop first: one still going when the time comes just goes on.
+        if (by === "time") hold()
+        return { kind: "wait", until: Date.now() + (by === "time" ? 2_000 : HOUR), reason: REASON }
+      }
+      yield* ctx.llm.push(broken(), reply().text("the next answer").stop())
+      const stopped = ask(sessionID)
+      yield* ctx.prompt.prompt(stopped)
+      if (by !== "time") hold()
+      const lifting = yield* (by === "time" ? Effect.void : by === "unpause" ? Effect.asVoid(ctx.prompt.unpause({ sessionID, source: { kind: "tui" } }))
+        : Effect.asVoid(ctx.prompt.prompt(ask(sessionID, "go on", { unpause: true })))).pipe(Effect.forkChild)
+      yield* awaitWithTimeout(Deferred.await(asked), "the wait never ended", "10 seconds")
+      expect(yield* ctx.pauses.get(sessionID)).toBeUndefined()
+      yield* ctx.prompt.cancel(sessionID, { requester: "tui", endsTurn: true })
+      const ended = [{ info: { parentID: stopped.messageID, error: { name: "MessageAbortedError" } } }]
+      expect(replies(yield* ctx.sessions.messages({ sessionID }))).toMatchObject(ended)
+      // Nor does the same prompt bring it back when its sender sends it twice.
+      if (by === "unpause" && gate === "release") {
+        yield* ctx.prompt.prompt(stopped)
+        expect(yield* steps(ctx.llm)).toHaveLength(1)
+      }
+      yield* Deferred.succeed(ready, undefined)
+      yield* Fiber.join(lifting)
+      expect(replies(yield* ctx.sessions.messages({ sessionID }))).toMatchObject(ended)
+
+      const next = ask(sessionID, "something else")
+      yield* ctx.prompt.prompt(next)
+      expect(yield* steps(ctx.llm)).toHaveLength(2)
+      expect(replies(yield* ctx.sessions.messages({ sessionID })).at(-1)).toMatchObject({ text: "the next answer", info: { parentID: next.messageID } })
+    }), { git: true }, 30_000)
+}
+
+for (const [who, source] of [
+  ["a person", { kind: "tui" }],
+  ["another session", { kind: "tool", tool: "vibeterm_pause_turn", sessionID: "ses_boss" }],
+] as const) {
+  it.instance(`a pause by ${who} takes a wait over, which then never ends by itself`, () =>
+    Effect.gen(function* () {
+      const ctx = yield* setup()
+      plugin.decide = () => ({ kind: "wait", until: Date.now() + HOUR, reason: REASON })
+      yield* ctx.llm.push(broken(), reply().text("done").stop())
+      const input = ask(ctx.sessionID)
+      yield* ctx.prompt.prompt(input)
+      const taken = yield* ctx.prompt.pause({ sessionID: ctx.sessionID, source, reason: "hold on" })
+      expect(taken).toMatchObject({ changed: true, pause: { source, reason: "hold on", error: { retryMessageID: input.messageID } } })
+      expect(taken.pause).not.toHaveProperty("resumeAt")
+
+      yield* ctx.prompt.unpause({ sessionID: ctx.sessionID, source })
+      yield* answered(ctx.llm, 2)
+      yield* idle(ctx.sessionID)
+      expect(replies(yield* ctx.sessions.messages({ sessionID: ctx.sessionID }))).toMatchObject([{ text: "done" }])
+    }), { git: true }, 30_000)
+}
+
+const child = Effect.fnUntraced(function* (ctx: Context) {
+  return (yield* ctx.sessions.create({ parentID: ctx.sessionID, title: "Child" })).id
+})
+
+it.instance("a subagent waits inside its turn, so its caller only ever sees the answer", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const sessionID = yield* child(ctx)
+    // What happened in order: a pause this short may be over before a poll sees it.
+    const seen: string[] = []
+    const on = ({ payload }: GlobalEvent) => {
+      const { sessionID: id, status } = payload.properties ?? {}
+      if (payload.type === "session.status" && id === sessionID && status.paused?.source.client === "step_failed") seen.push("paused")
+    }
+    GlobalBus.on("event", on)
+    yield* Effect.addFinalizer(() => Effect.sync(() => GlobalBus.off("event", on)))
+    // Before the loop waits, opencode writes the line about the failure. Another engine may lift the pause already then.
+    const waiters: unknown[] = []
+    plugin.message = Effect.suspend(() => ctx.pauses.get(sessionID)).pipe(
+      Effect.map((pause) => { if (pause) waiters.push(pause.waiter?.pid) }))
+    plugin.decide = () => ({ kind: "wait", until: Date.now() + 200, reason: REASON })
+    yield* ctx.llm.push(broken(), reply().text("done").stop())
+    const result = yield* awaitWithTimeout(ctx.prompt.prompt(ask(sessionID)), "the subagent never answered", "10 seconds")
+    expect(seen).toContain("paused")
+    expect(waiters).toEqual([process.pid])
+    expect(plugin.asked).toMatchObject([{ parentSessionID: ctx.sessionID }])
+    expect(replies([result])).toMatchObject([{ text: "done" }])
+  }), { git: true }, 30_000)
+
+it.instance("a subagent waiting without a time goes on once it is unpaused, and a Stop ends its wait", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    plugin.decide = () => ({ kind: "wait", reason: REASON })
+    const [resumed, stopped] = [yield* child(ctx), yield* child(ctx)]
+    yield* ctx.llm.push(broken())
+    const first = yield* ctx.prompt.prompt(ask(resumed)).pipe(Effect.forkChild)
+    expect(yield* waits(ctx, resumed)).not.toHaveProperty("resumeAt")
+    yield* ctx.llm.push(broken())
+    const second = yield* ctx.prompt.prompt(ask(stopped)).pipe(Effect.forkChild)
+    yield* waits(ctx, stopped)
+
+    yield* ctx.prompt.cancel(stopped, { requester: "api" })
+    yield* awaitWithTimeout(Fiber.await(second), "the stopped subagent never ended", "10 seconds")
+    expect(yield* ctx.pauses.get(stopped)).toBeUndefined()
+    yield* ctx.llm.push(reply().text("done").stop())
+    yield* ctx.prompt.unpause({ sessionID: resumed })
+    expect(replies([yield* awaitWithTimeout(Fiber.join(first), "the subagent never went on", "10 seconds")])).toMatchObject([{ text: "done" }])
+    expect(yield* steps(ctx.llm)).toHaveLength(3)
+  }), { git: true }, 30_000)
+
+it.instance("a Stop just after a subagent's wait was ended, before it hears of that, still ends its turn", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const sessionID = yield* child(ctx)
+    const [asked, ready] = [yield* Deferred.make<void>(), yield* Deferred.make<void>()]
+    plugin.decide = () => ({ kind: "wait", reason: REASON })
+    yield* ctx.llm.push(broken(), reply().text("too late").stop())
+    const input = ask(sessionID)
+    const turn = yield* ctx.prompt.prompt(input).pipe(Effect.forkChild)
+    yield* waits(ctx, sessionID)
+    release.ready = Deferred.succeed(asked, undefined).pipe(Effect.andThen(Deferred.await(ready)))
+    const lifting = yield* ctx.prompt.unpause({ sessionID, source: { kind: "tui" } }).pipe(Effect.forkChild)
+    yield* awaitWithTimeout(Deferred.await(asked), "the wait never ended", "10 seconds")
+    expect(yield* ctx.pauses.get(sessionID)).toBeUndefined()
+    yield* ctx.prompt.cancel(sessionID, { requester: "tui", endsTurn: true })
+    yield* Deferred.succeed(ready, undefined)
+    yield* Fiber.join(lifting)
+    yield* awaitWithTimeout(Fiber.await(turn), "the subagent never ended", "10 seconds")
+    expect(yield* steps(ctx.llm)).toHaveLength(1)
+    expect(replies(yield* ctx.sessions.messages({ sessionID }))).toMatchObject([
+      { info: { parentID: input.messageID, error: { name: "MessageAbortedError" } } }])
+  }), { git: true }, 30_000)
+
+it.instance("a subagent that waits in another engine is left to that one when it is unpaused here", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const sessionID = yield* child(ctx)
+    plugin.decide = () => ({ kind: "wait", reason: REASON })
+    yield* ctx.llm.push(broken())
+    const turn = yield* ctx.prompt.prompt(ask(sessionID)).pipe(Effect.forkChild)
+    const pause = yield* waits(ctx, sessionID)
+    yield* Fiber.interrupt(turn)
+    yield* ctx.prompt.cancel(sessionID)
+    // The parent process stands for the engine that waits: it lives, and is not this one.
+    yield* ctx.pauses.write(sessionID, { ...pause, waiter: { owner: "another", pid: process.ppid, host: hostname() } })
+    let runs = 0
+    runner.ready = Effect.sync(() => { runs++ })
+    yield* ctx.prompt.unpause({ sessionID, source: { kind: "tui" } })
+    expect(yield* ctx.pauses.get(sessionID)).toBeUndefined()
+    expect(runs).toBe(0)
+    // Nor is what it released kept for a later prompt here.
+    yield* ctx.llm.push(reply().text("the next answer").stop())
+    const next = ask(sessionID, "something else")
+    expect(yield* ctx.prompt.prompt(next)).toMatchObject({ info: { parentID: next.messageID } })
+  }), { git: true }, 30_000)
+
+it.instance("a parent's pause holds a subagent that waits, and the parent's unpause lets it go on", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const sessionID = yield* child(ctx)
+    plugin.decide = () => ({ kind: "wait", until: Date.now() + HOUR, reason: REASON })
+    yield* ctx.llm.push(broken(), reply().text("done").stop())
+    const turn = yield* ctx.prompt.prompt(ask(sessionID)).pipe(Effect.forkChild)
+    yield* waits(ctx, sessionID)
+    yield* ctx.prompt.pause({ sessionID: ctx.sessionID, source: { kind: "tui" } })
+    const held = yield* ctx.pauses.get(sessionID)
+    expect(held).toMatchObject({ root: ctx.sessionID, source: { kind: "tui" } })
+    expect(held).not.toHaveProperty("resumeAt")
+    yield* ctx.prompt.unpause({ sessionID: ctx.sessionID, source: { kind: "tui" } })
+    expect(replies([yield* awaitWithTimeout(Fiber.join(turn), "the subagent never went on", "10 seconds")])).toMatchObject([{ text: "done" }])
+  }), { git: true }, 30_000)
+
+it.instance("a waiting parent leaves its subagents running", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const sessionID = yield* child(ctx)
+    const gate = yield* Deferred.make<void>()
+    yield* ctx.llm.push(reply().wait(Effect.runPromise(Deferred.await(gate))).text("child done").stop())
+    const turn = yield* ctx.prompt.prompt(ask(sessionID)).pipe(Effect.forkChild)
+    yield* answered(ctx.llm, 1)
+    plugin.decide = () => ({ kind: "wait", until: Date.now() + HOUR, reason: REASON })
+    yield* ctx.llm.push(broken())
+    yield* ctx.prompt.prompt(ask(ctx.sessionID))
+    yield* waits(ctx)
+    expect(yield* ctx.pauses.get(sessionID)).toBeUndefined()
+    yield* Deferred.succeed(gate, undefined)
+    expect(replies([yield* Fiber.join(turn)])).toMatchObject([{ text: "child done" }])
+  }), { git: true }, 30_000)
+
+it.instance("another model takes the step over at once, and the session keeps it", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const { sessionID } = ctx
+    yield* ctx.sessions.setAgentModel({ sessionID, agent: "build", model: { id: ref.modelID, providerID: ref.providerID, variant: "default" }, time: Date.now() })
+    plugin.decide = () => ({ kind: "reroute", model: { ...other, variant: "high" }, reason: "Went on with other-model." })
+    yield* ctx.llm.push(broken(), reply().text("done").stop())
+    const input = ask(sessionID)
+    yield* ctx.prompt.prompt(input)
+    expect((yield* steps(ctx.llm)).map(({ model }) => model)).toEqual(["test-model", "other-model"])
+    const messages = yield* ctx.sessions.messages({ sessionID })
+    expect(replies(messages)).toMatchObject([{ text: "done", info: { modelID: "other-model", variant: "high" } }])
+    expect(messages.find(({ info }) => info.id === input.messageID)?.info).toMatchObject({ model: { ...other, variant: "high" } })
+    expect(lines(messages)).toEqual(["Went on with other-model."])
+    expect((yield* ctx.sessions.get(sessionID)).model).toMatchObject({ id: other.modelID, variant: "high" })
+  }), { git: true }, 30_000)
+
+it.instance("a model opencode does not know is asked about like any other failure", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    plugin.decide = () => ({ kind: "reroute", model: other, reason: "Went on with other-model." })
+    yield* ctx.llm.push(reply().text("done").stop())
+    // Its admission lets it through, as for a model that was there when the prompt was sent.
+    const input = ask(ctx.sessionID, "do the work", { model: { ...ref, modelID: ModelV2.ID.make("gone") }, noReply: true })
+    yield* ctx.prompt.prompt(input)
+    yield* ctx.prompt.loop({ sessionID: ctx.sessionID })
+    expect(plugin.asked).toMatchObject([{ toolCalled: false, route: { modelID: "gone" }, error: { data: { message: expect.stringContaining("Model not found: test/gone") } } }])
+    expect(replies(yield* ctx.sessions.messages({ sessionID: ctx.sessionID }))).toMatchObject([{ text: "done", info: { modelID: "other-model" } }])
+  }), { git: true }, 30_000)
+
+it.instance("a plugin that sends a turn round in a circle is stopped after four models", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    plugin.decide = ({ route }) => ({ kind: "reroute", model: route.modelID === "other-model" ? ref : other, reason: "Moved." })
+    yield* ctx.llm.push(...Array.from({ length: 6 }, broken))
+    yield* ctx.prompt.prompt(ask(ctx.sessionID))
+    expect(yield* steps(ctx.llm)).toHaveLength(5)
+    expect(replies(yield* ctx.sessions.messages({ sessionID: ctx.sessionID })).map(({ info }) => info.error?.name)).toEqual(["APIError"])
+  }), { git: true }, 30_000)
+
+it.instance("a Stop while the plugin still decides ends the turn, and its answer comes to nothing", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const { sessionID } = ctx
+    const decided = yield* Deferred.make<void>()
+    plugin.ready = Deferred.await(decided)
+    plugin.decide = () => ({ kind: "wait", until: Date.now(), reason: REASON })
+    yield* ctx.llm.push(broken())
+    const turn = yield* ctx.prompt.prompt(ask(sessionID)).pipe(Effect.forkChild)
+    yield* pollWithTimeout(Effect.sync(() => plugin.asked.length === 1 || undefined), "the plugin was never asked", "10 seconds")
+    yield* ctx.prompt.cancel(sessionID, { requester: "tui", endsTurn: true })
+    yield* Deferred.succeed(decided, undefined)
+    expect(replies([yield* Fiber.join(turn)])).toMatchObject([{ info: { error: { name: "MessageAbortedError" } } }])
+    expect(yield* ctx.pauses.get(sessionID)).toBeUndefined()
+    expect(yield* steps(ctx.llm)).toHaveLength(1)
+  }), { git: true }, 30_000)
