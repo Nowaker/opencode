@@ -40,6 +40,7 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Active features
 
+- [A plugin can add a reminder to one chat request after tool results](./features/2026-12-31-chat-request-tail.md)
 - [A numbered question reference is one click target](./features/2026-12-30-indexed-question-links.md)
 - [A session carries on by itself after a failed step](./features/2026-12-26-failed-step-carries-on.md)
 - [A long prompt is priced by the model's own rates, and a fast one by fast rates](./features/2026-12-30-long-prompt-price.md)

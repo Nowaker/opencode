@@ -1,5 +1,8 @@
 import type { StepFailureDecision } from "@opencode-ai/plugin"
 import { expect, test } from "bun:test"
+import { Server } from "@modelcontextprotocol/sdk/server/index.js"
+import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js"
+import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js"
 import path from "node:path"
 import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
@@ -10,10 +13,11 @@ import { SessionProjector } from "@opencode-ai/core/session/projector"
 import type { ConfigV1 } from "@opencode-ai/core/v1/config/config"
 import type { ConfigProviderV1 } from "@opencode-ai/core/v1/config/provider"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
-import { Context, Effect, Fiber, Layer, Logger, Schema } from "effect"
+import { Context, Deferred, Effect, Fiber, Layer, Logger, Schema } from "effect"
 import { Config } from "@/config/config"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { EventV2Bridge } from "@/event-v2-bridge"
+import { MCP } from "@/mcp"
 import { MeridianRouting } from "@/provider/meridian-routing"
 import { Plugin } from "@/plugin"
 import { AutoSwitch } from "@/session/auto-switch"
@@ -39,11 +43,18 @@ const BeforeRequest = Context.Reference<(providerID: string) => Effect.Effect<vo
   "test/AutoSwitchMatrixBeforeRequest", { defaultValue: () => () => Effect.void })
 /** What a plugin decides about a step that failed for good. */
 const StepDecision = Context.Reference<StepFailureDecision | undefined>("test/AutoSwitchMatrixStepDecision", { defaultValue: () => undefined })
+const RequestTail = Context.Reference<((input: unknown) => string | undefined | Promise<string | undefined>) | undefined>(
+  "test/AutoSwitchMatrixRequestTail", { defaultValue: () => undefined })
 const plugin = Layer.succeed(Plugin.Service, Plugin.Service.of({
   init: () => Effect.void,
-  list: () => Effect.succeed([]),
+  list: () => Effect.map(RequestTail, (observe) => observe ? [{ "experimental.chat.request.tail": async () => {} }] : []),
   trigger: (name, input, output) => Effect.gen(function* () {
     if (name === "experimental.session.step.failed") return { ...Object.assign(output as object, { decision: yield* StepDecision }), ...output }
+    if (name === "experimental.chat.request.tail") {
+      const observe = yield* RequestTail
+      if (!observe) return yield* Effect.die("absent request tail was dispatched")
+      return { ...output, text: yield* Effect.promise(async () => observe(input)) }
+    }
     if (name !== "chat.headers") return output
     const added = yield* PluginHeaders
     const { model } = input as { model: { providerID: string } }
@@ -51,14 +62,16 @@ const plugin = Layer.succeed(Plugin.Service, Plugin.Service.of({
     return model.providerID === added.providerID ? { ...output, headers: { ...(output as { headers: object }).headers, ...added.headers } } : output
   }),
 } satisfies Plugin.Interface))
-const it = testEffect(AppNodeBuilder.build(
-  LayerNode.group([SessionPrompt.node, Session.node, SessionStatus.node, SessionPause.node, SessionCompaction.node, SessionProjector.node, Ripgrep.node, EventV2Bridge.node]),
+const matrix = (experimentalCodeMode: boolean) => testEffect(AppNodeBuilder.build(
+  LayerNode.group([SessionPrompt.node, Session.node, SessionStatus.node, SessionPause.node, SessionCompaction.node, SessionProjector.node, Ripgrep.node, EventV2Bridge.node, MCP.node]),
   [
     [Config.node, TestConfig.layer({ get: () => MatrixConfig })],
     [Plugin.node, plugin],
-    [RuntimeFlags.node, RuntimeFlags.layer({ pure: true, disableDefaultPlugins: true, experimentalEventSystem: true })],
+    [RuntimeFlags.node, RuntimeFlags.layer({ pure: true, disableDefaultPlugins: true, experimentalEventSystem: true, experimentalCodeMode })],
   ],
 ))
+const it = matrix(false)
+const codeMode = matrix(true)
 const gpt = {
   agent: "build", providerID: ProviderV2.ID.make("openai"), modelID: ModelV2.ID.make("gpt-6.2-sol"), variant: "xhigh",
 } as const
@@ -506,6 +519,198 @@ it.instance("switches the same GPT tool continuation to Claude without repeating
     const current = yield* ctx.sessions.get(ctx.sessionID)
     expect(AutoSwitch.preferred(current)).toEqual(gpt)
     expect(AutoSwitch.stored(current).episode).toMatchObject({ source: gpt, target: claude, step: 2, turnID: input.messageID, state: "active" })
+  }),
+)
+
+it.instance("adds a request-only tail to the refused GPT tool continuation, not the Claude replay or history", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    ctx.fixture.enqueue("openai", { reasoning: gptReasoning, tool: gptTool }, refusal)
+    ctx.fixture.enqueue("anthropic", { text: "Claude completed the original turn" })
+    const input = submission(ctx.sessionID, gpt, "Write a todo and report its result.")
+    const marker = "request-only matrix reminder"
+    const attempts: unknown[] = []
+    const result = yield* ctx.submit(input).pipe(Effect.provideService(RequestTail, (attempt) => {
+      attempts.push(attempt)
+      if (typeof attempt === "object" && attempt !== null && "model" in attempt &&
+        typeof attempt.model === "object" && attempt.model !== null && "providerID" in attempt.model &&
+        attempt.model.providerID === gpt.providerID) return marker
+    }))
+    const [first, refused, alternate] = expectPosts(ctx.fixture, ["/v1/responses", "/v1/responses", "/v1/messages"])
+    expect(JSON.stringify(first?.body)).not.toContain(marker)
+    expect((refused?.body.input as unknown[]).slice(-2)).toMatchObject([
+      { type: "function_call_output", call_id: gptTool.id },
+      { role: "user", content: [{ type: "input_text", text: `[vibeterm] ${marker}` }] },
+    ])
+    expect(JSON.stringify(alternate?.body)).not.toContain(marker)
+    const stored = yield* ctx.sessions.messages({ sessionID: ctx.sessionID })
+    const wave = stored.find((row) => row.parts.some((part) => part.type === "tool" && part.callID === gptTool.id))
+    expect(attempts).toMatchObject([gpt, gpt, claude].map(({ agent, providerID, modelID }, index) => ({
+      agent, model: { providerID, modelID }, sessionID: ctx.sessionID, turnID: input.messageID,
+      wave: index ? { messageID: wave?.info.id, toolCallCount: 1, hasPublicText: false } : undefined,
+    })))
+    expect(JSON.stringify(stored)).not.toContain(marker)
+    expectAnswer(result, claude, input.messageID, "Claude completed the original turn")
+    const fork = yield* ctx.sessions.fork({ sessionID: ctx.sessionID })
+    const forked = yield* ctx.sessions.messages({ sessionID: fork.id })
+    expect(forked.flatMap((row) => row.parts)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ type: "tool", callID: gptTool.id }),
+    ]))
+    expect(JSON.stringify(forked)).not.toContain(marker)
+  }),
+)
+
+it.instance("no progress updates, only the final JSON", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const answer = { done: true }
+    ctx.fixture.enqueue("openai", { tool: gptTool }, { tool: { name: "StructuredOutput", input: answer, id: "call_final_json" } })
+    const input = submission(ctx.sessionID, gpt, "no progress updates, only the final JSON")
+    let calls = 0
+    const result = yield* ctx.submit({ ...input, format: {
+      type: "json_schema",
+      schema: { type: "object", properties: { done: { type: "boolean" } }, required: ["done"] },
+    } }).pipe(Effect.provideService(RequestTail, () => {
+      calls++
+      return "give a progress update"
+    }))
+    const [, continued] = expectPosts(ctx.fixture, ["/v1/responses", "/v1/responses"])
+    expect((continued?.body.input as unknown[]).at(-1)).toMatchObject({ type: "function_call_output", call_id: gptTool.id })
+    expect(calls).toBe(0)
+    expect(result.info).toMatchObject({ structured: answer })
+  }),
+)
+
+it.instance("dispatches a tool continuation while the tail hook is still waiting", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    ctx.fixture.enqueue("openai", { tool: gptTool }, "finished without the tail")
+    const input = submission(ctx.sessionID, gpt, "Write the fixture todo once.")
+    const pending = Promise.withResolvers<string>()
+    let calls = 0
+    const result = yield* ctx.submit(input).pipe(
+      Effect.provideService(RequestTail, () => ++calls === 2 ? pending.promise : undefined),
+      Effect.ensuring(Effect.sync(() => pending.resolve("late request text"))),
+    )
+    expect(calls).toBe(2)
+    const [, continued] = expectPosts(ctx.fixture, ["/v1/responses", "/v1/responses"])
+    expect((continued?.body.input as unknown[]).at(-1)).toMatchObject({ type: "function_call_output", call_id: gptTool.id })
+    expectAnswer(result, gpt, input.messageID, "finished without the tail")
+  }),
+)
+
+it.instance("a throwing tail hook leaves the exact tool result at the end of the request", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    ctx.fixture.enqueue("openai", { tool: gptTool }, "finished without the tail")
+    const input = submission(ctx.sessionID, gpt, "Write the fixture todo once.")
+    let calls = 0
+    const result = yield* ctx.submit(input).pipe(Effect.provideService(RequestTail, () => {
+      calls++
+      throw new Error("fixture tail failure")
+    }))
+    expect(calls).toBe(2)
+    const [, continued] = expectPosts(ctx.fixture, ["/v1/responses", "/v1/responses"])
+    expect((continued?.body.input as unknown[]).at(-1)).toEqual({
+      type: "function_call_output", call_id: gptTool.id, output: toolOutput,
+    })
+    expectAnswer(result, gpt, input.messageID, "finished without the tail")
+  }),
+)
+
+it.instance("canceling a turn during the tail hook sends no continuation", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const prompts = yield* SessionPrompt.Service
+    ctx.fixture.enqueue("openai", { tool: gptTool })
+    const entered = yield* Deferred.make<void>()
+    const callback = Promise.withResolvers<string>()
+    let observed = 0
+    const request = yield* ctx.submit(submission(ctx.sessionID, gpt, "Write the fixture todo once.")).pipe(
+      Effect.provideService(RequestTail, () => {
+        if (++observed !== 2) return undefined
+        Effect.runSync(Deferred.succeed(entered, undefined))
+        return callback.promise
+      }),
+      Effect.forkScoped,
+    )
+    yield* Deferred.await(entered)
+    yield* ctx.run(prompts.cancel(ctx.sessionID))
+    callback.resolve("too late after cancellation")
+    yield* Fiber.await(request)
+    expectPosts(ctx.fixture, ["/v1/responses"])
+    expect(JSON.stringify(yield* ctx.sessions.messages({ sessionID: ctx.sessionID }))).not.toContain("too late after cancellation")
+  }),
+)
+
+it.instance("compaction reads the original tool result without the prior request tail", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const marker = "tail before compaction"
+    ctx.fixture.enqueue("openai", { tool: gptTool }, "finished the tool turn", "the fixture summary", "after compaction")
+    const observer = () => marker
+    yield* ctx.submit(submission(ctx.sessionID, gpt, "Write the fixture todo once.")).pipe(
+      Effect.provideService(RequestTail, observer),
+    )
+    yield* awaitFreshAdmission(ctx.sessionID)
+    const compaction = yield* SessionCompaction.Service
+    yield* ctx.run(compaction.create({ sessionID: ctx.sessionID, agent: gpt.agent, auto: false, model: gpt }))
+    yield* ctx.submit(submission(ctx.sessionID, gpt, "Answer after compaction.")).pipe(
+      Effect.provideService(RequestTail, observer),
+    )
+    const [, continuation, summary, after] = expectPosts(ctx.fixture, Array.from({ length: 4 }, () => "/v1/responses"))
+    expect(JSON.stringify(continuation?.body.input)).toContain(marker)
+    expect(JSON.stringify(summary?.body.input)).toContain("[Tool result]")
+    expect(JSON.stringify(summary?.body.input)).toContain("matrix-tool-result")
+    expect(JSON.stringify(summary?.body.input)).not.toContain(marker)
+    expect(JSON.stringify(after?.body.input)).not.toContain(marker)
+  }),
+)
+
+codeMode.instance("preserves the exact Code Mode output and counts only the outer call", () =>
+  Effect.gen(function* () {
+    const fixture = yield* Effect.acquireRelease(Effect.promise(async () => {
+      const protocol = new Server({ name: "matrix", version: "1.0.0" }, { capabilities: { tools: {} } })
+      let calls = 0
+      protocol.setRequestHandler(ListToolsRequestSchema, async () => ({
+        tools: [{ name: "ready", inputSchema: { type: "object" } }],
+      }))
+      protocol.setRequestHandler(CallToolRequestSchema, async () => {
+        calls++
+        return { content: [{ type: "text", text: "ready" }] }
+      })
+      const transport = new WebStandardStreamableHTTPServerTransport({
+        sessionIdGenerator: () => crypto.randomUUID(), enableJsonResponse: true,
+      })
+      await protocol.connect(transport)
+      const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: (request) => transport.handleRequest(request) })
+      return { protocol, server, calls: () => calls }
+    }), ({ protocol, server }) => Effect.promise(async () => {
+      await server.stop(true)
+      await protocol.close()
+    }))
+    const ctx = yield* setup()
+    const mcp = yield* MCP.Service
+    yield* ctx.run(mcp.add("matrix", { type: "remote", url: fixture.server.url.href, oauth: false }))
+    const outer = {
+      name: "execute", id: "call_matrix_code_mode",
+      input: { code: "const first = await tools.matrix.ready({}); const second = await tools.matrix.ready({}); return first === second ? second : 'mismatch';" },
+    }
+    ctx.fixture.enqueue("openai", { tool: outer }, "finished after Code Mode")
+    const observations: unknown[] = []
+    const input = submission(ctx.sessionID, gpt, "Check whether both nested calls are ready.")
+    const result = yield* ctx.submit(input).pipe(Effect.provideService(RequestTail, (attempt) => {
+      observations.push(attempt)
+      return "Code Mode cue"
+    }))
+    const [, continued] = expectPosts(ctx.fixture, ["/v1/responses", "/v1/responses"])
+    expect(fixture.calls()).toBe(2)
+    expect((continued?.body.input as unknown[]).slice(-2)).toMatchObject([
+      { type: "function_call_output", call_id: outer.id, output: "ready" },
+      { role: "user", content: [{ type: "input_text", text: "[vibeterm] Code Mode cue" }] },
+    ])
+    expect(observations).toMatchObject([{ wave: undefined }, { wave: { toolCallCount: 1, hasPublicText: false } }])
+    expectAnswer(result, gpt, input.messageID, "finished after Code Mode")
   }),
 )
 

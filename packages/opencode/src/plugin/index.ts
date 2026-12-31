@@ -522,8 +522,13 @@ const layer = Layer.effect(
         if (!fn) continue
         const invoke = async () => fn(input, output)
         const work = worktree === undefined ? invoke : () => snapshotWriters.runPromise(worktree, invoke)
-        // A failed step does not wait long for its answer, and a plugin that never gives one must not hold the owner.
-        yield* (name === "experimental.session.step.failed" || name === "experimental.session.step.retry" ? OwnerQuiescence.toolCall(work, name) : OwnerQuiescence.promise(work)).pipe(Busy.track("plugin.hook", { detail: `${name} · ${pluginNames.get(hook) ?? "plugin"}` }))
+        // The tail observer owns no workspace resources; a late callback must not hold quiescence.
+        // Failed-step hooks keep their snapshot context, but also stop holding the owner after their deadline.
+        const effect = name === "experimental.chat.request.tail" ? Effect.promise(invoke)
+          : name === "experimental.session.step.failed" || name === "experimental.session.step.retry"
+            ? OwnerQuiescence.toolCall(work, name)
+            : OwnerQuiescence.promise(work)
+        yield* effect.pipe(Busy.track("plugin.hook", { detail: `${name} · ${pluginNames.get(hook) ?? "plugin"}` }))
       }
       return output
     })
