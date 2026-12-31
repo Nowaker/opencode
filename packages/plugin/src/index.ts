@@ -498,6 +498,18 @@ export interface Hooks {
       metadata: any
     },
   ) => Promise<void>
+  /** Request-only text after a completed tool wave. The 40 ms acceptance window cannot preempt synchronous code or cancel its promise. */
+  "experimental.chat.request.tail"?: (
+    input: {
+      sessionID: string
+      parentSessionID?: string
+      agent: string
+      model: { providerID: string; modelID: string }
+      turnID: string
+      wave?: { messageID: string; toolCallCount: number; hasPublicText: boolean }
+    },
+    output: { text?: string },
+  ) => Promise<void>
   "experimental.chat.messages.transform"?: (
     input: { autoSwitch?: AutoSwitchContext; compactionID?: string },
     output: {

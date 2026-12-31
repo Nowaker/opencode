@@ -26,6 +26,23 @@ const claudeTarget = ProviderTest.model({
   id: claude.modelID, providerID: claude.providerID, api: { ...target.api, id: claude.modelID, npm: "@ai-sdk/anthropic" },
 })
 
+test("a tail cannot turn a fitting prepared request into a budget refusal", async () => {
+  const tail = `[vibeterm] ${"update ".repeat(140)}`
+  const base = {
+    model: { ...target, limit: { context: 4000, output: 1000, input: 2400 } },
+    messages: [{ role: "user" as const, content: "a".repeat(3900) }],
+    system: [], tools: {}, maxOutputTokens: 1000, options: {},
+  }
+  expect(await AutoSwitchTranscript.checkBudget(base)).toEqual({ kind: "fits" })
+  expect(await AutoSwitchTranscript.checkBudget({ ...base, messages: [...base.messages, { role: "user", content: tail }] }))
+    .toEqual({ kind: "blocked", reason: "context-budget" })
+  expect(await AutoSwitchTranscript.keepRequestTail(base, tail)).toBeUndefined()
+  expect(await AutoSwitchTranscript.keepRequestTail(base, "[vibeterm] update")).toBe("[vibeterm] update")
+  const oversized = { ...base, messages: [{ role: "user" as const, content: "a".repeat(4500) }] }
+  expect(await AutoSwitchTranscript.checkBudget(oversized)).toEqual({ kind: "blocked", reason: "context-budget" })
+  expect(await AutoSwitchTranscript.keepRequestTail(oversized, tail)).toBeUndefined()
+})
+
 /** What a session sends while `model` serves it. */
 function sent(messages: SessionV1.WithParts[], model = target) {
   const reason = AutoSwitchTranscript.cannotCross({ messages, model })

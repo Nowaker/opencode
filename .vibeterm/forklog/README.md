@@ -42,6 +42,7 @@ carries every feature forward unchanged. That commit includes the full
 
 - Ended calls (`64616e7993`, `33d997936a`, `ef014e75fc`): recover completed tool results when a stream ends, stop on hosted-only stream failures, and keep the first send’s Meridian stages across SDK resends. The fourth commit, `8e64081e08`, is not included.
 - To-do numbers (`eff385b240`): items keep their numbers, updates name only what changes, and the sidebar shows open items first. No database migration. Before installing this OpenCode version, install the Oh My OpenAgent change `ea4c6da96e` and the Vibeterm change `46593b2dbf`, or install them together with it. The older Oh My OpenAgent reminder errors on numbered items.
+- [A plugin can add a reminder to one chat request after tool results](./features/2026-12-31-chat-request-tail.md)
 - [A numbered question reference is one click target](./features/2026-12-30-indexed-question-links.md)
 - [A session carries on by itself after a failed step](./features/2026-12-26-failed-step-carries-on.md)
 - [A long prompt is priced by the model's own rates, and a fast one by fast rates](./features/2026-12-30-long-prompt-price.md)

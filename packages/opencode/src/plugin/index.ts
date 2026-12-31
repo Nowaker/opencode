@@ -523,12 +523,14 @@ const layer = Layer.effect(
         const invoke = async () => fn(input, output)
         const detail = `${name} · ${pluginNames.get(hook) ?? "plugin"}`
         const work = worktree === undefined ? invoke : () => snapshotWriters.runPromise(worktree, invoke)
-        // These hooks can outlast their caller's wait, but must not hold the owner.
-        const run = name === "experimental.text.complete"
-          ? OwnerQuiescence.limitedHook(invoke, detail)
-          : name === "experimental.session.step.failed" || name === "experimental.session.step.retry"
-            ? OwnerQuiescence.toolCall(work, name)
-            : OwnerQuiescence.promise(work)
+        // The tail observer owns no workspace resources. Text completion and failed-step hooks keep their own owner limits.
+        const run = name === "experimental.chat.request.tail"
+          ? Effect.promise(invoke)
+          : name === "experimental.text.complete"
+            ? OwnerQuiescence.limitedHook(invoke, detail)
+            : name === "experimental.session.step.failed" || name === "experimental.session.step.retry"
+              ? OwnerQuiescence.toolCall(work, name)
+              : OwnerQuiescence.promise(work)
         yield* run.pipe(Busy.track("plugin.hook", { detail }))
       }
       return output
