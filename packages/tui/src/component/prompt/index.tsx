@@ -101,6 +101,7 @@ import { OPENCODE_BASE_MODE, SLASH_COMMAND, useBindings, useCommandShortcut, use
 import { useTuiConfig } from "../../config"
 import { AdvancedLine } from "./advanced-line"
 import { StatusButton, StatusMessage } from "./status-message"
+import { createEarlyStop, createPressWindow, SHOWS_MS } from "./early-stop"
 import { createLeftRunning, escapesIn, leftRunningText, notEnded } from "./left-running"
 import { usePromptWorkspace } from "./workspace"
 import { usePromptMove } from "./move"
@@ -994,38 +995,84 @@ export function Prompt(props: PromptProps) {
 
   const aborting = createMemo(() => !!props.sessionID && store.aborting === props.sessionID)
   let abortTimeout: ReturnType<typeof setTimeout> | undefined
-  createEffect(() => {
-    if (status().type !== "idle" || store.aborting !== props.sessionID) return
+  // A Stop can come before its turn shows, and an idle session does not mean yet that it has ended.
+  let abortedShown = false
+  let gone = false
+  function showAborting(sessionID: string) {
+    interruptPresses.over()
+    abortedShown = status().type !== "idle"
+    setStore({ interrupt: 0, aborting: sessionID })
+  }
+  function endAborting() {
     clearTimeout(abortTimeout)
     setStore("aborting", undefined)
+  }
+  createEffect(() => {
+    const idle = status().type === "idle"
+    if (!aborting()) return
+    if (!idle) abortedShown = true
+    else if (abortedShown) endAborting()
   })
-  onCleanup(() => clearTimeout(abortTimeout))
+  onCleanup(() => {
+    gone = true
+    clearTimeout(abortTimeout)
+  })
 
-  // Show "aborting" before the request leaves, so the key press is acknowledged on the next frame rather than
-  // whenever the server confirms. The session status going idle clears it; a failure or a stuck turn reports itself.
+  const earlyStop = createEarlyStop({
+    sessionID: () => props.sessionID,
+    idle: () => status().type === "idle",
+    stop: sendAbort,
+    dropped: (sessionID) => {
+      if (!gone && store.aborting === sessionID) endAborting()
+    },
+  })
+  const interruptPresses = createPressWindow({ ms: 5_000, reset: () => setStore("interrupt", 0) })
+  onCleanup(interruptPresses.over)
+
   function abort() {
     const sessionID = props.sessionID
     if (!sessionID) return
+    if (earlyStop.waiting()) {
+      showAborting(sessionID)
+      earlyStop.stop()
+      return
+    }
     if (status().type === "idle") {
       // Several Escapes read at once arrive here too, as alt+escape.
       if (leftRunning.visible()) return leftRunning.quiet() ? leftRunning.stop() : undefined
       toast.show({ message: "Session is not running", variant: "info", duration: 2000 })
       return
     }
-    setStore({ interrupt: 0, aborting: sessionID })
-    clearTimeout(abortTimeout)
-    abortTimeout = setTimeout(() => {
-      if (store.aborting !== sessionID) return
-      setStore("aborting", undefined)
-      toast.show({
-        message: `Session still running ${ABORT_TIMEOUT_MS / 1000}s after abort; press again to retry`,
-        variant: "warning",
-      })
-    }, ABORT_TIMEOUT_MS)
-    void sdk.client.session.abort({ sessionID, requester: "tui" }, { throwOnError: true }).catch((error) => {
-      if (store.aborting !== sessionID) return
+    sendAbort(sessionID)
+  }
+
+  // Show "aborting" before the request leaves, so the key press is acknowledged on the next frame rather than
+  // whenever the server confirms. The end of the turn clears it; a failure or a stuck turn reports itself.
+  function sendAbort(sessionID: string) {
+    // A kept Stop can go out after the person left for another session. Nothing here shows that turn any more.
+    const here = !gone && props.sessionID === sessionID
+    if (here) {
+      showAborting(sessionID)
       clearTimeout(abortTimeout)
-      setStore("aborting", undefined)
+      abortTimeout = setTimeout(() => {
+        // Stopped before it ever showed.
+        if (!abortedShown) return endAborting()
+        abortTimeout = setTimeout(() => {
+          const left = store.aborting !== props.sessionID
+          endAborting()
+          if (left) return
+          toast.show({
+            message: `Session still running ${ABORT_TIMEOUT_MS / 1000}s after abort; press again to retry`,
+            variant: "warning",
+          })
+        }, ABORT_TIMEOUT_MS - SHOWS_MS)
+      }, SHOWS_MS)
+    }
+    void sdk.client.session.abort({ sessionID, requester: "tui" }, { throwOnError: true }).catch((error) => {
+      if (here) {
+        if (gone || store.aborting !== sessionID) return
+        endAborting()
+      }
       toast.show({ title: "Failed to abort session", message: errorMessage(error), variant: "error" })
     })
   }
@@ -1070,7 +1117,7 @@ export function Prompt(props: PromptProps) {
             if (!result.data.changed) toast.show({ message: "Session is already paused", variant: "info", duration: 2000 })
           })
         : action === "unpause"
-          ? sdk.client.session.unpause({ ...body, selection }, options).then((result) => {
+          ? earlyStop.sent(sessionID, sdk.client.session.unpause({ ...body, selection }, options), (result) => result.data.changed).then((result) => {
               // The notice an unpause leaves names them too, but a session that was not paused itself gets none.
               if (result.data.skipped)
                 toast.show({
@@ -1358,7 +1405,7 @@ export function Prompt(props: PromptProps) {
         name: "session.interrupt",
         category: "Session",
         hidden: true,
-        enabled: status().type !== "idle" || leftRunning.visible(),
+        enabled: status().type !== "idle" || earlyStop.waiting() || leftRunning.visible(),
         run: () => {
           if (auto()?.visible) return
           if (!input.focused) return
@@ -1368,13 +1415,11 @@ export function Prompt(props: PromptProps) {
             return
           }
           if (!props.sessionID) return
-          if (status().type === "idle") return leftRunning.press()
+          if (status().type === "idle" && !earlyStop.waiting()) return leftRunning.press()
 
           setStore("interrupt", store.interrupt + 1)
 
-          setTimeout(() => {
-            setStore("interrupt", 0)
-          }, 5000)
+          interruptPresses.press()
 
           if (store.interrupt >= 2) abort()
           dialog.clear()
@@ -1625,7 +1670,7 @@ export function Prompt(props: PromptProps) {
   // Only while the session runs, so a key shared with the input (ctrl+k deletes to line end) keeps working when idle.
   useBindings(() => ({
     mode: OPENCODE_BASE_MODE,
-    enabled: status().type !== "idle",
+    enabled: status().type !== "idle" || earlyStop.waiting(),
     priority: 1,
     bindings: tuiConfig.keybinds.get("session.abort"),
   }))
@@ -2141,7 +2186,10 @@ export function Prompt(props: PromptProps) {
   function sendRun(send: (unarchive: boolean) => Promise<{ error?: unknown; response?: Response }>, unarchive: boolean, run: Omit<FailedRun, "error" | "status" | "unarchive">) {
     const fail = (error: unknown, status?: number) =>
       admission.failRun({ ...run, error, status, unarchive: () => sendRun(send, true, run) })
-    void send(unarchive).then((result) => {
+    // A ! command leaves a pause as it is, and a Stop for one that has ended by then would end the paused turn and
+    // drop its deferred calls. The other requests unpause.
+    const request = run.kind === "shell" && paused() ? send(unarchive) : earlyStop.sent(run.sessionID, send(unarchive))
+    void request.then((result) => {
       if (result.error) fail(result.error, result.response?.status)
     }, fail)
   }
@@ -4335,6 +4383,11 @@ export function Prompt(props: PromptProps) {
                     </box>
                   </Show>
                 </box>
+              </box>
+            </Match>
+            <Match when={aborting()}>
+              <box flexDirection="row" paddingLeft={3} flexGrow={1}>
+                <text fg={theme.warning}>aborting…</text>
               </box>
             </Match>
             <Match when={paused()}>

@@ -17,7 +17,7 @@ export interface Timers {
   readonly after: (ms: number, run: () => void) => () => void
 }
 
-const timers: Timers = {
+export const timers: Timers = {
   now: () => performance.now(),
   after: (ms, run) => {
     const timer = setTimeout(run, ms)
