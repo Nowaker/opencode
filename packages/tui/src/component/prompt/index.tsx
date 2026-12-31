@@ -315,14 +315,17 @@ type StashedStartup = {
   taken?: InstantSession.Queued
   draft?: StartupDraft
   // Set while Vibeterm may still have a newer text than the draft: the next prompt does not send it either, and takes the
-  // newer one if nobody has changed anything since the draft was handed over. `held` is the draft it is about, also where
-  // the next prompt cannot take it as one: in another session, or with an attachment added.
+  // newer one if nobody has changed anything since the draft was handed over. `held` is the text it is about, also where
+  // the next prompt cannot take it as that draft: in another session, or with an attachment added.
   transfer?: Transfer
-  held?: StartupDraft
+  held?: HeldText
   untouched?: boolean
   // The agent, model and variant the draft was handed over on, once they were known.
   selection?: InstantCache.Selection
 }
+// Text of a handed-over draft in a prompt that cannot take it as that draft. `shown` is what the prompt says if the person
+// changed nothing: the draft's text, or that with a prompt the server turned down put above it.
+type HeldText = { draft: StartupDraft; draftID: string; shown: string }
 type StartupNotice =
   | ({ type: "queued"; mountedEnter?: "early" | "settled" } & InstantSession.Queued)
   | { type: "changed" | "unseen" | "options" | "commands" | "unknown" | "elsewhere" | "unavailable" | "reading" | "unread" | "unconfirmed" }
@@ -2033,9 +2036,12 @@ export function Prompt(props: PromptProps) {
     syncExtmarksWithPromptParts()
     const merged = mergeFailedPrompt(draft, { ...store.prompt, input: input.plainText, mode: store.mode }, place, isServerCommand)
     if (!merged) return "present"
+    const newerText = input.plainText
     const caret = readCaret()
+    const held = heldStartup()
     typing.replace(undefined, "merged_rejected_draft")
     input.setText(merged.prompt.input)
+    if (held) holdStartup({ ...held, shown: held.shown === newerText ? merged.prompt.input : held.shown })
     setStore("prompt", { input: merged.prompt.input, parts: merged.prompt.parts })
     setStore("mode", "normal")
     restoreExtmarksFromParts(merged.prompt.parts)
@@ -2097,12 +2103,14 @@ export function Prompt(props: PromptProps) {
 
   function recoverArchived(details: SessionArchive.Details, draft: PromptInfo, send: () => void, place: FailedPromptPlace) {
     const newer = structuredClone(unwrap({ ...store.prompt, input: input.plainText, mode: store.mode, draftID: typing.draftID }))
+    const held = heldStartup()
     giveBack(draft, place)
     const restored = JSON.stringify({ input: input.plainText, parts: unwrap(store.prompt.parts) })
     showArchived(details, () => {
       if (JSON.stringify({ input: input.plainText, parts: unwrap(store.prompt.parts) }) === restored) {
         typing.replace(newer.draftID)
         input.setText(newer.input)
+        if (held) holdStartup(held)
         setStore("prompt", { input: newer.input, parts: newer.parts })
         setStore("mode", newer.mode)
         restoreExtmarksFromParts(newer.parts)
@@ -3143,8 +3151,11 @@ export function Prompt(props: PromptProps) {
   let lastText = ""
   let closeStartup: (() => void) | undefined
   let startupTransfer: Transfer | undefined
-  // The handed-over draft whose text came here from a prompt that is gone, where it is no longer that draft.
-  let movedDraft: StartupDraft | undefined
+  // Text of a handed-over draft that is here under another draft ID, or came from a prompt that is gone and is no longer
+  // that draft here, and the edit count it was put in at.
+  let moved: (HeldText & { edits: number }) | undefined
+  // What the text came here with, for the prompt it goes to next if the person changes nothing here.
+  let passing: { startup: StashedStartup; unchanged: () => boolean } | undefined
   // Whether the text, mode, options, agent and model are still those the draft was handed over with.
   let startupUntouched: (() => boolean) | undefined
   let startupOwner = 0
@@ -3178,16 +3189,31 @@ export function Prompt(props: PromptProps) {
     }
   }
 
+  /** The text this prompt holds back from sending, because Vibeterm may still have a newer one. */
+  function heldStartup(): HeldText | undefined {
+    if (!awaitsCommit(startupTransfer)) return
+    if (moved) return moved.draftID === typing.draftID ? moved : undefined
+    const draft = startupDraft()
+    if (draft?.draftID === typing.draftID) return { draft, draftID: draft.draftID, shown: draft.text }
+  }
+
+  /** Holds `held` on, now that the prompt has put it in under a draft ID of its own. */
+  function holdStartup(held: HeldText) {
+    // Counted now, not when the textarea tells of it, so that a later change is one of the person's.
+    startupTextChanged(input.plainText)
+    moved = { ...held, draftID: typing.draftID, edits: edits() }
+  }
+
   function mountStartup() {
     const target = startupTarget()
     // A fork opens its session with the forked message already in the box; text kept from before waits for the next one.
     const occupied = !!store.prompt.input || store.prompt.parts.length > 0
     if (occupied && stashed?.startup) keptStartup.push(stashed)
     // --continue closes its placeholder's prompt at once, which would mark the text as typed for another session.
-    const passing = target === InstantPrompt.ContinuePlaceholder
-    const saved = occupied || passing ? undefined : (stashed ?? keptStartup.shift())
-    if (!passing) stashed = undefined
-    const instant = InstantPrompt.claim({ sessionID: target, occupied: occupied || passing || !!saved })
+    const placeholder = target === InstantPrompt.ContinuePlaceholder
+    const saved = occupied || placeholder ? undefined : (stashed ?? keptStartup.shift())
+    if (!placeholder) stashed = undefined
+    const instant = InstantPrompt.claim({ sessionID: target, occupied: occupied || placeholder || !!saved })
     startupTransfer = InstantPrompt.claimDraft(target) ?? saved?.startup?.transfer
     startupFrom = target
     const pristine = !saved?.prompt.input && !store.prompt.input && !store.prompt.parts.length && edits() === 0 &&
@@ -3210,8 +3236,10 @@ export function Prompt(props: PromptProps) {
         startupTaken = saved.startup.taken
         startupFrom = saved.startup.from
         if (saved.startup.draft?.sessionID === target) loadStartup(saved.startup.draft, input.plainText, readCaret().offset)
-        else movedDraft = saved.startup.held
-        setStartupNotice(landedNotice(target, saved.startup.notice))
+        else if (saved.startup.held) moved = { ...saved.startup.held, edits: edits() }
+        const notice = landedNotice(target, saved.startup.notice)
+        // An Enter would not send it yet, so the line must not ask for one.
+        setStartupNotice(notice?.type === "interrupted" && heldStartup() ? { type: "unconfirmed" } : notice)
         startupEdits = edits()
       }
     }
@@ -3220,7 +3248,6 @@ export function Prompt(props: PromptProps) {
     let offeredAt = restored && offered.revision === instant.revision ? edits() : undefined
     let initialOptions = promptOptions()
     let offeredCaret = restored ? readCaret().offset : undefined
-    const movedAt = movedDraft && edits()
     // The draft comes back from a prompt that something else took the place of, such as a permission.
     const returned = saved?.startup?.untouched && startupDraft() ? saved.startup.transfer : undefined
     if (returned) {
@@ -3229,6 +3256,12 @@ export function Prompt(props: PromptProps) {
     }
     // Not what the prompt shows now: that may have changed while the draft was in none.
     const returnedSelection = returned && !startupDraft()?.profile ? saved?.startup?.selection ?? untrack(startupSelection) : undefined
+    if (saved?.startup && moved) {
+      const { startup } = saved
+      const caught = edits()
+      passing = { startup, unchanged: () => edits() === caught && typing.draftID === moved?.draftID && store.mode === "normal" &&
+        !store.prompt.parts.length && promptOptions() === initialOptions }
+    }
     startupUntouched = () => {
       const current = startupDraft()
       return !!current && edits() === offeredAt && typing.draftID === current.draftID && input.plainText === current.text &&
@@ -3264,12 +3297,13 @@ export function Prompt(props: PromptProps) {
     }, (refused) => {
       // Vibeterm gave up before its last word arrived, or that was refused: if an Enter was pressed there, it is not coming,
       // and what was typed there last is only in Vibeterm's Drafts.
-      const current = startupDraft() ?? movedDraft
+      const draft = startupDraft()
+      const current = moved ?? (draft && { draft, draftID: draft.draftID, shown: draft.text, edits: offeredAt })
       if (!current || !ownsStartup(target) || input.isDestroyed || submitting || startupSubmission() !== undefined ||
-        edits() !== (movedDraft ? movedAt : offeredAt) || typing.draftID !== current.draftID ||
-        input.plainText !== current.text || !current.text.trim()) return
+        edits() !== current.edits || typing.draftID !== current.draftID ||
+        input.plainText !== current.shown || !current.shown.trim()) return
       const notice = startupNotice()?.type
-      if (refused?.text === current.text) {
+      if (refused?.text === current.draft.text) {
         if (refused.submit && !notice) setStartupNotice({ type: "interrupted" })
         return
       }
@@ -3277,6 +3311,13 @@ export function Prompt(props: PromptProps) {
       if (!notice || notice === "elsewhere" || notice === "interrupted") setStartupNotice({ type: "unconfirmed" })
     })
     mounting = false
+    // Text a fork's own message kept out waits for the next empty prompt. Vibeterm need not: nothing here can take its final
+    // text, which then stays in Vibeterm's Drafts, and the waiting text says so.
+    const kept = occupied && !startupTransfer ? keptStartup.find((stash) => stash.startup?.transfer)?.startup : undefined
+    if (!kept) return
+    closeStartup = watchStartupDraft(kept.transfer, () => "conflict", () => {}, (refused) => {
+      if (refused?.text !== kept.held?.draft.text) kept.notice = { type: "unconfirmed" }
+    })
   }
 
   function takeInstant(target: string | null, instant: InstantPrompt.Handoff) {
@@ -3392,8 +3433,10 @@ export function Prompt(props: PromptProps) {
       setStartupNotice({ type: "interrupted" })
   }
 
-  // What to say about text that comes from a prompt that is gone: first of all, that it was typed for another session.
+  // What to say about text that comes from a prompt that is gone: first of all, that there may be newer text, and then that
+  // it was typed for another session.
   function landedNotice(target: string | null, notice?: StartupNotice): StartupNotice | undefined {
+    if (notice?.type === "unconfirmed") return notice
     if ((startupFrom === undefined ? InstantPrompt.continuedSession() : startupFrom) !== target) return { type: "elsewhere" }
     return notice?.type === "elsewhere" ? { type: "interrupted" } : notice
   }
@@ -3405,10 +3448,12 @@ export function Prompt(props: PromptProps) {
   function stashStartup(): StashedStartup | undefined {
     interruptStartup()
     const notice = startupNotice()
+    // Only passing through, it goes on as it came, so that back in its own session it is the draft it was.
+    if (passing?.unchanged()) return { ...passing.startup, notice: notice?.type === "elsewhere" ? passing.startup.notice : notice }
     const request = startupDraft()
     // Once sent or replaced, or with an attachment added, the text is no longer that draft.
     const draft = request?.draftID === typing.draftID && !store.prompt.parts.length ? request : undefined
-    const held = heldDraft()
+    const held = heldStartup()
     if (!notice && !draft && !held && startupLoaded && startupEdits !== edits()) return
     return {
       from: startupFrom,
@@ -3439,15 +3484,12 @@ export function Prompt(props: PromptProps) {
     return true
   }
 
-  function heldDraft() {
-    const request = startupDraft() ?? movedDraft
-    return request?.draftID === typing.draftID && awaitsCommit(startupTransfer) ? request : undefined
-  }
-
   // Every way of sending what the box holds asks this first: Vibeterm may still replace the text it handed over with what
   // was typed there last. A prompt that brings its own text has another draft ID.
   function startupUnconfirmed() {
-    if (!heldDraft() || !input.plainText.trim()) return false
+    if (!heldStartup() || !input.plainText.trim()) return false
+    // The textarea tells of the last key a moment after it, which would take the line away again.
+    startupTextChanged(input.plainText)
     setStartupNotice({ type: "unconfirmed" })
     return true
   }

@@ -7,7 +7,7 @@ import { InstantPrompt } from "../../src/instant"
 import { TuiLayout } from "../../src/layout"
 import { transfer, type StartupDraft } from "../../src/instant/startup-draft"
 import { tmpdir } from "../fixture/fixture"
-import { session, sessionID, stored, typed, WAIT_MS, whileRunning } from "../fixture/prompt-submission"
+import { notFound, otherSession, session, sessionID, stored, storedInfo, storedText, typed, WAIT_MS, whileRunning } from "../fixture/prompt-submission"
 
 // The first test in the file also pays for starting the whole app.
 setDefaultTimeout(60_000)
@@ -261,6 +261,120 @@ test.each([
   })
 })
 
+test("a first text that moves to another session and back is again the draft it was: held, then replaced by the final text", async () => {
+  await handedOver({ draft: drafted("an older text") }, async (rig, commit) => {
+    await opens(rig, otherSession.id)
+    await shows(rig, TuiLayout.StartupNotice.elsewhere)
+    await holds(rig, "an older text")
+    await opens(rig, sessionID)
+    await holds(rig, "an older text")
+    const text = "an older text, finished"
+    expect(await commit(false, { text, caret: text.length })).toBe("accepted")
+    rig.input.pressEnter()
+    await sentNothingBefore(rig, text)
+  })
+})
+
+test("back in its session without an Enter anywhere, a held first text asks for none", async () => {
+  await handedOver({ draft: drafted("an older text") }, async (rig, commit) => {
+    await opens(rig, otherSession.id)
+    await shows(rig, TuiLayout.StartupNotice.elsewhere)
+    await opens(rig, sessionID)
+    for (let turns = 0; turns < 20; turns++) await rig.advance(0)
+    expect(await rig.show()).not.toContain("Not submitted")
+    expect(await commit(true, { text: "an older text, finished" })).toBe("accepted")
+    await sentNothingBefore(rig, "an older text, finished")
+  })
+})
+
+test("a first text changed in another session stays held there and back, and keeps the change", async () => {
+  await handedOver({ draft: drafted("an older text") }, async (rig, commit) => {
+    await opens(rig, otherSession.id)
+    rig.input.pressKey("!")
+    await holds(rig, "an older text!")
+    await opens(rig, sessionID)
+    await holds(rig, "an older text!")
+    expect(await commit(true, { text: "an older text, finished" })).toBe("conflict")
+    rig.input.pressEnter()
+    await sentNothingBefore(rig, "an older text!")
+  })
+})
+
+test("a first text whose final one never comes is held in another session until the same two minutes are over", async () => {
+  await handedOver({ draft: drafted("all that came") }, async (rig, _commit, { ended }) => {
+    const now = performance.now.bind(performance)
+    let ahead = 0
+    const clock = spyOn(performance, "now").mockImplementation(() => now() + ahead)
+    const pass = (ms: number) => {
+      ahead += ms
+      return rig.advance(ms)
+    }
+    try {
+      await pass(60_000)
+      await opens(rig, otherSession.id)
+      await pass(30_000)
+      await holds(rig, "all that came")
+      expect(ended()).toBe(false)
+      await pass(30_000)
+      await reaches(rig, "the end of the handover", ended)
+      await shows(rig, TuiLayout.StartupNotice.unconfirmed)
+      rig.input.pressEnter()
+      await sentNothingBefore(rig, "all that came")
+    } finally {
+      clock.mockRestore()
+    }
+  })
+})
+
+test.each([
+  { when: "while its session is shown", away: false },
+  { when: "on the way back from another session", away: true },
+])("a first text stays held when a prompt the server turned down is put above it, $when", async ({ away }) => {
+  await handedOver({ draft: drafted("an older text") }, async (rig, commit) => {
+    // Put aside, so that something else can be sent, and taken back while that is on its way.
+    rig.api.keymap.dispatchCommand("prompt.stash")
+    await reaches(rig, "the text put aside", () => rig.api.prompt.read().input === "")
+    rig.submit("turned down")
+    const post = await rig.post()
+    rig.api.keymap.dispatchCommand("prompt.stash.pop")
+    await reaches(rig, "the text taken back", () => rig.api.prompt.read().input === "an older text")
+    if (away) await opens(rig, otherSession.id)
+    await post.answer(Response.json({ name: "PromptAdmissionError", data: { message: "Held for review", possiblyAccepted: false } }, { status: 400 }))
+    await (await rig.read()).answer(notFound())
+    if (away) rig.api.route.navigate("session", { sessionID })
+    const merged = "turned down\n\n--\n\nan older text"
+    await reaches(rig, "the prompt coming back", () => rig.api.prompt.read().input === merged)
+    rig.input.pressEnter()
+    for (let turns = 0; turns < 20; turns++) await rig.advance(0)
+    expect([rig.api.prompt.read().input, rig.prompts.length]).toEqual([merged, 1])
+    expect(await commit(false, { text: "an older text, finished" })).toBe("conflict")
+    await shows(rig, TuiLayout.StartupNotice.unconfirmed)
+    rig.input.pressEnter()
+    expect(typed((await rig.post()).sent)?.text).toBe(merged)
+  })
+})
+
+test("a fork that opens with text of its own answers Vibeterm, and the first text waits for an empty prompt and tells of the newer one", async () => {
+  await handedOver({ draft: drafted("an older text") }, async (rig, commit) => {
+    const sent = { messageID: "msg_earlier", parts: [{ id: "prt_earlier", type: "text", text: "asked before" }] }
+    await rig.emit({ id: "evt_message", type: "message.updated", properties: { sessionID, info: storedInfo(sent) } })
+    await rig.emit({ id: "evt_part", type: "message.part.updated", properties: { sessionID, part: storedText(sent), time: 1 } })
+    rig.api.keymap.dispatchCommand("session.fork")
+    await shows(rig, "Full session")
+    rig.input.pressArrow("down")
+    await rig.advance(0)
+    rig.input.pressEnter()
+    await reaches(rig, "the fork", () => rig.api.prompt.read().sessionID === otherSession.id && rig.api.prompt.read().input === "asked before")
+
+    expect(await commit(true, { text: "an older text, finished" })).toBe("conflict")
+    expect([rig.api.prompt.read().input, rig.prompts]).toEqual(["asked before", []])
+    await empty(rig)
+    await opens(rig, sessionID)
+    await reaches(rig, "the first text", () => rig.api.prompt.read().input === "an older text")
+    await shows(rig, TuiLayout.StartupNotice.unconfirmed)
+  })
+})
+
 test("a first text with something pasted to it stays held after a permission, and Vibeterm gets its answer", async () => {
   await handedOver({ draft: drafted("an older text ") }, async (rig, commit) => {
     await rig.input.pasteBracketedText("one\ntwo\nthree\nfour\nfive\nsix")
@@ -315,6 +429,20 @@ test("Enter on a first text sends it once Vibeterm has given the handover up", a
     await sentNothingBefore(rig, "all there is")
   })
 })
+
+async function opens(rig: Rig, id: string) {
+  rig.api.route.navigate("session", { sessionID: id })
+  await reaches(rig, `opening ${id}`, () => rig.api.prompt.read().sessionID === id && rig.api.prompt.snapshot().ready)
+}
+
+// Enter sends nothing of a held text, which stays, and the line under it does not ask for another Enter.
+async function holds(rig: Rig, text: string) {
+  expect(rig.api.prompt.read().input).toBe(text)
+  rig.input.pressEnter()
+  await shows(rig, TuiLayout.StartupNotice.unconfirmed)
+  for (let turns = 0; turns < 20; turns++) await rig.advance(0)
+  expect([rig.api.prompt.read().input, rig.prompts]).toEqual([text, []])
+}
 
 type Rig = Parameters<Parameters<typeof whileRunning>[1]>[0]
 
