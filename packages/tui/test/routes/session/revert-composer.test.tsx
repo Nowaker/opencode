@@ -392,14 +392,12 @@ test("redo clears the last undone prompt also after another session was open", a
   })
 })
 
-test.each([
-  ["second question", ""],
-  ["second question, reworded", "second question, reworded"],
-])("in a freshly opened tab, redo turns the draft %j into %j", async (draft, left) => {
+test("redo in a freshly opened tab keeps what was typed there, even when it reads like the undone prompt", async () => {
   await withApp({ width: 100, reverted: true }, async (rig) => {
     await rig.ready("reverted")
-    rig.setDraft(draft)
+    await rig.press("second question")
+    expect(rig.draft().input).toBe("second question")
     await redoAll(rig, "second answer")
-    expect(rig.draft().input).toBe(left)
+    expect(rig.draft().input).toBe("second question")
   })
 })

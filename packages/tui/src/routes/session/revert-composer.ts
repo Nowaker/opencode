@@ -34,11 +34,6 @@ export function createRevertComposer(input: { sync: Sync; sessionID: string; pro
     // Once its message was deleted for good, the text in the composer is the only one left.
     if (input.sync.data.message[input.sessionID]?.some((item) => item.id === last?.messageID)) return last?.content
   }
-  // What an undo in another tab, or before this one was opened, would have put in.
-  const guess = (reverted: Message | undefined) =>
-    reverted?.role === "user" && !reverted.resubmittedFrom
-      ? messagePrompt(input.sync.data.part[reverted.id] ?? [])
-      : undefined
 
   return {
     /** Call it when the key is pressed, before anything is awaited, and `release` once the request is over. */
@@ -68,11 +63,14 @@ export function createRevertComposer(input: { sync: Sync; sessionID: string; pro
           const content = write(messagePrompt(input.sync.data.part[message.id] ?? []), { holdEnter: true })
           if (content) undone.set(input.sessionID, { messageID: message.id, content })
         },
-        /** `reverted` is where the revert started, `next` the prompt it starts at now, if any is still reverted. */
-        redone(reverted: Message | undefined, next: UserMessage | undefined) {
+        /**
+         * `next` is the prompt the revert starts at now, if any is still reverted. Only what an undo in this TUI put in is
+         * cleared: the same text can also be the person's own, so where the revert started says nothing.
+         */
+        redone(_reverted: Message | undefined, next: UserMessage | undefined) {
           // An undone prompt stays until the last redo, or until one that stops at a resubmitted row, which has no text.
           if (next && !next.resubmittedFrom) return
-          const prompt = remembered() ?? guess(reverted)
+          const prompt = remembered()
           const now = untouched()
           const cleared = prompt && now && same(now, prompt) && write({ input: "", parts: [] })
           if (cleared || !next) undone.delete(input.sessionID)
