@@ -87,6 +87,8 @@ white "still loading" / red "changed" notices for Enter during loading.
 
 | Commit | Workday | Change | Stable seam |
 |---|---|---|---|
+| `7272a87dfe`, `891356683f`, `caaa941cfc`, `342ca91e58`, `426e22f1e3`, `d931db2f3d`, `2663ebc944` | 2026-12-26 | The first text of a draft Vibeterm hands over is not sent before Vibeterm has confirmed or replaced it, whatever tries to send it: Enter, the composer, a plugin or a menu command. A final text that comes after a permission is still taken if nobody touched the prompt, and refused when the agent, model or variant was changed since the draft came. Every handed-over draft whose Enter was not taken says so, also while the session retries. The wait ends after two minutes (`ses_d6dd076b5ffeeAyAwaXUKx2Iwk`). Carried over to `ed794d2a3f` on 2026-12-30 | `awaitsCommit()` and `clock()` in `packages/tui/src/instant/startup-draft.ts`; `startupUnconfirmed()`, `appliedProfile`, `StashedStartup.selection` and `startupNoticeView()` in `component/prompt/index.tsx`; `StartupNotice.unconfirmed`, `.interrupted` and `startupNoticeShort` in `layout.ts`; `test/instant/startup-draft.test.ts`, `test/component/prompt-startup-draft.test.ts` |
+| `2ff8e8d43f`, `3fe4ca9c2a` | 2026-12-31 | When Vibeterm's final text is missing or was refused, the line about the older text says that newer text may be in Drafts, instead of asking for Enter (`ses_d6dd076b5ffeeAyAwaXUKx2Iwk`) | `abandoned(refused)` of `watchStartupDraft()` in `packages/tui/src/instant/startup-draft.ts` |
 | `82592d24a1`, `25a6f2a368` | 2026-12-23 | A draft handed over by Vibeterm is taken also when macOS reports no file event: the request file is looked at every 200 ms until the handover ends or its directory is gone. Before, "wait in OpenCode" could keep the text and never send its Enter. Tests wait for the outcome instead of a turn count | `packages/tui/src/instant/startup-draft.ts`; `packages/tui/test/instant/startup-draft.test.ts` |
 | `408913b4f9` | 2026-12-23 | The notice that a handed-over choice is not available stays until the prompt is sent, instead of going away on the next key | `startupTextChanged()` in `component/prompt/index.tsx` |
 | `0c6a8c9f20`, `974ccfd7a7`, `705e41c362` | 2026-12-23 | An Enter skips the agent check only once the refusal of a handed-over choice was shown, also after a permission or Escape; with `--continue` the text waits until the latest session is known and is unsent anywhere else; a command list emptied by another workspace's failure does not count as loaded | `refusalShown` in `component/prompt/index.tsx`; `continueIn()` and `continuedSession()` in `instant/index.ts`, called from `openStartupSession()` in `app.tsx`; `commandReads` in `context/sync.tsx`; `test/cli/cmd/tui/sync-commands.test.tsx` |
@@ -181,6 +183,7 @@ white "still loading" / red "changed" notices for Enter during loading.
 
 ## Timeline
 
+- 2026-12-26 [`ses_d6dd076b5ffeeAyAwaXUKx2Iwk`](../sessions/2026-12-26-handed-over-draft-first-text.md) - `7272a87dfe` to `2663ebc944`: the first text of a handed-over draft is not sent before it is confirmed.
 - 2026-12-24 [`ses_d68025cadffeGgP6I9MAZi391s`](../sessions/2026-12-24-pauses-picks-status-row.md)
   - `82592d24a1`, `25a6f2a368`: a missed file event no longer loses the Enter. Known limit: with OpenCode busy for over 1.5 s at the commit, the text stays unsent without a message.
 - 2026-10-06
@@ -229,6 +232,9 @@ white "still loading" / red "changed" notices for Enter during loading.
   cancels a queued Enter.
 - An open autocomplete popup blocks a queued Enter. Anything new that opens it
   must leave taken-over text alone until the person edits it.
+
+- Anything new that can send the prompt must ask `startupUnconfirmed()` first. Otherwise it can send a text the person has already changed on Vibeterm's loading screen.
+- Known limit: when a permission is on screen exactly as the last keys go over, the older text comes back into the prompt, only the loading screen's line says that the last keys are under Drafts, and Enter then sends the older text. Only keys typed during the swap itself are affected.
 
 - Drop the fork commit once PR #53698 (or an equivalent) is in upstream `dev`.
 - An upstream bump must check the following:

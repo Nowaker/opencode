@@ -11,7 +11,7 @@ import { InstantCache } from "./cache"
 import { open, type Target } from "./checkpoint"
 import { InstantConfig } from "./config"
 import { InstantSession } from "./session"
-import { transfer, watchStartupDraft, type Transfer } from "./startup-draft"
+import { awaitsCommit, clock, transfer, watchStartupDraft, type Transfer } from "./startup-draft"
 import type { Message, Reply } from "./worker"
 
 export { InstantConfig }
@@ -42,6 +42,7 @@ export type Handoff = {
   selection?: { start: number; end: number }
   placeholder: number
   queued?: InstantSession.Queued
+  notice?: InstantSession.Notice
   draft?: InstantSession.AdoptedDraft
   revision: number
   cachedSelection?: InstantCache.Selection
@@ -168,7 +169,10 @@ const size = () => ({ width: process.stdout.columns || 80, height: process.stdou
 
 // On this thread the terminal is ours or the renderer's, and either way the
 // TUI's own clipboard path (OSC 52 plus the system clipboard) can write to it.
-const host = { copy: (text: string) => void Clipboard.write(text).catch(() => {}) }
+const host = {
+  copy: (text: string) => void Clipboard.write(text).catch(() => {}),
+  awaitsCommit: () => awaitsCommit(startupDraft),
+}
 
 function workerPath() {
   if (typeof OPENCODE_INSTANT_WORKER_PATH !== "undefined") return OPENCODE_INSTANT_WORKER_PATH
@@ -411,7 +415,7 @@ export function active() {
 // prompt before dropping it: a session's prompt mounts only after the
 // session has loaded.
 export function claimGrace() {
-  if (startupDraft?.deadline !== undefined) return Math.max(0, startupDraft.deadline - Date.now())
+  if (startupDraft?.deadline !== undefined) return Math.max(0, startupDraft.deadline - clock())
   return session?.init.session ? 10_000 : 1_000
 }
 
@@ -553,6 +557,7 @@ export function claim(target?: { sessionID: string | null; occupied?: boolean })
     selection: self.core.editor.selection(),
     placeholder: self.init.placeholder,
     queued: state.queued,
+    notice: state.notice,
     draft: elsewhere ? undefined : state.draft,
     revision: state.revision,
     cachedSelection: self.core.selection(),
@@ -580,7 +585,7 @@ export function expireUnclaimed() {
   const self = session
   if (!self) return
   const draft = startupDraft
-  if (draft?.deadline !== undefined && draft.deadline > Date.now()) return
+  if (draft?.deadline !== undefined && draft.deadline > clock()) return
   const state = draft && self.phase === "gap" ? self.core.state() : undefined
   const left = claim()
   if (left?.text) unclaimed = { ...left, action: undefined, expired: { sessionID: typedFor(self) } }

@@ -35,6 +35,8 @@ export type Transfer = {
   deadline?: number
   offer?: { readonly receipt: Receipt; readonly fingerprint: string }
   offerAcknowledged?: boolean
+  /** The deadline has passed; `finished` follows once the prompt has heard of it. */
+  expired?: boolean
   finished?: boolean
 }
 
@@ -47,10 +49,27 @@ const RECHECK_MS = 200
 const SLOW_AFTER_MS = 60_000
 const SLOW_RECHECK_MS = 2_000
 const RECHECK_END_MS = 30 * 60_000
+const HANDOVER_MS = 120_000
+
+// Milliseconds that only go forward, whatever is done to the system's clock. A worker counts from its own start, so each
+// thread's start is added.
+export const clock = () => performance.timeOrigin + performance.now()
 
 export function transfer(directory: string | undefined, sessionID: string | null): Transfer | undefined {
   if (!directory || !path.isAbsolute(directory)) return
   return { directory, sessionID }
+}
+
+// Whether Vibeterm may still replace the text of an accepted offer with what was typed there last. Until then an Enter
+// would send the older text. It ends with the commit, once Vibeterm removes the directory, or for good at the deadline.
+export function awaitsCommit(state: Transfer | undefined, now = clock()) {
+  if (state?.offer?.receipt.status !== "accepted" || over(state, now)) return false
+  return validDirectory(state.directory, process.getuid?.()) === true
+}
+
+function over(state: Transfer, now = clock()) {
+  if (state.deadline !== undefined && state.deadline <= now) state.expired = true
+  return state.finished === true || state.expired === true
 }
 
 // Only the current editor runs a watcher. Transferring it installs the new watcher before
@@ -63,11 +82,11 @@ export function watchStartupDraft(
   acknowledged: (draft: StartupDraft) => void,
   // An accepted offer ended without its commit, so the last text and Enter from Vibeterm never came, or a commit with an
   // Enter was refused or could not be acknowledged. Only the mounted prompt passes this: the loading screen leaves the
-  // handover to it.
-  abandoned?: () => void,
+  // handover to it. `refused` is that commit.
+  abandoned?: (refused?: StartupDraft) => void,
 ) {
   if (!state || state.finished) return
-  if (state.deadline !== undefined && state.deadline <= Date.now()) {
+  if (over(state)) {
     abandon()
     return
   }
@@ -106,7 +125,7 @@ export function watchStartupDraft(
 
   function receive() {
     if (!open || !state || state.finished) return
-    if (!validDirectory(directory, uid)) return end()
+    if (over(state) || !validDirectory(directory, uid)) return end()
     // Taken before reading: a request that lands in between is read now and again, as a repeat, on the next recheck.
     seen = requestVersion(directory)
     let value: unknown
@@ -135,7 +154,7 @@ export function watchStartupDraft(
     }
     if (request.phase === "offer" && !earlier) {
       state.offer = { receipt, fingerprint }
-      state.deadline = Date.now() + 120_000
+      state.deadline = clock() + HANDOVER_MS
       armRecheck()
       armDeadline(state.deadline)
     }
@@ -147,13 +166,13 @@ export function watchStartupDraft(
       writeReceipt(directory, receipt)
     } catch (error) {
       // A lost acknowledgement must never authorize an inherited Enter.
-      if (request.phase === "commit" && request.submit) abandoned?.()
+      if (request.phase === "commit" && request.submit) abandoned?.(request)
       if (error instanceof Error) return
       throw error
     }
     if (request.phase === "offer" && status === "accepted") state.offerAcknowledged = true
     if (!repeat && status === "accepted") acknowledged(request)
-    if (request.phase === "commit" && request.submit && status !== "accepted") abandoned?.()
+    if (request.phase === "commit" && request.submit && status !== "accepted") abandoned?.(request)
   }
 
   function armRecheck() {
@@ -177,7 +196,7 @@ export function watchStartupDraft(
   }
 
   function armDeadline(deadline: number) {
-    timer = setTimeout(end, Math.max(0, deadline - Date.now()))
+    timer = setTimeout(end, Math.max(0, deadline - clock()))
     timer.unref()
   }
 
