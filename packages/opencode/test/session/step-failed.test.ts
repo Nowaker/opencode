@@ -615,10 +615,10 @@ const joinLeaving = Effect.fnUntraced(function* (ctx: Context, sessionID: Sessio
   yield* awaitWithTimeout(Deferred.await(left), "the run never left the undo", "10 seconds")
   // Shortly after the prompt has asked for its run. Were it later than that, it would get a run of its own, and an answer too.
   runner.ready = Effect.asVoid(Deferred.succeed(joined, undefined).pipe(Effect.delay("50 millis"), Effect.forkIn(yield* Effect.scope)))
-  yield* ctx.llm.push(reply().text("the next answer").stop())
   const next = ask(sessionID, "something else")
-  expect(replies([yield* awaitWithTimeout(ctx.prompt.prompt(next), "the prompt never came back", "10 seconds")])).toMatchObject([
-    { text: "the next answer", info: { parentID: next.messageID } }])
+  // Not by its text: a parent that hears of it meanwhile asks the same model.
+  expect(yield* awaitWithTimeout(ctx.prompt.prompt(next), "the prompt never came back", "10 seconds")).toMatchObject({
+    info: { role: "assistant", parentID: next.messageID, finish: "stop" } })
 })
 
 it.instance("a prompt that joins a run which leaves an undo open is answered, and the one that run was for gets no answer of its", () =>
@@ -858,12 +858,13 @@ for (const { redone, joined, stopped, prompted, also } of [
     expect(told).toContain("Background task failed: the work")
     expect(told).toContain("Undone before it was finished")
     expect(told).not.toContain("an older answer")
-    expect(told).not.toContain("the next answer")
     // Its prompt ended the undo.
     if (prompted) return
     // The parent, told by now, may have asked the model itself.
     const own = (yield* steps(ctx.llm)).filter((request) => !JSON.stringify(request).includes("Background task failed"))
     expect(own).toHaveLength(2)
+    // Nor does a run that nobody asked for end the undo later on.
+    if (!redone) yield* ctx.prompt.loop({ sessionID })
     if (!redone) expect((yield* ctx.sessions.get(sessionID)).revert).toMatchObject({ messageID: input.messageID })
     expect((yield* ctx.sessions.messages({ sessionID })).some(({ info }) => info.id === input.messageID)).toBe(true)
   }), { git: true }, 30_000)

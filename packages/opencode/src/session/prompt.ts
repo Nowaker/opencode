@@ -3101,11 +3101,13 @@ const layer = Layer.effect(
     const takingUp = new Map<SessionID, SessionPause.Info>()
     // Sessions whose wait to try a failed step again ended while no undo was open. One made since is newer, so every run that
     // comes of that end leaves it open, whichever is first (`Starting.undone`). Until a run goes on, or whoever ended the wait is done.
-    const endedWhole = new Map<SessionID, SessionPause.Info>()
+    // `left`: a run has left such an undo open. Then no run that nobody asked for ends it later either.
+    const endedWhole = new Map<SessionID, { readonly pause: SessionPause.Info; left?: true }>()
     const dropTakingUp = (sessionID: SessionID, pause: SessionPause.Info | undefined) =>
       Effect.sync(() => {
         if (takingUp.get(sessionID) === pause) takingUp.delete(sessionID)
-        if (endedWhole.get(sessionID) === pause) endedWhole.delete(sessionID)
+        const ended = endedWhole.get(sessionID)
+        if (ended?.pause === pause && !ended?.left) endedWhole.delete(sessionID)
       })
     // Subagent sessions holding their loop at a step boundary until the pause they inherited ends.
     const waiting = new Map<SessionID, {
@@ -3771,7 +3773,7 @@ const layer = Layer.effect(
       if (waiting.has(sessionID) || (pause.stoppedAt === undefined && (!pause.held?.length || (run && !run.drained)))) return
       yield* DatabaseTransaction.afterCommit(Effect.sync(() => {
         takingUp.set(sessionID, pause)
-        if (whole) endedWhole.set(sessionID, pause)
+        if (whole) endedWhole.set(sessionID, { pause })
         else endedWhole.delete(sessionID)
       }))
     })
@@ -5670,9 +5672,12 @@ const layer = Layer.effect(
           // A redo gives it its turn, or brings it back for the next prompt.
           const ended = endedWhole.get(sessionID)
           if (!requested.has(sessionID) && (ended || (!session.parentID && (yield* keptOnly(sessionID, session.revert, takesUp))))) {
-            for (const start of starting) if (ended && start.lifted === ended) start.undone = true
-            // Whoever joins now gets a pass of their own, whose answer is not for the callers of this one.
-            if (ended) input?.finishBeforeRerun(false)
+            if (ended) {
+              ended.left = true
+              for (const start of starting) if (start.lifted === ended.pause) start.undone = true
+              // Whoever joins now gets a pass of their own, whose answer is not for the callers of this one.
+              input?.finishBeforeRerun(false)
+            }
             releasedInput.delete(sessionID)
             return yield* lastAssistant(sessionID)
           }
