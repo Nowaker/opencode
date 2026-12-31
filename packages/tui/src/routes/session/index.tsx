@@ -883,6 +883,7 @@ export function Session(props: {
   const revertComposer = createRevertComposer({ sync, sessionID: route.sessionID, prompt: () => prompt })
   const undo = (files: boolean) => {
     const sessionID = route.sessionID
+    const current = () => revertViewOpen && route.sessionID === sessionID
     const press = revertComposer.press()
     const turn = pressedTurn({ sync, event, sessionID })
     dialog.clear()
@@ -907,6 +908,7 @@ export function Session(props: {
           sdk.client.session.abort({ sessionID, requester: "tui-revert" }).catch((error: unknown) => ({ error })),
         )
         if (!answer.error) turn.stopped()
+        if (!current()) return false
       }
       if (turn.state() === "another") {
         toast.show({ variant: "warning", message: "Not undone: another turn is running now. Press again to stop it and undo." })
@@ -924,7 +926,7 @@ export function Session(props: {
         files,
         confirmed: () => press.undone(message),
       })
-      if (revertViewOpen && route.sessionID === sessionID) toBottom()
+      if (current()) toBottom()
       return result
     }).finally(press.release)
   }

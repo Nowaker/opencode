@@ -357,7 +357,7 @@ test("two undos pressed before the first answer leave the last one's prompt, whi
   })
 })
 
-test.each(["the abort is awaited", "the revert is out"] as const)("an undo writes nothing to a session opened while %s", async (during) => {
+test("an undo writes nothing to a session opened while its revert is out", async () => {
   await withApp({ width: 100 }, async (rig) => {
     const leave = async () => {
       rig.api.route.navigate("session", { sessionID: forkID })
@@ -367,12 +367,10 @@ test.each(["the abort is awaited", "the revert is out"] as const)("an undo write
     rig.setDraft("my own draft")
     await busy(rig)
     const aborting = await hold(rig, UNDO, abortPath)
-    if (during === "the abort is awaited") await leave()
     const reverting = rig.gate(revertPath)
     aborting.resolve(json(true))
-    // The undo still goes to the session it was pressed in.
     await rig.until("the revert request", () => rig.posts(revertPath) === 1)
-    if (during === "the revert is out") await leave()
+    await leave()
     reverting.resolve(revertedTo("msg_0003"))
     await settled(rig)
     expect(rig.draft().input).toBe("my own draft")
