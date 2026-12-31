@@ -120,6 +120,17 @@ for (const terminal of ["open", "closed"]) test(`app.exit prints the session epi
     await ready
     await setup.renderOnce()
     await setup.renderOnce()
+    const fail = (code: string) =>
+      process.stdout.emit("error", Object.assign(new Error(`${code}: write`), { code }))
+    if (terminal === "closed") {
+      // While OpenCode runs, a terminal that takes no output is an error like any other.
+      expect(() => fail("EIO")).toThrow("EIO: write")
+      // The renderer writes a last time as it is destroyed.
+      setup.renderer.once("destroy", () => {
+        for (const code of ["EIO", "EPIPE", "ENXIO"]) fail(code)
+        expect(() => fail("ENOSPC")).toThrow("ENOSPC: write")
+      })
+    }
     api?.keymap.dispatchCommand("app.exit")
     await task
 
