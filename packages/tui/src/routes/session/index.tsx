@@ -2146,8 +2146,8 @@ export function Session(props: {
         } as const] : []),
       ]
     }
-    if (display === "todowrite" && part.state.status !== "pending" && parseTodos(part.state.metadata?.todos).length) {
-      return parseTodos(part.state.input.todos).map((row, leaf) => ({ key: `${part.id}:input.${leaf}`, kind: "tool-input", ordinal: 0, leaf, text: row.content }))
+    if (display === "todowrite" && part.state.status !== "pending") {
+      return writtenTodos(part.state.input, part.state.metadata).map((row, leaf) => ({ key: `${part.id}:input.${leaf}`, kind: "tool-input", ordinal: 0, leaf, text: todoText(row) }))
     }
     if (display === "task" && part.state.status !== "pending" && stringValue(part.state.input.description)) {
       return [{ key: `${part.id}:input`, kind: "tool-input", ordinal: 0, text: String(part.state.input.description) }]
@@ -4170,10 +4170,10 @@ function ToolPart(props: { part: ToolPart; findOrdinal: number }) {
 
   // What opening one of the calls that are more than their summary shows.
   const opened = () => {
-    const todos = parseTodos(toolprops.metadata.todos).length > 0 ? parseTodos(toolprops.input.todos) : []
+    const todos = writtenTodos(toolprops.input, toolprops.metadata)
     const questions = parseQuestions(toolprops.input.questions)
     if (display() === "todowrite" && todos.length > 0)
-      return ["# Todos", todos.map((todo) => `${todoMark(todo.status)} ${todo.content}`).join("\n"), toolErrorText(props.part)]
+      return ["# Todos", todos.map((todo) => `${todoMark(todo.status)} ${todoText(todo)}`).join("\n"), toolErrorText(props.part)]
         .filter(Boolean)
         .join("\n\n")
     if (display() === "question" && props.part.state.status === "completed" && questions.length > 0)
@@ -6302,20 +6302,26 @@ function ApplyPatch(props: ToolProps) {
 }
 
 function TodoWrite(props: ToolProps) {
-  const todos = createMemo(() => parseTodos(props.input.todos))
+  const todos = createMemo(() => writtenTodos(props.input, props.metadata))
   const call = useContext(toolCallScope)
   return (
     <Switch>
-      <Match when={parseTodos(props.metadata.todos).length}>
+      <Match when={todos().length}>
         <BlockTool title="# Todos" part={props.part}>
           <box>
-            <For each={todos()}>{(todo, index) => <TodoItem status={todo.status} content={todo.content} textRef={findTextRef(props.part.messageID, props.part.id, `${props.part.id}:input.${index()}`, findBodyOrdinal(call?.findOrdinal() ?? 0, 0, index()))} />}</For>
+            <For each={todos()}>{(todo, index) => <TodoItem status={todo.status} content={todoText(todo)} textRef={findTextRef(props.part.messageID, props.part.id, `${props.part.id}:input.${index()}`, findBodyOrdinal(call?.findOrdinal() ?? 0, 0, index()))} />}</For>
           </box>
         </BlockTool>
       </Match>
       <Match when={true}>
-        <InlineTool icon="⚙" pending="Updating todos…" failure="Todo update failed" complete={false} part={props.part}>
-          Updating todos…
+        <InlineTool
+          icon="⚙"
+          pending="Updating todos…"
+          failure="Todo update failed"
+          complete={props.part.state.status === "completed"}
+          part={props.part}
+        >
+          Todos read, none changed
         </InlineTool>
       </Match>
     </Switch>
@@ -6477,9 +6483,19 @@ export function parseTodos(value: unknown) {
     const todo = recordValue(item)
     const status = stringValue(todo?.status)
     const content = stringValue(todo?.content)
-    return status && content ? [{ status, content }] : []
+    const id = numberValue(todo?.id)
+    return status && content ? [{ status, content, ...(id === undefined ? {} : { id }) }] : []
   })
 }
+
+// The todos a finished call wrote: the ones it changed, or its whole list from before items had numbers.
+export function writtenTodos(input: Record<string, unknown>, metadata: Record<string, unknown> | undefined) {
+  if (metadata?.changed !== undefined) return parseTodos(metadata.changed)
+  return parseTodos(metadata?.todos).length > 0 ? parseTodos(input.todos) : []
+}
+
+const todoText = (todo: { id?: number; content: string }) =>
+  todo.id === undefined ? todo.content : `${todo.id} ${todo.content}`
 
 export function parseQuestions(value: unknown) {
   if (!Array.isArray(value)) return []

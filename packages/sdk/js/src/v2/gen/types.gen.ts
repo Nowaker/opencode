@@ -751,6 +751,7 @@ export type Pty = {
 }
 
 export type Todo = {
+  id?: number
   /**
    * Brief description of the task
    */
