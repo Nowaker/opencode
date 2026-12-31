@@ -885,7 +885,9 @@ export function Session(props: {
         const history = sync.data.message[sessionID] ?? []
         const cut = sync.session.get(sessionID)?.revert?.messageID
         const at = history.findIndex((item) => item.id === cut)
-        if (cut && at < 0 && (sync.session.hidden(sessionID)?.count ?? 0) > 0) {
+        const gap = sync.session.hidden(sessionID)
+        if (cut && gap && gap.count > 0 &&
+          (at < 0 || (at >= gap.head && !history.slice(gap.head, at).some((item) => item.role === "user")))) {
           toast.show({ variant: "warning", message: "Load the hidden messages before undoing another message." })
           return
         }

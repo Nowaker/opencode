@@ -169,3 +169,47 @@ test("undo warns about a hidden cut before aborting a running turn", async () =>
   })
   expect([rig.posts(abortPath), rig.posts(revertPath)]).toEqual([0, 0])
 })
+
+test.each([
+  { name: "the first row below the divider", limit: 3, cut: "msg_0003", loaded: ["msg_0001", "msg_0003", "msg_0004", "msg_0005"], target: undefined },
+  { name: "below only an answer after the divider", limit: 2, cut: "msg_0005", loaded: ["msg_0001", "msg_0004", "msg_0005"], target: undefined },
+  { name: "below a loaded prompt after the divider", limit: 3, cut: "msg_0005", loaded: ["msg_0001", "msg_0003", "msg_0004", "msg_0005"], target: "msg_0003" },
+])("undo chooses a prompt without crossing a hidden gap when the cut is $name", async ({ limit, cut, loaded, target }) => {
+  const rig = await withApp({
+    width: 100,
+    config: { transcript: { max_messages: limit, keep_first_prompt: true } },
+    history: (url, rows) => {
+      const all = [...rows, {
+        info: { ...rows[2].info, id: "msg_0005", time: { created: rows[2].info.time.created + 6 } },
+        parts: [{ ...rows[2].parts[0], id: "prt_0005", messageID: "msg_0005", text: "third question" }],
+      }]
+      return json(url.searchParams.get("order") === "asc" ? all.slice(0, 1) : all.slice(-limit), {
+        headers: { "x-total-count": String(all.length) },
+      })
+    },
+  }, async (rig) => {
+    await rig.until("the cropped transcript", () => rig.frame().includes("third question") && rig.api.prompt.snapshot().ready)
+    expect(rig.messageIDs()).toEqual([...loaded])
+    rig.updated({ messageID: cut })
+    rig.emit({ id: "evt_busy", type: "session.status", properties: { sessionID, status: { type: "busy" } } })
+    await rig.until("the stored cut and running turn", () =>
+      rig.api.state.session.get(sessionID)?.revert?.messageID === cut && rig.api.state.session.status(sessionID)?.type === "busy",
+    )
+    const abort = rig.gate(abortPath)
+    const revert = rig.gate(revertPath)
+    const warning = () => /load the hidden messages/i.test(rig.frame())
+    await rig.press(UNDO)
+    await rig.until("an undo warning or abort request", () => warning() || rig.posts(abortPath) > 0)
+    if (rig.posts(abortPath)) {
+      abort.resolve(json(true))
+      await rig.until("the revert request or warning", () => warning() || rig.posts(revertPath) > 0)
+      revert.resolve(refusal())
+    }
+    expect({ warning: warning(), aborts: rig.posts(abortPath), reverts: rig.bodies(revertPath) }).toEqual({
+      warning: target === undefined,
+      aborts: target === undefined ? 0 : 1,
+      reverts: target === undefined ? [] : [{ messageID: target, files: false }],
+    })
+  })
+  expect([rig.posts(abortPath), rig.posts(revertPath)]).toEqual(target === undefined ? [0, 0] : [1, 1])
+})
