@@ -328,7 +328,7 @@ type StashedStartup = {
 type HeldText = { draft: StartupDraft; draftID: string; shown: string }
 type StartupNotice =
   | ({ type: "queued"; mountedEnter?: "early" | "settled" } & InstantSession.Queued)
-  | { type: "changed" | "unseen" | "options" | "commands" | "unknown" | "elsewhere" | "unavailable" | "reading" | "unread" | "unconfirmed" }
+  | { type: "changed" | "unseen" | "options" | "commands" | "unknown" | "elsewhere" | "unavailable" | "reading" | "unread" | "unconfirmed" | "elsewhereNewer" }
   // `final`: Vibeterm's last text came without its Enter; no Enter pressed here was given up.
   | { type: "interrupted"; final?: true }
 let undoDepth = PromptUndoDepthDefault
@@ -3308,12 +3308,12 @@ export function Prompt(props: PromptProps) {
         return
       }
       // That there may be newer text matters more than that this one was typed for another session or waits for an Enter.
-      if (!notice || notice === "elsewhere" || notice === "interrupted") setStartupNotice({ type: "unconfirmed" })
+      if (!notice || notice === "elsewhere" || notice === "interrupted") setStartupNotice(newerNotice())
     })
     mounting = false
-    // Text a fork's own message kept out waits for the next empty prompt. Vibeterm need not: nothing here can take its final
-    // text, which then stays in Vibeterm's Drafts, and the waiting text says so.
-    const kept = occupied && !startupTransfer ? keptStartup.find((stash) => stash.startup?.transfer)?.startup : undefined
+    // Text a fork's own message kept out waits for the next empty prompt, also when a permission closed the fork's prompt in
+    // between. Vibeterm need not: nothing here can take its final text, which then stays in Vibeterm's Drafts, and the waiting text says so.
+    const kept = !startupTransfer ? keptStartup.find((stash) => stash.startup?.transfer)?.startup : undefined
     if (!kept) return
     closeStartup = watchStartupDraft(kept.transfer, () => "conflict", () => {}, (refused) => {
       if (refused?.text !== kept.held?.draft.text) kept.notice = { type: "unconfirmed" }
@@ -3433,11 +3433,17 @@ export function Prompt(props: PromptProps) {
       setStartupNotice({ type: "interrupted" })
   }
 
-  // What to say about text that comes from a prompt that is gone: first of all, that there may be newer text, and then that
-  // it was typed for another session.
+  const typedElsewhere = (target: string | null) =>
+    (startupFrom === undefined ? InstantPrompt.continuedSession() : startupFrom) !== target
+
+  // That there may be a newer text than this one, and that this one is for another session if it is.
+  const newerNotice = (): StartupNotice => ({ type: typedElsewhere(startupTarget()) ? "elsewhereNewer" : "unconfirmed" })
+
+  // What to say about text that comes from a prompt that is gone.
   function landedNotice(target: string | null, notice?: StartupNotice): StartupNotice | undefined {
-    if (notice?.type === "unconfirmed") return notice
-    if ((startupFrom === undefined ? InstantPrompt.continuedSession() : startupFrom) !== target) return { type: "elsewhere" }
+    const newer = notice?.type === "unconfirmed" || notice?.type === "elsewhereNewer"
+    if (typedElsewhere(target)) return { type: newer ? "elsewhereNewer" : "elsewhere" }
+    if (newer) return { type: "unconfirmed" }
     return notice?.type === "elsewhere" ? { type: "interrupted" } : notice
   }
 
@@ -3490,7 +3496,7 @@ export function Prompt(props: PromptProps) {
     if (!heldStartup() || !input.plainText.trim()) return false
     // The textarea tells of the last key a moment after it, which would take the line away again.
     startupTextChanged(input.plainText)
-    setStartupNotice({ type: "unconfirmed" })
+    setStartupNotice(newerNotice())
     return true
   }
 
@@ -3715,7 +3721,7 @@ export function Prompt(props: PromptProps) {
     if (!startupReady() || !ownsStartup(target) || disabled() || dialog.stack.length > 0 ||
       workspace.creating() || move.creating() || auto()?.visible || !input || input.isDestroyed) return
     if (request && (request.draftID !== typing.draftID || store.mode !== "normal"))
-      return notice?.type === "unconfirmed" ? undefined : setStartupNotice(undefined)
+      return notice?.type === "unconfirmed" || notice?.type === "elsewhereNewer" ? undefined : setStartupNotice(undefined)
     const applying = request !== undefined && resolvedProfile !== request
     const profileReady = !request || resolveStartupProfile(request)
     // A waiting Enter says "Not submitted" below; without one, nothing else tells that the choice was not taken.

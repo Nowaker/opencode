@@ -239,8 +239,8 @@ test("a first text whose final one never comes says so after two minutes, and En
 })
 
 test.each([
-  { final: "newer, with its Enter", text: "an older text, finished", submit: true, notice: TuiLayout.StartupNotice.unconfirmed },
-  { final: "newer", text: "an older text, finished", submit: false, notice: TuiLayout.StartupNotice.unconfirmed },
+  { final: "newer, with its Enter", text: "an older text, finished", submit: true, notice: TuiLayout.StartupNotice.elsewhereNewer },
+  { final: "newer", text: "an older text, finished", submit: false, notice: TuiLayout.StartupNotice.elsewhereNewer },
   { final: "the same", text: "an older text", submit: false, notice: TuiLayout.StartupNotice.elsewhere },
 ])("a first text that moves to another prompt stays held there until the final one is answered, and the line tells of a newer one: $final", async ({ text, submit, notice }) => {
   await handedOver({ draft: drafted("an older text") }, async (rig, commit) => {
@@ -249,7 +249,7 @@ test.each([
     expect(rig.api.prompt.read().input).toBe("an older text")
     if (submit) {
       rig.input.pressEnter()
-      await shows(rig, TuiLayout.StartupNotice.unconfirmed)
+      await shows(rig, TuiLayout.StartupNotice.elsewhereNewer)
       for (let turns = 0; turns < 20; turns++) await rig.advance(0)
       expect(rig.prompts).toHaveLength(0)
     }
@@ -317,7 +317,7 @@ test("a first text whose final one never comes is held in another session until 
       expect(ended()).toBe(false)
       await pass(30_000)
       await reaches(rig, "the end of the handover", ended)
-      await shows(rig, TuiLayout.StartupNotice.unconfirmed)
+      await shows(rig, TuiLayout.StartupNotice.elsewhereNewer)
       rig.input.pressEnter()
       await sentNothingBefore(rig, "all that came")
     } finally {
@@ -354,7 +354,7 @@ test.each([
   })
 })
 
-test("a fork that opens with text of its own answers Vibeterm, and the first text waits for an empty prompt and tells of the newer one", async () => {
+test.each([false, true])("a fork that opens with text of its own answers Vibeterm, and the first text waits for an empty prompt and tells of the newer one, with a permission in between: %p", async (permission) => {
   await handedOver({ draft: drafted("an older text") }, async (rig, commit) => {
     const sent = { messageID: "msg_earlier", parts: [{ id: "prt_earlier", type: "text", text: "asked before" }] }
     await rig.emit({ id: "evt_message", type: "message.updated", properties: { sessionID, info: storedInfo(sent) } })
@@ -365,6 +365,10 @@ test("a fork that opens with text of its own answers Vibeterm, and the first tex
     await rig.advance(0)
     rig.input.pressEnter()
     await reaches(rig, "the fork", () => rig.api.prompt.read().sessionID === otherSession.id && rig.api.prompt.read().input === "asked before")
+    if (permission) {
+      await answerPermission(rig, otherSession.id)
+      await reaches(rig, "the fork's prompt again", () => rig.api.prompt.read().input === "asked before")
+    }
 
     expect(await commit(true, { text: "an older text, finished" })).toBe("conflict")
     expect([rig.api.prompt.read().input, rig.prompts]).toEqual(["asked before", []])
@@ -439,7 +443,7 @@ async function opens(rig: Rig, id: string) {
 async function holds(rig: Rig, text: string) {
   expect(rig.api.prompt.read().input).toBe(text)
   rig.input.pressEnter()
-  await shows(rig, TuiLayout.StartupNotice.unconfirmed)
+  await shows(rig, TuiLayout.StartupNotice[rig.api.prompt.read().sessionID === sessionID ? "unconfirmed" : "elsewhereNewer"])
   for (let turns = 0; turns < 20; turns++) await rig.advance(0)
   expect([rig.api.prompt.read().input, rig.prompts]).toEqual([text, []])
 }
@@ -793,22 +797,22 @@ test("a space typed right after a queued Enter on an unknown command shows no me
 })
 
 // A permission replaces the prompt until it is answered.
-async function answerPermission(rig: Rig) {
-  await askPermission(rig)
-  await replyPermission(rig)
+async function answerPermission(rig: Rig, session = sessionID) {
+  await askPermission(rig, session)
+  await replyPermission(rig, session)
 }
 
-async function askPermission(rig: Rig) {
+async function askPermission(rig: Rig, session = sessionID) {
   await rig.emit({
     id: "evt_asked",
     type: "permission.asked",
-    properties: { id: "per_1", sessionID, permission: "bash", patterns: ["ls"], metadata: { command: "ls" }, always: [] },
+    properties: { id: "per_1", sessionID: session, permission: "bash", patterns: ["ls"], metadata: { command: "ls" }, always: [] },
   })
   await shows(rig, "Permission required")
 }
 
-async function replyPermission(rig: Rig) {
-  await rig.emit({ id: "evt_replied", type: "permission.replied", properties: { sessionID, requestID: "per_1", reply: "once" } })
+async function replyPermission(rig: Rig, session = sessionID) {
+  await rig.emit({ id: "evt_replied", type: "permission.replied", properties: { sessionID: session, requestID: "per_1", reply: "once" } })
   await hides(rig, "Permission required")
 }
 
