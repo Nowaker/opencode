@@ -591,6 +591,51 @@ for (const by of ["its time", "an unpause", "another prompt"] as const)
       expect(yield* steps(ctx.llm)).toHaveLength(2)
     }), { git: true }, 30_000)
 
+for (const since of ["unqueued one of them", "paused the session"] as const)
+  it.instance(`a Stop just after a wait ended puts its prompts back as they are, also when somebody ${since} since`, () =>
+    Effect.gen(function* () {
+      const ctx = yield* setup()
+      const { sessionID } = ctx
+      const [asked, ready] = [yield* Deferred.make<void>(), yield* Deferred.make<void>()]
+      plugin.decide = () => ({ kind: "wait", until: Date.now() + HOUR, reason: REASON })
+      yield* ctx.llm.push(broken())
+      yield* ctx.prompt.prompt(ask(sessionID))
+      const held = [ask(sessionID, "from another agent"), ask(sessionID, "from a third one")]
+      for (const prompt of held) yield* ctx.prompt.prompt(prompt)
+      const hold = Deferred.succeed(asked, undefined).pipe(Effect.andThen(Deferred.await(ready)))
+      // Only a run lets go of a prompt, so that one is there already. It has no step yet.
+      runner.ready = since === "paused the session" ? hold : Effect.sync(() => { release.look = hold })
+      const lifting = yield* ctx.prompt.unpause({ sessionID, source: { kind: "tui" } }).pipe(Effect.forkChild)
+      yield* awaitWithTimeout(Deferred.await(asked), "the wait never ended", "10 seconds")
+      if (since === "paused the session") yield* ctx.prompt.pause({ sessionID, source: { kind: "tool", tool: "vibeterm_pause_turn", sessionID: "ses_boss" } })
+      else yield* ctx.prompt.unqueue({ sessionID, messageID: held[0].messageID })
+      const before = yield* ctx.pauses.get(sessionID)
+      yield* ctx.prompt.cancel(sessionID, { requester: "tui", endsTurn: true })
+      yield* Deferred.succeed(ready, undefined)
+      yield* Fiber.join(lifting)
+      yield* idle(sessionID)
+      const pause = yield* ctx.pauses.get(sessionID)
+      if (since === "paused the session") expect(pause).toMatchObject({ at: before?.at, source: { kind: "tool", sessionID: "ses_boss" } })
+      else holdsOnly(pause, [held[1]])
+      expect(yield* steps(ctx.llm)).toHaveLength(1)
+    }), { git: true }, 30_000)
+
+it.instance("a Stop of the step that a wait's end started puts nothing back", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const { sessionID } = ctx
+    plugin.decide = () => ({ kind: "wait", until: Date.now() + HOUR, reason: REASON })
+    yield* ctx.llm.push(broken(), reply().hang())
+    yield* ctx.prompt.prompt(ask(sessionID))
+    yield* ctx.prompt.prompt(ask(sessionID, "from another agent"))
+    yield* ctx.prompt.unpause({ sessionID, source: { kind: "tui" } })
+    yield* answered(ctx.llm, 2)
+    yield* ctx.prompt.cancel(sessionID, { requester: "tui", endsTurn: true })
+    yield* idle(sessionID)
+    expect(yield* ctx.pauses.get(sessionID)).toBeUndefined()
+    expect(yield* steps(ctx.llm)).toHaveLength(2)
+  }), { git: true }, 30_000)
+
 for (const [who, source] of [
   ["a person", { kind: "tui" }],
   ["another session", { kind: "tool", tool: "vibeterm_pause_turn", sessionID: "ses_boss" }],
