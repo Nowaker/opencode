@@ -410,7 +410,11 @@ for (const effect of ["local dispatch", "hosted tool call", "visible text"] as c
     },
   })
   const itEffects = testEffect(LayerNode.compile(routes, [[LLM.node, replacement]]))
-  itEffects.live(`preserves proof of ${effect} when the refusal has no later stream events`, () =>
+  // A step that is parked is asked for again without the call, and the provider could run it a second time.
+  const parks = effect !== "hosted tool call"
+  itEffects.live(parks
+    ? `preserves proof of ${effect} when the refusal has no later stream events`
+    : "a refusal after a call only the provider ran ends the step with the error instead of parking it, and preserves its proof", () =>
     Effect.gen(function* () {
       let calls = 0
       const { handle, errors } = yield* provideTmpdirInstance((dir) => attempt(dir, claude, {
@@ -418,8 +422,10 @@ for (const effect of ["local dispatch", "hosted tool call", "visible text"] as c
       }), fixture(new URL("http://127.0.0.1:1"), claude))
       expect(calls).toBe(effect === "local dispatch" ? 1 : 0)
       expect(handle.hasEffects).toBe(true)
-      expect(handle.refusal?.code).toBe("no_routable_account")
-      expect(errors).toEqual([])
+      expect(handle.routeRefusal).toBeUndefined()
+      expect(handle.refusal?.code).toBe(parks ? "no_routable_account" : undefined)
+      expect(handle.message.error?.name).toBe(parks ? undefined : "APIError")
+      expect(errors).toHaveLength(parks ? 0 : 1)
     }),
   )
 }
@@ -1002,3 +1008,30 @@ native.live("the native route leaves fast mode to the AI SDK, which sends the sp
       } },
     } })
   }), 30_000)
+
+it.live("keeps the first send's stages when the SDK resends within one attempt", () =>
+  Effect.gen(function* () {
+    const ids: string[] = []
+    const server = yield* serve((request) => {
+      const id = request.headers.get("x-request-id") ?? ""
+      ids.push(id)
+      if (ids.length === 1)
+        return Response.json({ type: "error", error: { type: "api_error", message: "try again" } }, {
+          status: 503,
+          headers: { "server-timing": "meridian.admit;dur=3, meridian.account;dur=4", "retry-after-ms": "1", "x-request-id": id },
+        })
+      return new Response(reply("resent"), {
+        headers: { "content-type": "text/event-stream", "server-timing": "meridian.queue;dur=5", "x-request-id": id },
+      })
+    })
+    yield* provideTmpdirInstance((dir) => Effect.gen(function* () {
+      expect((yield* attempt(dir, claude, { retries: 1 })).result).toBe("continue")
+      expect(ids).toEqual([expect.stringMatching(uuid), ids[0]])
+      const { under } = waitOf(yield* logged(ids[0]), ids[0])
+      const laid = under.filter((record) => record.name.startsWith("meridian."))
+      expect(laid.map((record) => record.name)).toEqual(["meridian.admit", "meridian.account", "meridian.queue"])
+    }), fixture(server.url, claude)).pipe(
+      Effect.provideService(MeridianRouting.Trust, { claudeInferenceURL: new URL("/v1/messages", server.url).href }),
+    )
+  }),
+)

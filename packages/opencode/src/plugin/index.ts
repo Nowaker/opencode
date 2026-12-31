@@ -521,9 +521,15 @@ const layer = Layer.effect(
         const fn = hook[name] as any
         if (!fn) continue
         const invoke = async () => fn(input, output)
+        const detail = `${name} · ${pluginNames.get(hook) ?? "plugin"}`
         const work = worktree === undefined ? invoke : () => snapshotWriters.runPromise(worktree, invoke)
-        // A failed step does not wait long for its answer, and a plugin that never gives one must not hold the owner.
-        yield* (name === "experimental.session.step.failed" || name === "experimental.session.step.retry" ? OwnerQuiescence.toolCall(work, name) : OwnerQuiescence.promise(work)).pipe(Busy.track("plugin.hook", { detail: `${name} · ${pluginNames.get(hook) ?? "plugin"}` }))
+        // These hooks can outlast their caller's wait, but must not hold the owner.
+        const run = name === "experimental.text.complete"
+          ? OwnerQuiescence.limitedHook(invoke, detail)
+          : name === "experimental.session.step.failed" || name === "experimental.session.step.retry"
+            ? OwnerQuiescence.toolCall(work, name)
+            : OwnerQuiescence.promise(work)
+        yield* run.pipe(Busy.track("plugin.hook", { detail }))
       }
       return output
     })
