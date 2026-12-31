@@ -7236,6 +7236,8 @@ const layer = Layer.effect(
           }
           if (!refusal) reroutes = 0
           if (outcome === "park" && refusal) {
+            // The plugin was asked last and said to wait: no other side, and no second request to prove anything.
+            const waitsOut = refusal.code === SessionPause.STEP_FAILED_CODE
             const newer = handoff || linked ? undefined : yield* promptOnAnotherRoute(sessionID, lastUser)
             if (newer) {
               yield* dropRefused({
@@ -7266,7 +7268,7 @@ const layer = Layer.effect(
               run.nextInput = lastUser.id
               continue
             }
-            if (sticky?.early && !handle.hasEffects && !handle.toolCalled && !sourceRequestChanged && (yield* latestInputIsCurrent())) {
+            if (!waitsOut && sticky?.early && !handle.hasEffects && !handle.toolCalled && !sourceRequestChanged && (yield* latestInputIsCurrent())) {
               yield* sessions.removeMessage({ sessionID, messageID: handle.message.id })
               goHome()
               continue
@@ -7275,7 +7277,7 @@ const layer = Layer.effect(
             // The request that used up the last account is refused without proof, because an account did take it. Sent
             // again, it is refused before any account sees it, which proves enough to switch. A pin gets no proof.
             if (
-              plannedAlternate && !sticky && !backThere && askedForProof !== step &&
+              !waitsOut && plannedAlternate && !sticky && !backThere && askedForProof !== step &&
               !handle.routeRefusal && !handle.tierRefusedBeforeInference &&
               !handle.hasEffects && !handle.toolCalled && !sourceRequestChanged &&
               (!episode || episode.turnID < lastUser.id) &&
@@ -7301,6 +7303,7 @@ const layer = Layer.effect(
             )
             let gate = !exactSource ? "source-wire" : !plannedAlternate ? "policy-candidate" : "source-admission"
             if (
+              !waitsOut &&
               !sticky &&
               !backThere &&
               !sourceRequestChanged &&
