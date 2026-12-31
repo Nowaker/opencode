@@ -97,12 +97,16 @@ export function refusedByFilter(input: unknown) {
   return errorCode(input) === "cyber_policy"
 }
 
-/** Whether the account has no credit left, or a plan without this use. */
-export function refusedForBilling(input: unknown) {
-  return ["insufficient_quota", "usage_not_included"].includes(errorCode(input))
+/** Codes about the account behind a request: its login, what it may use, its credit and its plan. */
+const ACCOUNT_CODE = /auth|api_key|permission|^insufficient_quota$|^usage_not_included$/i
+
+/** Whether the account was refused, not the request. Another try does not help, but the same request works once it is put right. */
+export function refusedForAccount(input: unknown) {
+  const code = errorCode(input)
+  return typeof code === "string" && ACCOUNT_CODE.test(code)
 }
 
-/** Codes that say the request itself is wrong. The OpenAI SDK reads the same words when the event is the first of its stream. */
+/** Codes that say another try would end the same way. The OpenAI SDK reads the same words when the event is the first of its stream. */
 const FINAL_CODE = /invalid|bad_request|authentication|permission/i
 
 export type ParsedStreamError =
