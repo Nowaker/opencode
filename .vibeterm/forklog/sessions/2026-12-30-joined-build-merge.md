@@ -69,3 +69,13 @@ The coordinator's list named `afc3fc4217` first and then only `be91b1bf79`, so t
 - On nas at `c36b60a823`: typecheck of all packages clean. `prompt` 646 pass and 1 skipped (the undo's cases among them), `pause` 267, `runner` 37, `parked-child-resubmission` 244, `compaction` 91 and 1 skipped, `compaction-stop` 8, `compaction-stop-http` 2, `compaction-completion` 5, `summary-request` 44, `message-v2` 100, `revert-compact` 73, `history-read-bound` 5, `background-notice` 50, `async-snapshot` 9, `fork` 13, `live-events` 10, `processor-meridian` 58, `activity` 31, `background` 4, `shell-background` 36, `shell-ordinary` 5, `shell-survival` 28, `session-abort` 1, `httpapi-exact-abort` 7, `httpapi-experimental` 7, `httpapi-session` 88, `prompt-admission` 20, `workspace-routing` 19; 0 fail. TUI: the session routes, the keymap and the prompt's left-running line 778 pass.
 - New cases: a stop by name whose marks are still being stored, or that ends a turn resting in a pause; a note after a person ended an automatic compaction, by ESC or by name, asked for or not; a note asked for by name and unqueued before its run. Without the shared cancel's beginning, without its marks, and without the names of the notes for the run, one or two of them fail each.
 - Not installed yet, not tried in a real tab.
+
+## Wrong session in 14 commits
+
+These commits of `after-build-eight` name `ses_d36b26072ffeiWYZ7z7f2gspoi` and `opencode 1.19.6-vt-1569` in their trailers. Both are wrong: `ses_d63614081ffe82fwaUbRl4Y8KI` made them, on `1.19.6-vt-1029`. The trailers came from a file in the temp folder that all sessions share, and another session had replaced it. The commits were pushed, reviewed and tested by the time this was seen, so they stay as they are.
+
+- Merges: `29f923603f`, `69250fcd4c`, `98d4e787d0`, `08db422679`, `16d0d89430`, `f6d3aa6052`, `74537f5d5c`, `5be8e0a8f0`, `9d5eb6ba8c`, `0e35059fd7`
+- Undo that stays open: `ec3149d90b`, `3d9a19c8ed`, `179a40550a`
+- Test fix: `389e75912a`
+
+A search for the session's commits by trailer misses these 14.
