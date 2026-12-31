@@ -90,6 +90,8 @@ export type Rig = {
   input: Awaited<ReturnType<typeof createTestRenderer>>["mockInput"]
   /** Renders until the frame stops changing and returns it. */
   show(): Promise<string>
+  /** Changes the terminal's width. */
+  resize(width: number): void
   /** Publishes the event (over the HTTP event stream with `sse`) and resolves once the app has handled it. */
   emit(payload: Pushed): Promise<void>
   /** Fires the held timers due within `ms` and lets what they started run up to its next request. */
@@ -320,6 +322,7 @@ export async function whileRunning(
         api,
         input: setup.mockInput,
         show,
+        resize: (width) => setup.resize(width, options.height ?? 24),
         emit(payload) {
           // The app's own handlers subscribed first, so they have run when this one sees the event.
           const handled = new Promise<void>((resolve) => {

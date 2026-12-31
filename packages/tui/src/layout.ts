@@ -139,8 +139,9 @@ export const StartupNotice = {
   gap: 1,
 } as const
 
-// For a row too narrow for the whole notice: what comes before the colon already says that nothing was sent.
-export const startupNoticeShort = (notice: string) => notice.split(":")[0]
+// For a row too narrow for the whole notice: that nothing was sent. In all but one the words before the colon say so.
+export const startupNoticeShort = (notice: string) =>
+  notice === StartupNotice.elsewhereNewer ? "Not submitted" : notice.split(":")[0]
 
 export const Spinner = {
   frames: ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"],
