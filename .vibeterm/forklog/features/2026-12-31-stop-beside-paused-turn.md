@@ -34,6 +34,7 @@
 
 ## Rationale and constraints
 
+- New with `b90f2a8ca8` (2026-12-25), so in `de8c800ac8` and in no version installed before it: until then no Stop ended a turn that rests in a pause.
 - `!ls` ran for 37 ms and was over 64 ms before the Stop arrived. With nothing running, a person's Stop counted as one of the turn that rests in the pause, and `storeCanceled` settled its deferred calls. An API client may mean exactly that, so the Stop has to say which.
 - The TUI sends the field whenever the session shows as paused. It can be behind, so `SessionPrompt.cancel` honours it only while the turn rests: the pause is in force, no unpause has taken it up, and no run is there but that of a `/compact`. A subagent's turn that waits for its parent's unpause has a run, and is ended.
 - Such a Stop is an abort that ends no turn, with two differences. It leaves background subagents alone. And a `/compact` it cancels does not leave the work to the next prompt, as another abort between two steps does: with that mark the unpause ran nothing.
@@ -56,4 +57,4 @@ See [the session record](../sessions/2026-12-31-stop-beside-paused-turn.md).
 
 ## Current maintenance notes
 
-- Another client that shows a pause and has a Stop, such as Portal, sends the field too, or its Stop can still drop the calls.
+- Another client that shows a pause and has a Stop sends the field too, or its Stop can still drop the calls. For Portal and a voice client, vibeterm-api adds it (`vibeterm-api/abort.ts` in opencode-tools).
