@@ -2585,7 +2585,17 @@ it.instance("a Stop that keeps the paused turn leaves it alone while its last st
       yield* awaitWithTimeout(Deferred.await(hold.reached), "the step never waited for its snapshots", "15 seconds")
       yield* stoppedAtBoundary(ctx.pauses, sessionID)
       expect((yield* (yield* SessionStatus.Service).get(sessionID)).type).toBe("busy")
+      const original = SessionAbort.markCanceled
+      const arrived = yield* Deferred.make<void>()
+      yield* Effect.acquireRelease(
+        Effect.sync(() => spyOn(SessionAbort, "markCanceled").mockImplementation((...args) => {
+          original(...args)
+          Deferred.doneUnsafe(arrived, Effect.void)
+        })),
+        (spy) => Effect.sync(() => spy.mockRestore()),
+      )
       const stop = yield* ctx.prompt.cancel(sessionID, stopBeside).pipe(Effect.forkScoped)
+      yield* awaitWithTimeout(Deferred.await(arrived), "the Stop never reached the run", "15 seconds")
       yield* release
       yield* awaitWithTimeout(Fiber.join(stop), "the Stop never returned", "15 seconds")
     }).pipe(Effect.ensuring(release))

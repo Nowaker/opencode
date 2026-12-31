@@ -1053,6 +1053,7 @@ const layer = Layer.effect(
     // `resumed`: a subagent's turn that an unpause takes up. No job or call of its parent stands for it here, so a Stop of
     // the parent finds only this. `withParent`: it was ended that way, and the parent is told nothing.
     // `subagentsToo`: a Stop also ends the subagents this start still releases. An exact abort ends its one run alone.
+    // `rests`: its turn has stopped for a pause. It stays here until its run has saved the last step's snapshots.
     type Starting = {
       readonly sessionID: SessionID
       readonly shell?: true
@@ -1063,6 +1064,7 @@ const layer = Layer.effect(
       resumed?: boolean
       withParent?: true
       subagentsToo?: true
+      rests?: true
     }
     const starting = new Set<Starting>()
     const announce = (sessionID: SessionID, kind: Partial<Omit<Starting, "sessionID">> = {}) => {
@@ -1167,17 +1169,21 @@ const layer = Layer.effect(
       const pause = (yield* status.get(sessionID)).paused
       const paused = pause !== undefined
       const all = [...starting].filter((start) => start.sessionID === sessionID)
-      // Nothing of the paused turn runs, and nobody has taken it up. A subagent's turn that waits for an unpause has a run.
+      const beside = all.filter((start) => !start.rests)
+      // Nobody has taken the paused turn up, and its run is over or has only its snapshots left to finish. A subagent's turn
+      // that waits for an unpause still runs.
+      const rests = !runs.has(sessionID) || (pause?.stoppedAt !== undefined && !waiting.has(sessionID))
       const keeps = keepsPausedTurn === true && pause?.state === "paused" && !takingUp.has(sessionID) &&
-        (!runs.has(sessionID) || all.some((start) => start.compact)) && all.every((start) => start.shell || start.compact)
+        (rests || beside.some((start) => start.compact)) && beside.every((start) => start.shell || start.compact)
       // It then only ends what runs beside that turn, as an abort does.
       const options: SessionAbort.CancelOptions = keeps ? { ...asked, endsTurn: false, keepsPausedTurn: true } : asked
-      for (const start of all) {
+      const ends = keeps ? beside : all
+      for (const start of ends) {
         start.stopped = true
         reachWithSubagents(start, options)
       }
-      const starts = all.filter((start) => !start.shell).length
-      const begun = beginCancel(sessionID, options, { done, starts, free: idle && starts === all.length, paused })
+      const starts = ends.filter((start) => !start.shell).length
+      const begun = beginCancel(sessionID, options, { done, starts, free: idle && starts === ends.length, paused })
       yield* Effect.all([
         state.cancel(sessionID, options, markCanceled(sessionID, begun)).pipe(Effect.ensuring(endCancel(begun))),
         keeps ? Effect.void : stopResumed(sessionID, options),
@@ -4432,7 +4438,10 @@ const layer = Layer.effect(
         ...(cutTurn && { cutTurn }),
         ...(waiter && { waiter }),
       })
-    })
+    }, (work, sessionID) => work.pipe(Effect.tap((stopped) => Effect.sync(() => {
+      if (stopped) for (const start of starting)
+        if (start.sessionID === sessionID && !start.shell && !start.compact) start.rests = true
+    }))))
 
     /*
      * A subagent paused through its parent waits here instead of ending its turn: the parent's task tool is still
