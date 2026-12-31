@@ -294,3 +294,210 @@ index 30248f7..e0d9f1c 100644
      self.state.takers.add(resume)
      return internalEffect.sync(() => {
        if (self.state._tag !== "Done") {
+diff --git a/dist/internal/effect.js b/dist/internal/effect.js
+index 052c8e0..3740229 100644
+--- a/dist/internal/effect.js
++++ b/dist/internal/effect.js
+@@ -337,6 +337,8 @@ export class FiberImpl {
+     this._children = undefined;
+     this._interruptedCause = undefined;
+     this._yielded = undefined;
++    this._running = false;
++    this._deferredInterrupt = false;
+     this.runtimeMetrics?.recordFiberStart(this.context);
+   }
+   [FiberTypeId];
+@@ -351,6 +353,8 @@ export class FiberImpl {
+   _children;
+   _interruptedCause;
+   _yielded;
++  _running;
++  _deferredInterrupt;
+   // set in setContext
+   context;
+   currentScheduler;
+@@ -395,7 +399,13 @@ export class FiberImpl {
+     }
+     this._interruptedCause = this._interruptedCause ? causeCombine(this._interruptedCause, cause) : cause;
+     if (this.interruptible) {
+-      this.evaluate(failCause(this._interruptedCause));
++      // From effect 4.0.0: an interrupt that comes from inside a step of this fiber waits until that step is over.
++      // Run at once, the step went on afterwards and took an entry off the stack its finalizers had begun to use.
++      if (this._running) {
++        this._deferredInterrupt = true;
++      } else {
++        this.evaluate(failCause(this._interruptedCause));
++      }
+     }
+   }
+   pollUnsafe() {
+@@ -429,12 +439,18 @@ export class FiberImpl {
+   runLoop(effect) {
+     const prevFiber = globalThis[currentFiberTypeId];
+     globalThis[currentFiberTypeId] = this;
++    const prevRunning = this._running;
++    this._running = true;
+     let yielding = false;
+     let current = effect;
+     this.currentOpCount = 0;
+     const currentLoop = ++this.currentLoopCount;
+     try {
+       while (true) {
++        if (this._deferredInterrupt) {
++          this._deferredInterrupt = false;
++          current = failCause(this._interruptedCause);
++        }
+         this.currentOpCount++;
+         if (!yielding && !this.currentPreventYield && this.currentScheduler.shouldYield(this)) {
+           yielding = true;
+@@ -448,8 +464,13 @@ export class FiberImpl {
+         } else if (current === Yield) {
+           const yielded = this._yielded;
+           if (ExitTypeId in yielded) {
++            this._deferredInterrupt = false;
+             this._yielded = undefined;
+             return yielded;
++          } else if (this._deferredInterrupt) {
++            this._yielded = undefined;
++            yielded();
++            continue;
+           }
+           return Yield;
+         }
+@@ -460,11 +481,15 @@ export class FiberImpl {
+       }
+       return this.runLoop(exitDie(error));
+     } finally {
+-      ;
++      this._running = prevRunning;
+       globalThis[currentFiberTypeId] = prevFiber;
+     }
+   }
+   getCont(symbol) {
++    if (this._deferredInterrupt) {
++      this._deferredInterrupt = false;
++      return deferredInterruptCont;
++    }
+     while (true) {
+       const op = this._stack.pop();
+       if (!op) return undefined;
+@@ -508,6 +533,14 @@ export class FiberImpl {
+     return this.currentSpan?._tag === "Span" ? this.currentSpan : undefined;
+   }
+ }
++const deferredInterruptCont = {
++  [contA](_value, fiber) {
++    return failCause(fiber._interruptedCause);
++  },
++  [contE](_cause, fiber) {
++    return failCause(fiber._interruptedCause);
++  }
++};
+ const fiberMiddleware = {
+   interruptChildren: undefined
+ };
+diff --git a/src/internal/effect.ts b/src/internal/effect.ts
+index 157ae54..1d1f439 100644
+--- a/src/internal/effect.ts
++++ b/src/internal/effect.ts
+@@ -511,6 +511,8 @@ export class FiberImpl<A = any, E = any> implements Fiber.Fiber<A, E> {
+     this._children = undefined
+     this._interruptedCause = undefined
+     this._yielded = undefined
++    this._running = false
++    this._deferredInterrupt = false
+     this.runtimeMetrics?.recordFiberStart(this.context)
+   }
+ 
+@@ -527,6 +529,8 @@ export class FiberImpl<A = any, E = any> implements Fiber.Fiber<A, E> {
+   _children: Set<FiberImpl<any, any>> | undefined
+   _interruptedCause: Cause.Cause<never> | undefined
+   _yielded: Exit.Exit<any, any> | (() => void) | undefined
++  _running: boolean
++  _deferredInterrupt: boolean
+ 
+   // set in setContext
+   context!: Context.Context<never>
+@@ -576,7 +580,13 @@ export class FiberImpl<A = any, E = any> implements Fiber.Fiber<A, E> {
+       ? causeCombine(this._interruptedCause, cause)
+       : cause
+     if (this.interruptible) {
+-      this.evaluate(failCause(this._interruptedCause) as any)
++      // From effect 4.0.0: an interrupt that comes from inside a step of this fiber waits until that step is over.
++      // Run at once, the step went on afterwards and took an entry off the stack its finalizers had begun to use.
++      if (this._running) {
++        this._deferredInterrupt = true
++      } else {
++        this.evaluate(failCause(this._interruptedCause) as any)
++      }
+     }
+   }
+   pollUnsafe(): Exit.Exit<A, E> | undefined {
+@@ -612,12 +622,18 @@ export class FiberImpl<A = any, E = any> implements Fiber.Fiber<A, E> {
+   runLoop(effect: Primitive): Exit.Exit<A, E> | Yield {
+     const prevFiber = (globalThis as any)[currentFiberTypeId]
+     ;(globalThis as any)[currentFiberTypeId] = this
++    const prevRunning = this._running
++    this._running = true
+     let yielding = false
+     let current: Primitive | Yield = effect
+     this.currentOpCount = 0
+     const currentLoop = ++this.currentLoopCount
+     try {
+       while (true) {
++        if (this._deferredInterrupt) {
++          this._deferredInterrupt = false
++          current = failCause(this._interruptedCause!) as any
++        }
+         this.currentOpCount++
+         if (
+           !yielding &&
+@@ -637,8 +653,13 @@ export class FiberImpl<A = any, E = any> implements Fiber.Fiber<A, E> {
+         } else if (current === Yield) {
+           const yielded = this._yielded!
+           if (ExitTypeId in yielded) {
++            this._deferredInterrupt = false
+             this._yielded = undefined
+             return yielded
++          } else if (this._deferredInterrupt) {
++            this._yielded = undefined
++            yielded()
++            continue
+           }
+           return Yield
+         }
+@@ -649,6 +670,7 @@ export class FiberImpl<A = any, E = any> implements Fiber.Fiber<A, E> {
+       }
+       return this.runLoop(exitDie(error) as any)
+     } finally {
++      this._running = prevRunning
+       ;(globalThis as any)[currentFiberTypeId] = prevFiber
+     }
+   }
+@@ -656,6 +678,10 @@ export class FiberImpl<A = any, E = any> implements Fiber.Fiber<A, E> {
+     | (Primitive & Record<S, (value: any, fiber: FiberImpl) => Primitive>)
+     | undefined
+   {
++    if (this._deferredInterrupt) {
++      this._deferredInterrupt = false
++      return deferredInterruptCont
++    }
+     while (true) {
+       const op = this._stack.pop()
+       if (!op) return undefined
+@@ -699,6 +725,15 @@ export class FiberImpl<A = any, E = any> implements Fiber.Fiber<A, E> {
+   }
+ }
+ 
++const deferredInterruptCont: any = {
++  [contA](_value: unknown, fiber: FiberImpl) {
++    return failCause(fiber._interruptedCause!)
++  },
++  [contE](_cause: unknown, fiber: FiberImpl) {
++    return failCause(fiber._interruptedCause!)
++  }
++}
++
+ const fiberMiddleware = {
+   interruptChildren: undefined as
+     | ((fiber: FiberImpl) => Effect.Effect<void> | undefined)
