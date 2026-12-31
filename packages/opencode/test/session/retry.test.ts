@@ -55,6 +55,26 @@ describe("session.retry.isFault", () => {
   ])("%s: %#", (_name, error, expected) => {
     expect(SessionRetry.isFault(error, retryProvider)).toBe(expected)
   })
+
+  // In the middle of a reply there is only the event's code, no status.
+  test.each([
+    ["authentication_error", true],
+    ["invalid_authentication", true],
+    ["invalid_api_key", true],
+    ["permission_denied", true],
+    ["insufficient_quota", true],
+    ["usage_not_included", true],
+    ["server_error", true],
+    ["invalid_request_error", false],
+    ["bad_request", false],
+    ["invalid_prompt", false],
+    ["cyber_policy", false],
+    ["context_length_exceeded", false],
+  ])("a stream that ends with %s: %p", (code, expected) => {
+    const error = { code, message: "no" }
+    for (const event of [{ type: "error", error }, { type: "response.failed", response: { error } }])
+      expect(SessionRetry.isFault(MessageV2.fromError(event, { providerID }), retryProvider)).toBe(expected)
+  })
 })
 
 describe("session.retry.delay", () => {

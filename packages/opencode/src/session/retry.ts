@@ -195,7 +195,7 @@ function parseJSON(value: unknown) {
 export function isFault(error: Err, provider: string) {
   if (SessionV1.AuthError.isInstance(error) || SessionPause.refusal(error)) return true
   if (SessionV1.APIError.isInstance(error) &&
-    ([401, 402, 403].includes(error.data.statusCode ?? 0) || ProviderError.refusedForBilling(error.data.responseBody))) return true
+    ([401, 402, 403].includes(error.data.statusCode ?? 0) || ProviderError.refusedForAccount(error.data.responseBody))) return true
   return retryable(error, provider) !== undefined
 }
 
