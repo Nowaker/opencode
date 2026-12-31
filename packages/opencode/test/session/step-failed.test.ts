@@ -544,6 +544,31 @@ for (const by of ["its time", "a person"] as const) {
     }), { git: true }, 30_000)
 }
 
+it.instance("a note sent now beside an undo is answered, also when a wait ended just before the undo", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const { sessionID } = ctx
+    const [asked, ready] = [yield* Deferred.make<void>(), yield* Deferred.make<void>()]
+    plugin.decide = () => ({ kind: "wait", until: Date.now() + HOUR, reason: REASON })
+    yield* ctx.llm.push(broken(), reply().text("answer to the note").stop())
+    const input = ask(sessionID)
+    yield* ctx.prompt.prompt(input)
+    // Holds the run of the wait alone: the one asked for by the person comes first.
+    runner.ready = Effect.suspend(() => {
+      runner.ready = Effect.void
+      return Deferred.succeed(asked, undefined).pipe(Effect.andThen(Deferred.await(ready)))
+    })
+    yield* ctx.prompt.unpause({ sessionID, source: { kind: "tui" } })
+    yield* awaitWithTimeout(Deferred.await(asked), "the wait never ended", "10 seconds")
+    yield* (yield* SessionRevert.Service).revert({ sessionID, messageID: input.messageID })
+    const note = ask(sessionID, "a note", { noReply: true })
+    yield* ctx.prompt.prompt(note)
+    yield* ctx.prompt.sendNow(sessionID, note.messageID)
+    yield* pollWithTimeout(ctx.sessions.messages({ sessionID }).pipe(Effect.map((all) =>
+      replies(all).some(({ text }) => text === "answer to the note") || undefined)), "the note was never answered", "10 seconds")
+    yield* Deferred.succeed(ready, undefined)
+  }), { git: true }, 30_000)
+
 const child = Effect.fnUntraced(function* (ctx: Context) {
   return (yield* ctx.sessions.create({ parentID: ctx.sessionID, title: "Child" })).id
 })
@@ -722,7 +747,8 @@ it.instance("a prompt that ends an undo of what a wait in another engine was abo
     expect(yield* steps(ctx.llm)).toHaveLength(1)
   }), { git: true }, 30_000)
 
-it.instance("an undo just as a subagent of an engine that is gone goes on here stays open, and its parent hears that nothing comes", () =>
+for (const redone of [false, true]) it.instance(`an undo just as a subagent of an engine that is gone goes on here stays open, and its parent hears that nothing comes${
+  redone ? ", also when a redo follows at once" : ""}`, () =>
   Effect.gen(function* () {
     const ctx = yield* setup()
     const sessionID = yield* child(ctx)
@@ -736,7 +762,10 @@ it.instance("an undo just as a subagent of an engine that is gone goes on here s
     runner.ready = Deferred.succeed(asked, undefined).pipe(Effect.andThen(Deferred.await(ready)))
     yield* ctx.prompt.unpause({ sessionID, source: pause.source, expectedPauseAt: pause.at, expectedPauseSource: pause.source })
     yield* awaitWithTimeout(Deferred.await(asked), "the subagent never went on", "10 seconds")
-    yield* (yield* SessionRevert.Service).revert({ sessionID, messageID: input.messageID })
+    const undo = yield* SessionRevert.Service
+    yield* undo.revert({ sessionID, messageID: input.messageID })
+    // Right as the run has ended, before anybody looks at what came of it.
+    if (redone) runner.over = undo.unrevert({ sessionID }).pipe(Effect.orDie, Effect.asVoid)
     yield* Deferred.succeed(ready, undefined)
     const told = yield* pollWithTimeout(ctx.sessions.messages({ sessionID: ctx.sessionID }).pipe(Effect.map((messages) =>
       messages.flatMap(({ parts }) => parts.flatMap((part) => part.type === "text" && part.text.includes("Background task") ? [part.text] : []))[0])),
@@ -744,7 +773,7 @@ it.instance("an undo just as a subagent of an engine that is gone goes on here s
     expect(told).toContain("Background task failed: the work")
     expect(told).toContain("Undone before it was finished")
     expect(told).not.toContain("an older answer")
-    expect((yield* ctx.sessions.get(sessionID)).revert).toMatchObject({ messageID: input.messageID })
+    if (!redone) expect((yield* ctx.sessions.get(sessionID)).revert).toMatchObject({ messageID: input.messageID })
     expect((yield* ctx.sessions.messages({ sessionID })).some(({ info }) => info.id === input.messageID)).toBe(true)
   }), { git: true }, 30_000)
 

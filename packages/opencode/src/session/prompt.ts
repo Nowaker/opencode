@@ -3099,6 +3099,8 @@ const layer = Layer.effect(
     const takingUp = new Map<SessionID, SessionPause.Info>()
     // Waits to try a failed step again that ended while no undo was open. One made since, before the run is there, is newer.
     const endedWhole = new WeakSet<SessionPause.Info>()
+    // Those of them whose run left the undo open and answered nothing.
+    const leftUndone = new WeakSet<SessionPause.Info>()
     const dropTakingUp = (sessionID: SessionID, pause: SessionPause.Info | undefined) =>
       Effect.sync(() => {
         if (takingUp.get(sessionID) === pause) takingUp.delete(sessionID)
@@ -4202,6 +4204,7 @@ const layer = Layer.effect(
       const listed = record && (yield* listedBackgroundItem(record.parentSessionID, sessionID))
       const answer = (msg: SessionV1.WithParts) => msg.info.role === "assistant"
       const before = Option.getOrUndefined(yield* sessions.findMessage(sessionID, answer).pipe(Effect.orDie))
+      const pause = takingUp.get(sessionID)
       const exit = yield* drive(sessionID, undefined, () => true, executionRecorded, start).pipe(Effect.exit)
       if (!record || (Exit.isFailure(exit) && (
         Cause.hasInterruptsOnly(exit.cause) || MachineProvenance.isExecutionError(Cause.squash(exit.cause))
@@ -4211,7 +4214,7 @@ const layer = Layer.effect(
       if (Exit.isSuccess(exit) && exit.value.info.role === "assistant" && exit.value.info.ended === "cancel") return
       // Stopped or undone before its first step, it comes back with an answer from before the pause, or with its own prompt. A person
       // knows that they stopped it. After a program's abort only this tells the parent that no result will come.
-      const undone = (yield* sessions.get(sessionID).pipe(Effect.orDie)).revert !== undefined
+      const undone = pause !== undefined && leftUndone.has(pause)
       const old = (start.reached !== false || undone) && Exit.isSuccess(exit) &&
         (!answer(exit.value) || exit.value.info.id === before?.info.id)
       if (old && start.reached === "end") return
@@ -5659,7 +5662,8 @@ const layer = Layer.effect(
         if (session.revert) {
           // A redo gives it its turn, or brings it back for the next prompt.
           const since = takesUp !== undefined && endedWhole.has(takesUp)
-          if (since || (!session.parentID && !requested.has(sessionID) && (yield* keptOnly(sessionID, session.revert, takesUp)))) {
+          if (!requested.has(sessionID) && (since || (!session.parentID && (yield* keptOnly(sessionID, session.revert, takesUp))))) {
+            if (since) leftUndone.add(takesUp)
             releasedInput.delete(sessionID)
             return yield* lastAssistant(sessionID)
           }
