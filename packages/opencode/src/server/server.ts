@@ -201,6 +201,7 @@ function forceClose(state: ListenerState) {
 
 function serverLayer(opts: { port: number; hostname: string }) {
   const server = createServer()
+  holdEarly(server)
   const serverRef = { closeStarted: false, forceStop: false }
   const close = server.close.bind(server)
   // Keep shutdown owned by NodeHttpServer, but honor listener.stop(true) by
@@ -224,6 +225,26 @@ function serverLayer(opts: { port: number; hostname: string }) {
       }),
     ),
   )
+}
+
+/**
+ * NodeHttpServer opens the port before the routes are built, and Node never answers a request nobody listens for. Keeps
+ * what comes in between for the handler. One whose caller has gone away by then ends by itself.
+ */
+function holdEarly(server: ReturnType<typeof createServer>) {
+  for (const event of ["request", "upgrade"]) {
+    const early: unknown[][] = []
+    const hold = (...args: unknown[]) => void early.push(args)
+    const release = (name: string | symbol) => {
+      if (name !== event) return
+      server.off("newListener", release)
+      server.off(event, hold)
+      // Told before the handler is added.
+      queueMicrotask(() => early.forEach((args) => server.emit(event, ...args)))
+    }
+    server.on(event, hold)
+    server.on("newListener", release)
+  }
 }
 
 export * as Server from "./server"

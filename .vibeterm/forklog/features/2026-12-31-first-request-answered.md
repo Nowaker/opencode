@@ -1,0 +1,38 @@
+# A request sent while the server starts gets its answer
+
+## Identity
+
+- Status: active
+- Integration branch: `dev-nowaker`
+- Development branch: `first-request`, cut from `after-build-eight` at `0e35059fd7`
+- Upstream: the same code is there; nothing filed, needs the user's word
+
+## Release note
+
+- A program that asks a starting OpenCode server too early no longer waits forever: the request is answered as soon as the server is ready.
+
+## Original request
+
+None from a person. Found by `ses_d63614081ffe82fwaUbRl4Y8KI` on 2026-12-31: a script's first request to a new server got no answer until the client gave up after five minutes, while a second request took 65 ms.
+
+## Rationale and constraints
+
+- `NodeHttpServer` opens the port and adds its handler only after all routes are built, about 0.2 seconds later on a quiet machine and longer on a busy one. Node emits a request that comes in between to nobody, so nothing ever answers or ends it.
+- The server keeps such requests and websockets and hands them over once the handler is there. Opening the port later would need a change in `effect`.
+- A caller that went away in the meantime needs no rule of its own: its request ends by itself. Tried with and without a body; no session was created.
+
+## Changes
+
+| Commit | Workday | Change | Stable seam |
+|---|---|---|---|
+| the commit that adds this file | 2026-12-31 | see the release note | `holdEarly` in `packages/opencode/src/server/server.ts`; "... before the routes are there" in `packages/opencode/test/server/httpapi-listen.test.ts` |
+
+## Verification
+
+- Real starts of `opencode serve` from source, with a client that asks from the launch on: on `0e35059fd7` the first request that connected was lost in 8 of 8 starts, with the change in 0 of 12, answered after 168 to 218 ms.
+- Both new cases fail without `holdEarly`; `httpapi-listen.test.ts` passes whole, 13, three times.
+
+## Current maintenance notes
+
+- `holdEarly` lets go at the first listener added for `request` or `upgrade`. Another listener added before `NodeHttpServer`'s would take the early requests in its place.
+- Drop it when `NodeHttpServer` adds its handler before it listens.
