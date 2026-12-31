@@ -18,6 +18,7 @@ import { Config } from "@/config/config"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { BackgroundJob } from "@/background/job"
+import { BackgroundTask } from "@/session/background-task"
 import { Session } from "@/session/session"
 import { ShellAdoption } from "@/tool/shell/adoption"
 import { LiveEvents } from "../../src/session/live-events"
@@ -646,8 +647,8 @@ it.instance("a Stop just after a subagent's wait was ended, before it hears of t
   }), { git: true }, 30_000)
 
 // A subagent whose turn waits in an engine that lives and is not this one: the parent process stands for it.
-const waitsElsewhere = Effect.fnUntraced(function* (ctx: Context) {
-  const sessionID = yield* child(ctx)
+const waitsElsewhere = Effect.fnUntraced(function* (ctx: Context, existing?: SessionID) {
+  const sessionID = existing ?? (yield* child(ctx))
   plugin.decide = () => ({ kind: "wait", until: Date.now() + HOUR, reason: REASON })
   yield* ctx.llm.push(broken())
   const input = ask(sessionID)
@@ -656,7 +657,7 @@ const waitsElsewhere = Effect.fnUntraced(function* (ctx: Context) {
   yield* Fiber.interrupt(turn)
   yield* ctx.prompt.cancel(sessionID)
   for (const { info } of yield* ctx.sessions.messages({ sessionID }))
-    if (info.role === "assistant") yield* ctx.sessions.removeMessage({ sessionID, messageID: info.id })
+    if (info.role === "assistant" && info.parentID === input.messageID) yield* ctx.sessions.removeMessage({ sessionID, messageID: info.id })
   yield* ctx.pauses.write(sessionID, { ...pause, waiter: { owner: "another", pid: process.ppid, host: hostname() } })
   const counted = { runs: 0 }
   runner.ready = Effect.sync(() => { counted.runs++ })
@@ -719,6 +720,32 @@ it.instance("a prompt that ends an undo of what a wait in another engine was abo
     expect(pause?.error).toMatchObject({ code: "step_failed" })
     expect(pause?.error?.retryMessageID).toBeUndefined()
     expect(yield* steps(ctx.llm)).toHaveLength(1)
+  }), { git: true }, 30_000)
+
+it.instance("an undo just as a subagent of an engine that is gone goes on here stays open, and its parent hears that nothing comes", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const sessionID = yield* child(ctx)
+    yield* ctx.llm.push(reply().text("an older answer").stop())
+    yield* ctx.prompt.prompt(ask(sessionID, "earlier work"))
+    yield* BackgroundTask.write(ctx.sessions, (yield* Database.Service).db, sessionID, { parentSessionID: ctx.sessionID, description: "the work" })
+    const { input, pause } = yield* waitsElsewhere(ctx, sessionID)
+    // No process has this number.
+    yield* ctx.pauses.write(sessionID, { ...pause, waiter: { owner: "another", pid: 2 ** 30, host: hostname() } })
+    const [asked, ready] = [yield* Deferred.make<void>(), yield* Deferred.make<void>()]
+    runner.ready = Deferred.succeed(asked, undefined).pipe(Effect.andThen(Deferred.await(ready)))
+    yield* ctx.prompt.unpause({ sessionID, source: pause.source, expectedPauseAt: pause.at, expectedPauseSource: pause.source })
+    yield* awaitWithTimeout(Deferred.await(asked), "the subagent never went on", "10 seconds")
+    yield* (yield* SessionRevert.Service).revert({ sessionID, messageID: input.messageID })
+    yield* Deferred.succeed(ready, undefined)
+    const told = yield* pollWithTimeout(ctx.sessions.messages({ sessionID: ctx.sessionID }).pipe(Effect.map((messages) =>
+      messages.flatMap(({ parts }) => parts.flatMap((part) => part.type === "text" && part.text.includes("Background task") ? [part.text] : []))[0])),
+      "the parent never heard of it", "10 seconds")
+    expect(told).toContain("Background task failed: the work")
+    expect(told).toContain("Undone before it was finished")
+    expect(told).not.toContain("an older answer")
+    expect((yield* ctx.sessions.get(sessionID)).revert).toMatchObject({ messageID: input.messageID })
+    expect((yield* ctx.sessions.messages({ sessionID })).some(({ info }) => info.id === input.messageID)).toBe(true)
   }), { git: true }, 30_000)
 
 it.instance("a Stop here just after an unpause here still ends a wait in another engine", () =>

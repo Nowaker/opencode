@@ -4209,13 +4209,14 @@ const layer = Layer.effect(
       if (start.withParent) return
       // A person stopped it and nothing came in since, so the parent has no result to go on with.
       if (Exit.isSuccess(exit) && exit.value.info.role === "assistant" && exit.value.info.ended === "cancel") return
-      // Stopped before its first step, it comes back with an answer from before the pause, or with its own prompt. A person
+      // Stopped or undone before its first step, it comes back with an answer from before the pause, or with its own prompt. A person
       // knows that they stopped it. After a program's abort only this tells the parent that no result will come.
-      const old = start.reached !== false && Exit.isSuccess(exit) &&
+      const undone = (yield* sessions.get(sessionID).pipe(Effect.orDie)).revert !== undefined
+      const old = (start.reached !== false || undone) && Exit.isSuccess(exit) &&
         (!answer(exit.value) || exit.value.info.id === before?.info.id)
       if (old && start.reached === "end") return
       const outcome = old
-        ? { state: "error" as const, text: "Stopped before it was finished", messageID: undefined }
+        ? { state: "error" as const, text: `${undone ? "Undone" : "Stopped"} before it was finished`, messageID: undefined }
         : Exit.isSuccess(exit)
         ? { ...BackgroundTask.outcome(exit.value), messageID: exit.value.info.id }
         : { state: "error" as const, text: Cause.pretty(exit.cause), messageID: undefined }
@@ -5658,7 +5659,7 @@ const layer = Layer.effect(
         if (session.revert) {
           // A redo gives it its turn, or brings it back for the next prompt.
           const since = takesUp !== undefined && endedWhole.has(takesUp)
-          if (!session.parentID && !requested.has(sessionID) && (since || (yield* keptOnly(sessionID, session.revert, takesUp)))) {
+          if (since || (!session.parentID && !requested.has(sessionID) && (yield* keptOnly(sessionID, session.revert, takesUp)))) {
             releasedInput.delete(sessionID)
             return yield* lastAssistant(sessionID)
           }
