@@ -10,6 +10,8 @@ import { ModelV2 } from "@opencode-ai/core/model"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { Provider } from "@/provider/provider"
+import { MeridianRouting } from "@/provider/meridian-routing"
+import { codexFetch, ownedFetch } from "@/provider/wire-dispatch"
 import { LLM } from "@/session/llm"
 import { MessageID, SessionID } from "@/session/schema"
 import { provideTmpdirInstance } from "../fixture/fixture"
@@ -46,7 +48,13 @@ type Attempt = {
   mcpServers?: { type: "url"; name: string; url: string }[]
 }
 
-function checkWire(options: { provider: "anthropic" | "openai" | "groq"; attempts: Attempt[]; retry?: boolean; fetch?: typeof fetch }) {
+function checkWire(options: {
+  provider: "anthropic" | "openai" | "groq"
+  attempts: Attempt[]
+  retry?: boolean
+  fetch?: typeof fetch
+  route?: "meridian" | "direct"
+}) {
   return Effect.gen(function* () {
     const observations: boolean[] = []
     const requests: { pathname: string; body: z.infer<typeof wire>; observations: boolean[] }[] = []
@@ -76,6 +84,16 @@ function checkWire(options: { provider: "anthropic" | "openai" | "groq"; attempt
         }),
     )
 
+    const pathname = options.provider === "anthropic"
+      ? "/v1/messages"
+      : options.provider === "openai" ? "/v1/responses" : "/v1/chat/completions"
+    const directOrigin = `https://api.${options.provider}.com`
+    const sender = options.route === "direct"
+      ? ownedFetch(codexFetch(Object.assign((input: RequestInfo | URL, init?: RequestInit) => {
+          expect(String(input)).toBe(directOrigin + pathname)
+          return fetch(new URL(pathname, server.url), init)
+        }, fetch)))
+      : options.fetch
     const providerID = ProviderV2.ID.make(options.provider)
     const modelID = ModelV2.ID.make(
       options.provider === "anthropic"
@@ -116,8 +134,8 @@ function checkWire(options: { provider: "anthropic" | "openai" | "groq"; attempt
                 },
               })
               .pipe(Stream.runDrain, Effect.exit)
-            const result = yield* (options.fetch
-              ? request.pipe(Effect.provideService(FetchHttpClient.Fetch, options.fetch))
+            const result = yield* (sender
+              ? request.pipe(Effect.provideService(FetchHttpClient.Fetch, sender))
               : request)
             expect(result._tag).toBe("Failure")
           }
@@ -130,20 +148,17 @@ function checkWire(options: { provider: "anthropic" | "openai" | "groq"; attempt
               name: providerID,
               npm: `@ai-sdk/${options.provider}`,
               models: { [modelID]: { name: modelID, tool_call: true, limit: { context: 100_000, output: 10_000 } } },
-              options: { apiKey: "fixture", baseURL: `${server.url.origin}/v1` },
+              options: { apiKey: "fixture", baseURL: `${options.route === "direct" ? directOrigin : server.url.origin}/v1` },
             },
           },
         },
       },
-    )
+    ).pipe(Effect.provideService(MeridianRouting.Trust, options.route === "meridian" ? {
+      claudeInferenceURL: new URL("/v1/messages", server.url).href,
+      chatgptBaseURL: server.url.origin,
+    } : {}))
 
     const attempts = options.retry ? [options.attempts[0], ...options.attempts] : options.attempts
-    const pathname =
-      options.provider === "anthropic"
-        ? "/v1/messages"
-        : options.provider === "openai"
-          ? "/v1/responses"
-          : "/v1/chat/completions"
     expect(observations).toEqual(attempts.map((attempt) => attempt.hosted))
     expect(requests).toEqual(
       attempts.map((attempt, index) => ({
@@ -161,6 +176,7 @@ function checkWire(options: { provider: "anthropic" | "openai" | "groq"; attempt
 external.live("Claude deferred functions leave the watchdog eligible", () =>
   checkWire({
     provider: "anthropic",
+    route: "meridian",
     attempts: [
        {
          tools: { lookup: { ...lookup, providerOptions: { anthropic: { deferLoading: true } } } },
@@ -182,6 +198,7 @@ external.live("Claude deferred functions leave the watchdog eligible", () =>
 external.live("Claude MCP servers disable the watchdog even without a tools array", () =>
   checkWire({
     provider: "anthropic",
+    route: "meridian",
     attempts: [
       {
         tools: {},
@@ -197,6 +214,7 @@ external.live("Claude MCP servers disable the watchdog even without a tools arra
 external.live("Responses observes each outgoing body without carrying hosted permission into later sends", () =>
   checkWire({
     provider: "openai",
+    route: "meridian",
     attempts: [
       { tools: { web_search: providerTool("openai.web_search") }, wireTools: [{ type: "web_search" }], hosted: true },
       {
@@ -219,9 +237,17 @@ external.live("Responses observes each outgoing body without carrying hosted per
   }),
 )
 
+external.live("an unknown OpenAI-compatible Responses route cannot arm the watchdog", () =>
+  checkWire({
+    provider: "openai",
+    attempts: [{ tools: { lookup }, wireTools: [{ type: "function", name: "lookup" }], hosted: true }],
+  }),
+)
+
 native.live("native lowering sends a function and reports it again on retry", () =>
   checkWire({
     provider: "openai",
+    route: "direct",
     retry: true,
     attempts: [
       {
@@ -230,6 +256,14 @@ native.live("native lowering sends a function and reports it again on retry", ()
         hosted: false,
       },
     ],
+  }),
+)
+
+native.live("direct Anthropic Messages can arm the watchdog for local functions", () =>
+  checkWire({
+    provider: "anthropic",
+    route: "direct",
+    attempts: [{ tools: { lookup }, wireTools: [{ name: "lookup" }], hosted: false }],
   }),
 )
 

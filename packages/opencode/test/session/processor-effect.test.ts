@@ -6,10 +6,13 @@ import { expect } from "bun:test"
 import { jsonSchema, tool } from "ai"
 import { Cause, Clock, Effect, Exit, Fiber, Layer, Stream } from "effect"
 import { TestClock } from "effect/testing"
+import { FetchHttpClient } from "effect/unstable/http"
 import path from "path"
 import z from "zod"
 import type { Agent } from "../../src/agent/agent"
 import { Provider } from "@/provider/provider"
+import { MeridianRouting } from "@/provider/meridian-routing"
+import { codexFetch, ownedFetch } from "@/provider/wire-dispatch"
 
 import { Session } from "@/session/session"
 import { LLM } from "../../src/session/llm"
@@ -433,11 +436,19 @@ for (const native of [false, true]) (native ? itNative : it).live(
             openai: {
               npm: "@ai-sdk/openai",
               models: { "gpt-5.2": { name: "GPT 5.2", limit: { context: 100_000, output: 10_000 } } },
-              options: { baseURL: `${server.url.origin}/v1`, apiKey: "test-key" },
+               options: { baseURL: native ? "https://api.openai.com/v1" : `${server.url.origin}/v1`, apiKey: "test-key" },
             },
           },
         },
       },
+    ).pipe(
+      Effect.provideService(MeridianRouting.Trust, native ? {} : { chatgptBaseURL: server.url.origin }),
+      Effect.provideService(FetchHttpClient.Fetch, native
+        ? ownedFetch(codexFetch(Object.assign((input: RequestInfo | URL, init?: RequestInit) => {
+            expect(String(input)).toBe("https://api.openai.com/v1/responses")
+            return fetch(new URL("/v1/responses", server.url), init)
+          }, fetch)))
+        : fetch),
     )
   }),
 )

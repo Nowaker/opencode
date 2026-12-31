@@ -59,14 +59,15 @@ export function createWebSocketFetch(options?: CreateWebSocketFetchOptions) {
         return undefined
       }
     })()
-    if (!body?.stream) return httpFetch(input, httpInit)
+    const fallback = () => httpFetch(input, httpInit, typeof init?.body === "string" ? { value: body } : undefined)
+    if (!body?.stream) return fallback()
     if (internalHeaders[TITLE_HEADER] === "true") {
-      return httpFetch(input, httpInit)
+      return fallback()
     }
 
     const sessionID = internalHeaders["x-session-affinity"] ?? internalHeaders["session-id"]
     if (!sessionID) {
-      return httpFetch(input, httpInit)
+      return fallback()
     }
     const key = `${sessionID}:conversation`
 
@@ -74,10 +75,10 @@ export function createWebSocketFetch(options?: CreateWebSocketFetchOptions) {
     pool.set(key, entry)
 
     if (entry.fallback) {
-      return httpFetch(input, httpInit)
+      return fallback()
     }
     if (entry.busy) {
-      return httpFetch(input, httpInit)
+      return fallback()
     }
 
     entry.busy = true
@@ -141,7 +142,7 @@ export function createWebSocketFetch(options?: CreateWebSocketFetchOptions) {
         })
       }
       if (!entry.fallback) return response
-      return httpFetch(input, httpInit)
+      return fallback()
     } catch (error) {
       entry.busy = false
       entry.lastUsedAt = Date.now()
@@ -153,7 +154,7 @@ export function createWebSocketFetch(options?: CreateWebSocketFetchOptions) {
 
       recordStreamFailure(entry)
       invalidate(entry)
-      if (entry.fallback) return httpFetch(input, httpInit)
+      if (entry.fallback) return fallback()
       return failedResponse(
         new ProviderError.ResponseStreamError(error instanceof Error ? error.message : String(error), {
           cause: error,

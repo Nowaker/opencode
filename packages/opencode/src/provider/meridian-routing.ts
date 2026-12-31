@@ -6,6 +6,7 @@ import type { CybersecPreservation } from "@/session/cybersec-preservation"
 import { loanerTier, matchesProvider, routeProvider, routeURLs, type Model, type RouteProvider } from "./meridian-endpoints"
 import { MeridianRefusal } from "./meridian-refusal"
 import { MeridianAttribution } from "./meridian-attribution"
+import { decodeWireBody, withDecodedWireBody } from "./wire-dispatch"
 
 export type TrustConfig = {
   readonly claudeInferenceURL?: string
@@ -221,11 +222,11 @@ const tierEmptyBody = Schema.fromJsonString(Schema.Struct({ error: Schema.Struct
 
 export class TierEmpty extends APICallError {}
 
-const requestBody = Schema.fromJsonString(Schema.Struct({
+const requestBody = Schema.Struct({
   model: Schema.String,
   reasoning: Schema.optionalKey(Schema.Struct({ effort: Schema.optionalKey(Schema.String) })),
   output_config: Schema.optionalKey(Schema.Struct({ effort: Schema.optionalKey(Schema.String) })),
-}))
+})
 
 /** Whether a request goes to the transport's own endpoint, which `wrapFetch` alone governs. */
 export function targets(transport: Transport, input: Parameters<Fetch>[0], init?: Parameters<Fetch>[1]) {
@@ -266,9 +267,9 @@ export function wrapFetch(fetch: Fetch, transport: Transport, preservation?: Cyb
     const headers = new Headers(init?.headers)
     const matches = targets(transport, input, init) &&
       (!transport.restricted || headers.get("x-meridian-require") === "restricted")
-    const body = typeof init?.body === "string"
-      ? Option.getOrUndefined(Schema.decodeUnknownOption(requestBody)(init.body))
-      : undefined
+    const text = typeof init?.body === "string" ? init.body : undefined
+    const decoded = decodeWireBody(text)
+    const body = Option.getOrUndefined(Schema.decodeUnknownOption(requestBody)(decoded))
     const fence = transport.fence
     const effort = transport.type === "claude" ? body?.output_config?.effort : body?.reasoning?.effort
     const pinned = headers.has("x-meridian-profile")
@@ -333,7 +334,8 @@ export function wrapFetch(fetch: Fetch, transport: Transport, preservation?: Cyb
       await response.body?.cancel()
       throw error
     }
-    return fence ? fence.dispatch(send) : send()
+    const dispatch = () => text === undefined ? send() : withDecodedWireBody(text, decoded, send)
+    return fence ? fence.dispatch(dispatch) : dispatch()
   }
 }
 

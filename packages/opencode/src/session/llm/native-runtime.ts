@@ -150,7 +150,6 @@ export function stream(input: StreamInput): StreamResult {
         const currentFetch = fetch ?? (yield* FetchHttpClient.Fetch)
         const observed = observeFetch(currentFetch, {
           observer: input.onDispatch,
-          adapter: input.model.api.npm,
           custom: currentFetch !== globalThis.fetch,
         })
         if (

@@ -213,7 +213,7 @@ type FollowedCall = {
    * How it ended by itself: the event with which the stream reports that, and whether it had passed its limit. One that
    * failed because the end of the stream aborted it has none, like one that still runs.
    */
-  end?: { readonly event: CallEnd; readonly late: boolean }
+  end?: { readonly event: CallEnd; readonly at: number; readonly late: boolean }
 }
 
 // A result is stored in several steps that each take their processor's tool permit. Whoever holds it goes on without
@@ -534,6 +534,11 @@ const layer = Layer.effect(
       // Input can end without the tool-call event that supplies its parsed arguments.
       const receiving = new Set<string>()
       let heardAt = 0
+      // The limit watcher counts model events at entry and only input that is still arriving.
+      const receivingAtLimit = new Set<string>()
+      let limitHeardAt = 0
+      let announcing = false
+      const limitPassed = Latch.makeUnsafe(false)
       // What runs and what has ended, by the tools themselves: the stream may be behind, or stuck. Only of the calls the
       // provider runs does nobody but the stream know.
       const executing = new Set<string>()
@@ -1133,6 +1138,7 @@ const layer = Layer.effect(
 
       const handleEvent = Effect.fnUntraced(function* (value: StreamEvent) {
         if (value.type !== "step-start" && value.type !== "provider-error") hasEffects = true
+        if (value.type !== "tool-result" && value.type !== "tool-error") limitHeardAt = yield* Clock.currentTimeMillis
         switch (value.type) {
           case "reasoning-start":
             setPhase("llm.reasoning")
@@ -1189,6 +1195,7 @@ const layer = Layer.effect(
             }
             yield* mutateTool(ensureToolCall(value))
             receiving.add(value.id)
+            receivingAtLimit.add(value.id)
             return
 
           case "tool-input-delta":
@@ -1204,12 +1211,14 @@ const layer = Layer.effect(
 
           case "tool-input-end": {
             setPhase(undefined)
+            receivingAtLimit.delete(value.id)
             yield* mutateTool(ensureToolCall(value))
             return
           }
 
           case "tool-call": {
             receiving.delete(value.id)
+            receivingAtLimit.delete(value.id)
             if (value.providerExecuted) executing.add(value.id)
             if (ctx.assistantMessage.summary) {
               throw new Error(`Tool call not allowed while generating summary: ${value.name}`)
@@ -1669,14 +1678,16 @@ const layer = Layer.effect(
         executing.add(id)
         followed.set(id, call)
         // The event is checked while it is built, and what a tool returns or throws can fail that. The call is over all the same.
-        const end = (read: () => NonNullable<FollowedCall["end"]>) => {
+        const end = (read: () => Pick<NonNullable<FollowedCall["end"]>, "event" | "late">) => {
           executing.delete(id)
+          const at = clock.currentTimeMillisUnsafe()
           try {
-            call.end = read()
+            call.end = { ...read(), at }
           } catch (cause) {
             const error = new Error(UNREADABLE_END, { cause })
-            call.end = { event: LLMEvent.toolError({ id, name: tool, message: error.message, error }), late: false }
+            call.end = { event: LLMEvent.toolError({ id, name: tool, message: error.message, error }), at, late: false }
           }
+          if (call.end.late) limitPassed.openUnsafe()
           heardAt = clock.currentTimeMillisUnsafe()
           callEnded.openUnsafe()
         }
@@ -1731,8 +1742,10 @@ const layer = Layer.effect(
 
       const handleStreamed = Effect.fnUntraced(function* (event: StreamEvent) {
         handling = true
+        if (event.type === "tool-call") announcing = true
         yield* handleEvent(event)
         if (event.type === "tool-call") {
+          announcing = false
           announced.add(event.id)
           yield* storeOverdue
         }
@@ -1740,6 +1753,26 @@ const layer = Layer.effect(
         // Only now is the next event asked for.
         heardAt = clock.currentTimeMillisUnsafe()
       })
+
+      const stalledAfterLimit = limitPassed.await.pipe(
+        Effect.andThen(
+          Effect.gen(function* () {
+            while (true) {
+              yield* storeOverdue
+              const now = yield* Clock.currentTimeMillis
+              const waiting = [...followed].flatMap(([id, { end }]) => (end && !settledTools.has(id) ? [end.at] : []))
+              const silent =
+                (receivingAtLimit.size > 0 && now - limitHeardAt >= STALLED_STREAM_MS) ||
+                (waiting.length > 0 && now - Math.max(limitHeardAt, ...waiting) >= STALLED_STREAM_MS)
+              if (silent && executing.size === 0 && !announcing) {
+                streamOver = true
+                return
+              }
+              yield* Effect.sleep("1 second")
+            }
+          }),
+        ),
+      )
 
       /**
        * Whichever way the stream ended, takes up the ends it did not bring: a call that has run must not read as cut off, and
@@ -1854,6 +1887,7 @@ const layer = Layer.effect(
             // No attempt follows one that ran a call. A compaction's next request can follow one that broke off in a call.
             executing.clear()
             handling = false
+            announcing = false
             callEnded.closeUnsafe()
             acceptedNarrative = false
             if (deferCompletion) delete ctx.assistantMessage.finish
@@ -1890,7 +1924,6 @@ const layer = Layer.effect(
               const stalledStream = Effect.gen(function* () {
                 while (true) {
                   yield* callEnded.await
-                  yield* storeOverdue
                   const silent = clock.currentTimeMillisUnsafe() - heardAt >= STALLED_STREAM_MS
                   if (!longRunningHostedWorkPossible && silent && executing.size === 0 && !handling) {
                     streamOver = true
@@ -1904,7 +1937,7 @@ const layer = Layer.effect(
                 Stream.takeUntil(() => ctx.needsCompaction),
                 Stream.runDrain,
                 Effect.as(false),
-                Effect.raceFirst(Effect.as(stalledStream, true)),
+                Effect.raceFirst(Effect.as(Effect.raceFirst(stalledAfterLimit, stalledStream), true)),
                 Effect.onExit(() => storeEnds),
               )
               if (stalled)

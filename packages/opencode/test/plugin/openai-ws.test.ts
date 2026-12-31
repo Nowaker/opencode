@@ -5,7 +5,7 @@ import net, { type AddressInfo, type Socket } from "node:net"
 import WebSocket, { WebSocketServer } from "ws"
 import { APICallError } from "ai"
 import { ProviderError } from "../../src/provider/error"
-import { observeFetch } from "../../src/provider/wire-dispatch"
+import { CODEX_API_ENDPOINT, observeFetch } from "../../src/provider/wire-dispatch"
 import { OpenAIWebSocket } from "../../src/plugin/openai/ws"
 import { OpenAIWebSocketPool, TITLE_HEADER } from "../../src/plugin/openai/ws-pool"
 
@@ -728,30 +728,36 @@ describe("plugin.openai.ws-pool", () => {
     const fetch = OpenAIWebSocketPool.createWebSocketFetch({
       url: server.url,
       streamRetries: 1,
+      httpFetch: Object.assign((input: RequestInfo | URL, init?: RequestInit) => {
+        expect(String(input)).toBe(CODEX_API_ENDPOINT)
+        return globalThis.fetch(server.url, init)
+      }, globalThis.fetch),
     })
     const observed = observeFetch(fetch, {
-      adapter: "@ai-sdk/openai",
       custom: true,
       observer: (possible) => dispatches.push(possible),
     })
     const local = { model: "gpt-test", input: "hi", stream: true }
     const hosted = { ...local, tools: [{ type: "web_search" }] }
 
-    const first = await observed(server.url, { ...streamRequest(), body: JSON.stringify(local) })
+    const first = await observed(CODEX_API_ENDPOINT, { ...streamRequest(), body: JSON.stringify(local) })
     expect((await readTextError(first.text())).message).toContain("WebSocket closed before response.completed")
     try {
-      const second = await observed(server.url, { ...streamRequest(), body: JSON.stringify(hosted) })
-      const third = await observed(server.url, { ...streamRequest(), body: JSON.stringify(local) })
+      const second = await observed(CODEX_API_ENDPOINT, { ...streamRequest(), body: JSON.stringify(hosted) })
+      const third = await observed(CODEX_API_ENDPOINT, { ...streamRequest(), body: JSON.stringify(local) })
+      const custom = { ...local, tools: [{ type: "custom", name: "fixture", format: { type: "text" } }] }
+      const fourth = await observed(CODEX_API_ENDPOINT, { ...streamRequest(), body: JSON.stringify(custom) })
 
       expect(await second.text()).toBe("http")
       expect(await third.text()).toBe("http")
+      expect(await fourth.text()).toBe("http")
       expect(connections).toBe(2)
       expect(frames).toEqual([
         { type: "response.create", model: local.model, input: local.input },
         { type: "response.create", model: hosted.model, input: hosted.input, tools: hosted.tools },
       ])
-      expect(server.httpRequests).toHaveLength(2)
-      expect(dispatches).toEqual([false, true, true, false])
+      expect(server.httpRequests).toHaveLength(3)
+      expect(dispatches).toEqual([true, true, true, false, true])
     } finally {
       fetch.close()
     }

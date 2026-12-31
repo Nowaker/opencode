@@ -109,10 +109,10 @@ type ResolvedLanguageOptions = LanguageOptions<MeridianAttribution.PreservationP
 
 // Applies the `headerTimeout`, `chunkTimeout` (SSE idle) and `timeout` provider options at the
 // fetch layer, on top of `options.fetch` when a custom fetch is configured.
-function timeoutFetch(options: Record<string, any>, request?: ResolvedLanguageOptions, adapter = "") {
+function timeoutFetch(options: Record<string, any>, request?: ResolvedLanguageOptions) {
   const customFetch = options["fetch"]
   const transport = request?.transport
-  const observed = observeFetch(customFetch ?? fetch, { observer: request?.onDispatch, adapter, custom: customFetch != null })
+  const observed = observeFetch(customFetch ?? fetch, { observer: request?.onDispatch, transport, custom: customFetch != null })
   const fetchFn = MeridianTiming.observe(customFetch != null ? observed : MeridianRouting.dispatchFetch(observed, {
     transport,
     attribution: request?.attribution,
@@ -2162,7 +2162,7 @@ const layer = Layer.effect(
         const existing = scoped ? undefined : s.sdk.get(key)
         if (existing) return existing
 
-        options["fetch"] = timeoutFetch(options, input.request, model.api.npm)
+        options["fetch"] = timeoutFetch(options, input.request)
         delete options["chunkTimeout"]
         delete options["headerTimeout"]
 
