@@ -4,7 +4,7 @@ import { createCompatibleApi } from "./server-compat"
 
 function setup(
   protocol: "v1" | "v2" | Promise<"v1" | "v2">,
-  responses?: { vcs?: { branch: string; default_branch: string } },
+  responses?: { vcs?: { branch: string; default_branch: string }; session?: object },
 ) {
   const requests: Request[] = []
   const fetcher = Object.assign(
@@ -37,6 +37,7 @@ function setup(
       }
       if (request.method === "GET" && new URL(request.url).pathname === "/vcs")
         return Response.json(responses?.vcs ?? {})
+      if (request.method === "GET" && responses?.session) return Response.json(responses.session)
       if (request.method === "GET") return Response.json([])
       return new Response(undefined, { status: 204 })
     },
@@ -156,6 +157,22 @@ describe("createCompatibleApi", () => {
     expect(requests[0]!.method).toBe("POST")
   })
   */
+
+  test("keeps what a V1 session stored beside an open undo", async () => {
+    const revert = { messageID: "msg_1", kept: ["msg_2"] }
+    const { api } = setup("v1", {
+      session: {
+        id: "ses_1",
+        projectID: "project",
+        directory: "/repo",
+        title: "Session",
+        time: { created: 1, updated: 1 },
+        revert,
+      },
+    })
+
+    expect((await api.session.get({ sessionID: "ses_1" })).revert).toEqual(revert)
+  })
 
   test("uses the global V1 session search endpoint", async () => {
     const { api, requests } = setup("v1")

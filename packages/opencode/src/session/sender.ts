@@ -31,7 +31,10 @@ const OMO_NOTICE = /^(?:<system-reminder>|\[SYSTEM DIRECTIVE)[\s\S]*\n<!--\s*OMO
  */
 export function nobodyTyped(parts: readonly SessionV1.Part[]) {
   const typed = parts.filter((part) => part.type !== "text" || (!part.synthetic && !part.ignored))
-  if (typed.length) return typed.every((part) => part.type === "text" && fromMachine(part))
+  // A delivery can carry files. Alone, or beside a text a person wrote, a file is that person's.
+  if (typed.length)
+    return typed.some((part) => part.type === "text") &&
+      typed.every((part) => part.type === "file" || (part.type === "text" && fromMachine(part)))
   return parts.length > 0 && !parts.some((part) => part.type === "text" && fromPerson(part))
 }
 

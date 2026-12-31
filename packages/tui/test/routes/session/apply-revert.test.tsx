@@ -148,6 +148,9 @@ test("the card says how many messages below it the model has not read yet", asyn
     rig.updated({ messageID: "msg_0003", kept: ["msg_0005", "msg_0006", "msg_0007"] })
     await rig.until("two messages", () => cardText(rig.frame()).includes("2 messages below, not read by the model yet"))
     expect(cardText(rig.frame())).toContain("1 message reverted")
+    // Its ID stays in `kept`.
+    rig.emit({ id: "evt_removed", type: "message.removed", properties: { sessionID, messageID: "msg_0007" } })
+    await rig.until("the other one", () => cardText(rig.frame()).includes("1 message below, not read by the model yet"))
   })
 })
 

@@ -2,7 +2,12 @@ import type { SessionApi, SessionInfo, SessionListInput } from "@opencode-ai/cli
 import type { Session } from "@opencode-ai/sdk/v2/client"
 import { withTimestampedFallback } from "./session-title"
 
-export function normalizeSessionInfo(input: SessionInfo | Session): Session {
+/** A session of our server. The packed client doesn't know the messages stored beside an open undo. */
+export type SessionInfoWithKept = SessionInfo & {
+  readonly revert?: SessionInfo["revert"] & { readonly kept?: readonly string[] }
+}
+
+export function normalizeSessionInfo(input: SessionInfoWithKept | Session): Session {
   if (!("location" in input)) return input
   return {
     id: input.id,
@@ -23,6 +28,7 @@ export function normalizeSessionInfo(input: SessionInfo | Session): Session {
       messageID: input.revert.messageID,
       partID: input.revert.partID,
       snapshot: input.revert.snapshot,
+      kept: input.revert.kept && [...input.revert.kept],
     },
   }
 }

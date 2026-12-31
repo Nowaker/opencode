@@ -36,6 +36,7 @@ Assigned by the forks coordinator (`ses_d63d4bd4cffe1wuhnRs1HsBQAu`, 2026-12-31 
 | `179a40550a` | 2026-12-31 | after the review: input that arrives while the undo is still putting files back leaves it open too; `vibeterm carry-on` counts as a machine | `keptOnly` and the start of `runLoop` in `prompt.ts`; `packages/tui/src/util/content-class/deliveries.ts`, again the byte copy; "... while the undo is still at work ..." in `prompt.test.ts` |
 | `de8c800ac8` | 2026-12-31 | an undo that takes back what a run was asked for, before that run begins, no longer deletes the undone turn; found by `ses_d3a0adb81ffeHTKcNzq6lvIRc6` | `keptOnly` in `prompt.ts`; "an undo that ... loses no message" and "an undo in a paused session ..." in `prompt.test.ts` |
 | `802aa162e5` | 2026-12-31 | the revert card says how many messages below it the model has not read yet, asked for by the forks coordinator (2026-12-31 03:19Z); notices such as that of /pause are not counted | `keptLabel` in `packages/tui/src/routes/session/index.tsx`; "the card says how many messages below it ..." in `apply-revert.test.tsx` |
+| `d00d26de5d` | 2026-12-31 | four limits closed: a machine's message with a file attached leaves the undo open; a redo starts the turn also when its caller goes away as the undo closes; the web app shows what is stored beside the undo and leaves it out of undo's count and of redo; the revert card doesn't count a removed message | `nobodyTyped`; `closed` of `unrevert`, now an effect that runs with the write; `selectRevertedUserMessages` and `revertTo` in `packages/app/src/pages/session/timeline/model.ts`; `SessionInfoWithKept` in `packages/app/src/utils/session.ts`; `keptLabel` |
 
 ## Verification
 
@@ -50,11 +51,14 @@ Assigned by the forks coordinator (`ses_d63d4bd4cffe1wuhnRs1HsBQAu`, 2026-12-31 
 - The cases for an undo still at work and for carry-on fail on `ec3149d90b` and pass three times with the repair; a person's prompt in the same moment ends the undo with and without it.
 - `revert-compact.test.ts` 81, `task.test.ts` 24 and `test/background` 43 pass whole.
 - An undo right behind a redo, in two ways: on `179a40550a` and `0e35059fd7` the undo reported success, and then the session was empty. The five new cases fail there and pass three times with the repair.
+- The four limits: each engine rule switched off alone fails exactly its own case. `prompt.test.ts` 697, `revert-compact.test.ts` 81, `httpapi-session.test.ts` 93, the app's tests 794 and `packages/tui/test/routes/session` 773 pass whole.
+- The web app in headless Chromium against a server from source with a scripted model (2026-12-31): undo of two prompts, then a delivered `vibeterm_bash_exit` notice. With the change the dock says 2 and the notice is visible; two restores, by the button and by typing `/redo`, bring both prompts back, and one turn reads them and the notice. The app of `0e35059fd7` hid the notice, counted it as rolled back, and the second restore took the notice back instead of closing the undo.
 
 ## Current maintenance notes
 
 - Between the moment a run is asked for and its start the session is not busy, so an undo goes through. The same holds in a paused session for all that the pause holds. The run then found an open undo and ended it, which deleted the undone turn with the input in it. Now it leaves the undo open and starts no turn; after the next redo that input waits for the next prompt.
 - By reading, the other places that ask whether a session is busy need nothing: a second redo, "Apply revert", the removal of a message, `/cut` and Stop delete nothing that a run right behind a redo still needs. A subagent's session still ends its undo there, since its parent waits for an answer.
 - A new way to store input goes through `createUserMessage`, or it has to ask `nobodyTyped` itself.
-- Known limits: a machine's message with a file attached counts as a person's, and a person who quotes OMO's marker in `opencode run`, an editor or the web app counts as a machine and gets no answer until the next prompt. A caller that goes away between the end of a redo and `answerKept` leaves the message for the next prompt. The web app's redo doesn't know `kept`.
+- Known limits: a person who quotes OMO's marker in `opencode run`, an editor or the web app counts as a machine and gets no answer until the next prompt.
+- The web app takes its client types from a packed upstream release without `kept`. `SessionInfoWithKept` adds the field; drop it once the package has it.
 - Also: an unpause of a session whose turn a pause had cut still ends an open undo, whoever sends it. If OpenCode is killed between the end of a redo and the turn it starts, the message stays stored and is read with the next prompt.

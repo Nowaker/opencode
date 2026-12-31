@@ -21,6 +21,7 @@ import { useSessionLayout } from "@/pages/session/session-layout"
 import { useSessionArchive } from "@/pages/session/session-archive"
 import { createSessionOwnership } from "./session-ownership"
 import { useLocal } from "@/context/local"
+import { selectRevertedUserMessages, selectVisibleUserMessages } from "@/pages/session/timeline/model"
 
 export type SessionCommandContext = {
   navigateMessageByOffset: (offset: number) => void
@@ -99,12 +100,7 @@ export const useSessionCommands = (actions: SessionCommandContext) => {
     return sync().data.message[id] ?? []
   }
   const userMessages = () => messages().filter((m) => m.role === "user") as UserMessage[]
-  const visibleUserMessages = () => {
-    const revert = info()?.revert?.messageID
-    if (!revert) return userMessages()
-    const boundary = userMessages().findIndex((message) => message.id === revert)
-    return boundary < 0 ? userMessages() : userMessages().slice(0, boundary)
-  }
+  const visibleUserMessages = () => selectVisibleUserMessages(userMessages(), info()?.revert)
 
   const showAllFiles = () => {
     if (layout.fileTree.tab() !== "changes") return
@@ -282,12 +278,8 @@ export const useSessionCommands = (actions: SessionCommandContext) => {
     const messages = userMessages()
     const promptSession = prompt.capture()
 
-    const revertMessageID = info()?.revert?.messageID
-    if (!revertMessageID) return
-
-    const boundary = messages.findIndex((message) => message.id === revertMessageID)
-    if (boundary < 0) return
-    const next = messages[boundary + 1]
+    const [first, next] = selectRevertedUserMessages(messages, info()?.revert)
+    if (!first) return
     if (!next) {
       await runCommand({
         owner,
@@ -304,7 +296,7 @@ export const useSessionCommands = (actions: SessionCommandContext) => {
       prompt: promptSession,
       request: () => session.revert.stage({ sessionID, messageID: next.id }),
       updatePrompt: () => undefined,
-      updateViewport: () => setActiveMessage(messages[boundary]),
+      updateViewport: () => setActiveMessage(first),
     })
   }
 

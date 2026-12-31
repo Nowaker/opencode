@@ -2043,8 +2043,9 @@ export function Session(props: {
 
   // What was stored beside the undo, without notices, which the model never sees.
   const keptLabel = () => {
-    const kept = revertInfo()?.kept?.filter((id) =>
-      sync.data.part[id]?.some((part) => part.type !== "text" || !part.ignored)).length
+    const ids = revertInfo()?.kept
+    const kept = ids && messages().filter(({ id }) =>
+      ids.includes(id) && sync.data.part[id]?.some((part) => part.type !== "text" || !part.ignored)).length
     return kept ? Locale.pluralize(kept, "{} message below", "{} messages below") + ", not read by the model yet" : undefined
   }
 

@@ -56,8 +56,8 @@ export interface Interface {
   ) => Effect.Effect<Session.Info, Session.BusyError | UndoRefused | MessageHistoryState.Error>
   readonly unrevert: (
     input: { sessionID: SessionID },
-    /** Told what was stored beside the undo, once the undo is gone. Not told when it stays open. */
-    closed?: (kept: readonly MessageID[]) => void,
+    /** Given what was stored beside the undo, once the undo is gone, also when the caller goes away then. */
+    closed?: (kept: readonly MessageID[]) => Effect.Effect<void>,
   ) => Effect.Effect<Session.Info, Session.BusyError | MessageHistoryState.Error>
   readonly apply: (input: { sessionID: SessionID }) => Effect.Effect<Session.Info, Session.BusyError | MessageHistoryState.Error>
   readonly cleanup: (session: Session.Info) => Effect.Effect<void, MessageHistoryState.Error>
@@ -376,7 +376,7 @@ const layer = Layer.effect(
 
     const unrevert = Effect.fn("SessionRevert.unrevert")(function* (
       input: { sessionID: SessionID },
-      closed?: (kept: readonly MessageID[]) => void,
+      closed?: (kept: readonly MessageID[]) => Effect.Effect<void>,
     ) {
       yield* Effect.logInfo("unreverting", { sessionID: input.sessionID })
       yield* FileWork.hold(input.sessionID)
@@ -407,14 +407,16 @@ const layer = Layer.effect(
         if (result.unfinished === "open") return yield* stays
       }
       // Read with the write: a message stored beside the undo until now is one of them, and a later one finds no undo.
-      const kept = yield* inTransaction(
+      yield* inTransaction(
         input.sessionID,
         sessions.get(input.sessionID).pipe(
           Effect.orDie,
           Effect.flatMap(({ revert }) => sessions.clearRevert(input.sessionID).pipe(Effect.as(revert?.kept ?? []))),
         ),
+      ).pipe(
+        Effect.flatMap((kept) => closed?.(kept) ?? Effect.void),
+        Effect.uninterruptible,
       )
-      closed?.(kept)
       return yield* sessions.get(input.sessionID).pipe(Effect.orDie)
     })
 
