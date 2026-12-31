@@ -129,3 +129,43 @@ test("redo warns when the stored cut is absent even when all history is loaded",
   })
   expect([rig.posts(revertPath), rig.posts(unrevertPath)]).toEqual([0, 0])
 })
+
+test("undo warns about a hidden cut before aborting a running turn", async () => {
+  const rig = await withApp({
+    width: 100,
+    reverted: true,
+    config: { transcript: { max_messages: 1, keep_first_prompt: true } },
+    history: (url, rows) => {
+      const later = {
+        info: { ...rows[2].info, id: "msg_0005", time: { created: rows[2].info.time.created + 6 } },
+        parts: [{ ...rows[2].parts[0], id: "prt_0005", messageID: "msg_0005", text: "third question" }],
+      }
+      return json(url.searchParams.get("order") === "asc" ? rows.slice(0, 1) : [later], {
+        headers: { "x-total-count": String(rows.length + 1) },
+      })
+    },
+  }, async (rig) => {
+    await rig.until("the cropped transcript", () => rig.messageIDs().includes("msg_0005") && rig.api.prompt.snapshot().ready)
+    expect(rig.messageIDs()).toEqual(["msg_0001", "msg_0005"])
+    expect(rig.api.state.session.get(sessionID)?.revert?.messageID).toBe("msg_0003")
+    rig.emit({ id: "evt_busy", type: "session.status", properties: { sessionID, status: { type: "busy" } } })
+    await rig.until("the running turn", () => rig.api.state.session.status(sessionID)?.type === "busy")
+
+    const abort = rig.gate(abortPath)
+    const revert = rig.gate(revertPath)
+    const warning = () => /load the hidden messages/i.test(rig.frame())
+    await rig.press(UNDO)
+    await rig.until("an undo warning or abort request", () => warning() || rig.posts(abortPath) > 0)
+    if (rig.posts(abortPath)) {
+      abort.resolve(json(true))
+      await rig.until("the unsafe undo request or warning", () => warning() || rig.posts(revertPath) > 0)
+      revert.resolve(json({ ...session, revert: { messageID: "msg_0005" } }))
+    }
+    expect({ warning: warning(), aborts: rig.posts(abortPath), reverts: rig.bodies(revertPath) }).toEqual({
+      warning: true,
+      aborts: 0,
+      reverts: [],
+    })
+  })
+  expect([rig.posts(abortPath), rig.posts(revertPath)]).toEqual([0, 0])
+})

@@ -879,13 +879,23 @@ export function Session(props: {
     const press = revertComposer.press()
     dialog.clear()
     void queueRevert({ sync, toast, sessionID }, async () => {
+      const undoHistory = () => {
+        const history = sync.data.message[sessionID] ?? []
+        const cut = sync.session.get(sessionID)?.revert?.messageID
+        const at = history.findIndex((item) => item.id === cut)
+        if (cut && at < 0 && sync.session.hidden(sessionID).count > 0) {
+          toast.show({ variant: "warning", message: "Load the hidden messages before undoing another message." })
+          return
+        }
+        return at < 0 ? history : history.slice(0, at)
+      }
+      const beforeAbort = undoHistory()
+      if (!beforeAbort) return false
       const status = sync.data.session_status?.[sessionID]
       if (status?.type !== "idle")
         await sdk.client.session.abort({ sessionID, requester: "tui-revert" }).catch(() => {})
-      const history = sync.data.message[sessionID] ?? []
-      const cut = sync.session.get(sessionID)?.revert?.messageID
-      const at = history.findIndex((item) => item.id === cut)
-      const message = (at < 0 ? history : history.slice(0, at)).findLast((item) => item.role === "user")
+      const history = status?.type === "idle" ? beforeAbort : undoHistory()
+      const message = history?.findLast((item) => item.role === "user")
       if (!message) return false
       const result = await revertSession({
         sync,
