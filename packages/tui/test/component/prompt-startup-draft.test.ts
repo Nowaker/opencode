@@ -206,15 +206,19 @@ test("while the session retries, the line about an Enter that was not taken has 
   })
 })
 
-test("a final text that comes while a permission is in the prompt's place is not taken, and its Enter sends nothing", async () => {
+test.each([
+  { final: "newer", text: "an older text, finished", notice: TuiLayout.StartupNotice.unconfirmed },
+  { final: "the same", text: "an older text", notice: TuiLayout.StartupNotice.interrupted },
+])("a final text that comes while a permission is in the prompt's place is not taken, its Enter sends nothing, and the line says where a newer one is: $final", async ({ text, notice }) => {
   await handedOver({ draft: drafted("an older text") }, async (rig, commit, { directory }) => {
     await askPermission(rig)
-    const answer = commit(true, { text: "an older text, finished" })
+    const answer = commit(true, { text })
     const request = path.join(directory, "startup-draft.request.json")
     await reaches(rig, "the final text coming", async () => JSON.parse(await readFile(request, "utf8")).phase === "commit")
     await replyPermission(rig)
     expect(await answer).toBe("conflict")
     expect(rig.api.prompt.read().input).toBe("an older text")
+    await shows(rig, notice)
     rig.submit("a later prompt")
     await sentNothingBefore(rig, "a later prompt")
   })
@@ -1072,10 +1076,10 @@ test.each([
     await reaches(rig, "the end of the handover", ended)
     if (edited) {
       await rig.advance(0)
-      expect(await rig.show()).not.toContain(TuiLayout.StartupNotice.interrupted)
+      expect(await rig.show()).not.toContain("Not submitted")
       return
     }
-    await shows(rig, TuiLayout.StartupNotice.interrupted)
+    await shows(rig, TuiLayout.StartupNotice.unconfirmed)
     expect(rig.prompts).toHaveLength(0)
     rig.input.pressEnter()
     expect(typed((await rig.post()).sent)?.text).toBe("never committed")

@@ -82,8 +82,8 @@ export function watchStartupDraft(
   acknowledged: (draft: StartupDraft) => void,
   // An accepted offer ended without its commit, so the last text and Enter from Vibeterm never came, or a commit with an
   // Enter was refused or could not be acknowledged. Only the mounted prompt passes this: the loading screen leaves the
-  // handover to it.
-  abandoned?: () => void,
+  // handover to it. `refused` is that commit.
+  abandoned?: (refused?: StartupDraft) => void,
 ) {
   if (!state || state.finished) return
   if (over(state)) {
@@ -166,13 +166,13 @@ export function watchStartupDraft(
       writeReceipt(directory, receipt)
     } catch (error) {
       // A lost acknowledgement must never authorize an inherited Enter.
-      if (request.phase === "commit" && request.submit) abandoned?.()
+      if (request.phase === "commit" && request.submit) abandoned?.(request)
       if (error instanceof Error) return
       throw error
     }
     if (request.phase === "offer" && status === "accepted") state.offerAcknowledged = true
     if (!repeat && status === "accepted") acknowledged(request)
-    if (request.phase === "commit" && request.submit && status !== "accepted") abandoned?.()
+    if (request.phase === "commit" && request.submit && status !== "accepted") abandoned?.(request)
   }
 
   function armRecheck() {
