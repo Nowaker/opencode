@@ -35,12 +35,12 @@ Damian, passed on by the forks coordinator `ses_d63d4bd4cffe1wuhnRs1HsBQAu`:
 - The agent and not the model stays when a session is still set to the other company's model (`ownModel`). A prompt names a model only when it differs from the session's own: every client sends the session's model along. Such a named model wins, and the agent changes, as since `aff13c832e`.
 - The dropped step and its wait are one write, and so are a Stop's end of the wait and the reply that marks the turn aborted. Between two writes a Stop left an input the next prompt took up again.
 - A prompt that comes again under its ID (the inbox sends one twice) still names the model it first came with. `correctedBefore` keeps the stored one.
-- A root session that waits has no run. Its timer looks at the pause every 15 minutes, which is its only database read before its time. It ends when the session is archived; whoever takes that one out again unpauses it. While a prompt is undone it tries nothing.
+- A root session that waits has no run. Its timer looks at the pause every 15 minutes, which is its only database read before its time. Once the session is archived it ends at its next due time; whoever takes that one out again unpauses it. While a prompt is undone it tries nothing.
 - A Stop between the end of a wait and the start of its run finds no pause and no run. Whoever ends a wait (its time, an unpause, a prompt) therefore names it in `starting` as its pause goes (`Starting.lifted`), and the Stop stores the turn's end before it returns. A subagent that wakes from its pause waits for a Stop on its way to it (`stopping`).
 - Known: outside a wait, a prompt stopped before its first step gets no reply, as before this branch.
 - Known: a Stop whose write fails after the long wait for the database only logs that, as every Stop does. The session then still shows its wait.
-- A subagent whose run waits in another living engine is not run here when it is unpaused here: that engine takes the turn up at its next look, up to five seconds later. A Stop or a prompt sent here in between does not reach that run, as under any other pause. The pause names that engine from its first write.
-- A failure on the other provider after an automatic switch goes back to the session's own provider first. The plugin is asked only when the step fails there as well.
+- A subagent whose run waits in another living engine is not run here when it is unpaused here: the unpause only makes the wait due (`resumeAt`), and that engine ends it at its next look, up to five seconds later. Until then the pause holds every prompt, also one that asks to go on, and a Stop here ends the wait. Under any other pause a subagent in another engine still has the short gap it had before. The pause names that engine from its first write.
+- A failure on the other provider after an automatic switch goes back to the session's own provider first. The plugin is asked only when the step fails there as well, or for an error no retry would help with. Its wait then stands: no switch, no way home and no second request to prove a refusal (`waitsOut`).
 - The announced start of an unpause (`Starting.lifting`) means nothing to a Stop until its pause is gone, because the Stop ends the turn that rests there. After that it is a start like any other; only one that ended a wait keeps the Stop that came before.
 - Rejected: ending the turn after six hours. A subagent's parent would take the failure for its answer.
 
@@ -61,6 +61,10 @@ Damian, passed on by the forks coordinator `ses_d63d4bd4cffe1wuhnRs1HsBQAu`:
 | `ca25a6f1ee` | 2026-12-31 | A stopped wait is marked as ended by a person | `endWait`, `errorReply` in `prompt.ts` |
 | `a206f850d2` | 2026-12-31 | The timer ends with its session's archiving | `startWait` in `prompt.ts` |
 | `5e2a7590bc` | 2026-12-31 | The plugin gets a copy; the docs say what it never sees | `ask` in `step-failure.ts` |
+| `3fb2246677` | 2026-12-31 | alt+escape stops a wait | the `session.abort` binding in `packages/tui/src/component/prompt/index.tsx` |
+| `e3e3d4ba53` | 2026-12-31 | A wait in another engine is made due, not ended | `leaveToWaiter`, `liftPause`, `waitForUnpause`, `answerHeld`, `createUserMessage`, `retryMoved` in `prompt.ts` |
+| `39afc4413f` | 2026-12-31 | A plugin's wait stands against an automatic switch | `waitsOut` in `prompt.ts` |
+| `667c41ba5c` | 2026-12-31 | OpenAPI snapshot | `packages/sdk/openapi.json` |
 
 ## Verification
 
