@@ -170,6 +170,8 @@ function createScopedAttention(
     },
     soundboard: {
       registerPack(pack) {
+        // It would replace the pack of the same id that a new start of the plugin has registered by now.
+        if (scope.lifecycle.signal.aborted) return () => {}
         return scope.track(
           attention.soundboard.registerPack({
             ...pack,
