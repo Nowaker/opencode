@@ -1,7 +1,7 @@
 Create and maintain a structured task list for the current coding session. Tracks progress, organizes multi-step work, and surfaces status to the user.
 
 ## How a call works
-Every item has a number that stays its own. A call names only what changes:
+Every item has a number that stays its own; the user sees it too. A call names only what changes:
 - Change an item: its number and only the fields that change. `{"todos":[{"id":12,"status":"completed"},{"id":13,"status":"in_progress"}]}`
 - Add items: leave `id` out. The answer gives the numbers, in the order you sent them. `{"todos":[{"content":"Run the migration tests"}]}`
 - Items you don't send stay on the list as they are, finished ones too. Never send the whole list again.
