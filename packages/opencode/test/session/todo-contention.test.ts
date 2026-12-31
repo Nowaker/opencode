@@ -67,7 +67,7 @@ it.live(
       }).pipe(Effect.scoped, Effect.provide(layer()))
 
       const stored = yield* Todo.Service.use((todo) => todo.get(sessionID)).pipe(Effect.provide(layer()))
-      expect(stored).toEqual(replacement)
+      expect(stored).toEqual(replacement.map((todo, index) => ({ id: index + 1, ...todo })))
     }),
   60_000,
 )

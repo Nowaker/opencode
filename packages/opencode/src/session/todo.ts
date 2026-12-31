@@ -3,20 +3,24 @@ import { SessionID } from "./schema"
 import { Effect, Layer, Context } from "effect"
 import { Database } from "@opencode-ai/core/database/database"
 import { DatabaseTransaction } from "@opencode-ai/core/database/transaction"
-import { eq } from "drizzle-orm"
-import { asc } from "drizzle-orm"
-import { TodoTable } from "@opencode-ai/core/session/sql"
+import { SessionTodo as CoreTodo } from "@opencode-ai/core/session/todo"
+import type { TodoMerge } from "@opencode-ai/core/session/todo-merge"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { SessionTodo } from "@opencode-ai/schema/session-todo"
 
 export const Info = SessionTodo.Info
 export type Info = SessionTodo.Info
 
+export const Change = SessionTodo.Change
+export type Change = SessionTodo.Change
+
 export const Event = SessionTodo.Event
 
 export interface Interface {
   readonly update: (input: { sessionID: SessionID; todos: ReadonlyArray<Info> }) => Effect.Effect<void>
-  readonly get: (sessionID: SessionID) => Effect.Effect<Info[]>
+  /** Changes and adds the given items, by their numbers, and leaves the others alone. */
+  readonly merge: (input: { sessionID: SessionID; changes: ReadonlyArray<Change> }) => Effect.Effect<TodoMerge.Result>
+  readonly get: (sessionID: SessionID) => Effect.Effect<TodoMerge.Item[]>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/SessionTodo") {}
@@ -28,43 +32,24 @@ const layer = Layer.effect(
     const { db } = yield* Database.Service
 
     const update = Effect.fn("Todo.update")(function* (input: { sessionID: SessionID; todos: ReadonlyArray<Info> }) {
-      yield* DatabaseTransaction.immediate(db, () =>
-        Effect.gen(function* () {
-          yield* db.delete(TodoTable).where(eq(TodoTable.session_id, input.sessionID)).run()
-          if (input.todos.length === 0) return
-          yield* db
-            .insert(TodoTable)
-            .values(
-              input.todos.map((todo, position) => ({
-                session_id: input.sessionID,
-                content: todo.content,
-                status: todo.status,
-                priority: todo.priority,
-                position,
-              })),
-            )
-            .run()
-        }),
-      ).pipe(Effect.orDie)
+      yield* DatabaseTransaction.immediate(db, () => CoreTodo.replaceRows(db, input.sessionID, input.todos)).pipe(
+        Effect.orDie,
+      )
       yield* events.publish(Event.Updated, input)
     })
 
-    const get = Effect.fn("Todo.get")(function* (sessionID: SessionID) {
-      const rows = yield* db
-        .select()
-        .from(TodoTable)
-        .where(eq(TodoTable.session_id, sessionID))
-        .orderBy(asc(TodoTable.position))
-        .all()
-        .pipe(Effect.orDie)
-      return rows.map((row) => ({
-        content: row.content,
-        status: row.status,
-        priority: row.priority,
-      }))
+    const merge = Effect.fn("Todo.merge")(function* (input: { sessionID: SessionID; changes: ReadonlyArray<Change> }) {
+      const result = yield* DatabaseTransaction.immediate(db, () =>
+        CoreTodo.mergeRows(db, input.sessionID, input.changes),
+      ).pipe(Effect.orDie)
+      if (result.changed.length + result.added.length > 0 || result.renumbered)
+        yield* events.publish(Event.Updated, { sessionID: input.sessionID, todos: result.list })
+      return result
     })
 
-    return Service.of({ update, get })
+    const get = Effect.fn("Todo.get")((sessionID: SessionID) => CoreTodo.rows(db, sessionID).pipe(Effect.orDie))
+
+    return Service.of({ update, merge, get })
   }),
 )
 

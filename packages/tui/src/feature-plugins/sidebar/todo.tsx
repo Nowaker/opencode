@@ -13,7 +13,11 @@ const id = "internal:sidebar-todo"
 
 const marks = ["[ ]", "[•]", "[✓]"] as const
 type Mark = (typeof marks)[number]
-const mark = (status: string): Mark => (status === "completed" ? "[✓]" : status === "in_progress" ? "[•]" : "[ ]")
+// The button an item goes with. A cancelled one is as finished as a completed one.
+const mark = (status: string): Mark => (finished(status) ? "[✓]" : status === "in_progress" ? "[•]" : "[ ]")
+const finished = (status: string) => status === "completed" || status === "cancelled"
+// Finished items stay on the list for good, so the open ones come first: current, waiting, finished.
+const place = (status: string) => (status === "in_progress" ? 0 : finished(status) ? 2 : 1)
 
 function View(props: { api: TuiPluginApi; session_id: string }) {
   const [open, setOpen] = createSignal(true)
@@ -21,8 +25,10 @@ function View(props: { api: TuiPluginApi; session_id: string }) {
   const tuiConfig = useTuiConfig()
   const clipboard = useClipboard()
   const completed = () => tuiConfig.sidebar?.todo_completed ?? "hide"
-  const list = createMemo(() => props.api.state.session.todo(props.session_id))
-  const done = createMemo(() => list().length > 0 && list().every((item) => item.status === "completed"))
+  const list = createMemo(() =>
+    props.api.state.session.todo(props.session_id).toSorted((a, b) => place(a.status) - place(b.status)),
+  )
+  const done = createMemo(() => list().length > 0 && list().every((item) => finished(item.status)))
   const show = createMemo(() => list().length > 0 && (!done() || completed() !== "hide"))
   const summary = createMemo(() => {
     const when = tuiConfig.sidebar?.todo_summary ?? "never"
@@ -84,7 +90,7 @@ function View(props: { api: TuiPluginApi; session_id: string }) {
           <For each={list().filter((item) => !hidden().includes(mark(item.status)))}>
             {(item) => (
               <box {...onClick(() => pick(props.api, clipboard, item.content))}>
-                <TodoItem status={item.status} content={item.content} />
+                <TodoItem status={item.status} content={item.content} number={item.id} />
               </box>
             )}
           </For>

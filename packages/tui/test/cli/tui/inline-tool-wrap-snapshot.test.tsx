@@ -17,6 +17,7 @@ import {
   parseQuestionAnswers,
   parseQuestions,
   parseTodos,
+  writtenTodos,
   alwaysSeparate,
   toolDisplay,
 } from "../../../src/routes/session"
@@ -411,6 +412,18 @@ describe("TUI inline tool wrapping", () => {
     ])
     expect(parseTodos([null, { status: "pending" }, { status: "pending", content: "Safe" }])).toEqual([
       { status: "pending", content: "Safe" },
+    ])
+    const todos = [
+      { id: 7, status: "completed", content: "First", priority: "low" },
+      { id: 9, status: "pending", content: "Second", priority: "low" },
+    ]
+    expect(writtenTodos({ todos: [{ id: 9, status: "pending" }] }, { todos, changed: [todos[1]] })).toEqual([
+      { id: 9, status: "pending", content: "Second" },
+    ])
+    expect(writtenTodos({ show: "open" }, { todos, changed: [] })).toEqual([])
+    // A call from before todos had numbers.
+    expect(writtenTodos({ todos: [{ status: "pending", content: "Old" }] }, { todos: [{ status: "pending", content: "Old" }] })).toEqual([
+      { status: "pending", content: "Old" },
     ])
     expect(parseQuestions([{}, { question: 1 }, { question: "Continue?" }])).toEqual([{ question: "Continue?" }])
     expect(parseQuestionAnswers([null, ["yes", 1], "no"])).toEqual([[], ["yes"], []])

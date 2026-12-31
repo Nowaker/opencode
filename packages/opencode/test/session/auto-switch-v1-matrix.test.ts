@@ -26,6 +26,7 @@ import { MessageID, SessionID } from "@/session/schema"
 import { Session } from "@/session/session"
 import { SessionStatus } from "@/session/status"
 import { Todo } from "@/session/todo"
+import { TodoMerge } from "@opencode-ai/core/session/todo-merge"
 import { TestConfig } from "../fixture/config"
 import { createProviderFixture } from "../fixture/phase2-provider-fixture"
 import { pollWithTimeout, testEffect } from "../lib/effect"
@@ -78,7 +79,7 @@ const reverseFamilies = [
 const gptReasoning = { text: "matrix-gpt-private-reasoning", encryptedContent: "matrix-gpt-encrypted-blob" } as const
 const claudeReasoning = { text: "matrix-claude-private-thinking", signature: "matrix-claude-signature" } as const
 const toolInput = { todos: [{ content: "matrix-tool-result", status: "completed", priority: "high" }] } as const
-const toolOutput = JSON.stringify(toolInput.todos, null, 2)
+const toolOutput = TodoMerge.answer(TodoMerge.merge([], toolInput.todos))
 const gptTool = { name: "todowrite", input: toolInput, id: "call_matrix_native_gpt" } as const
 const claudeTool = { ...gptTool, id: "toolu_matrix_native_claude" } as const
 const refusal = { refusal: "quota_exhausted" } as const
@@ -488,7 +489,7 @@ it.instance("switches the same GPT tool continuation to Claude without repeating
     expect(parts.filter((part) => part.type === "tool")).toMatchObject([{
       tool: gptTool.name, callID: gptTool.id, state: { status: "completed", input: toolInput, output: toolOutput },
     }])
-    expect(writes).toEqual([toolInput.todos])
+    expect(writes).toEqual([[{ id: 1, ...toolInput.todos[0] }]])
     const [, refused, alternate] = expectPosts(ctx.fixture, ["/v1/responses", "/v1/responses", "/v1/messages"])
     expect(refused?.headers).toMatchObject({ "x-meridian-route-refusal": "1", "x-request-id": expect.stringMatching(uuid) })
     expect(refused?.body).toMatchObject({ model: gpt.modelID, reasoning: { effort: gpt.variant }, input: expect.arrayContaining([
