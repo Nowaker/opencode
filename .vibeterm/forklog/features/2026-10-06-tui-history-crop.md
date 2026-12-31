@@ -44,6 +44,7 @@ Relayed by coordinator `ses_ef8235798ffejGr4sa22eXmVNv`, quoting the user:
   and `load all` (portal's "Load top 50 more" / "Load bottom 50 more" /
   "Load all"); `load all N` for a gap of 50 or fewer.
 - The same actions as palette commands and keybinds (unbound by default).
+- Undo, with or without files, and background fork from the last prompt ask for **Load all hidden messages** instead of guessing the target across the divider. Undo checks before stopping a running turn and again after the abort returns.
 
 ## Non-goals
 
