@@ -89,7 +89,8 @@ import { useDialog } from "../../ui/dialog"
 import { DialogAlert } from "../../ui/dialog-alert"
 import { TodoItem, todoMark } from "../../component/todo-item"
 import { DialogMessage } from "./dialog-message"
-import { applyRevertSession, messagePrompt, revertSession, unrevertSession } from "./revert"
+import { applyRevertSession, revertSession, unrevertSession } from "./revert"
+import { createRevertComposer } from "./revert-composer"
 import { AutomaticInput } from "./automatic-input"
 import { mergeFailedPrompt } from "../../prompt/merge"
 import type { PromptInfo } from "../../component/prompt/history"
@@ -864,18 +865,28 @@ export function Session(props: {
     )
   }
 
+  const revertComposer = createRevertComposer({ sync, sessionID: route.sessionID, prompt: () => prompt })
   const undo = async (files: boolean) => {
-    const status = sync.data.session_status?.[route.sessionID]
-    if (status?.type !== "idle")
-      await sdk.client.session.abort({ sessionID: route.sessionID, requester: "tui-revert" }).catch(() => {})
-    const message = messagesBeforeRevert().findLast((item) => item.role === "user")
-    if (!message) return
-    void revertSession({ sync, sdk, toast, sessionID: route.sessionID, messageID: message.id, files }).then(() =>
-      toBottom(),
-    )
-    // Undoing a resubmitted row takes no text from the person: the original prompt is still in the history.
-    if (!message.resubmittedFrom) prompt?.set(messagePrompt(sync.data.part[message.id] ?? []), { holdEnter: true })
+    // Another session can be on screen once the abort is answered.
+    const sessionID = route.sessionID
+    const press = revertComposer.press()
     dialog.clear()
+    const status = sync.data.session_status?.[sessionID]
+    if (status?.type !== "idle")
+      await sdk.client.session.abort({ sessionID, requester: "tui-revert" }).catch(() => {})
+    const message = messagesBeforeRevert().findLast((item) => item.role === "user")
+    if (!message) return press.release()
+    void revertSession({
+      sync,
+      sdk,
+      toast,
+      sessionID,
+      messageID: message.id,
+      files,
+      confirmed: () => press.undone(message),
+    })
+      .then(() => toBottom())
+      .finally(press.release)
   }
 
   // An unqueued prompt goes back to the composer above anything typed there since, as a prompt that failed to
@@ -892,6 +903,8 @@ export function Session(props: {
     prompt = r
     setComposer(r)
     promptRef.set(r)
+    // The text it held before is put back in it after this.
+    if (r) queueMicrotask(revertComposer.mounted)
     if (seeded || !r) return
     seeded = true
     if (route.prompt) return r.set(route.prompt)
@@ -1185,7 +1198,7 @@ export function Session(props: {
             onMove={moveToMessage}
             onOriginal={jumpToOriginal}
             sessionID={boundHistory ? sessionID : route.sessionID}
-            setPrompt={(promptInfo) => prompt?.set(promptInfo, { holdEnter: true })}
+            revertComposer={revertComposer}
           />
         ))
       },
@@ -1317,12 +1330,10 @@ export function Session(props: {
           (x): x is UserMessage => x.role === "user" && x.id > revert.messageID && !revert.kept?.includes(x.id),
         )
         const reverted = messages().find((x) => x.id === revert.messageID)
-        // Only an ordinary prompt was put in the composer; after a step or a resubmitted row, what is there is the user's
-        // own. A redo that stops at a resubmitted row clears that prompt already, as the redo of that row will not.
-        if (reverted?.role === "user" && !reverted.resubmittedFrom && (!message || message.resubmittedFrom))
-          prompt?.set({ input: "", parts: [] })
+        const press = revertComposer.press()
+        const confirmed = () => press.redone(reverted, message)
         if (!message) {
-          void unrevertSession({ sync, sdk, toast, sessionID: route.sessionID })
+          void unrevertSession({ sync, sdk, toast, sessionID: route.sessionID, confirmed }).finally(press.release)
           return
         }
         void revertSession({
@@ -1332,7 +1343,8 @@ export function Session(props: {
           sessionID: route.sessionID,
           messageID: message.id,
           files: !!revert.snapshot,
-        })
+          confirmed,
+        }).finally(press.release)
       },
     },
     {
@@ -2262,7 +2274,7 @@ export function Session(props: {
           messages().findLastIndex(readsPrompts) < messages().findIndex((x) => x.id === messageID) &&
           humanPrompt()
         }
-        setPrompt={(promptInfo) => prompt?.set(promptInfo, { holdEnter: true })}
+        revertComposer={revertComposer}
         restorePrompt={restorePrompt}
       />
     ))

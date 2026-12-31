@@ -84,6 +84,8 @@ export function holdsPrompt(parts: readonly Part[]) {
 /**
  * Reverts a session to `messageID`. The transcript shows the revert at once, without waiting for the server,
  * whose `session.updated` then replaces it with the stored state; a failed request puts the old state back.
+ * The result says whether the request went through. `confirmed` is called only when the session the server answered with
+ * has the message reverted, as it can also answer with one it changed nothing in.
  */
 export function revertSession(input: {
   sync: Sync
@@ -93,15 +95,23 @@ export function revertSession(input: {
   messageID: string
   files: boolean
   exact?: boolean
+  confirmed?: () => void
 }) {
+  const kept = input.sync.data.session.find((session) => session.id === input.sessionID)?.revert?.kept
+  const wasKept = kept?.includes(input.messageID)
+  const reverted = (revert: Session["revert"]) =>
+    revert?.messageID === input.messageID || (wasKept && revert && !revert.kept?.includes(input.messageID))
   const rollback = showRevert(input.sync, input.sessionID, { messageID: input.messageID })
-  const request = () =>
-    input.sdk.client.session.revert({
+  const request = async () => {
+    const result = await input.sdk.client.session.revert({
       sessionID: input.sessionID,
       messageID: input.messageID,
       files: input.files,
       ...(input.exact ? { exact: true } : {}),
     })
+    if (reverted(result.data?.revert)) input.confirmed?.()
+    return result
+  }
   return trackRevert(
     input.sync,
     input.sessionID,
@@ -114,13 +124,27 @@ export function revertSession(input: {
   )
 }
 
-/** Restores every reverted message, showing it at once like `revertSession`. */
-export function unrevertSession(input: { sync: Sync; sdk: SDK; toast: Toast; sessionID: string }) {
+/**
+ * Restores every reverted message, showing it at once like `revertSession`. `confirmed` is not called when the server
+ * answers with a session that is still reverted, as it does when it could not put the files back.
+ */
+export function unrevertSession(input: {
+  sync: Sync
+  sdk: SDK
+  toast: Toast
+  sessionID: string
+  confirmed?: () => void
+}) {
   const rollback = showRevert(input.sync, input.sessionID, undefined)
+  const request = async () => {
+    const result = await input.sdk.client.session.unrevert({ sessionID: input.sessionID })
+    if (result.data && !result.data.revert) input.confirmed?.()
+    return result
+  }
   return trackRevert(
     input.sync,
     input.sessionID,
-    settle(input.sdk.client.session.unrevert({ sessionID: input.sessionID }), rollback, input.toast, "Failed to redo"),
+    settle(request(), rollback, input.toast, "Failed to redo"),
   )
 }
 

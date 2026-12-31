@@ -133,7 +133,7 @@ function classify(before: string, after: string, modeChanged: boolean) {
   return { kind: "insert" as const, wordStart, newline: false }
 }
 
-function sameParts(a: PromptInfo["parts"], b: PromptInfo["parts"]) {
+export function sameParts(a: PromptInfo["parts"], b: PromptInfo["parts"]) {
   if (a.length !== b.length) return false
   return a.every((part, index) => {
     const other = b[index]

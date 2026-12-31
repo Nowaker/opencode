@@ -13,6 +13,7 @@ import { shownOpenQuestions } from "../../util/open-questions"
 import { errorMessage } from "../../util/error"
 import type { DialogContext } from "../../ui/dialog"
 import { messagePrompt, revertChoices, revertSession } from "./revert"
+import type { RevertComposer } from "./revert-composer"
 import { compactSides, requireMessageCut } from "./compact-cut"
 import {
   messageProvenance,
@@ -29,7 +30,7 @@ export function DialogMessage(props: {
   sessionID: string
   queued?: boolean
   sendable?: boolean
-  setPrompt?: (prompt: PromptInfo) => void
+  revertComposer: RevertComposer
   restorePrompt?: (prompt: PromptInfo) => void
 }) {
   const sync = useSync()
@@ -62,12 +63,16 @@ export function DialogMessage(props: {
         dialog.clear()
         return
       }
-      const draft = messagePrompt(sync.data.part[msg.id] ?? [])
-      const busy = (sync.data.session_status?.[props.sessionID]?.type ?? "idle") !== "idle"
-      const done = revertSession({ sync, sdk, toast, sessionID: props.sessionID, messageID: msg.id, files: choice.files })
-      // A running turn makes the server refuse the revert, so the prompt only comes back once it went through.
-      if (busy) void done.then((reverted) => reverted && props.setPrompt?.(draft))
-      if (!busy) props.setPrompt?.(draft)
+      const press = props.revertComposer.press()
+      void revertSession({
+        sync,
+        sdk,
+        toast,
+        sessionID: props.sessionID,
+        messageID: msg.id,
+        files: choice.files,
+        confirmed: () => press.undone(msg),
+      }).finally(press.release)
       dialog.clear()
     },
   }))

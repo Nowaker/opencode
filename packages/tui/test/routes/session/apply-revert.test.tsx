@@ -24,8 +24,8 @@ test("Revert messages from the message menu, then Apply revert from the keyboard
     const reverted = rig.gate(revertPath)
     await rig.click("Revert messages")
     await rig.until("the optimistic revert card", () => rig.frame().includes("1 message reverted"))
-    // An idle revert hands the reverted prompt back to the composer, where the user keeps editing it.
-    await rig.until("the reverted prompt in the composer", () => rig.draft().input === "second question")
+    // The prompt comes back only once the server reverted, and not over what is written in the meantime.
+    expect(rig.draft().input).toBe("")
     rig.setDraft("second question, reworded")
     const draft = rig.draft()
     await rig.evidence("palette-80-dark-1-reverted")
@@ -170,6 +170,7 @@ test("Enter right after /undo does not send the undone prompt again until anothe
     await rig.ready("second answer")
     await rig.press("/undo")
     await rig.until("the command menu", () => rig.frame().includes("Undo previous message"))
+    rig.gate(revertPath).resolve(json({ ...session, revert: { messageID: "msg_0003" } }))
     await rig.press(ENTER + ENTER)
     await rig.until("the undone prompt in the composer", () => rig.draft().input === "second question")
     await rig.press(ENTER)
