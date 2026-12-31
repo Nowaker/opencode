@@ -1048,6 +1048,7 @@ const layer = Layer.effect(
     // Admitted prompts and unpauses whose run has not started yet: Stop finds no run to end for them, so it marks them.
     // `idles`: a pause release showed the session as busy, and whoever is left without a run has to end that.
     // `shell`: a `!` command, which a Stop ends without ending a turn that rests beside it.
+    // `compact`: a `/compact`. In a pause its run only finds that the turn rests.
     // `reached`: who stopped it, a person who ended the work or a program's abort, also once the run has taken `stopped` off.
     // `resumed`: a subagent's turn that an unpause takes up. No job or call of its parent stands for it here, so a Stop of
     // the parent finds only this. `withParent`: it was ended that way, and the parent is told nothing.
@@ -1055,6 +1056,7 @@ const layer = Layer.effect(
     type Starting = {
       readonly sessionID: SessionID
       readonly shell?: true
+      readonly compact?: true
       stopped: boolean
       reached: false | "abort" | "end"
       idles: boolean
@@ -1167,7 +1169,7 @@ const layer = Layer.effect(
       const all = [...starting].filter((start) => start.sessionID === sessionID)
       // Nothing of the paused turn runs, and nobody has taken it up. A subagent's turn that waits for an unpause has a run.
       const keeps = keepsPausedTurn === true && pause?.state === "paused" && !takingUp.has(sessionID) &&
-        !runs.has(sessionID) && all.every((start) => start.shell)
+        (!runs.has(sessionID) || all.some((start) => start.compact)) && all.every((start) => start.shell || start.compact)
       // It then only ends what runs beside that turn, as an abort does.
       const options: SessionAbort.CancelOptions = keeps ? { ...asked, endsTurn: false, keepsPausedTurn: true } : asked
       for (const start of all) {
@@ -2560,8 +2562,10 @@ const layer = Layer.effect(
         history.some((msg) => msg.info.id === last.id && hasOutstandingTurn(msg)) ? last : undefined
       // Canceled between two steps, a compaction that was due would still run on the next wake and bring the
       // canceled work back with it. One asked for since the cancel is not part of the canceled turn.
-      const resume = leftUnfinished(history)
-      const due = pendingCompactions(history, { at: until, endsTurn: canceled.endsTurn })
+      const resume = !canceled.keepsPausedTurn && leftUnfinished(history)
+      // A turn that rests in a pause goes on with the unpause, and a compaction it was due stays due.
+      const due = pendingCompactions(history, { at: until, endsTurn: canceled.endsTurn }).filter(({ parts }) =>
+        !canceled.keepsPausedTurn || parts.some((part) => part.type === "compaction" && !part.auto))
       // Calls a pause deferred belong to the turn a person ended, wherever in its step the Stop came. Any other abort leaves
       // them to the unpause.
       const deferred = canceled.endsTurn ? history.filter((msg) => msg.parts.some(isDeferredToolPart)) : []
@@ -4988,7 +4992,7 @@ const layer = Layer.effect(
     const announced = <A, E, R>(
       sessionID: SessionID,
       begin: (start: Starting) => Effect.Effect<A, E, R>,
-      { after, ...kind }: { readonly after?: Starting; readonly shell?: true; readonly idles?: boolean } = {},
+      { after, ...kind }: { readonly after?: Starting; readonly shell?: true; readonly compact?: true; readonly idles?: boolean } = {},
     ) =>
       Effect.acquireUseRelease(
         Effect.sync(() => announce(sessionID, { ...kind, stopped: after?.stopped === true })),
@@ -7652,7 +7656,7 @@ const layer = Layer.effect(
       receiptApprovedAction,
       loop: (input) => announced(input.sessionID, (start) => withWritableHistory(input.sessionID, loop(input, start))),
       compact: (sessionID, request) =>
-        announced(sessionID, (start) => withWritableHistory(sessionID, compact(sessionID, start, request)), { idles: true }),
+        announced(sessionID, (start) => withWritableHistory(sessionID, compact(sessionID, start, request)), { compact: true, idles: true }),
       shell: (input) => announced(input.sessionID, (start) => withWritableHistory(input.sessionID, shell(input, start)), { shell: true }),
       command: (input) => withWritableHistory(input.sessionID, command(input)),
       resolvePromptParts,

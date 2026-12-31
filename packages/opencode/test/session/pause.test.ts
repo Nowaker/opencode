@@ -2661,6 +2661,44 @@ for (const [name, begin] of [
     60_000,
   )
 
+for (const when of ["is stored", "is about to run", "has its run"] as const)
+  it.instance(`a Stop that keeps the paused turn ends a /compact that ${when} beside it`, () =>
+    Effect.gen(function* () {
+      const ctx = yield* pausedWithThreeCalls()
+      const sessionID = ctx.chat.id
+      const create = (yield* SessionCompaction.Service).create({ sessionID, agent: "build", model: ref, auto: false })
+      const [reached, go] = yield* Effect.all([Deferred.make<void>(), Deferred.make<void>()])
+      yield* Effect.addFinalizer(() => Deferred.succeed(go, undefined))
+      const hold = Deferred.succeed(reached, undefined).pipe(Effect.andThen(Deferred.await(go)))
+      if (when === "has its run") {
+        const original = MessageV2.filterCompactedEffect
+        yield* Effect.acquireRelease(
+          Effect.sync(() => spyOn(MessageV2, "filterCompactedEffect").mockImplementationOnce((id) => hold.pipe(Effect.andThen(original(id))))),
+          (spy) => Effect.sync(() => spy.mockRestore()),
+        )
+      }
+      const compact = yield* ctx.prompt.compact(sessionID, () => (when === "is stored" ? hold.pipe(Effect.andThen(create)) : create)).pipe(
+        Effect.provideService(BeforeRun, when === "is about to run" ? hold : Effect.void),
+        Effect.forkScoped,
+      )
+      yield* awaitWithTimeout(Deferred.await(reached), "the /compact never began", "15 seconds")
+      yield* awaitWithTimeout(ctx.prompt.cancel(sessionID, stopBeside), "the Stop never returned", "15 seconds")
+      yield* Deferred.succeed(go, undefined)
+      yield* awaitWithTimeout(Fiber.await(compact), "the stopped /compact never returned", "15 seconds")
+      expect(yield* cancelMarks(ctx, sessionID)).toEqual({ ended: [undefined], compaction: true })
+      expect(toolParts(yield* ctx.sessions.messages({ sessionID })).filter(SessionPause.isDeferred)).toHaveLength(3)
+
+      for (const words of ["carried on", "unexpected"]) yield* ctx.llm.text(words)
+      expect(yield* ctx.prompt.unpause({ sessionID, source: { kind: "tui" } })).toMatchObject({ changed: true, deferred: 3 })
+      yield* awaitWithTimeout(ctx.llm.wait(2), "the unpaused turn never went on", "15 seconds")
+      yield* idle(sessionID)
+      expect(answerTexts(assistants(yield* ctx.sessions.messages({ sessionID }))).at(-1)).toBe("carried on")
+      expect(yield* ctx.llm.calls).toBe(2)
+    }),
+    { git: true },
+    60_000,
+  )
+
 it.instance("a Stop that keeps a paused turn still ends one that an unpause has taken up", () =>
   Effect.gen(function* () {
     const ctx = yield* pausedWithThreeCalls()
