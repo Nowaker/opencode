@@ -180,16 +180,22 @@ export function createFooterLayout(renderer: CliRenderer, footer: () => FooterLa
     const current = footer()
     const measured = layout()
     if (!current) return
-    return {
-      rows: measured?.rows ?? 1,
-      details: current.details.map((detail, index) => {
-        const text = measured?.details[index]?.text ?? detail.text
-        const prior = previous?.details[index]
-        return prior && prior.text === text && prior.asked === detail.asked && prior.fg === detail.fg && prior.bold === detail.bold
-          ? prior
-          : { ...detail, text }
-      }),
-    }
+    const rows = measured?.rows ?? 1
+    const details = current.details.map((detail, index) => {
+      const text = measured?.details[index]?.text ?? detail.text
+      const prior = previous?.details[index]
+      return prior &&
+        prior.text === text && prior.asked === detail.asked && prior.fg === detail.fg &&
+        prior.bold === detail.bold && prior.time === detail.time
+        ? prior
+        : { ...detail, text }
+    })
+    if (
+      previous?.rows === rows &&
+      previous.details.length === details.length &&
+      details.every((detail, index) => detail === previous.details[index])
+    ) return previous
+    return { rows, details }
   })
 }
 

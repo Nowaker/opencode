@@ -1,7 +1,9 @@
 import { expect, setDefaultTimeout, spyOn, test } from "bun:test"
 import type { Part, SessionStatus, UserMessage } from "@opencode-ai/sdk/v2"
 import { TextBufferView } from "@opentui/core"
+import { createRoot, createSignal } from "solid-js"
 import type { NextTurnProfile, NextTurnSource } from "../../../src/component/prompt/next-turn"
+import { createFooterLayout, type FooterDetail } from "../../../src/routes/session/message-footer"
 import { parseProvenanceBlock } from "../../../src/util/vibeterm-provenance"
 import { ENTER, rgb, sessionID, withApp, type Rig } from "../../fixture/apply-revert"
 import { wait, withPrompt, type PromptRig } from "../../fixture/prompt-app"
@@ -262,6 +264,23 @@ test("a resubmission that ran on another model says so where footer.model is set
   })
 })
 
+test.each([
+  ["max", "max · resubmitted"],
+  [undefined, "resubmitted"],
+] as const)("a variant-only resubmission shows the reading step's variant %s", async (variant, expected) => {
+  await withApp({ width: 120, choices: true, config: { footer: { agent: false, model: false, variant: "user", time: false } } }, async (rig) => {
+    await rig.ready("second answer")
+    send(rig, "msg_0100", { text: "retry" }, { resubmittedFrom: "msg_0003" })
+    const row = () => rig.frame().split("\n").find((line) => line.includes("resubmitted"))?.trim()
+    await rig.until("the requested variant before any step reads it", () => row() === "high · resubmitted")
+    step(rig, "msg_0101", "msg_0100", 20, { variant })
+    const part = { id: "prt_answer", sessionID, messageID: "msg_0101", type: "text", text: "answer to retry" } as const
+    rig.emit({ id: "evt_prt_answer", type: "message.part.updated", properties: { sessionID, time: created, part } })
+    await rig.until("the answering step", () => rig.frame().includes(part.text))
+    expect(row()).toBe(expected)
+  })
+})
+
 test("a linked prompt shows when its turn started with only footer.time selected", async () => {
   await withApp({ width: 140, choices: true, config: { datetime_format, footer: { time: "user", duration: false } } }, async (rig) => {
     await rig.ready("second answer")
@@ -338,6 +357,23 @@ test("a used override compares the profile against the actual step for its input
   })
 })
 
+test("a model-only applied override stops showing the override variant when its step is known", async () => {
+  await withApp({ width: 120, choices: true, nextTurn: applied(used, "msg_0101"), config: { footer: { model: "user" }, model_label: "id" } }, async (rig) => {
+    await rig.ready("second answer")
+    send(rig, "msg_0100", { text: "takes the override" }, { agent: "plan" })
+    send(rig, "msg_0101", { text: "used", ignored: true }, { agent: "plan" })
+    const row = () => {
+      const frame = rig.frame().split("\n")
+      const heading = frame.findIndex((line) => line.includes("Next turn override used"))
+      return heading < 0 ? undefined : frame[heading + 1]?.replace("┃", "").trim()
+    }
+    await rig.until("the recorded override before any step reads it", () => row() === "Plan · test/other · max variant")
+    step(rig, "msg_0102", "msg_0100", 10, { agent: "plan", effectiveModelID: "model", variant: "high" })
+    await rig.until("the actual model in the notice", () => row()?.includes("test/other → test/model") === true)
+    expect(row()).toBe("Plan · test/other → test/model")
+  })
+})
+
 test("the applied override keeps its timestamp on one raw row at 60 columns", async () => {
   const modelName = "Desktop provider's actual LLM"
   const providers = [{ id: "test", name: "Test", models: [{ id: "effective", name: modelName, release_date: "2023-01-01" }] }]
@@ -363,6 +399,28 @@ test("the applied override keeps its timestamp on one raw row at 60 columns", as
     let frames = 0
     await rig.until("the next frame after the footer's width is known", () => ++frames === 2)
     expect(rows()).toContain("2023-11-16 7:40 PM · msg_0101")
+  })
+})
+
+test("footer layout reuses an unchanged result without retaining stale detail attributes", async () => {
+  await withApp({ width: 120 }, async (rig) => {
+    createRoot((dispose) => {
+      try {
+        const [detail, setDetail] = createSignal<FooterDetail>({ text: "7:40 PM", fg: rig.theme().text })
+        const layout = createFooterLayout(rig.api.renderer, () => ({ square: false, details: [detail()] }), () => 60)
+        const initial = layout()
+        setDetail({ ...detail() })
+        expect(layout()).toBe(initial)
+
+        const changed = { ...detail(), fg: rig.theme().accent, bold: true, asked: "7:00 PM" }
+        setDetail(changed)
+        expect(layout()?.details).toEqual([changed])
+        setDetail({ ...changed, time: "7:40 PM" })
+        expect(layout()?.details[0]?.time).toBe("7:40 PM")
+      } finally {
+        dispose()
+      }
+    })
   })
 })
 

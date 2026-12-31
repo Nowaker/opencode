@@ -2291,10 +2291,11 @@ export function Session(props: {
       )
     }
     const profile = () => {
-      const detail = overruled()
+      const variantOnlyStep = shows("variant") && !shows("agent") && !shows("model") ? read()?.step : undefined
+      const detail = variantOnlyStep ? undefined : overruled()
       if (detail) return [detail]
       return profileDetails(
-        message,
+        variantOnlyStep ? stepProfile(variantOnlyStep) : message,
         shows,
         {
           agent: (name) => local.agent.label(name, "footer"),

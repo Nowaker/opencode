@@ -58,7 +58,7 @@ export function NextTurnNotice(props: {
     if (!footer) return []
     const legacy = modelLabel({ ...props.profile, ...(footer.variant !== undefined && { variant: undefined }) })
     const model = footer.model ?? { text: legacy ?? "session's model", fg: legacy ? theme.text : theme.textMuted }
-    const variant = footer.variant ?? (footer.model !== undefined && props.profile.variant
+    const variant = footer.variant ?? (footer.model !== undefined && props.ran === undefined && props.profile.variant
       ? { text: `${props.profile.variant} variant`, fg: theme.text }
       : false)
     return [footer.agent ?? { text: title(), fg: color(), bold: !!agent() }, model, variant, ...footer.trailing]
