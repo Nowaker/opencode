@@ -478,7 +478,7 @@ The `experimental.session.step.failed` hook runs once opencode's own retries are
 
 `reason` is shown in the conversation. A step that called a tool is kept, with a note of the failure, and the turn goes on from its results. A tool the provider runs itself, such as its web search, does not count as called: such a step is asked for again as a whole.
 
-`experimental.session.step.retry` runs right before the time of a `wait` ends it. Set `output.postpone` to a reason to keep the session paused; opencode asks again a minute later. Somebody who unpauses the session is not held up by it.
+`experimental.session.step.retry` runs right before the time of a `wait` ends it. Set `output.postpone` to a reason to keep the session paused; opencode asks again a minute later. It has the same 15 seconds to answer. An unpause does not ask, except for a subagent that waits in another opencode process: that one then tries at once and asks first.
 
 `experimental.session.step.failed` never sees:
 

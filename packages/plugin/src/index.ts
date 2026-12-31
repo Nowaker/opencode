@@ -404,7 +404,7 @@ export interface Hooks {
   ) => Promise<void>
   /**
    * Asked right before the time of a `wait` ends it. With `postpone`, a reason for the log, the session stays paused and
-   * opencode asks again a minute later. An unpause does not ask.
+   * opencode asks again a minute later. An unpause does not ask, except for a subagent that waits in another opencode process.
    */
   "experimental.session.step.retry"?: (input: StepRetry, output: { postpone?: string }) => Promise<void>
   "experimental.chat.autoSwitch.prepare"?: (
