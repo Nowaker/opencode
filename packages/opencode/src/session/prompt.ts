@@ -3097,13 +3097,13 @@ const layer = Layer.effect(
     // history does not tell a turn a pause cut from one a person ended, whose waiting notes must start no turn.
     // An entry is for the run of the unpause that made it: left behind, it would start a turn at a later compaction.
     const takingUp = new Map<SessionID, SessionPause.Info>()
-    // Waits to try a failed step again that ended while no undo was open. One made since, before the run is there, is newer.
-    const endedWhole = new WeakSet<SessionPause.Info>()
-    // Those of them whose run left the undo open and answered nothing.
-    const leftUndone = new WeakSet<SessionPause.Info>()
+    // Sessions whose wait to try a failed step again ended while no undo was open. One made since is newer, so every run that
+    // comes of that end leaves it open, whichever is first (`undone`). Until a run goes on, or whoever ended the wait is done.
+    const endedWhole = new Map<SessionID, { readonly pause: SessionPause.Info; undone: boolean }>()
     const dropTakingUp = (sessionID: SessionID, pause: SessionPause.Info | undefined) =>
       Effect.sync(() => {
         if (takingUp.get(sessionID) === pause) takingUp.delete(sessionID)
+        if (endedWhole.get(sessionID)?.pause === pause) endedWhole.delete(sessionID)
       })
     // Subagent sessions holding their loop at a step boundary until the pause they inherited ends.
     const waiting = new Map<SessionID, {
@@ -3763,11 +3763,15 @@ const layer = Layer.effect(
     // Ends a session's pause in the open transaction. A loop still on its turn, or waiting in it, needs no new run.
     const endPause = Effect.fnUntraced(function* (sessionID: SessionID, pause: SessionPause.Info, start?: Starting) {
       yield* pauses.write(sessionID, undefined)
-      if (SessionPause.waitsOutFailure(pause) && !(yield* sessions.get(sessionID).pipe(Effect.orDie)).revert) endedWhole.add(pause)
+      const whole = SessionPause.waitsOutFailure(pause) && !(yield* sessions.get(sessionID).pipe(Effect.orDie)).revert
       if (start) yield* DatabaseTransaction.afterCommit(Effect.sync(() => lifts(start, pause)))
       const run = runs.get(sessionID)
       if (waiting.has(sessionID) || (pause.stoppedAt === undefined && (!pause.held?.length || (run && !run.drained)))) return
-      yield* DatabaseTransaction.afterCommit(Effect.sync(() => takingUp.set(sessionID, pause)))
+      yield* DatabaseTransaction.afterCommit(Effect.sync(() => {
+        takingUp.set(sessionID, pause)
+        if (whole) endedWhole.set(sessionID, { pause, undone: false })
+        else endedWhole.delete(sessionID)
+      }))
     })
 
     // A wait that began in another engine since a release looked is not what that was asked for (`leaveToWaiter`).
@@ -4204,7 +4208,7 @@ const layer = Layer.effect(
       const listed = record && (yield* listedBackgroundItem(record.parentSessionID, sessionID))
       const answer = (msg: SessionV1.WithParts) => msg.info.role === "assistant"
       const before = Option.getOrUndefined(yield* sessions.findMessage(sessionID, answer).pipe(Effect.orDie))
-      const pause = takingUp.get(sessionID)
+      const ended = endedWhole.get(sessionID)
       const exit = yield* drive(sessionID, undefined, () => true, executionRecorded, start).pipe(Effect.exit)
       if (!record || (Exit.isFailure(exit) && (
         Cause.hasInterruptsOnly(exit.cause) || MachineProvenance.isExecutionError(Cause.squash(exit.cause))
@@ -4214,7 +4218,7 @@ const layer = Layer.effect(
       if (Exit.isSuccess(exit) && exit.value.info.role === "assistant" && exit.value.info.ended === "cancel") return
       // Stopped or undone before its first step, it comes back with an answer from before the pause, or with its own prompt. A person
       // knows that they stopped it. After a program's abort only this tells the parent that no result will come.
-      const undone = pause !== undefined && leftUndone.has(pause)
+      const undone = ended?.undone === true
       const old = (start.reached !== false || undone) && Exit.isSuccess(exit) &&
         (!answer(exit.value) || exit.value.info.id === before?.info.id)
       if (old && start.reached === "end") return
@@ -4266,7 +4270,8 @@ const layer = Layer.effect(
             Effect.catchCause((cause) =>
               Effect.logWarning("orphaned subagent not resumed", { "session.id": sessionID, cause: Cause.pretty(cause) }),
             ),
-            Effect.ensuring(dropTakingUp(sessionID, takingUp.get(sessionID))),
+            // Another run may have taken the pause up already.
+            Effect.ensuring(dropTakingUp(sessionID, takingUp.get(sessionID) ?? endedWhole.get(sessionID)?.pause)),
             Effect.ensuring(leaveStart(start)),
           ),
           (work) => OwnerQuiescence.fork(work, scope, false, true).pipe(OwnerQuiescence.subject(sessionID)),
@@ -5661,14 +5666,15 @@ const layer = Layer.effect(
         // A turn can begin without a prompt of its own, such as one that only reads stored notes.
         if (session.revert) {
           // A redo gives it its turn, or brings it back for the next prompt.
-          const since = takesUp !== undefined && endedWhole.has(takesUp)
-          if (!requested.has(sessionID) && (since || (!session.parentID && (yield* keptOnly(sessionID, session.revert, takesUp))))) {
-            if (since) leftUndone.add(takesUp)
+          const ended = endedWhole.get(sessionID)
+          if (!requested.has(sessionID) && (ended || (!session.parentID && (yield* keptOnly(sessionID, session.revert, takesUp))))) {
+            if (ended) ended.undone = true
             releasedInput.delete(sessionID)
             return yield* lastAssistant(sessionID)
           }
           yield* endUndo(sessionID).pipe(Effect.catchIf((error) => error instanceof MessageHistoryState.Error, Effect.die))
         }
+        endedWhole.delete(sessionID)
         yield* inheritPause(session)
         const previousIdle = AutoSwitch.begin(sessionID)
         let declinedReturn = false

@@ -747,8 +747,9 @@ it.instance("a prompt that ends an undo of what a wait in another engine was abo
     expect(yield* steps(ctx.llm)).toHaveLength(1)
   }), { git: true }, 30_000)
 
-for (const redone of [false, true]) it.instance(`an undo just as a subagent of an engine that is gone goes on here stays open, and its parent hears that nothing comes${
-  redone ? ", also when a redo follows at once" : ""}`, () =>
+for (const [redone, joined, also] of [
+  [false, false, ""], [true, false, ", also when a redo follows at once"], [false, true, ", also when another run comes first"],
+] as const) it.instance(`an undo just as a subagent of an engine that is gone goes on here stays open, and its parent hears that nothing comes${also}`, () =>
   Effect.gen(function* () {
     const ctx = yield* setup()
     const sessionID = yield* child(ctx)
@@ -759,11 +760,15 @@ for (const redone of [false, true]) it.instance(`an undo just as a subagent of a
     // No process has this number.
     yield* ctx.pauses.write(sessionID, { ...pause, waiter: { owner: "another", pid: 2 ** 30, host: hostname() } })
     const [asked, ready] = [yield* Deferred.make<void>(), yield* Deferred.make<void>()]
-    runner.ready = Deferred.succeed(asked, undefined).pipe(Effect.andThen(Deferred.await(ready)))
+    runner.ready = Effect.suspend(() => {
+      runner.ready = Effect.void
+      return Deferred.succeed(asked, undefined).pipe(Effect.andThen(Deferred.await(ready)))
+    })
     yield* ctx.prompt.unpause({ sessionID, source: pause.source, expectedPauseAt: pause.at, expectedPauseSource: pause.source })
     yield* awaitWithTimeout(Deferred.await(asked), "the subagent never went on", "10 seconds")
     const undo = yield* SessionRevert.Service
     yield* undo.revert({ sessionID, messageID: input.messageID })
+    if (joined) yield* ctx.prompt.loop({ sessionID })
     // Right as the run has ended, before anybody looks at what came of it.
     if (redone) runner.over = undo.unrevert({ sessionID }).pipe(Effect.orDie, Effect.asVoid)
     yield* Deferred.succeed(ready, undefined)
