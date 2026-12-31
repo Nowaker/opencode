@@ -10415,6 +10415,29 @@ for (const dispatch of ["hosted", "unknown"] as const) {
   )
 }
 
+it.instance("the legacy limit watchdog cuts a stalled stream with only an unstored result", () =>
+  Effect.gen(function* () {
+    const file = path.join((yield* TestInstance).directory, "unstored.txt")
+    yield* writeText(file, "result the stream never brought")
+    const { besideEnded, givenUpAfter, call, requests } = yield* stalledStep({
+      delivers: "its end",
+      noHalf: true,
+      dispatch: "unknown",
+      beside: { tool: "read", args: { filePath: file } },
+    })
+    yield* besideEnded
+    expect((yield* call("ended"))?.state.status).toBe("error")
+    expect((yield* call("beside"))?.state.status).not.toBe("completed")
+    expect(requests).toHaveLength(1)
+    expect(yield* givenUpAfter).toBeGreaterThanOrEqual(300_000)
+    expect(pairs(requests[1])).toEqual([
+      ["ended", LIMIT_ERROR],
+      ["beside", expect.stringContaining("result the stream never brought")],
+    ])
+  }),
+  60_000,
+)
+
 it.instance("a stalled stream is kept while the provider runs a call of its own", () =>
   Effect.gen(function* () {
     Object.assign(globalThis, { gatedToolResult: "all well" })

@@ -53,7 +53,7 @@ function checkWire(options: {
   attempts: Attempt[]
   retry?: boolean
   fetch?: typeof fetch
-  route?: "meridian" | "direct"
+  route?: "meridian" | "meridian-stale-port" | "direct"
 }) {
   return Effect.gen(function* () {
     const observations: boolean[] = []
@@ -88,6 +88,8 @@ function checkWire(options: {
       ? "/v1/messages"
       : options.provider === "openai" ? "/v1/responses" : "/v1/chat/completions"
     const directOrigin = `https://api.${options.provider}.com`
+    const meridianOrigin = new URL(server.url)
+    if (options.route === "meridian-stale-port") meridianOrigin.port = server.port === 65535 ? "65534" : "65535"
     const sender = options.route === "direct"
       ? ownedFetch(codexFetch(Object.assign((input: RequestInfo | URL, init?: RequestInit) => {
           expect(String(input)).toBe(directOrigin + pathname)
@@ -153,9 +155,9 @@ function checkWire(options: {
           },
         },
       },
-    ).pipe(Effect.provideService(MeridianRouting.Trust, options.route === "meridian" ? {
-      claudeInferenceURL: new URL("/v1/messages", server.url).href,
-      chatgptBaseURL: server.url.origin,
+    ).pipe(Effect.provideService(MeridianRouting.Trust, options.route === "meridian" || options.route === "meridian-stale-port" ? {
+      claudeInferenceURL: new URL("/v1/messages", meridianOrigin).href,
+      chatgptBaseURL: meridianOrigin.origin,
     } : {}))
 
     const attempts = options.retry ? [options.attempts[0], ...options.attempts] : options.attempts
@@ -240,6 +242,14 @@ external.live("Responses observes each outgoing body without carrying hosted per
 external.live("an unknown OpenAI-compatible Responses route cannot arm the watchdog", () =>
   checkWire({
     provider: "openai",
+    attempts: [{ tools: { lookup }, wireTools: [{ type: "function", name: "lookup" }], hosted: true }],
+  }),
+)
+
+external.live("a Meridian Responses route on a different port than configured cannot arm the watchdog", () =>
+  checkWire({
+    provider: "openai",
+    route: "meridian-stale-port",
     attempts: [{ tools: { lookup }, wireTools: [{ type: "function", name: "lookup" }], hosted: true }],
   }),
 )
