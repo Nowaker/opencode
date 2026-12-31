@@ -4,10 +4,12 @@ import { DatabaseTransaction } from "@opencode-ai/core/database/transaction"
 import { SessionTable } from "@opencode-ai/core/session/sql"
 import { SessionPauseEvent } from "@opencode-ai/schema/session-pause-event"
 import { sql } from "drizzle-orm"
-import { Context, Effect, Layer, Option, Schema } from "effect"
+import { Cause, Context, Effect, Layer, Option, Schema, Scope } from "effect"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { InstanceState } from "@/effect/instance-state"
 import { isRecord } from "@/util/record"
+import { Engine } from "@/owner/engine"
+import { OwnerQuiescence } from "@/owner/quiescence"
 import { MessageID, SessionID } from "./schema"
 import { Session } from "./session"
 import { SessionStatus } from "./status"
@@ -55,7 +57,32 @@ const PAUSED_INDEX_DEFINITION = `CREATE INDEX ${PAUSED_INDEX} ON session(id) WHE
 
 type PausedRow = { readonly id: string; readonly pause: string }
 
+// An unpause that owes a run keeps its pause until the run first writes. A dead or departed lifter leaves it owed.
+const Lifted = Schema.Struct({ ...Engine.Identity.fields, left: Schema.optional(Schema.Boolean) })
+type Lifted = typeof Lifted.Type
+const decodeLifted = Schema.decodeUnknownOption(Lifted)
+
+function liftedBy(metadata: Session.Info["metadata"]) {
+  return isRecord(metadata?.pause) ? Option.getOrUndefined(decodeLifted(metadata.pause.lifted)) : undefined
+}
+
+const mine = (engine: Lifted | undefined) => engine !== undefined && !engine.left && engine.owner === Engine.self().owner
+const gone = new Set<string>()
+const nameOf = (engine: Lifted) => JSON.stringify([engine.host, engine.owner, engine.pid, engine.startedAt, engine.boot])
+
+function liveLift(engine: Lifted | undefined) {
+  return engine !== undefined && !engine.left && (mine(engine) || (!gone.has(nameOf(engine)) && Engine.processElsewhere(engine)))
+}
+
+export function isLifted(metadata: Session.Info["metadata"]) {
+  return liveLift(liftedBy(metadata))
+}
+
 export function read(metadata: Session.Info["metadata"]): Info | undefined {
+  return isLifted(metadata) ? undefined : stored(metadata)
+}
+
+function stored(metadata: Session.Info["metadata"]): Info | undefined {
   const value = metadata?.pause
   if (!isRecord(value)) return undefined
   const pause = Option.getOrUndefined(decode(value))
@@ -76,6 +103,14 @@ export function read(metadata: Session.Info["metadata"]): Info | undefined {
     },
   }
 }
+
+/** A replacement carries the cut turn and the original prefix of held prompts, even after their IDs change. */
+export function carries(pause: Info, lifted: Info) {
+  return pause.stoppedAt === lifted.stoppedAt && (lifted.held ?? []).every((item, index) => pause.held?.[index]?.at === item.at)
+}
+
+export type Outcome = "done" | "failed" | "left"
+const SETTLE_RETRIES = 8
 
 export function sameSource(a: Source, b: Source) {
   return (["kind", "sessionID", "sessionTitle", "machine", "tool", "client"] as const).every((key) => a[key] === b[key])
@@ -390,8 +425,17 @@ function describe(source: Source) {
 
 export interface Interface {
   readonly get: (sessionID: SessionID) => Effect.Effect<Info | undefined>
+  /** The live lifted pause, which only Stop needs to read as if it were still stored. */
+  readonly getLifted: (sessionID: SessionID) => Effect.Effect<Info | undefined>
   /** Stores the pause (or clears it with undefined), then tells status and the bus. */
-  readonly write: (sessionID: SessionID, pause: Info | undefined) => Effect.Effect<void>
+  readonly write: (sessionID: SessionID, pause: Info | undefined, options?: { readonly replaceLifted: true }) => Effect.Effect<void>
+  readonly lift: (sessionID: SessionID, pause: Info) => Effect.Effect<void>
+  readonly settle: (sessionID: SessionID, pause: Info, outcome: Outcome) => Effect.Effect<void>
+  readonly supersede: (sessionID: SessionID) => Effect.Effect<void>
+  readonly begun: (sessionID: SessionID, pause: Info) => Effect.Effect<void>
+  readonly taken: (sessionID: SessionID, pause: Info) => Effect.Effect<boolean>
+  readonly owed: (sessionID: SessionID) => Effect.Effect<boolean>
+  readonly follow: (sessionID: SessionID, moved: ReadonlyMap<string, MessageID>) => Effect.Effect<void>
   /** Check ownership and mutate durable state under the same SQLite write lock. */
   readonly mutate: <A, E, R>(
     input: Expected & { readonly sessionID: SessionID },
@@ -418,36 +462,170 @@ const layer = Layer.effect(
     const live = yield* LiveEvents.Service
     const events = yield* EventV2Bridge.Service
     const { db } = yield* Database.Service
+    const scope = yield* Scope.Scope
 
-    const get = Effect.fn("SessionPause.get")(function* (sessionID: SessionID) {
-      const session = yield* sessions.get(sessionID).pipe(Effect.option)
-      return Option.isSome(session) ? read(session.value.metadata) : undefined
+    // A full owner check can spawn ps. Inside the writer use only its last conclusive answer and the PID probe.
+    const refresh = Effect.fnUntraced(function* (engine: Lifted | undefined) {
+      if (!engine || engine.left || !Engine.processElsewhere(engine) ||
+        Option.isSome(yield* Effect.serviceOption(db.$client.transactionService))) return
+      const lives = yield* Engine.livesElsewhere(engine)
+      if (lives === true) gone.delete(nameOf(engine))
+      if (lives === false) gone.add(nameOf(engine))
     })
 
-    const write = Effect.fn("SessionPause.write")(function* (sessionID: SessionID, pause: Info | undefined) {
+    const checkedMetadata = Effect.fnUntraced(function* (sessionID: SessionID) {
+      const session = yield* sessions.get(sessionID).pipe(Effect.option)
+      if (Option.isNone(session)) return
+      yield* refresh(liftedBy(session.value.metadata))
+      return session.value.metadata
+    })
+
+    const get = (sessionID: SessionID) => checkedMetadata(sessionID).pipe(Effect.map(read))
+    const getLifted = (sessionID: SessionID) => checkedMetadata(sessionID).pipe(
+      Effect.map((metadata) => isLifted(metadata) ? stored(metadata) : undefined),
+    )
+
+    const store = Effect.fnUntraced(function* (sessionID: SessionID, pause: Info | undefined, lifted?: Lifted) {
       // A cleared pause stays as `null`, never a deleted key: Vibeterm's session sync adds every key the local row
       // lacks from the other machine's copy, so a deleted key came back from a peer still holding the old pause.
       const metadata = pause && !stoppedNothing(pause) ? undefined : (yield* sessions.get(sessionID).pipe(Effect.orDie)).metadata
-      const of = pause ?? read(metadata)
+      const of = pause ?? stored(metadata)
       // Vibeterm's continuation journal takes a metadata write that leaves the time alone for one by a stranger, and
       // then never applies what waits there. A session with such a claim gets a new time as ever.
       const claimed = isRecord(metadata?.vibeterm) && metadata.vibeterm.continuationAuthority != null
+      const value = pause && lifted ? { ...pause, lifted } : pause
       yield* sessions.setPauseMetadata(
         sessionID,
-        pause ?? null,
+        value ?? null,
         of && stoppedNothing(of) && !claimed ? { touch: false } : undefined,
       )
+    })
+
+    const announce = Effect.fnUntraced(function* (sessionID: SessionID, pause: Info | undefined) {
       const publicPause = pause?.error?.retryMessageID ? Option.getOrUndefined(decode(pause)) : pause
       yield* DatabaseTransaction.afterCommit(status.setPaused(sessionID, publicPause))
       yield* events.publish(Event.Updated, { sessionID, pause: publicPause ?? null })
     })
 
+    const write = Effect.fn("SessionPause.write")(function* (sessionID: SessionID, pause: Info | undefined, options?: { readonly replaceLifted: true }) {
+      const metadata = pause && !options?.replaceLifted ? (yield* sessions.get(sessionID).pipe(Effect.orDie)).metadata : undefined
+      const lifted = liftedBy(metadata)
+      const before = lifted && stored(metadata)
+      if (!pause || !before) {
+        yield* store(sessionID, pause)
+        return yield* announce(sessionID, pause)
+      }
+      if (samePause(before, pause) && pause.recovery === undefined) {
+        yield* store(sessionID, pause, lifted)
+        return yield* announce(sessionID, liveLift(lifted) ? undefined : pause)
+      }
+      const held = [...(before.held ?? []), ...(pause.held ?? []).filter((item) => !before.held?.some((old) => old.messageID === item.messageID))]
+      // A recovery pause or a new failure wait decides its own retry. It takes no retry evidence from the old pause.
+      const next = pause.recovery !== undefined || waitsOutFailure(pause)
+        ? { ...pause, ...(held.length && { held }) }
+        : { ...handOver(before, pause), ...pause, ...(held.length && { held }) }
+      yield* store(sessionID, next)
+      yield* announce(sessionID, next)
+    })
+
+    const lift = Effect.fn("SessionPause.lift")(function* (sessionID: SessionID, pause: Info) {
+      if (pause.recovery !== undefined) return yield* Effect.die(new Error("Recovery pauses cannot be lifted"))
+      yield* store(sessionID, pause, Engine.self())
+      yield* announce(sessionID, undefined)
+    })
+
+    const follow = Effect.fn("SessionPause.follow")(function* (sessionID: SessionID, moved: ReadonlyMap<string, MessageID>) {
+      const { metadata } = yield* sessions.get(sessionID).pipe(Effect.orDie)
+      const pause = stored(metadata)
+      if (!pause?.held?.some((item) => moved.has(item.messageID))) return
+      const next = { ...pause, held: pause.held.map((item) => ({ ...item, messageID: moved.get(item.messageID) ?? item.messageID })) }
+      yield* store(sessionID, next, liftedBy(metadata))
+      if (!isLifted(metadata)) yield* announce(sessionID, next)
+    })
+
+    const taken = Effect.fn("SessionPause.taken")(function* (sessionID: SessionID, pause: Info) {
+      if (pause.waiter?.owner === Engine.self().owner) return false
+      const { metadata } = yield* sessions.get(sessionID).pipe(Effect.orDie)
+      const current = stored(metadata)
+      const lifted = liftedBy(metadata)
+      return !current || (lifted !== undefined && (!mine(lifted) || !samePause(current, pause))) || !carries(current, pause)
+    })
+
+    const begun = Effect.fn("SessionPause.begun")(function* (sessionID: SessionID, pause: Info) {
+      const { metadata } = yield* sessions.get(sessionID).pipe(Effect.orDie)
+      const current = stored(metadata)
+      if (!current || !carries(current, pause)) return
+      const lifted = liftedBy(metadata)
+      if (lifted) {
+        if (mine(lifted) && samePause(current, pause)) yield* store(sessionID, undefined)
+        return
+      }
+      const { stoppedAt, cutTurn, waiter, error, held, ...own } = current
+      const since = held?.slice(pause.held?.length ?? 0)
+      const next = {
+        ...own,
+        ...((current.recovery !== undefined || waitsOutFailure(current)) && { stoppedAt, cutTurn, waiter, error }),
+        ...(since?.length && { held: since }),
+      }
+      yield* store(sessionID, next)
+      yield* announce(sessionID, next)
+    })
+
+    const owed = Effect.fn("SessionPause.owed")(function* (sessionID: SessionID) {
+      const metadata = yield* checkedMetadata(sessionID)
+      return liftedBy(metadata) !== undefined && read(metadata) !== undefined
+    })
+
+    const unsettled = new Map<SessionID, { readonly pause: Info; outcome: Outcome }>()
+
+    // Apply the outcome under the same writer lock as pause mutations; a moved or deleted session is no longer ours.
+    const settleWaiting = Effect.fnUntraced(function* (sessionID: SessionID) {
+      const entry = unsettled.get(sessionID)
+      if (!entry) return
+      const session = yield* sessions.get(sessionID).pipe(Effect.option)
+      const metadata = Option.getOrUndefined(session)?.metadata
+      const pause = mine(liftedBy(metadata)) ? stored(metadata) : undefined
+      if (pause && samePause(pause, entry.pause) && Option.isSome(yield* sessions.requireExecutionHome(sessionID).pipe(Effect.option))) {
+        yield* store(sessionID, entry.outcome === "done" ? undefined : pause, entry.outcome === "left" ? { ...Engine.self(), left: true } : undefined)
+        if (entry.outcome !== "done") yield* announce(sessionID, pause)
+      }
+      yield* DatabaseTransaction.afterCommit(Effect.sync(() => {
+        if (unsettled.get(sessionID) === entry) unsettled.delete(sessionID)
+      }))
+    })
+
+    const settle = Effect.fn("SessionPause.settle")(function* (sessionID: SessionID, pause: Info, outcome: Outcome) {
+      const entry = { pause, outcome }
+      unsettled.set(sessionID, entry)
+      const attempt = live.guard(sessionID, DatabaseTransaction.batch(db, settleWaiting(sessionID))).pipe(
+        Effect.as(true),
+        Effect.catchCause((cause) => Effect.logWarning("lifted pause not settled", {
+          "session.id": sessionID, outcome: entry.outcome, cause: Cause.pretty(cause),
+        }).pipe(Effect.as(false))),
+      )
+      if (yield* attempt) return
+      const again = Effect.gen(function* () {
+        for (let retry = 0; retry < SETTLE_RETRIES; retry++) {
+          yield* Effect.sleep(250 * 2 ** retry)
+          if (unsettled.get(sessionID) !== entry || (yield* attempt)) return
+        }
+      }).pipe(Effect.provideService(DatabaseTransaction.Deadline, Context.get(Context.empty(), DatabaseTransaction.Deadline)))
+      yield* OwnerQuiescence.fork(again, scope).pipe(Effect.catchCause((cause) =>
+        Effect.logWarning("lifted pause left unsettled", { "session.id": sessionID, outcome, cause: Cause.pretty(cause) })))
+    })
+
+    const supersede = (sessionID: SessionID) => Effect.sync(() => {
+      const entry = unsettled.get(sessionID)
+      if (entry) entry.outcome = "done"
+    })
+
     // The session's publication lease comes before the write lock: taken inside it, by `write`, it would wait for a live
     // view being attached, which waits for this very transaction to read the session.
     const mutate: Interface["mutate"] = (input, f) =>
-      live.guard(input.sessionID, DatabaseTransaction.boundedBatch(
+      checkedMetadata(input.sessionID).pipe(Effect.andThen(live.guard(input.sessionID, DatabaseTransaction.boundedBatch(
         db,
         Effect.gen(function* () {
+          yield* settleWaiting(input.sessionID)
           const current = yield* get(input.sessionID)
           if (input.expectedPauseAt !== undefined && current?.at !== input.expectedPauseAt)
             return yield* new ChangedError({ sessionID: input.sessionID })
@@ -455,13 +633,13 @@ const layer = Layer.effect(
             return yield* new ChangedError({ sessionID: input.sessionID })
           return yield* f(current)
         }),
-      )).pipe(Effect.catchTag("SqlError", Effect.die))
+      ))), Effect.catchTag("SqlError", Effect.die))
 
     /*
      * `GET /session/status` lists the paused sessions on every call, and OMO and codelight poll it several times a
      * second; reading every paused row's whole metadata held m4max's event loop for 175 ms at the median. A commit
-     * changes `data_version` (made by another connection) or `total_changes()` (by this one), so while neither moved
-     * the last answer still holds. No read sees uncommitted rows: this connection's queries outside a transaction
+     * changes `data_version` (made by another connection) or `total_changes()` (by this one). An owner can die without
+     * either changing, so only ordinary pauses are cached as held. This connection's queries outside a transaction
      * wait for an open one to end. The same probe reads the partial index's definition, which Vibeterm may build or
      * drop at any time.
      */
@@ -470,10 +648,21 @@ const layer = Layer.effect(
       {
         readonly key: string
         readonly pauses: Map<SessionID, Info>
+        readonly lifted: Map<SessionID, { readonly pause: Info; readonly engine: Lifted }>
         // Each paused row's decoded pause by its stored text, so a re-read decodes only the pauses that changed.
-        readonly decoded: Map<string, { readonly text: string; readonly pause: Info | undefined }>
+        readonly decoded: Map<string, { readonly text: string; readonly pause: Info | undefined; readonly engine: Lifted | undefined }>
       }
     >()
+
+    const listedPauses = Effect.fnUntraced(function* (cached: { readonly pauses: Map<SessionID, Info>; readonly lifted: Map<SessionID, { readonly pause: Info; readonly engine: Lifted }> }) {
+      const pauses = new Map(cached.pauses)
+      const engines = new Map([...cached.lifted.values()].map(({ engine }) => [nameOf(engine), engine]))
+      for (const engine of engines.values()) yield* refresh(engine)
+      for (const [id, entry] of cached.lifted) {
+        if (!liveLift(entry.engine)) pauses.set(id, entry.pause)
+      }
+      return pauses
+    })
 
     const list = Effect.fn("SessionPause.list")(function* () {
       const ctx = yield* InstanceState.context
@@ -486,7 +675,7 @@ const layer = Layer.effect(
       const indexed = probe?.index?.replace(/\s+/g, " ").trim() === PAUSED_INDEX_DEFINITION
       const key = probe ? `${probe.data}:${probe.changes}:${indexed}` : ""
       const cached = listed.get(ctx.project.id)
-      if (key && cached?.key === key) return new Map(cached.pauses)
+      if (key && cached?.key === key) return yield* listedPauses(cached)
       const unindexed = db
         .all<PausedRow>(
           sql`select id, json_extract(${SessionTable.metadata}, '$.pause') as pause from ${SessionTable}
@@ -506,14 +695,19 @@ const layer = Layer.effect(
           const known = cached?.decoded.get(row.id)
           if (known?.text === row.pause) return [row.id, known] as const
           const value = Option.getOrUndefined(decodeJson(row.pause))
-          return [row.id, { text: row.pause, pause: isRecord(value) ? read({ pause: value }) : undefined }] as const
+          const metadata = { pause: value }
+          return [row.id, { text: row.pause, pause: stored(metadata), engine: liftedBy(metadata) }] as const
         }),
       )
       const pauses = new Map(
-        [...decoded].flatMap(([id, entry]) => (entry.pause ? [[SessionID.make(id), entry.pause] as const] : [])),
+        [...decoded].flatMap(([id, entry]) => (entry.pause && !entry.engine ? [[SessionID.make(id), entry.pause] as const] : [])),
       )
-      listed.set(ctx.project.id, { key, pauses, decoded })
-      return new Map(pauses)
+      const lifted = new Map([...decoded].flatMap(([id, entry]) =>
+        entry.pause && entry.engine ? [[SessionID.make(id), { pause: entry.pause, engine: entry.engine }] as const] : [],
+      ))
+      const next = { key, pauses, lifted, decoded }
+      listed.set(ctx.project.id, next)
+      return yield* listedPauses(next)
     })
 
     const inherited = Effect.fn("SessionPause.inherited")(function* (sessionID: SessionID, pause?: Info) {
@@ -542,14 +736,17 @@ const layer = Layer.effect(
           where json_valid(row.metadata) and json_type(row.metadata, '$.pause') = 'object'
           order by above.depth`)
         .pipe(Effect.orDie)
-      return rows.flatMap((row) => {
-        const pause = read({ pause: Option.getOrUndefined(decodeJson(row.pause)) })
+      for (const row of rows) {
+        const metadata = { pause: Option.getOrUndefined(decodeJson(row.pause)) }
+        const pause = stored(metadata)
         // One that a session above inherited is not looked at: the pause it came from may be gone.
-        return pause && !pause.root && !pause.error && onlyAtWork(pause.source) ? [{ ...pause, root: SessionID.make(row.id) }] : []
-      })[0]
+        if (!pause || pause.root || pause.error || !onlyAtWork(pause.source)) continue
+        yield* refresh(liftedBy(metadata))
+        if (!isLifted(metadata)) return { ...pause, root: SessionID.make(row.id) }
+      }
     })
 
-    return Service.of({ get, write, mutate, list, inherited, covering })
+    return Service.of({ get, getLifted, write, lift, settle, supersede, begun, taken, owed, follow, mutate, list, inherited, covering })
   }),
 )
 

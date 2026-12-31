@@ -15,7 +15,7 @@ const RouteGuard = Schema.Struct({
   expected: Schema.Union([
     Schema.Struct({ kind: Schema.Literal("cleared") }),
     Schema.Struct({ kind: Schema.Literal("unpaused") }).annotate({
-      description: "Admit only if metadata.pause is absent or null, checked in the admission transaction.",
+      description: "Admit only if the pause is absent, cleared, or actively lifted, checked in the admission transaction.",
     }),
     Schema.Struct({
       kind: Schema.Literal("park"),
@@ -89,10 +89,10 @@ export function takeRouteGuard(message: SessionV1.WithParts) {
 export function routeMatches(expected: typeof RouteGuard.Type.expected, metadata: Session.Info["metadata"]) {
   switch (expected.kind) {
     case "cleared":
-      return metadata?.pause === null
+      return metadata?.pause === null || SessionPause.isLifted(metadata)
     case "unpaused": {
       const pause = metadata?.pause
-      return pause === undefined || pause === null
+      return pause === undefined || pause === null || SessionPause.isLifted(metadata)
     }
     case "park": {
       const pause = SessionPause.read(metadata)
