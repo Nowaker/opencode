@@ -184,6 +184,7 @@ white "still loading" / red "changed" notices for Enter during loading.
 
 ## Timeline
 
+- 2026-12-31 [`ses_d6dd076b5ffeeAyAwaXUKx2Iwk`](../sessions/2026-12-31-leader-key-while-loading.md) - `d1f7648f36`: a leader key pressed on the instant screen runs its command once the TUI has loaded.
 - 2026-12-26 [`ses_d6dd076b5ffeeAyAwaXUKx2Iwk`](../sessions/2026-12-26-handed-over-draft-first-text.md) - `7272a87dfe` to `2663ebc944`: the first text of a handed-over draft is not sent before it is confirmed.
 - 2026-12-24 [`ses_d68025cadffeGgP6I9MAZi391s`](../sessions/2026-12-24-pauses-picks-status-row.md)
   - `82592d24a1`, `25a6f2a368`: a missed file event no longer loses the Enter. Known limit: with OpenCode busy for over 1.5 s at the commit, the text stays unsent without a message.
