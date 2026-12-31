@@ -63,7 +63,7 @@ TBD - no single user prompt. The work follows from a review finding of the coord
 - `2ff8e8d43f`: an older text whose final one is missing or was refused is no longer offered with "press Enter to send it".
 - `3fe4ca9c2a` adds the tests named as missing: Enter in the popup (`holdCommand()`), an edit while the draft goes out, the home screen, the two minutes in the loaded prompt. Each fails once the behaviour it is for is taken out.
 - `3fe4ca9c2a`, desktop: types of `tui` clean; `prompt-startup-draft`, `home-startup-prompt` and `test/instant/startup-draft` 136 passed, 0 failed.
-- Open: a first text that moves into another session loses its hold there, and one with an attachment loses its link to Vibeterm when a permission comes. Both need the person's own Enter to send anything.
+- Later commit: a first text that moves into another session, or that has something pasted to it when a permission comes, keeps its hold there, and Vibeterm gets its answer. Where the final text was refused, the line tells of the newer text also when it came without an Enter.
 
 ## Build and install
 

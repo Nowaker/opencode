@@ -315,8 +315,10 @@ type StashedStartup = {
   taken?: InstantSession.Queued
   draft?: StartupDraft
   // Set while Vibeterm may still have a newer text than the draft: the next prompt does not send it either, and takes the
-  // newer one if nobody has changed anything since the draft was handed over.
+  // newer one if nobody has changed anything since the draft was handed over. `held` is the draft it is about, also where
+  // the next prompt cannot take it as one: in another session, or with an attachment added.
   transfer?: Transfer
+  held?: StartupDraft
   untouched?: boolean
   // The agent, model and variant the draft was handed over on, once they were known.
   selection?: InstantCache.Selection
@@ -3141,6 +3143,8 @@ export function Prompt(props: PromptProps) {
   let lastText = ""
   let closeStartup: (() => void) | undefined
   let startupTransfer: Transfer | undefined
+  // The handed-over draft whose text came here from a prompt that is gone, where it is no longer that draft.
+  let movedDraft: StartupDraft | undefined
   // Whether the text, mode, options, agent and model are still those the draft was handed over with.
   let startupUntouched: (() => boolean) | undefined
   let startupOwner = 0
@@ -3206,6 +3210,7 @@ export function Prompt(props: PromptProps) {
         startupTaken = saved.startup.taken
         startupFrom = saved.startup.from
         if (saved.startup.draft?.sessionID === target) loadStartup(saved.startup.draft, input.plainText, readCaret().offset)
+        else movedDraft = saved.startup.held
         setStartupNotice(landedNotice(target, saved.startup.notice))
         startupEdits = edits()
       }
@@ -3215,6 +3220,7 @@ export function Prompt(props: PromptProps) {
     let offeredAt = restored && offered.revision === instant.revision ? edits() : undefined
     let initialOptions = promptOptions()
     let offeredCaret = restored ? readCaret().offset : undefined
+    const movedAt = movedDraft && edits()
     // The draft comes back from a prompt that something else took the place of, such as a permission.
     const returned = saved?.startup?.untouched && startupDraft() ? saved.startup.transfer : undefined
     if (returned) {
@@ -3258,11 +3264,17 @@ export function Prompt(props: PromptProps) {
     }, (refused) => {
       // Vibeterm gave up before its last word arrived, or that was refused: if an Enter was pressed there, it is not coming,
       // and what was typed there last is only in Vibeterm's Drafts.
-      const current = startupDraft()
+      const current = startupDraft() ?? movedDraft
       if (!current || !ownsStartup(target) || input.isDestroyed || submitting || startupSubmission() !== undefined ||
-        startupNotice() || edits() !== offeredAt || typing.draftID !== current.draftID ||
+        edits() !== (movedDraft ? movedAt : offeredAt) || typing.draftID !== current.draftID ||
         input.plainText !== current.text || !current.text.trim()) return
-      setStartupNotice({ type: refused?.text === input.plainText ? "interrupted" : "unconfirmed" })
+      const notice = startupNotice()?.type
+      if (refused?.text === current.text) {
+        if (refused.submit && !notice) setStartupNotice({ type: "interrupted" })
+        return
+      }
+      // That there may be newer text matters more than that this one was typed for another session or waits for an Enter.
+      if (!notice || notice === "elsewhere" || notice === "interrupted") setStartupNotice({ type: "unconfirmed" })
     })
     mounting = false
   }
@@ -3396,7 +3408,8 @@ export function Prompt(props: PromptProps) {
     const request = startupDraft()
     // Once sent or replaced, or with an attachment added, the text is no longer that draft.
     const draft = request?.draftID === typing.draftID && !store.prompt.parts.length ? request : undefined
-    if (!notice && !draft && startupLoaded && startupEdits !== edits()) return
+    const held = heldDraft()
+    if (!notice && !draft && !held && startupLoaded && startupEdits !== edits()) return
     return {
       from: startupFrom,
       notice,
@@ -3408,7 +3421,8 @@ export function Prompt(props: PromptProps) {
         profile: resolvedProfile === draft && (profileConfirmed || refusalShown) ? undefined : draft.profile,
         promptOptions: { ...startupTurnOptions(), ...promptOptions() },
       },
-      transfer: draft && awaitsCommit(startupTransfer) ? startupTransfer : undefined,
+      transfer: held && startupTransfer,
+      held,
       untouched: startupUntouched?.(),
       selection: resolvedProfile === draft ? appliedProfile : undefined,
     }
@@ -3425,11 +3439,15 @@ export function Prompt(props: PromptProps) {
     return true
   }
 
+  function heldDraft() {
+    const request = startupDraft() ?? movedDraft
+    return request?.draftID === typing.draftID && awaitsCommit(startupTransfer) ? request : undefined
+  }
+
   // Every way of sending what the box holds asks this first: Vibeterm may still replace the text it handed over with what
   // was typed there last. A prompt that brings its own text has another draft ID.
   function startupUnconfirmed() {
-    const request = startupDraft()
-    if (!request || request.draftID !== typing.draftID || !input.plainText.trim() || !awaitsCommit(startupTransfer)) return false
+    if (!heldDraft() || !input.plainText.trim()) return false
     setStartupNotice({ type: "unconfirmed" })
     return true
   }

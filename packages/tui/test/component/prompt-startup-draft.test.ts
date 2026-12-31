@@ -238,6 +238,46 @@ test("a first text whose final one never comes says so after two minutes, and En
   })
 })
 
+test.each([
+  { final: "newer, with its Enter", text: "an older text, finished", submit: true, notice: TuiLayout.StartupNotice.unconfirmed },
+  { final: "newer", text: "an older text, finished", submit: false, notice: TuiLayout.StartupNotice.unconfirmed },
+  { final: "the same", text: "an older text", submit: false, notice: TuiLayout.StartupNotice.elsewhere },
+])("a first text that moves to another prompt stays held there until the final one is answered, and the line tells of a newer one: $final", async ({ text, submit, notice }) => {
+  await handedOver({ draft: drafted("an older text") }, async (rig, commit) => {
+    rig.api.route.navigate("home")
+    await shows(rig, TuiLayout.StartupNotice.elsewhere)
+    expect(rig.api.prompt.read().input).toBe("an older text")
+    if (submit) {
+      rig.input.pressEnter()
+      await shows(rig, TuiLayout.StartupNotice.unconfirmed)
+      for (let turns = 0; turns < 20; turns++) await rig.advance(0)
+      expect(rig.prompts).toHaveLength(0)
+    }
+    expect(await commit(submit, { text, caret: text.length })).toBe("conflict")
+    await shows(rig, notice)
+    expect(rig.api.prompt.read().input).toBe("an older text")
+    rig.input.pressEnter()
+    await sentNothingBefore(rig, "an older text")
+  })
+})
+
+test("a first text with something pasted to it stays held after a permission, and Vibeterm gets its answer", async () => {
+  await handedOver({ draft: drafted("an older text ") }, async (rig, commit) => {
+    await rig.input.pasteBracketedText("one\ntwo\nthree\nfour\nfive\nsix")
+    await reaches(rig, "the pasted block", () => rig.api.prompt.read().parts.length > 0)
+    await answerPermission(rig)
+    rig.input.pressEnter()
+    await shows(rig, TuiLayout.StartupNotice.unconfirmed)
+    for (let turns = 0; turns < 20; turns++) await rig.advance(0)
+    expect(rig.prompts).toHaveLength(0)
+    expect(await commit(true, { text: "an older text, finished" })).toBe("conflict")
+    rig.input.pressEnter()
+    const post = await rig.post()
+    expect(typed(post.sent)?.text).toContain("one\ntwo\nthree")
+    expect(rig.prompts).toHaveLength(1)
+  })
+})
+
 test("Enter in the popup on a first text typed on into a name of the server's keeps the popup, and runs nothing until the final text is answered", async () => {
   const commands = Promise.withResolvers<Response>()
   const ran: string[] = []
