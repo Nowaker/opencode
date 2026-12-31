@@ -3104,8 +3104,6 @@ const layer = Layer.effect(
     const waiting = new Map<SessionID, {
       readonly id: string
       readonly signal: Deferred.Deferred<void>
-      /** Opened to have the loop read its pause again: only the engine's own changes reach a loop that does not poll. */
-      readonly look: Latch.Latch
       readonly current: (pause: SessionPause.Info) => boolean
     }>()
 
@@ -3314,7 +3312,7 @@ const layer = Layer.effect(
     // The input whose failed step a session waited out last. Its next tries are one request each: the wait before each
     // is the retry, and opencode's own quick ones would multiply them.
     const waitedOut = new Map<SessionID, MessageID>()
-    // One timer per waiting session: nothing else runs for it, and nothing is read before its time.
+    // One timer per session that waits for a time.
     const waitTimers = new Map<SessionID, WaitTimer>()
     // Once somebody else ended or took over the wait. The timer itself ends it by the same way, and is not stopped then.
     const stopTimer = (sessionID: SessionID, pause?: SessionPause.Info) => Effect.suspend(() => {
@@ -3322,8 +3320,7 @@ const layer = Layer.effect(
       return timer?.fiber && !timer.ends && (!pause || SessionPause.samePause(timer.pause, pause))
         ? Fiber.interrupt(timer.fiber) : Effect.void
     })
-    const startWait: (sessionID: SessionID, pause: SessionPause.Info) => Effect.Effect<void> = Effect.fnUntraced(function* (sessionID, pause) {
-      const { resumeAt } = pause
+    const startWait: (sessionID: SessionID, pause: SessionPause.Info, resumeAt: number) => Effect.Effect<void> = Effect.fnUntraced(function* (sessionID, pause, resumeAt) {
       const timer: WaitTimer = { pause, ends: false }
       waitTimers.set(sessionID, timer)
       const held = Effect.map(pauses.get(sessionID), (current) => current !== undefined && SessionPause.samePause(current, pause))
@@ -3334,10 +3331,10 @@ const layer = Layer.effect(
       const wait = Effect.gen(function* () {
         while (true) {
           // Another engine may end the wait too, and nothing here would hear of it.
-          const left = resumeAt === undefined ? WAIT_LOOK_MS : resumeAt - Date.now()
+          const left = resumeAt - Date.now()
           if (left > 0) yield* Effect.sleep(Math.min(left, WAIT_LOOK_MS))
           if (!(yield* held) || timer.stopped) return
-          if (resumeAt === undefined || Date.now() < resumeAt) continue
+          if (Date.now() < resumeAt) continue
           // Going on would end the undo for good, and nobody asked for that.
           if ((yield* sessions.get(sessionID).pipe(Effect.orDie)).revert) {
             yield* Effect.sleep(RESUME_AGAIN_MS)
@@ -3354,7 +3351,6 @@ const layer = Layer.effect(
       timer.fiber = yield* wait.pipe(
         Effect.ensuring(Effect.sync(() => {
           if (waitTimers.get(sessionID) === timer) waitTimers.delete(sessionID)
-          waiting.get(sessionID)?.look.openUnsafe()
         })),
         // It outlives the run that failed and has nothing to do with how that one ended.
         Effect.provideService(SessionAbort.Current, undefined),
@@ -3601,7 +3597,6 @@ const layer = Layer.effect(
         })
         .pipe(Effect.catchTag("PauseChangedError", Effect.die))
       yield* stopTimer(input.sessionID)
-      waiting.get(input.sessionID)?.look.openUnsafe()
       if (announce) yield* announcePause(input, announce.next, { error, preserved, replaced: announce.replaced,
         quiet: SessionPause.stoppedNothing(result.pause) })
       return { sessionID: input.sessionID, ...result }
@@ -3659,7 +3654,6 @@ const layer = Layer.effect(
           ),
         )
         yield* stopTimer(id)
-        waiting.get(id)?.look.openUnsafe()
       }, (work, id) => work.pipe(
         // One that cannot be read, such as one under maintenance, must not keep the ones after it and the notice out.
         Effect.catchDefect((defect) =>
@@ -4623,7 +4617,7 @@ const layer = Layer.effect(
       if (parked.created && waits) {
         waitedOut.set(sessionID, input.parentID)
         yield* failureNotice(sessionID, input.parentID, input.refusal.message, parked.pause)
-        if (input.resumeAt !== undefined || input.session.parentID) yield* startWait(sessionID, parked.pause)
+        if (input.resumeAt !== undefined) yield* startWait(sessionID, parked.pause, input.resumeAt)
       } else if (parked.created) yield* announcePause(parkInput, parked.pause, { error: refusal, preserved: input.preserveAttempt })
       if (input.session.parentID) return yield* waitForUnpause(sessionID, parked.pause, input.cutTurn)
     })
@@ -4708,11 +4702,9 @@ const layer = Layer.effect(
       const localOwner = ParkedChildRecovery.localOwner()
       const signal = yield* Deferred.make<void>()
       const run = runs.get(sessionID)
-      const look = Latch.makeUnsafe(false)
       const registered = {
         id: crypto.randomUUID(),
         signal,
-        look,
         current: (current: SessionPause.Info) => input?.selecting() === true && run !== undefined && !run.drained &&
           runs.get(sessionID) === run && waiting.get(sessionID) === registered &&
           current.at === pause.at && current.state === "paused" && current.stoppedAt !== undefined &&
@@ -4729,11 +4721,11 @@ const layer = Layer.effect(
       // execution claim, including when the child inherits the pause from its parent.
       const cleared = Effect.gen(function* () {
         while (true) {
-          look.closeUnsafe()
           const current = yield* pauses.get(sessionID)
           if (!current || ParkedChildRecovery.isFinal(current)) return
-          // The timer of such a wait opens the latch, and looks for other engines too (`startWait`): nothing polls.
-          yield* waitTimers.has(sessionID) && SessionPause.waitsOutFailure(current) ? look.await : Effect.sleep("2 seconds")
+          // Such a wait can take hours, so it reads less often. Whoever ended it takes a while to be told of here, though: a
+          // Stop or a prompt in that engine would not reach this run meanwhile.
+          yield* Effect.sleep(SessionPause.waitsOutFailure(current) ? "5 seconds" : "2 seconds")
         }
       })
       return yield* Effect.gen(function* () {
