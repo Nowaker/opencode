@@ -15265,6 +15265,7 @@ describe("input nobody typed while an undo is open", () => {
     "a command that ended": delivered("call: vibeterm_bash_exit"),
     "a prompt that names no session": delivered("call: vibeterm_prompt_session\nfrom_session: heavy-run:1"),
     "a held prompt": delivered("call: vibeterm_held_prompt"),
+    "a reminder to carry on": delivered("source: vibeterm carry-on"),
     "an OMO notice": { type: "text", text: "the news\n<!-- OMO_INTERNAL_INITIATOR -->" },
     "an OMO continuation": { type: "text", text: "the news", metadata: { omoInternal: true } },
     "a subagent's result": { type: "text", text: "<task>the news</task>", synthetic: true },
@@ -15387,6 +15388,48 @@ describe("input nobody typed while an undo is open", () => {
       expect(yield* run.llm.calls).toBe(1)
     }),
     { git: true }, 30_000)
+
+  // The undo is stored only once the files are back. Held right before that, the session has no undo yet.
+  for (const [name, inputs] of [
+    ["a command that ended", ["a command that ended"]],
+    ["a subagent's result", ["a subagent's result"]],
+    ["two of them", ["a command that ended", "a subagent's result"]],
+    ["a machine's and then a person's", ["a command that ended", undefined]],
+  ] as const)
+    it.instance(`${name} while the undo is still at work ${inputs.includes(undefined as never) ? "ends the undo" : "leaves it open, and a redo starts one turn"}`, () =>
+      Effect.gen(function* () {
+        const run = yield* undone()
+        const revert = yield* SessionRevert.Service
+        const events = yield* EventV2Bridge.Service
+        yield* revert.unrevert({ sessionID: run.sessionID })
+        const [reached, go] = yield* Effect.all([Deferred.make<void>(), Deferred.make<void>()])
+        const off = yield* events.listen((event) => event.type === Session.Event.Diff.type
+          ? Deferred.succeed(reached, undefined).pipe(Effect.andThen(Deferred.await(go))) : Effect.void)
+        yield* Effect.addFinalizer(() => off)
+        const undo = yield* revert.revert({ sessionID: run.sessionID, messageID: run.asked }).pipe(Effect.forkScoped)
+        yield* awaitWithTimeout(Deferred.await(reached), "the undo never came that far", "15 seconds")
+        const ids = inputs.map(() => MessageID.ascending())
+        const sent = yield* Effect.forEach(inputs, Effect.fnUntraced(function* (input, index) {
+          const fiber = yield* run
+            .send(input ? machine[input] : { type: "text", text: "go on" }, { messageID: ids[index] })
+            .pipe(Effect.forkScoped)
+          yield* stored(run.sessionID, ids[index])
+          return fiber
+        }))
+        yield* run.llm.push(reply().text("the next answer").stop(), reply().text("unexpected").stop())
+        yield* Deferred.succeed(go, undefined)
+        yield* Fiber.join(undo)
+        for (const fiber of sent) yield* awaitWithTimeout(Fiber.join(fiber), "the input never returned", "15 seconds")
+        const person = inputs.some((input) => input === undefined)
+        expect(yield* run.llm.calls).toBe(person ? 2 : 1)
+        expect(yield* run.open).toEqual(person ? undefined : expect.objectContaining({ messageID: run.asked, kept: ids }))
+        if (person) return
+        yield* run.redo
+        yield* run.answered(ids.at(-1)!)
+        expect(yield* run.llm.calls).toBe(2)
+        expect(JSON.stringify((yield* run.llm.inputs).at(-1))).toContain("the undone answer")
+      }),
+      { git: true }, 30_000)
 
   it.instance("in a paused session it waits for the redo and the unpause", () =>
     Effect.gen(function* () {
