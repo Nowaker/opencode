@@ -341,6 +341,46 @@ export type BackgroundItem = {
   failureStartsTurn?: boolean
 }
 
+/** A step that failed and that opencode itself would not try again. */
+export type StepFailure = {
+  readonly version: 1
+  readonly sessionID: string
+  readonly parentSessionID?: string
+  /** The user message the step answers. */
+  readonly messageID: string
+  /** The route the step ran on. */
+  readonly route: AutoSwitchRoute
+  /** Set while an automatic switch moved the step to `route`. Such a step can wait, but not go on with another model. */
+  readonly autoSwitch?: AutoSwitchContext
+  /** The error as the message would store it, in a copy. */
+  readonly error: { readonly name: string; readonly data?: unknown }
+  /**
+   * Whether the step called a tool. It is then kept, and the turn goes on from its results. One that the provider runs
+   * itself does not count.
+   */
+  readonly toolCalled: boolean
+  /** When the newest step of the session that did not break off was over. */
+  readonly lastStepAt?: number
+}
+
+export type StepFailureDecision =
+  /** Pause the session and try the step again at `until` (epoch ms), or once somebody unpauses it. */
+  | { readonly kind: "wait"; readonly until?: number; readonly reason: string }
+  /** Go on at once with another model or effort, which the message and the session then name. */
+  | {
+      readonly kind: "reroute"
+      readonly model: { readonly providerID: string; readonly modelID: string; readonly variant?: string }
+      readonly reason: string
+    }
+
+/** A wait after a failed step whose time has come. */
+export type StepRetry = {
+  readonly version: 1
+  readonly sessionID: string
+  /** The user message whose step is tried again. */
+  readonly messageID?: string
+}
+
 export interface Hooks {
   /** Supplies the model picked for a subtask, asked from inside a tool that opted in with `taskModelDefault`. */
   "experimental.task.modelPick.resolve"?: (
@@ -354,6 +394,19 @@ export interface Hooks {
     },
     output: { pick?: TaskModelPick },
   ) => Promise<void>
+  /**
+   * Asked before a failed step ends its turn, and before its error is stored or announced. opencode has used up its own
+   * retries by then. Without a decision the turn ends with the error. `reason` is shown in the conversation.
+   */
+  "experimental.session.step.failed"?: (
+    input: StepFailure,
+    output: { decision?: StepFailureDecision },
+  ) => Promise<void>
+  /**
+   * Asked right before the time of a `wait` ends it. With `postpone`, a reason for the log, the session stays paused and
+   * opencode asks again a minute later. An unpause does not ask, except for a subagent that waits in another opencode process.
+   */
+  "experimental.session.step.retry"?: (input: StepRetry, output: { postpone?: string }) => Promise<void>
   "experimental.chat.autoSwitch.prepare"?: (
     input: {
       readonly version: 1

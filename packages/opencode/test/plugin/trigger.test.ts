@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { Deferred, Effect } from "effect"
+import { Deferred, Effect, Fiber } from "effect"
 import { OwnerQuiescence } from "../../src/owner/quiescence"
 import { EventV2Bridge } from "../../src/event-v2-bridge"
 import { Session } from "../../src/session/session"
@@ -245,6 +245,30 @@ if (!isolatedScope) describe("plugin.trigger", () => {
       expect(received).toEqual([Session.Event.Error.type])
     })),
   )
+
+  for (const name of ["experimental.session.step.failed", "experimental.session.step.retry"] as const)
+    it.instance(`${name} no longer holds the owner once its caller has given up on it`, () =>
+      withProject("export default async () => ({})", Effect.gen(function* () {
+        const plugin = yield* Plugin.Service
+        const asked = yield* Deferred.make<void>()
+        const hook = (yield* plugin.list())[0]
+        if (!hook) throw new Error("plugin did not load")
+        hook[name] = () => {
+          // Only once the caller waits for the answer: waking the test in here would end the call before it does.
+          queueMicrotask(() => Deferred.doneUnsafe(asked, Effect.void))
+          return new Promise<void>(() => {})
+        }
+        const before = OwnerQuiescence.status().active
+        const route = { agent: "build", providerID: "test", modelID: "test-model", variant: null }
+        const waiting = yield* (name === "experimental.session.step.failed"
+          ? plugin.trigger(name, { version: 1, sessionID: "ses_a", messageID: "msg_a", route, error: { name: "APIError" }, toolCalled: false }, {})
+          : plugin.trigger(name, { version: 1, sessionID: "ses_a" }, {})).pipe(Effect.forkChild)
+        yield* Deferred.await(asked)
+        expect(OwnerQuiescence.status().active).toBe(before + 1)
+        yield* Fiber.interrupt(waiting)
+        expect(OwnerQuiescence.status().active).toBe(before)
+      })),
+    )
 
   it.instance("runs synchronous hooks without crashing", () =>
     withProject(

@@ -111,6 +111,11 @@ export function pauseEngineGone(engine: Owner, movedHere: boolean) {
   return here ? engine.pid === process.pid || processGone(engine) : movedHere
 }
 
+/** Whether a subagent's turn waits out a failed step in another engine that lives: only that one can go on with it. */
+export function waitsElsewhere(pause: SessionPause.Info | undefined) {
+  return pause?.waiter !== undefined && SessionPause.waitsOutFailure(pause) && !pauseEngineGone(pause.waiter, true)
+}
+
 /**
  * Whether the engine named in a receipt or pause is proven gone. Only an owner on this machine can be judged, and a
  * hostname does not prove that for one with a machine ID: another machine can have the same.

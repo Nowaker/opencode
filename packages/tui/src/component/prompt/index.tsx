@@ -1000,6 +1000,8 @@ export function Prompt(props: PromptProps) {
     ),
   )
 
+  // A session that waits to try its failed step again is idle, but a Stop ends that wait and its turn.
+  const stoppable = createMemo(() => status().type !== "idle" || status().paused?.source.client === "step_failed")
   const aborting = createMemo(() => !!props.sessionID && store.aborting === props.sessionID)
   let abortTimeout: ReturnType<typeof setTimeout> | undefined
   createEffect(() => {
@@ -1014,7 +1016,7 @@ export function Prompt(props: PromptProps) {
   function abort() {
     const sessionID = props.sessionID
     if (!sessionID) return
-    if (status().type === "idle") {
+    if (!stoppable()) {
       // Several Escapes read at once arrive here too, as alt+escape.
       if (leftRunning.visible()) return leftRunning.quiet() ? leftRunning.stop() : undefined
       toast.show({ message: "Session is not running", variant: "info", duration: 2000 })
@@ -1366,7 +1368,7 @@ export function Prompt(props: PromptProps) {
         name: "session.interrupt",
         category: "Session",
         hidden: true,
-        enabled: status().type !== "idle" || leftRunning.visible(),
+        enabled: stoppable() || leftRunning.visible(),
         run: () => {
           if (auto()?.visible) return
           if (!input.focused) return
@@ -1376,7 +1378,7 @@ export function Prompt(props: PromptProps) {
             return
           }
           if (!props.sessionID) return
-          if (status().type === "idle") return leftRunning.press()
+          if (!stoppable()) return leftRunning.press()
 
           setStore("interrupt", store.interrupt + 1)
 
@@ -1630,10 +1632,10 @@ export function Prompt(props: PromptProps) {
     bindings: tuiConfig.keybinds.gather("prompt.lists", ["prompt.indent", "prompt.outdent"]),
   }))
 
-  // Only while the session runs, so a key shared with the input (ctrl+k deletes to line end) keeps working when idle.
+  // Only while there is something to stop, so a key shared with the input (ctrl+k deletes to line end) keeps working when idle.
   useBindings(() => ({
     mode: OPENCODE_BASE_MODE,
-    enabled: status().type !== "idle",
+    enabled: stoppable(),
     priority: 1,
     bindings: tuiConfig.keybinds.get("session.abort"),
   }))

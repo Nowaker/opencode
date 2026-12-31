@@ -85,11 +85,46 @@ function exponential(attempt: number, random: number) {
   return Math.ceil(base + base * RETRY_JITTER_FACTOR * random)
 }
 
+const RECOVERY_KINDS = ["retry", "wait", "person", "request"] as const
+
+/*
+ * What Meridian says ends a refusal (`error.recovery`), read from whichever envelope it came in: the body of a refused
+ * request, or an error inside a stream, which an SDK hands on as its body or as its message. Nothing for an error
+ * without one, or with a kind this opencode does not know.
+ */
+export function recovery(error: Err) {
+  const data = isRecord(error.data) ? error.data : {}
+  for (const value of [data.responseBody, data.message]) {
+    const body: unknown = parseJSON(value)
+    if (!isRecord(body)) continue
+    for (const inner of [body.error, isRecord(body.response) ? body.response.error : undefined, body]) {
+      if (!isRecord(inner) || !isRecord(inner.recovery)) continue
+      const said = inner.recovery
+      const kind = RECOVERY_KINDS.find((known) => known === said.kind)
+      if (!kind) return undefined
+      const retryAt = typeof said.retry_at === "string" ? Date.parse(said.retry_at) : Number.NaN
+      return {
+        kind,
+        ...(Number.isFinite(retryAt) && { retryAt }),
+        message: typeof inner.message === "string" ? inner.message : "Meridian refused the request",
+      }
+    }
+  }
+  return undefined
+}
+
 export function retryable(error: Err, provider: string) {
   // context overflow errors should not be retried
   if (SessionV1.ContextOverflowError.isInstance(error)) return undefined
   // A refusal is an answer, whatever number in it matches a pattern above.
   if (isRecord(error.data) && [error.data.responseBody, error.data.message].some(ProviderError.refusedByFilter)) return undefined
+  const said = recovery(error)
+  if (said) {
+    // A time further off is waited out with the session paused, not by a request that sleeps.
+    return said.kind === "retry" && (said.retryAt ?? 0) - Date.now() <= RETRY_MAX_DELAY_NO_HEADERS
+      ? { message: said.message }
+      : undefined
+  }
   if (SessionV1.APIError.isInstance(error)) {
     const status = error.data.statusCode
     // 5xx errors are transient server failures and should always be retried,
@@ -218,7 +253,10 @@ export function next(input: {
   const error = input.parse(input.cause)
   const retry = retryable(error, input.provider)
   if (!retry || input.attempt > RETRY_MAX_RETRIES) return
-  const wait = delay(input.attempt, SessionV1.APIError.isInstance(error) ? error : undefined)
+  const wait = Math.max(
+    delay(input.attempt, SessionV1.APIError.isInstance(error) ? error : undefined),
+    (recovery(error)?.retryAt ?? 0) - Date.now(),
+  )
   return { ...retry, attempt: input.attempt, error, wait }
 }
 

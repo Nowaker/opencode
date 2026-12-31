@@ -21726,7 +21726,7 @@
         "properties": {
           "code": {
             "type": "string",
-            "enum": ["no_routable_account", "loaner_tier_unavailable"]
+            "enum": ["no_routable_account", "loaner_tier_unavailable", "step_failed"]
           },
           "message": {
             "type": "string"
@@ -21790,6 +21790,10 @@
             "minimum": 0
           },
           "stoppedAt": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "resumeAt": {
             "type": "integer",
             "minimum": 0
           },
