@@ -21,6 +21,8 @@ Damian, passed on by the forks coordinator `ses_d63d4bd4cffe1wuhnRs1HsBQAu`:
 ## Release note
 
 - When the connection, the provider or the database fails, a session tries the step again by itself instead of stopping. A model that cannot run is replaced by the right one, and Hephaestus and Sisyphus stay on their own company's models.
+- If a program aborts a waiting session that holds prompts, the session stays paused with those prompts until someone unpauses it. The pause explains why.
+- Before installing this version anywhere, verify that every machine has Meridian `94a150a3` and the opencode-tools carry-on commits `a1bdb5a789`, `64a3229bf9`, `8417318b54`, `7a10cb694e`, `75b0711027`, and `2c049df552`.
 
 ## Rationale and constraints
 
