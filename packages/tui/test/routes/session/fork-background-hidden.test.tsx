@@ -7,13 +7,13 @@ setDefaultTimeout(60_000)
 test.each([
   { limit: 1, target: undefined },
   { limit: 2, target: "msg_0003" },
-])("background fork from the last prompt with $limit recent rows", async ({ limit, target }) => {
+].flatMap((scenario) => [false, true].map((bound) => ({ ...scenario, bound }))))("background fork from the last prompt with $limit recent rows (bounded=$bound)", async ({ limit, target, bound }) => {
   const noticePath = `/session/${sessionID}/message`
   const observed = { warned: false, confirmed: false }
   const rig = await withApp({
     width: 110,
     turns: true,
-    config: { transcript: { max_messages: limit, keep_first_prompt: true } },
+    config: { transcript: { max_messages: limit, keep_first_prompt: true, bound_offscreen_history: bound } },
     history: (url, rows) => json(url.searchParams.get("order") === "asc" ? rows.slice(0, 1) : rows.slice(-limit), {
       headers: { "x-total-count": String(rows.length) },
     }),

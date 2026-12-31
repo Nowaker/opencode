@@ -1,8 +1,24 @@
 import type { Message } from "@opencode-ai/sdk/v2"
+import type { useSync } from "../../context/sync"
+import type { useToast } from "../../ui/toast"
+import { errorMessage } from "../../util/error"
 
-export function promptHistoryWarning(resident: boolean, error: string | undefined) {
-  if (error !== undefined) return "Use Retry loading the session history."
-  if (!resident) return "Wait for the session history to load."
+export function requirePromptHistory(sync: ReturnType<typeof useSync>, toast: ReturnType<typeof useToast>, sessionID: string) {
+  const previousError = sync.data.history_error[sessionID]
+  if (previousError === undefined && sync.session.resident(sessionID)) return true
+  toast.show({ variant: "warning", message: previousError === undefined
+    ? "Wait for the session history to load."
+    : "Use Retry loading the session history." })
+  const failed = (error: string) => toast.show({
+    variant: "error",
+    message: `${error}\nUse Retry loading the session history.`,
+    duration: 5000,
+  })
+  void sync.session.sync(sessionID).then(() => {
+    const error = sync.data.history_error[sessionID]
+    if (error !== undefined) failed(error)
+  }, (error: unknown) => failed(errorMessage(error)))
+  return false
 }
 
 export function promptTarget<T extends Message>(

@@ -98,7 +98,7 @@ import { DialogTimeline } from "./dialog-timeline"
 import { ResubmittedMessage } from "./resubmitted-message"
 import { DialogForkFromTimeline } from "./dialog-fork-from-timeline"
 import { useBackgroundFork } from "./fork-background"
-import { promptHistoryWarning, promptTarget } from "./prompt-target"
+import { promptTarget, requirePromptHistory } from "./prompt-target"
 import { takeDraft } from "../../component/prompt/draft-stash"
 import { DialogSessionRename } from "../../component/dialog-session-rename"
 import {
@@ -867,11 +867,7 @@ export function Session(props: {
 
   const undo = async (files: boolean) => {
     const select = () => {
-      const warning = promptHistoryWarning(sync.session.resident(route.sessionID), sync.data.history_error[route.sessionID])
-      if (warning) {
-        toast.show({ variant: "warning", message: warning })
-        return
-      }
+      if (!requirePromptHistory(sync, toast, route.sessionID)) return
       const target = promptTarget(
         messages(),
         { cut: session()?.revert?.messageID, gap: sync.session.hidden(route.sessionID) },
