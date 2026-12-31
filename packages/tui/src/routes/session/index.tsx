@@ -873,7 +873,8 @@ export function Session(props: {
     void revertSession({ sync, sdk, toast, sessionID: route.sessionID, messageID: message.id, files }).then(() =>
       toBottom(),
     )
-    prompt?.set(messagePrompt(sync.data.part[message.id] ?? []), { holdEnter: true })
+    // Undoing a resubmitted row takes no text from the person: the original prompt is still in the history.
+    if (!message.resubmittedFrom) prompt?.set(messagePrompt(sync.data.part[message.id] ?? []), { holdEnter: true })
     dialog.clear()
   }
 
@@ -1313,12 +1314,15 @@ export function Session(props: {
         const revert = session()?.revert
         if (!revert) return
         const message = messages().find(
-          (x) => x.role === "user" && x.id > revert.messageID && !revert.kept?.includes(x.id),
+          (x): x is UserMessage => x.role === "user" && x.id > revert.messageID && !revert.kept?.includes(x.id),
         )
+        const reverted = messages().find((x) => x.id === revert.messageID)
+        // Only an ordinary prompt was put in the composer; after a step or a resubmitted row, what is there is the user's
+        // own. A redo that stops at a resubmitted row clears that prompt already, as the redo of that row will not.
+        if (reverted?.role === "user" && !reverted.resubmittedFrom && (!message || message.resubmittedFrom))
+          prompt?.set({ input: "", parts: [] })
         if (!message) {
           void unrevertSession({ sync, sdk, toast, sessionID: route.sessionID })
-          // Only a reverted prompt was put in the composer; after a step revert, what is there is the user's own.
-          if (messages().find((x) => x.id === revert.messageID)?.role === "user") prompt?.set({ input: "", parts: [] })
           return
         }
         void revertSession({

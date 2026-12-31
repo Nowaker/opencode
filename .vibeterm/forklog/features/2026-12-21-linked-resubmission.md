@@ -1,3 +1,15 @@
+---
+ai_authors:
+  - session: ses_d32f1eb2dffe8Li16Cu7cvAvKE
+    model: openai/gpt-6.2-sol
+    variant: medium
+    agent: Hephaestus - Deep Agent
+    machine: desktop
+    tool: opencode (Vibeterm)
+    role: linked undo verification and text
+    date: 2026-12-31
+---
+
 # A parked child's input is resubmitted on another route, in the same session
 
 ## Identity
@@ -78,7 +90,7 @@ As relayed to the engine worker by the coordinator `ses_d696b412cffeV0bHMa497ubl
 - At `ee18567b01` on mini (heavy-run `hrd_mxzobzmz279c60ce12`): typechecks of opencode, schema and sdk/js clean; `parked-child-resubmission` 107, `pause` 86, `prompt` 151, `compaction` 72, `approved-action` 10, `noreply-mark` 2, all passing. The new tests of each fix failed on the source before it.
 - The three "cancelled" recovery cases passed in 25 of 25 repeated runs at `4f4a519752`.
 - After the merge with the landing stack `55a4fbb9b1`: see that merge commit's report. Typechecks of the opencode and TUI packages on the pushed tip, on hania-arch: pending.
-- Manual surface: not yet tried in a real tab.
+- Linked-row undo and redo in a real Linux TUI (2026-12-31): a scripted subagent resubmitted on another model and edited `tracked.txt`. Undo with files restored `original` at the linked row's cutoff; redo restored `changed` and the linked footer. Message-only undo and redo left `changed` on disk. The original prompt and the typed draft stayed visible in both trials.
 
 ## Timeline
 
@@ -113,6 +125,7 @@ As relayed to the engine worker by the coordinator `ses_d696b412cffeV0bHMa497ubl
 - Known limit: a /compact stored after a step read its history but before that step was created still ends the run after the step, as an ordinary turn's does.
 - The first step of a linked input is sent once, under the handoff's claim. When its stream breaks or is given up after a tool ran, a new step sends the conversation with the tool's result, as after any other step, and the receipt stays claimed. It settles when the turn ends, or before that at a pause, a /compact or a refusal of a later step, which all prove that the first step ran. A Stop before either leaves the outcome-unknown recovery pause, also in the wait before the new step. A stream that breaks before any tool ran fails the step: nobody knows whether the model got the input.
 - Applying a revert removes a linked input together with its original. The input is stored behind the original, so the reverted tail has it. Only a copy of the session could have it in front, and then a receipt names it. Nothing trims the receipts, and the engine's own fork, which gets none, refuses a session with such a row (`Cannot fork message`), so no row can be left behind without its original. Vibeterm's fork checks only that the original is there, not that it stands in front; that is a follow-up in opencode-tools. No case of one in front is known.
+- Undoing the footer-only resubmission uses its own message ID as the cutoff, even though it has no parts. With files enabled, it uses the same snapshot and refusal rules as any other undo and takes back only changes at or after that cutoff; redo restores them. The original prompt stays visible, so undo and redo of the linked row do not replace the TUI's draft or attachments. Undo of an ordinary prompt still puts that prompt into the composer.
 - A history dated ahead of this machine's clock refuses the resubmission as `unsafe`, until the clock has caught up. The turn itself would end: every row a run stores is dated by the clock or just after the newest row of the session, whichever is later, so a finished step never sorts before what it answered. So does input the engine admits meanwhile ([its own record](./2026-12-28-answers-ahead-of-clock.md)). Vibeterm puts the prompts and notes it writes straight into the database behind the newest row as well (in opencode-tools `_lib/session-message/insert-user.ts`, `_lib/session-inject/index.ts`, `_lib/worktree-lifecycle/prepare.ts`). Only markers with `ignored`, which nobody waits on, or rows of a program that does not follow the rule can still sort before the linked input. So the refusal is a precaution. It costs a relaunch or a wait, and nothing is sent.
 - Follow-up: loosen that refusal. Test it with a prompt from Vibeterm's `insertUserMessage` that arrives during the linked turn of a child whose history is ahead of the clock.
 - That rule is for all turns. Without it an ordinary turn whose clock was set back between two steps sent and paid for its prompt again after every answer until the clock had caught up, and one that had to compact stored one request after the other. A stored row's time never changes: session sync tells a copy that follows from one that diverged by it, and would refuse a transfer. A Stop goes by the clock and by the newest row its run had seen, or this engine had stored, when it came ([its own record](./2026-12-28-answers-ahead-of-clock.md)).

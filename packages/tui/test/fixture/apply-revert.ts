@@ -430,10 +430,10 @@ function createRig(input: {
       const snapshot = input.api.prompt.snapshot()
       return { sha256: snapshot.sha256, partsSha256: snapshot.partsSha256, input: input.api.prompt.read().input }
     },
-    setDraft(text: string) {
+    setDraft(text: string, promptParts?: ReturnType<TuiPluginApi["prompt"]["read"]>["parts"]) {
       const snapshot = input.api.prompt.snapshot()
       const guard = { generation: snapshot.generation, sha256: snapshot.sha256, partsSha256: snapshot.partsSha256 }
-      expect(input.api.prompt.replace({ ...guard, correlationId: "apply-revert", text }).status).toBe("accepted")
+      expect(input.api.prompt.replace({ ...guard, correlationId: "apply-revert", text, promptParts }).status).toBe("accepted")
     },
     // Assistant text renders after the rest, moving what is below it, so the layout is final only once it shows.
     ready: (text: string) =>
