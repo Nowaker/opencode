@@ -75,6 +75,7 @@ carries every feature forward unchanged. That commit includes the full
 - [A Meridian capture model never becomes the model a new session starts on](./features/2026-12-30-capture-model-not-recent.md)
 - [A failed compaction is tried again, then for the older part only](./features/2026-12-26-compaction-tries.md)
 - [Input nobody typed leaves an open undo open](./features/2026-12-31-undo-stays-open.md)
+- [A task interrupted from inside its own step runs its whole cleanup](./features/2026-12-31-interrupt-own-step.md)
 - [A stored command or /compact waits until a step answers it](./features/2026-12-23-stored-tasks-wait.md)
 - [An agent or model picked by hand stays until a prompt is sent on it](./features/2026-12-24-hand-pick-stays.md)
 - [TUI plugins can require() their own modules](./features/2026-12-23-plugin-require.md)
