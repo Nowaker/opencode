@@ -13,6 +13,7 @@ import { shownOpenQuestions } from "../../util/open-questions"
 import { errorMessage } from "../../util/error"
 import type { DialogContext } from "../../ui/dialog"
 import { messagePrompt, revertChoices, revertSession } from "./revert"
+import { queueRevert } from "./revert-queue"
 import type { RevertComposer } from "./revert-composer"
 import { compactSides, requireMessageCut } from "./compact-cut"
 import {
@@ -50,29 +51,25 @@ export function DialogMessage(props: {
     onSelect: (dialog: DialogContext) => {
       const msg = message()
       if (!msg) return
-      if (msg.role === "assistant") {
-        void revertSession({
+      const sessionID = props.sessionID
+      const press = msg.role === "user" ? props.revertComposer.press() : undefined
+      void queueRevert({ sync, toast, sessionID }, async () => {
+        const current = sync.data.message[sessionID]?.find((item) => item.id === msg.id)
+        if (!current) {
+          toast.show({ variant: "warning", message: "Cannot revert: the message is missing." })
+          return false
+        }
+        return revertSession({
           sync,
           sdk,
           toast,
-          sessionID: props.sessionID,
+          sessionID,
           messageID: msg.id,
           files: choice.files,
-          exact: true,
+          exact: current.role === "assistant",
+          confirmed: () => { if (current.role === "user") press?.undone(current) },
         })
-        dialog.clear()
-        return
-      }
-      const press = props.revertComposer.press()
-      void revertSession({
-        sync,
-        sdk,
-        toast,
-        sessionID: props.sessionID,
-        messageID: msg.id,
-        files: choice.files,
-        confirmed: () => press.undone(msg),
-      }).finally(press.release)
+      }).finally(() => press?.release())
       dialog.clear()
     },
   }))

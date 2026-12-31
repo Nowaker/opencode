@@ -52,7 +52,7 @@ test.each([
     data: { ...snapshot(expected && { ...expected }, 2), id: "foreign" in options ? "ses_other" : sessionID },
   })
 
-  expect(await pending).toBe(true)
+  expect(await pending).toBe(!("foreign" in options))
   expect(store.session[0].revert).toEqual(event)
   expect(confirmed).toHaveLength(callbacks)
 })

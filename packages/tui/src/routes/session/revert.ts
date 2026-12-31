@@ -13,11 +13,6 @@ import { produce, unwrap } from "solid-js/store"
 type Sync = ReturnType<typeof useSync>
 type SDK = ReturnType<typeof useSDK>
 type Toast = ReturnType<typeof useToast>
-const pendingReverts = new WeakMap<Sync, Map<string, Promise<boolean>>>()
-
-export function pendingRevert(sync: Sync, sessionID: string) {
-  return pendingReverts.get(sync)?.get(sessionID)
-}
 
 /** The two revert actions, the configured default first. */
 export function revertChoices(filesByDefault: boolean) {
@@ -113,20 +108,17 @@ export function revertSession(input: {
       files: input.files,
       ...(input.exact ? { exact: true } : {}),
     })
+    if (result.data?.id && result.data.id !== input.sessionID) return { error: "The undo response named another session." }
     if (result.data && !result.error && update(result.data) && reverted(result.data.revert)) {
       input.confirmed?.()
     }
     return result
   }
-  return trackRevert(
-    input.sync,
-    input.sessionID,
-    settle(
-      input.exact ? requireMessageCut(input.sdk.client).then(request) : request(),
-      update,
-      input.toast,
-      "Failed to revert",
-    ),
+  return settle(
+    input.exact ? requireMessageCut(input.sdk.client).then(request) : request(),
+    update,
+    input.toast,
+    "Failed to revert",
   )
 }
 
@@ -144,21 +136,16 @@ export function unrevertSession(input: {
   const update = showRevert(input.sync, input.sessionID, undefined)
   const request = async () => {
     const result = await input.sdk.client.session.unrevert({ sessionID: input.sessionID })
+    if (result.data?.id && result.data.id !== input.sessionID) return { error: "The redo response named another session." }
     if (result.data && !result.error && update(result.data) && !result.data.revert) {
       input.confirmed?.()
     }
     return result
   }
-  return trackRevert(
-    input.sync,
-    input.sessionID,
-    settle(request(), update, input.toast, "Failed to redo"),
-  )
+  return settle(request(), update, input.toast, "Failed to redo")
 }
 
 export async function applyRevertSession(input: { sync: Sync; sdk: SDK; toast: Toast; sessionID: string }) {
-  const staged = pendingRevert(input.sync, input.sessionID)
-  if (staged && !(await staged)) return false
   if (!input.sync.data.session.find((session) => session.id === input.sessionID)?.revert) return false
   if ((input.sync.data.session_status[input.sessionID]?.type ?? "idle") !== "idle") {
     input.toast.show({ variant: "error", message: "Cannot apply revert while the session is busy" })
@@ -170,17 +157,6 @@ export async function applyRevertSession(input: { sync: Sync; sdk: SDK; toast: T
     input.toast,
     "Failed to apply revert",
   )
-}
-
-function trackRevert(sync: Sync, sessionID: string, request: Promise<boolean>) {
-  const requests = pendingReverts.get(sync) ?? new Map<string, Promise<boolean>>()
-  pendingReverts.set(sync, requests)
-  const result = request.finally(() => {
-    if (requests.get(sessionID) === result) requests.delete(sessionID)
-    if (requests.size === 0) pendingReverts.delete(sync)
-  })
-  requests.set(sessionID, result)
-  return result
 }
 
 function showRevert(sync: Sync, sessionID: string, revert: Session["revert"]) {
@@ -214,7 +190,10 @@ function showRevert(sync: Sync, sessionID: string, revert: Session["revert"]) {
     if (at === -1) return false
     const current = sync.data.session[at]
     if (current.revert !== shown || current.time.updated !== updated || JSON.stringify(current.revert) !== shownState) {
-      return !!confirmed && Bun.deepEquals(unwrap(current.revert), confirmed.revert)
+      const live = unwrap(current.revert)
+      if (!confirmed) return false
+      if (Bun.deepEquals(live, confirmed.revert)) return true
+      if (confirmed.time.updated <= current.time.updated || !Bun.deepEquals(live, previous)) return false
     }
     assign(at, confirmed ? confirmed.revert : previous)
     return true
@@ -238,6 +217,7 @@ async function settle(
 }
 
 function failureMessage(failure: unknown, fallback: string) {
+  if (typeof failure === "string") return failure
   if (failure && typeof failure === "object" && "message" in failure && typeof failure.message === "string")
     return failure.message
   if (failure instanceof Error) return errorMessage(failure)

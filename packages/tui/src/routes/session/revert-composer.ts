@@ -1,4 +1,4 @@
-import type { Message, UserMessage } from "@opencode-ai/sdk/v2"
+import type { UserMessage } from "@opencode-ai/sdk/v2"
 import type { PromptRef } from "../../component/prompt"
 import type { useSync } from "../../context/sync"
 import type { PromptInfo } from "../../prompt/history"
@@ -67,7 +67,7 @@ export function createRevertComposer(input: { sync: Sync; sessionID: string; pro
          * `next` is the prompt the revert starts at now, if any is still reverted. Only what an undo in this TUI put in is
          * cleared: the same text can also be the person's own, so where the revert started says nothing.
          */
-        redone(_reverted: Message | undefined, next: UserMessage | undefined) {
+        redone(next: UserMessage | undefined) {
           // An undone prompt stays until the last redo, or until one that stops at a resubmitted row, which has no text.
           if (next && !next.resubmittedFrom) return
           const prompt = remembered()
