@@ -890,54 +890,61 @@ export const {
           if (last.role === "user") return "working"
           return last.time.completed ? "idle" : "working"
         },
-        async sync(sessionID: string): Promise<void> {
-          if (fullSyncedSessions.has(sessionID) || residency?.widened(sessionID)) return
+        async sync(sessionID: string, options?: { force?: boolean; wait: <T>(request: Promise<T>) => Promise<T> }): Promise<void> {
+          if (!options?.force && (fullSyncedSessions.has(sessionID) || residency?.widened(sessionID))) return
           const syncing = syncingSessions.get(sessionID)
-          if (syncing?.current()) return syncing.task
+          if (!options?.force && syncing?.current()) return options?.wait(syncing.task) ?? syncing.task
           const entry = residency?.entry(sessionID)
           const release = residency?.hold(sessionID)
           const residencyEpoch = residency?.epoch
           const moved = entry?.moved
-          const current = () => !entry || (residency?.current(sessionID, entry) === true &&
-            residencyEpoch === residency.epoch && moved === entry.moved)
+          const tracker = { messages: new Set<string>(), parts: new Set<string>() }
+          const current = () => hydratingSessions.get(sessionID) === tracker && (!entry ||
+            (residency?.current(sessionID, entry) === true && residencyEpoch === residency.epoch && moved === entry.moved))
           // A reconnect, disposal or move during the read makes its result stale; while the session's
           // history is still tracked, read it again instead of resolving with nothing applied.
-          const retry = (): Promise<void> | undefined =>
-            entry && residency?.current(sessionID, entry) ? result.session.sync(sessionID) : undefined
-          const tracker = { messages: new Set<string>(), parts: new Set<string>() }
+          const retry = (): Promise<void> | undefined => {
+            if (options?.force) throw new Error("Session changed during revert recovery")
+            return entry && residency?.current(sessionID, entry) ? result.session.sync(sessionID, options) : undefined
+          }
           const sessionBefore = sessionSnapshot(sessionID)
           const todoBefore = todoWrites.get(sessionID)
           const diffBefore = diffWrites.get(sessionID)
           hydratingSessions.set(sessionID, tracker)
           const task = (async (): Promise<void> => {
-            const limit = maxMessages()
+            const widened = options?.force && entry?.widened
+            const limit = widened ? Infinity : maxMessages()
             const progress = startup.progress?.running() ? startup.progress : undefined
             const readSession = () => sdk.client.session.get({ sessionID }, { throwOnError: true })
-            const readMessages = () => sdk.client.session.messages({ sessionID, limit })
+            const readMessages = () => sdk.client.session.messages(widened ? { sessionID } : { sessionID, limit })
             const readTodo = () => sdk.client.session.todo({ sessionID })
             const readDiff = () => sdk.client.session.diff({ sessionID })
-            const [session, messages, todo, diff] = await Promise.all([
+            const reads = Promise.all([
               progress ? progress.track("Load session", readSession) : readSession(),
               progress ? progress.track("Load messages", readMessages, (result) => result.data !== undefined) : readMessages(),
               progress ? progress.track("Load todos", readTodo, (result) => result.data !== undefined) : readTodo(),
               progress ? progress.track("Load diff", readDiff, (result) => result.data !== undefined) : readDiff(),
             ])
+            const [session, messages, todo, diff] = await (options?.wait(reads) ?? reads)
             if (!current()) return retry()
             const history = messages.data
             const total = Number(messages.response?.headers.get("x-total-count") ?? Number.NaN)
             const cropped = history !== undefined && total > history.length
             const readFirst = () => sdk.client.session.messages({ sessionID, limit: 1, order: "asc" })
-            const first = cropped && keepFirstPrompt()
-              ? await (progress ? progress.track("Load first message", readFirst, (result) => result.data !== undefined) : readFirst())
+            const firstRead = cropped && keepFirstPrompt()
+              ? progress ? progress.track("Load first message", readFirst, (result) => result.data !== undefined) : readFirst()
               : undefined
+            const first = firstRead && await (options?.wait(firstRead) ?? firstRead)
             const oldest = first?.data?.[0]
             const pinned =
               oldest?.info.role === "user" && !(history ?? []).some((message) => message.info.id === oldest.info.id)
                 ? oldest
                 : undefined
             const loaded = [...(pinned ? [pinned] : []), ...(history ?? [])]
-            if (entry?.widened) return
+            if (entry?.widened && !options?.force) return
             if (!current()) return retry()
+            if (options?.force && (session.data?.id !== sessionID || !history || (cropped && keepFirstPrompt() && !oldest)))
+              throw new Error("Could not reread session history for revert recovery")
             const committed = progress?.start("Apply session history")
             if (entry && cropped && keepFirstPrompt() && !oldest) {
               setStore("history_error", sessionID, errorMessage(first?.error))
@@ -990,7 +997,7 @@ export const {
                   const count = Number.isFinite(total)
                     ? Math.max(0, total - visible.filter((message) => servedIDs.has(message.id)).length)
                     : 0
-                  draft.hidden[sessionID] = { head: count > 0 ? head : 0, count, limit }
+                  draft.hidden[sessionID] = { head: count > 0 ? head : 0, count, limit: maxMessages() }
                   for (const message of loaded) {
                     if (!visibleIDs.has(message.info.id)) {
                       delete draft.part[message.info.id]

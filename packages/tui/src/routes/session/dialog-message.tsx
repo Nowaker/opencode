@@ -53,7 +53,7 @@ export function DialogMessage(props: {
       if (!msg) return
       const sessionID = props.sessionID
       const press = msg.role === "user" ? props.revertComposer.press() : undefined
-      void queueRevert({ sync, toast, sessionID }, async () => {
+      void queueRevert({ sync, toast, sessionID }, async (lifetime) => {
         const current = sync.data.message[sessionID]?.find((item) => item.id === msg.id)
         if (!current) {
           toast.show({ variant: "warning", message: "Cannot revert: the message is missing." })
@@ -64,6 +64,7 @@ export function DialogMessage(props: {
           sdk,
           toast,
           sessionID,
+          lifetime,
           messageID: msg.id,
           files: choice.files,
           exact: current.role === "assistant",

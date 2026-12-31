@@ -861,13 +861,13 @@ export function Session(props: {
     const { messageID, partID } = cut
     const sessionID = route.sessionID
     setRevertApply(sessionID, { status: "applying", messageID })
-    void queueRevert({ sync, toast, sessionID }, async () => {
+    void queueRevert({ sync, toast, sessionID }, async (lifetime) => {
       const current = sync.session.get(sessionID)?.revert
       if (current?.messageID !== messageID || current.partID !== partID) {
         toast.show({ variant: "warning", message: "The undo changed. Review it before applying it." })
         return false
       }
-      return applyRevertSession({ sync, sdk, toast, sessionID, confirmed: revertComposer.applied })
+      return applyRevertSession({ sync, sdk, toast, sessionID, lifetime, confirmed: revertComposer.applied })
     }).then((applied) => setRevertApply(sessionID, applied ? undefined : { status: "failed", messageID }))
   }
 
@@ -878,7 +878,7 @@ export function Session(props: {
     const sessionID = route.sessionID
     const press = revertComposer.press()
     dialog.clear()
-    void queueRevert({ sync, toast, sessionID }, async () => {
+    void queueRevert({ sync, toast, sessionID }, async (lifetime) => {
       const undoHistory = () => {
         const history = sync.data.message[sessionID] ?? []
         const cut = sync.session.get(sessionID)?.revert?.messageID
@@ -893,7 +893,7 @@ export function Session(props: {
       if (!beforeAbort) return false
       const status = sync.data.session_status?.[sessionID]
       if (status?.type !== "idle")
-        await sdk.client.session.abort({ sessionID, requester: "tui-revert" }).catch(() => {})
+        await lifetime.wait(sdk.client.session.abort({ sessionID, requester: "tui-revert" }).catch(() => {}))
       const history = status?.type === "idle" ? beforeAbort : undoHistory()
       const message = history?.findLast((item) => item.role === "user")
       if (!message) return false
@@ -902,6 +902,7 @@ export function Session(props: {
         sdk,
         toast,
         sessionID,
+        lifetime,
         messageID: message.id,
         files,
         confirmed: () => press.undone(message),
@@ -1345,8 +1346,8 @@ export function Session(props: {
         dialog.clear()
         const sessionID = route.sessionID
         const press = revertComposer.press()
-        void queueRevert({ sync, toast, sessionID }, async () => {
-          await sync.session.sync(sessionID)
+        void queueRevert({ sync, toast, sessionID }, async (lifetime) => {
+          await sync.session.sync(sessionID, { wait: lifetime.wait })
           const revert = sync.session.get(sessionID)?.revert
           if (!revert) return false
           const history = sync.data.message[sessionID] ?? []
@@ -1368,8 +1369,8 @@ export function Session(props: {
             (item): item is UserMessage => item.role === "user" && !revert.kept?.includes(item.id),
           )
           const confirmed = () => press.redone(message)
-          if (!message) return unrevertSession({ sync, sdk, toast, sessionID, confirmed })
-          return revertSession({ sync, sdk, toast, sessionID, messageID: message.id, files: !!revert.snapshot, confirmed })
+          if (!message) return unrevertSession({ sync, sdk, toast, sessionID, lifetime, confirmed })
+          return revertSession({ sync, sdk, toast, sessionID, lifetime, messageID: message.id, files: !!revert.snapshot, confirmed })
         }).finally(press.release)
       },
     },

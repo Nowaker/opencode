@@ -8,6 +8,7 @@ import { freePlaceholder, placePart, stripPromptPartIDs } from "../../prompt/par
 import { errorMessage } from "../../util/error"
 import { requireMessageCut } from "./compact-cut"
 import { AutomaticInput } from "./automatic-input"
+import type { RevertLifetime } from "./revert-queue"
 import { produce, unwrap } from "solid-js/store"
 
 type Sync = ReturnType<typeof useSync>
@@ -95,6 +96,7 @@ export function revertSession(input: {
   files: boolean
   exact?: boolean
   confirmed?: () => void
+  lifetime?: RevertLifetime
 }) {
   const kept = input.sync.data.session.find((session) => session.id === input.sessionID)?.revert?.kept
   const wasKept = kept?.includes(input.messageID)
@@ -102,12 +104,17 @@ export function revertSession(input: {
     revert?.messageID === input.messageID || (wasKept && revert && !revert.kept?.includes(input.messageID))
   const update = showRevert(input.sync, input.sessionID, { messageID: input.messageID })
   const request = async () => {
-    const result = await input.sdk.client.session.revert({
+    if (input.exact) {
+      const check = requireMessageCut(input.sdk.client)
+      await (input.lifetime?.wait(check) ?? check)
+    }
+    const pending = input.sdk.client.session.revert({
       sessionID: input.sessionID,
       messageID: input.messageID,
       files: input.files,
       ...(input.exact ? { exact: true } : {}),
     })
+    const result = await (input.lifetime?.wait(pending) ?? pending)
     if (result.data?.id && result.data.id !== input.sessionID) return { error: "The undo response named another session." }
     if (result.data && !result.error && update(result.data) && reverted(result.data.revert)) {
       input.confirmed?.()
@@ -115,10 +122,11 @@ export function revertSession(input: {
     return result
   }
   return settle(
-    input.exact ? requireMessageCut(input.sdk.client).then(request) : request(),
+    request(),
     update,
     input.toast,
     "Failed to revert",
+    input.lifetime,
   )
 }
 
@@ -132,17 +140,19 @@ export function unrevertSession(input: {
   toast: Toast
   sessionID: string
   confirmed?: () => void
+  lifetime?: RevertLifetime
 }) {
   const update = showRevert(input.sync, input.sessionID, undefined)
   const request = async () => {
-    const result = await input.sdk.client.session.unrevert({ sessionID: input.sessionID })
+    const pending = input.sdk.client.session.unrevert({ sessionID: input.sessionID })
+    const result = await (input.lifetime?.wait(pending) ?? pending)
     if (result.data?.id && result.data.id !== input.sessionID) return { error: "The redo response named another session." }
     if (result.data && !result.error && update(result.data) && !result.data.revert) {
       input.confirmed?.()
     }
     return result
   }
-  return settle(request(), update, input.toast, "Failed to redo")
+  return settle(request(), update, input.toast, "Failed to redo", input.lifetime)
 }
 
 /**
@@ -155,6 +165,7 @@ export async function applyRevertSession(input: {
   toast: Toast
   sessionID: string
   confirmed: () => void
+  lifetime?: RevertLifetime
 }) {
   if (!input.sync.data.session.find((session) => session.id === input.sessionID)?.revert) return false
   if ((input.sync.data.session_status[input.sessionID]?.type ?? "idle") !== "idle") {
@@ -162,7 +173,8 @@ export async function applyRevertSession(input: {
     return false
   }
   const request = async () => {
-    const result = await input.sdk.client.session.applyRevert({ sessionID: input.sessionID })
+    const pending = input.sdk.client.session.applyRevert({ sessionID: input.sessionID })
+    const result = await (input.lifetime?.wait(pending) ?? pending)
     if (result.data?.id === input.sessionID && !result.data.revert) input.confirmed()
     return result
   }
@@ -171,6 +183,7 @@ export async function applyRevertSession(input: {
     () => {},
     input.toast,
     "Failed to apply revert",
+    input.lifetime,
   )
 }
 
@@ -220,10 +233,14 @@ async function settle(
   rollback: () => void,
   toast: Toast,
   fallback: string,
+  lifetime?: RevertLifetime,
 ) {
   const failure = await request.then(
     (result) => result.error,
-    (error: unknown) => error ?? fallback,
+    (error: unknown) => {
+      if (lifetime && !lifetime.active()) throw error
+      return error ?? fallback
+    },
   )
   if (failure === undefined) return true
   rollback()
