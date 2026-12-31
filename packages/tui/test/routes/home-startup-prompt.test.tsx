@@ -4,6 +4,7 @@ import path from "node:path"
 import type { TuiPluginApi } from "@opencode-ai/plugin/tui"
 import { InstantPrompt } from "../../src/instant"
 import { transfer, type StartupDraft } from "../../src/instant/startup-draft"
+import { TuiLayout } from "../../src/layout"
 import { tmpdir } from "../fixture/fixture"
 import { wait, withPrompt } from "../fixture/prompt-app"
 import { json } from "../fixture/tui-sdk"
@@ -441,6 +442,52 @@ test("--prompt with --session joins a draft Vibeterm hands over, and neither is 
     prompt: "say hello", args: { sessionID: opened }, fetch: run.fetch,
     async starting({ api }) {
       await wait(() => api.route.current.name === "session" && api.prompt.snapshot().visible)
+      expect(await give({})).toBe("accepted")
+      run.load()
+    },
+  }))
+})
+
+test.each([
+  { then: "Enter", enter: true, left: "" },
+  { then: "no Enter", enter: false, left: "a draft, longer" },
+])("a handed-over draft that is edited while it goes out is sent as edited, once, and only with an Enter: $then", async ({ enter, left }) => {
+  const run = launch()
+  const created = Promise.withResolvers<void>()
+  run.creating.wait = created.promise
+  await withDraft(null, (give) => withPrompt(async (rig) => {
+    await wait(() => run.creating.asked)
+    for (const char of ", longer") await rig.press(char)
+    if (enter) await rig.press("\r")
+    expect([rig.text(), run.sends]).toEqual(["a draft, longer", []])
+    created.resolve()
+    if (enter) await wait(() => run.sends.length > 0)
+    await rig.settle()
+    expect([run.sends, rig.text()]).toEqual([enter ? ["a draft, longer"] : [], left])
+  }, {
+    home: true, fetch: run.fetch,
+    async starting() {
+      expect(await give({})).toBe("accepted")
+      expect(await give({ phase: "commit", revision: 1, submit: true })).toBe("accepted")
+      run.load()
+    },
+  }))
+})
+
+test("on the home screen Enter on a first text starts no session, and the final text that comes with its Enter goes out once", async () => {
+  const run = launch()
+  await withDraft(null, (give) => withPrompt(async (rig) => {
+    await rig.press("\r")
+    await wait(() => rig.frame().includes(TuiLayout.StartupNotice.unconfirmed))
+    await rig.settle()
+    expect([rig.text(), run.creating.asked, run.sends]).toEqual(["a draft", false, []])
+    expect(await give({ phase: "commit", revision: 1, text: "a draft, finished", caret: 17, submit: true })).toBe("accepted")
+    await wait(() => run.sends.length > 0)
+    await rig.settle()
+    expect([run.sends, rig.text()]).toEqual([["a draft, finished"], ""])
+  }, {
+    home: true, fetch: run.fetch,
+    async starting() {
       expect(await give({})).toBe("accepted")
       run.load()
     },

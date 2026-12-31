@@ -224,6 +224,47 @@ test.each([
   })
 })
 
+test("a first text whose final one never comes says so after two minutes, and Enter sends it then", async () => {
+  await handedOver({ draft: drafted("all that came") }, async (rig, _commit, { ended }) => {
+    await rig.advance(119_000)
+    rig.input.pressEnter()
+    await shows(rig, TuiLayout.StartupNotice.unconfirmed)
+    expect([ended(), rig.prompts]).toEqual([false, []])
+    await rig.advance(1_000)
+    await reaches(rig, "the end of the handover", ended)
+    await shows(rig, TuiLayout.StartupNotice.unconfirmed)
+    rig.input.pressEnter()
+    await sentNothingBefore(rig, "all that came")
+  })
+})
+
+test("Enter in the popup on a first text typed on into a name of the server's keeps the popup, and runs nothing until the final text is answered", async () => {
+  const commands = Promise.withResolvers<Response>()
+  const ran: string[] = []
+  await handedOver({ draft: drafted("/ini"), commands: () => commands.promise, onCommand: (body) => ran.push(body) }, async (rig, commit) => {
+    rig.input.pressKey("t")
+    await reaches(rig, "the popup", () => rig.api.prompt.snapshot().reason === "syncing")
+    rig.input.pressEnter()
+    await shows(rig, TuiLayout.StartupNotice.unconfirmed)
+    for (let turns = 0; turns < 20; turns++) await rig.advance(0)
+    expect(rig.api.prompt.snapshot().reason).toBe("syncing")
+
+    // The text was edited here, so Vibeterm keeps its final one, and the refused Enter is not made up for.
+    expect(await commit(true, { text: "/initial" })).toBe("conflict")
+    commands.resolve(Response.json([{ name: "init", template: "", hints: [] }]))
+    for (let turns = 0; turns < 20; turns++) await rig.advance(0)
+    expect([rig.api.prompt.read().input, ran, rig.prompts]).toEqual(["/init", [], []])
+
+    // As anywhere, the popup fills in a command of the server, and the next Enter runs it.
+    rig.input.pressEnter()
+    await reaches(rig, "the name filled in", () => rig.api.prompt.read().input === "/init ")
+    rig.input.pressEnter()
+    await reaches(rig, "the command", () => ran.length > 0)
+    expect(ran.map((body) => JSON.parse(body).command)).toEqual(["init"])
+    expect(rig.prompts).toHaveLength(0)
+  })
+})
+
 test("Enter on a first text sends it once Vibeterm has given the handover up", async () => {
   await handedOver({ draft: drafted("all there is") }, async (rig, _commit, { directory }) => {
     rig.input.pressEnter()
@@ -363,7 +404,7 @@ test("a key typed after the TUI took over, before the session has loaded, cancel
 
 // Vibeterm hands over a draft in two messages: the text first, then, once its own input has settled, whether to send it.
 async function handedOver(
-  input: { draft: StartupDraft; instant?: boolean; hydrate?: boolean; secondAgent?: boolean; session?: () => Promise<Response>; commands?: () => Response | Promise<Response> },
+  input: { draft: StartupDraft; instant?: boolean; hydrate?: boolean; secondAgent?: boolean; session?: () => Promise<Response>; commands?: () => Response | Promise<Response>; onCommand?: (body: string) => void },
   body: (rig: Rig, commit: (submit: boolean, last?: Partial<StartupDraft>) => Promise<unknown>, handover: { directory: string; ended: () => boolean }) => Promise<void>,
 ) {
   await using tmp = await tmpdir()
@@ -378,7 +419,7 @@ async function handedOver(
   const transfers = [state]
   const claimDraft = spyOn(InstantPrompt, "claimDraft").mockImplementation((target) => (target ? transfers.shift() : undefined))
   try {
-    await whileRunning({ commands: input.commands, hydrate: input.hydrate, secondAgent: input.secondAgent, session: input.session }, async (rig) => {
+    await whileRunning({ commands: input.commands, onCommand: input.onCommand, hydrate: input.hydrate, secondAgent: input.secondAgent, session: input.session }, async (rig) => {
       if (!input.instant) expect(await publish(tmp.path, draft)).toBe("accepted")
       await rig.advance(0)
       expect(rig.api.prompt.read().input).toBe(draft.text)
