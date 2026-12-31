@@ -51,7 +51,7 @@ import { SessionCompaction } from "../../src/session/compaction"
 import { LiveEvents } from "../../src/session/live-events"
 import { MovedPromptAliases } from "../../src/session/moved-prompt-aliases"
 import { SessionPause } from "../../src/session/pause"
-import { pendingCompactions } from "../../src/session/compaction-continuation"
+import { continuationPart, pendingCompactions, unreadContinuations } from "../../src/session/compaction-continuation"
 import { SessionAbort } from "../../src/session/abort"
 import { SessionSummary } from "../../src/session/summary"
 import { Instruction } from "../../src/session/instruction"
@@ -12325,9 +12325,10 @@ it.instance("a person's ESC between a summary and its request to go on ends the 
   30_000,
 )
 
-for (const [who, options, ended] of [
+for (const [who, options, ended, command] of [
   ["a person's ESC", { requester: "tui", endsTurn: true }, true],
   ["an abort that does not say a person asked", { requester: "api" }, false],
+  ["a person's ESC after a ! command", { requester: "tui", endsTurn: true }, true, true],
 ] as const)
   it.instance(`${who} before the first step after a killed engine ${ended ? "ends" : "leaves"} the work its summary was to go on with`, () =>
     Effect.gen(function* () {
@@ -12349,6 +12350,7 @@ for (const [who, options, ended] of [
       yield* awaitWithTimeout(Deferred.await(stored), "the summary was never published", "10 seconds")
       yield* store.disposeDirectory(directory, "exit")
       yield* Fiber.await(turn)
+      if (command) yield* prompt.shell({ sessionID, agent: "build", model: ref, command: "echo beside" })
       killed = true
 
       const next = yield* prompt.loop({ sessionID }).pipe(Effect.forkChild)
@@ -12366,6 +12368,34 @@ for (const [who, options, ended] of [
     }),
     30_000,
   )
+
+it.instance("a ! command does not stop the next compaction from replacing an unread recovered continuation", () =>
+  Effect.gen(function* () {
+    const store = yield* InstanceStore.Service
+    const { directory } = yield* TestInstance
+    const events = yield* EventV2Bridge.Service
+    const published = yield* Deferred.make<void>()
+    const off = yield* events.listen((event) => event.type === SessionCompaction.Event.Compacted.type
+      ? Deferred.succeed(published, undefined).pipe(Effect.andThen(Effect.never))
+      : Effect.void)
+    yield* Effect.addFinalizer(() => off)
+    const { prompt, sessions, sessionID, turn } = yield* summaryWithoutBoundary(Effect.void)
+    yield* awaitWithTimeout(Deferred.await(published), "the summary was never published", "10 seconds")
+    yield* store.disposeDirectory(directory, "exit")
+    yield* Fiber.await(turn)
+    const history = yield* sessions.messages({ sessionID })
+    const continuation = history.flatMap((msg) => continuationPart(msg) ?? [])[0]
+    const request = history.find((msg) => msg.parts.some((part) => part.type === "compaction"))
+    if (!continuation || !request) throw new Error("expected a stored compaction and its continuation")
+    yield* sessions.updatePart({ ...continuation, metadata: { ...continuation.metadata, compaction_recovered: [request.info.id] } })
+
+    yield* prompt.shell({ sessionID, agent: "build", model: ref, command: "echo beside" })
+
+    const stored = yield* sessions.messages({ sessionID })
+    expect(unreadContinuations(stored, false).map(({ info }) => info.id)).toEqual([continuation.messageID])
+  }),
+  30_000,
+)
 
 for (const next of ["the engine's next run", "a new prompt"] as const) {
   it.instance(`${next} finishes a compaction whose engine went away between the summary and its continuation`, () =>

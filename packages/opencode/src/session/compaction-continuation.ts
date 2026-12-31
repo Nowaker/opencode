@@ -80,18 +80,22 @@ function recoveredBy(msg: SessionV1.WithParts): string[] {
  * still owed. Any other can say more than to go on, such as that a person ended the work.
  */
 export function unreadContinuations(messages: SessionV1.WithParts[], linked: boolean) {
-  const step = messages.findLast(({ info }) => info.role === "assistant" && !info.summary)
+  const step = lastContinuationReader(messages)
   return messages.filter((msg) => recoveredBy(msg).length > 0 && !waitsForPrompt(msg) && isLinkedContinuation(msg) === linked &&
     (!step || MessageV2.isAfter(msg.info, step.info)))
 }
 
 /** Requests to go on that no step has read and that no cancel has put off yet, also those a killed engine left. */
 export function pendingContinuations(messages: SessionV1.WithParts[]) {
-  const step = messages.findLast(({ info }) => info.role === "assistant" && !info.summary)
+  const step = lastContinuationReader(messages)
   return messages.flatMap((msg) => {
     const part = continuationPart(msg)
     return part && !waitsForPrompt(msg) && (!step || MessageV2.isAfter(msg.info, step.info)) ? [part] : []
   })
+}
+
+function lastContinuationReader(messages: SessionV1.WithParts[]) {
+  return messages.findLast((msg) => msg.info.role === "assistant" && !msg.info.summary && !MessageV2.isRecord(msg, messages))
 }
 
 const WAITING = "compaction_wait_for_prompt"
