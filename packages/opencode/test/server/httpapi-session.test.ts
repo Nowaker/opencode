@@ -1709,6 +1709,56 @@ describe("session HttpApi", () => {
     )
 
   it.instance(
+    "refuses an automatic compaction while an undo is open, and leaves the undo open",
+    () =>
+      Effect.gen(function* () {
+        const test = yield* TestInstance
+        const svc = yield* Session.Service
+        const session = yield* createSession({ title: "automatic compaction" })
+        const first = yield* createTextMessage(session.id, "first")
+        yield* svc.setRevert({ sessionID: session.id, revert: { messageID: first.info.id }, summary: session.summary })
+        const response = yield* request(pathFor(SessionPaths.summarize, { sessionID: session.id }), {
+          method: "POST",
+          headers: { "x-opencode-directory": test.directory, "content-type": "application/json" },
+          body: JSON.stringify({ providerID: "test", modelID: "test", auto: true }),
+        })
+        expect(response.status).toBe(409)
+        expect(yield* response.json).toMatchObject({ _tag: "ConflictError", resource: "session.revert" })
+        expect((yield* svc.get(session.id)).revert).toEqual({ messageID: first.info.id })
+        expect(yield* svc.messages({ sessionID: session.id })).toHaveLength(1)
+      }),
+    { git: true, config: { formatter: false, lsp: false } },
+  )
+
+  it.instance(
+    "a redo starts the turn that input stored beside the undo had asked for",
+    () =>
+      Effect.gen(function* () {
+        const test = yield* TestInstance
+        const svc = yield* Session.Service
+        const state = yield* SessionRunState.Service
+        const session = yield* createSession({ title: "redo" })
+        const first = yield* createTextMessage(session.id, "first")
+        const news = yield* createTextMessage(session.id, "news")
+        yield* svc.setRevert({
+          sessionID: session.id, revert: { messageID: first.info.id, kept: [news.info.id] }, summary: session.summary,
+        })
+        const spy = yield* Effect.acquireRelease(
+          Effect.sync(() => spyOn(state, "ensureRunning").mockImplementation((_, onInterrupt) => onInterrupt)),
+          (spy) => Effect.sync(() => spy.mockRestore()),
+        )
+        const response = yield* request(pathFor(SessionPaths.unrevert, { sessionID: session.id }), {
+          method: "POST", headers: { "x-opencode-directory": test.directory },
+        })
+        expect(response.status).toBe(200)
+        expect((yield* svc.get(session.id)).revert).toBeUndefined()
+        yield* pollWithTimeout(
+          Effect.sync(() => (spy.mock.calls.some(([id]) => id === session.id) ? (true as const) : undefined)), "no turn began")
+      }),
+    { git: true, config: { formatter: false, lsp: false } },
+  )
+
+  it.instance(
     "refuses a compaction cut and an exact revert while busy, storing nothing",
     () =>
       Effect.gen(function* () {

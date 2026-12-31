@@ -133,6 +133,7 @@ import { currentFence, writeExactOwner } from "./exact-owner-fence"
 import { resolveResubmittedText } from "./resubmitted-text"
 import { BackgroundTask } from "./background-task"
 import { FileWork } from "./file-work"
+import { nobodyTyped } from "./sender"
 import type { ApprovedAction, ApprovedActionReceipt, BackgroundItem } from "@opencode-ai/plugin"
 import { ApprovedActionReceiptPart } from "./approved-action-receipt"
 import { snapshotWorktree, snapshotWriters } from "@/snapshot/writers"
@@ -852,6 +853,8 @@ export interface Interface {
     sessionID: SessionID,
     messageID?: MessageID,
   ) => Effect.Effect<MessageID[], SendNowRefusedError | FencedRunError>
+  /** After a redo: starts the turn that input stored beside the undo had asked for. Notes among `kept` start none. */
+  readonly answerKept: (sessionID: SessionID, kept: readonly MessageID[]) => Effect.Effect<void>
   readonly pause: (input: PauseInput) => Effect.Effect<PauseResult, MessageHistoryState.Error>
   readonly unpause: (input: UnpauseInput) => Effect.Effect<UnpauseResult, SessionPause.ChangedError | FencedRunError>
   readonly resubmitParkedChild: (input: ParkedChildResubmissionInput) => Effect.Effect<ParkedChildResubmissionResult>
@@ -2360,18 +2363,22 @@ const layer = Layer.effect(
           )) {
             return yield* new AdmissionRejected({ message: "The session's next-turn override changed before admission" })
           }
-          // Only a turn makes an undo permanent. A note or a notice of background work leaves redo possible.
-          const beside = input.noReply === true && admittedInfo.sessionID === current.id
+          // Only a turn makes an undo permanent, and only a person's prompt or a subagent's work starts one while it is open.
+          // Anything else is stored beside it: the model reads it with the next prompt, or a redo starts its turn. A parent
+          // that waits for its subagent's answer would never get one.
+          const waits = input.noReply !== true && input.unpause !== true && current.revert !== undefined &&
+            !current.parentID && admittedInfo.sessionID === current.id && nobodyTyped(parts)
+          const beside = waits || (input.noReply === true && admittedInfo.sessionID === current.id)
           if (!beside) yield* revert.cleanup(current)
           if (moved) {
             const survivor = yield* db.select({ data: MessageTable.data }).from(MessageTable)
               .where(and(eq(MessageTable.id, moved), eq(MessageTable.session_id, input.sessionID))).get()
               .pipe(Effect.orDie)
-            if (survivor?.data.role === "user") return { moved } as const
+            if (survivor?.data.role === "user") return { moved, waits } as const
           }
           // Not before: a retry of a note that is stored under another ID stores nothing under this one.
           if (beside) yield* revert.keep(current, admittedInfo.id)
-          const cleared = input.noReply === true ? undefined : yield* clearPromptPause(input, current, admittedInfo)
+          const cleared = input.noReply === true || waits ? undefined : yield* clearPromptPause(input, current, admittedInfo)
           const pauseNotice =
             input.noReply === true &&
             MessageV2.isNotice(message) &&
@@ -2426,7 +2433,8 @@ const layer = Layer.effect(
             yield* sessions.createMessage(receipt.info)
             yield* sessions.updatePart(receipt.part)
           }
-          const held = input.noReply !== true && heldWhilePaused(input) && (yield* hold(input.sessionID, message))
+          // A pause gets it from the redo: an unpause that ran it now would end the undo.
+          const held = input.noReply !== true && !waits && heldWhilePaused(input) && (yield* hold(input.sessionID, message))
           // Written here rather than after the commit, where a wait for the writer left an accepted prompt with no run
           // to show or stop. A new profile, a pause action or a held prompt has already updated the session's time.
           const permission = Object.entries(input.tools ?? {}).map(
@@ -2434,7 +2442,7 @@ const layer = Layer.effect(
           )
           if (permission.length > 0) yield* sessions.setPermission({ sessionID: input.sessionID, permission })
           else if (!profiled && !cleared && !held && !pauseNotice) yield* sessions.touch(input.sessionID)
-          return { message, held, cleared, origin }
+          return { message, held, waits, cleared, origin }
         }).pipe((write) =>
           expectedPause
             ? pauses.mutate(
@@ -2940,6 +2948,35 @@ const layer = Layer.effect(
         (work) => OwnerQuiescence.fork(work, scope, true),
       )
       return queued
+    })
+
+    // Gives what waited beside an undo the turn it asked for, now that a redo has closed the undo. Nobody waits for it.
+    const answerKept = Effect.fn("SessionPrompt.answerKept")(function* (sessionID: SessionID, kept: readonly MessageID[]) {
+      if (!kept.length) return
+      // From here on, so that a Stop right after the redo reaches it.
+      const start = announce(sessionID)
+      yield* Effect.gen(function* () {
+        const asked = yield* live.guard(sessionID, DatabaseTransaction.batch(db, Effect.gen(function* () {
+          const ids: MessageID[] = []
+          for (const messageID of kept) {
+            const message = yield* MessageV2.get({ sessionID, messageID }).pipe(
+              Effect.provideService(Database.Service, database), Effect.option)
+            if (Option.isNone(message) || message.value.info.role !== "user" || message.value.info.noReply === true) continue
+            // A paused session answers it after the unpause, like any other prompt that came meanwhile.
+            if (!(yield* hold(sessionID, message.value))) ids.push(messageID)
+          }
+          return ids
+        })))
+        if (!asked.length) return
+        // Asked when the run it may join ends: that one can have read the history for the last time.
+        yield* drive(sessionID, undefined, () => asked.some((id) => unread(sessionID, id)()), false, start, asked)
+      }).pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("input kept beside an undo not answered", { "session.id": sessionID, cause: Cause.pretty(cause) })),
+        Effect.ensuring(leaveStart(start)),
+        (work) => OwnerQuiescence.fork(work, scope, false, true),
+        OwnerQuiescence.subject(sessionID),
+      )
     })
 
     // Prompts an unpause let through, announced when the loop that answers them reaches its next model call.
@@ -4766,11 +4803,13 @@ const layer = Layer.effect(
       input: PromptInput,
       messageID: MessageID,
       admission: Deferred.Deferred<void, AdmissionError>,
+      waits = false,
     ) {
       const session = yield* sessions.requireExecutionHome(input.sessionID)
       yield* MessageHistoryState.assertWritable(session)
       // A note stands beside an open undo, so the copy that a compaction stored is its answer. Only a turn would end the undo.
-      if (session.revert && input.noReply !== true) return undefined
+      const beside = input.noReply === true || (waits && session.revert !== undefined)
+      if (session.revert && !beside) return undefined
       for (let current = messageID; ; ) {
         yield* rejectReceiptOverwrite(current)
         const message = yield* MessageV2.get({ sessionID: input.sessionID, messageID: current }).pipe(
@@ -4788,7 +4827,7 @@ const layer = Layer.effect(
           yield* Deferred.succeed(admission, undefined)
           return answered.value
         }
-        if (input.noReply || message.info.noReply) {
+        if (beside || message.info.noReply) {
           yield* Deferred.succeed(admission, undefined)
           return message
         }
@@ -4867,13 +4906,13 @@ const layer = Layer.effect(
         )
         if (input.unpause === true) yield* letGoOn(input.sessionID)
         if (result.moved !== undefined) {
-          const retried = yield* retryMoved(input, result.moved, admission)
+          const retried = yield* retryMoved(input, result.moved, admission, result.waits)
           if (retried) return retried
           continue
         }
-        const { message, held, cleared, origin } = result
-        if (!held) announceArrival(message, input.noReply === true)
-        if (input.noReply === true || held) {
+        const { message, held, waits, cleared, origin } = result
+        if (!held && !waits) announceArrival(message, input.noReply === true)
+        if (input.noReply === true || held || waits) {
           yield* Deferred.succeed(admission, undefined)
           return message
         }
@@ -5157,6 +5196,15 @@ const layer = Layer.effect(
       }
     })
 
+    // Whether all that asks for a turn beside an open undo is input nobody typed.
+    const keptOnly = Effect.fnUntraced(function* (sessionID: SessionID, kept: readonly MessageID[] = []) {
+      const history = yield* MessageV2.filterCompactedEffect(sessionID).pipe(
+        Effect.provideService(Database.Service, database), Effect.orDie)
+      const asking = MessageV2.unread(history).filter(({ info }) =>
+        kept.includes(info.id) && info.role === "user" && info.noReply !== true)
+      return asking.length > 0 && asking.every(({ parts }) => nobodyTyped(parts))
+    })
+
     // A redo puts files back as they were at the undo, so work that can change some ends the undo first.
     const endUndo = Effect.fn("SessionPrompt.endUndo")((sessionID: SessionID) =>
       live
@@ -5260,8 +5308,12 @@ const layer = Layer.effect(
         yield* FileWork.over(sessionID)
         const session = yield* sessions.requireExecutionHome(sessionID)
         // A turn can begin without a prompt of its own, such as one that only reads stored notes.
-        if (session.revert)
+        if (session.revert) {
+          // It came while the undo was still at work, which has stored it beside itself since. A redo gives it its turn.
+          if (!takesUp && !session.parentID && !requested.has(sessionID) && (yield* keptOnly(sessionID, session.revert.kept)))
+            return yield* lastAssistant(sessionID)
           yield* endUndo(sessionID).pipe(Effect.catchIf((error) => error instanceof MessageHistoryState.Error, Effect.die))
+        }
         yield* inheritPause(session)
         const previousIdle = AutoSwitch.begin(sessionID)
         let declinedReturn = false
@@ -7590,6 +7642,7 @@ const layer = Layer.effect(
       unqueue: (input) => withWritableHistory(input.sessionID, unqueue(input)),
       sendNow: (sessionID, messageID) =>
         announced(sessionID, (start) => withWritableHistory(sessionID, sendNow(start, sessionID, messageID))),
+      answerKept,
       pause: (input) => withWritableHistory(input.sessionID, pause(input)),
       unpause: (input) => withWritableHistory(input.sessionID, unpause(input)),
       resubmitParkedChild,

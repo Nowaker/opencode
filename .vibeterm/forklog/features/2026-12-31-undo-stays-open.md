@@ -1,0 +1,59 @@
+# Input nobody typed leaves an open undo open
+
+## Identity
+
+- Status: active
+- Integration branch: `dev-nowaker`
+- Development branch: `undo-stays-open`, cut from `after-build-eight` at `9d5eb6ba8c`
+- Builds on: `91953a8644` (a message with `noReply` leaves an undo open)
+- Upstream: none, needs the user's word
+
+## Release note
+
+- A background command, a subagent or another session that reports while an undo is open no longer destroys the undone messages. The report waits below the revert card. After `/redo` it starts its turn; otherwise the model reads it with your next prompt.
+
+## Original request
+
+Assigned by the forks coordinator (`ses_d63d4bd4cffe1wuhnRs1HsBQAu`, 2026-12-31 03:01Z), passed on by `ses_d3d971d77ffekk3cBD4hM9NFR2`, which owns Vibeterm's half:
+
+> A BACKGROUND COMMAND THAT ENDS WHILE AN UNDO IS OPEN DESTROYS THE UNDO. Seen twice by ses_d922831f2ffe in a real tab, on the installed vt-1797 and on vt-2390: plain /undo leaves a running command alone, as documented; when it ends, the vibeterm_bash_exit notice starts a turn, the model gets the output, and the undone messages are deleted for good, so /redo is gone. The person didn't ask for that turn. WANTED: while a session has an open revert, a notice nobody typed (command end, monitor line, subagent report, watch, held-target and the like) starts no turn; it waits in the inbox and goes along with the person's next prompt, or is delivered after /redo has closed the revert. A person's own prompt goes through as today.
+
+## Rationale and constraints
+
+- Stored, not refused. The request asked for a refusal that the inbox answers by keeping the message. Results of the `task` tool and OMO's prompts have no inbox and would be lost, and between the inbox's check and the admission an undo can still open. A message stored beside the undo is safe in all of them, and no sender has to change.
+- Such a message has `noReply: false` and stands in `session.revert.kept`. That pair is the durable mark: a turn was asked for and has not begun. A redo gives it the turn, a person's prompt takes it along, "Apply revert" starts none, as documented.
+- A mark has to prove that nobody typed the input (`nobodyTyped`). An unmarked prompt is a person's: `opencode run`, an editor over ACP and the web app send no `unpause`. A person's answers and Portal's prompts are marked too, as `human` in the list of deliveries, and end the undo. It differs from `senderOf`, which keeps a person's words out of a summary: a finish notice of a detached run names no session and is unknown there, and here it came without anybody at the keyboard.
+- Not in a session with a parent. Whoever continues a subagent waits for its answer, and one that is only stored would leave the parent waiting.
+- A paused session does not hold such a message at once: an unpause would run it and end the undo. The redo hands it to the pause.
+- Until the files are back the session has no undo, so input that comes then asks for a run like any other. The run waits for the undo, which has noted the input in `kept` by the time it is stored. If nothing but such input asks for a turn, the run ends there (`keptOnly`). A lifted pause, a send-now and a subagent's session end the undo as before.
+- An automatic compaction (`auto: true`, as OMO sends it) settles the undo like `/compact`, so it is refused with 409 and `resource: "session.revert"`. Without `auto` it counts as a person's.
+
+## Changes
+
+| Commit | Workday | Change | Stable seam |
+|---|---|---|---|
+| `ec3149d90b` | 2026-12-31 | see the release note | `nobodyTyped` in `packages/opencode/src/session/sender.ts`; `waits` in `createUserMessage`, `admit` and `retryMoved`, and `answerKept`, in `prompt.ts`; `closed` of `unrevert` and `keep` in `revert.ts`; `unrevert` and `summarize` in `handlers/session.ts`; "input nobody typed while an undo is open" in `prompt.test.ts` |
+| the commit that adds this row | 2026-12-31 | after the review: input that arrives while the undo is still putting files back leaves it open too; `vibeterm carry-on` counts as a machine | `keptOnly` and the start of `runLoop` in `prompt.ts`; `packages/tui/src/util/content-class/deliveries.ts`, again the byte copy; "... while the undo is still at work ..." in `prompt.test.ts` |
+
+## Verification
+
+- `prompt.test.ts`, the cases of this change and of `91953a8644`: 35 pass, three times. With the rule switched off 10 of them fail, and both new cases in `httpapi-session.test.ts`. The case of a note that starts no turn after a redo fails when notes are not left out.
+- In a real tab on the desktop, from source against a scripted model server (2026-12-31). While the undo was open, a delivered `vibeterm_bash_exit` notice and the result of the engine's own background subagent came in:
+  - `/undo`, then `/redo`: no turn before the redo; the undone messages came back, and one turn read them and both reports.
+  - `/undo`, then a typed prompt: one turn read both reports and the prompt, not the undone messages.
+  - `/undo`, `/pause`, both reports, `/unpause`: no turn and the undo still open; `/redo` then started the turn.
+  - `/undo-files`, then `/redo`: the file the undone turn wrote was back as well.
+  - On `9d5eb6ba8c`, without the change, the notice started a turn at once, the undone messages were gone, and `/redo` did nothing.
+- Complete GitHub run on `ec3149d90b`, nothing red beyond the 31 known files: https://github.com/Nowaker/opencode/actions/runs/52892583266
+- The cases for an undo still at work and for carry-on fail on `ec3149d90b` and pass three times with the repair; a person's prompt in the same moment ends the undo with and without it.
+- `revert-compact.test.ts` 81, `task.test.ts` 24 and `test/background` 43 pass whole.
+
+## Next step
+
+- The revert card says how many messages wait below it. Asked for by the forks coordinator (2026-12-31 03:19Z). Not built: today the messages are shown below the card without a count.
+
+## Current maintenance notes
+
+- A new way to store input goes through `createUserMessage`, or it has to ask `nobodyTyped` itself.
+- Known limits: a machine's message with a file attached counts as a person's, and a person who quotes OMO's marker in `opencode run`, an editor or the web app counts as a machine and gets no answer until the next prompt. A caller that goes away between the end of a redo and `answerKept` leaves the message for the next prompt. The web app's redo doesn't know `kept`.
+- Also: an unpause of a session whose turn a pause had cut still ends an open undo, whoever sends it. If OpenCode is killed between the end of a redo and the turn it starts, the message stays stored and is read with the next prompt.

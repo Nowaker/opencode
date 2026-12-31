@@ -63,6 +63,7 @@ import {
   NextTurnUnsupported,
   notFound,
   PermissionNotFoundError,
+  ConflictError,
   PromptAdmissionError,
   PromptNotQueuedError,
   sendNowRefused,
@@ -527,7 +528,13 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       params: { sessionID: SessionID }
       payload: typeof SummarizePayload.Type
     }) {
-      yield* requireSession(ctx.params.sessionID)
+      // Settling the undo deletes its messages for good, which only a person may ask for. Refused before the session shows
+      // as busy, for the reason below.
+      if ((yield* requireSession(ctx.params.sessionID)).revert && ctx.payload.auto === true)
+        return yield* new ConflictError({
+          message: "An undo is open in this session, and an automatic compaction would make it permanent",
+          resource: "session.revert",
+        })
       const cut = ctx.payload.cut && { sessionID: ctx.params.sessionID, ...ctx.payload.cut }
       // Refused before the session shows as busy: plugins take the idle status behind it for the end of a turn.
       // Cleanup deletes a pending revert's messages for good, so a cut that will be refused is refused before it.
@@ -687,7 +694,12 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
 
     const unrevert = Effect.fn("SessionHttpApi.unrevert")(function* (ctx: { params: { sessionID: SessionID } }) {
       yield* requireSession(ctx.params.sessionID)
-      return yield* revertSvc.unrevert(ctx.params).pipe(SessionError.mapBusy, SessionError.mapProtectedHistory)
+      const kept: MessageID[] = []
+      const redone = yield* revertSvc
+        .unrevert(ctx.params, (ids) => kept.push(...ids))
+        .pipe(SessionError.mapBusy, SessionError.mapProtectedHistory)
+      yield* promptSvc.answerKept(ctx.params.sessionID, kept)
+      return redone
     })
 
     const permissionRespond = Effect.fn("SessionHttpApi.permissionRespond")(function* (ctx: {

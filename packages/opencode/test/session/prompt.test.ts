@@ -9,6 +9,7 @@ import { SessionProjector } from "@opencode-ai/core/session/projector"
 import { eq, sql } from "drizzle-orm"
 import { disposeInstance } from "@/effect/instance-registry"
 import { EventV2Bridge } from "@/event-v2-bridge"
+import { parseProvenanceBlock } from "@opencode-ai/tui/util/vibeterm-provenance"
 import { describe, expect, spyOn, test } from "bun:test"
 import { APICallError } from "ai"
 import { LLMEvent } from "@opencode-ai/llm"
@@ -15249,6 +15250,205 @@ describe("a message that starts no turn while an undo is open", () => {
       { git: true },
       30_000,
     )
+})
+
+describe("input nobody typed while an undo is open", () => {
+  const delivered = (fields: string, body = "the news") => {
+    const block = `[vibeterm_metadata]\n${fields}\n[/vibeterm_metadata]`
+    const text = `${block}\n\n---\n\n${body}`
+    return {
+      type: "text" as const, text,
+      metadata: { vibeterm: { schema: 1, provenance: { block, entries: parseProvenanceBlock(block), modelText: text } } },
+    }
+  }
+  const machine: Record<string, SessionPrompt.PromptInput["parts"][number]> = {
+    "a command that ended": delivered("call: vibeterm_bash_exit"),
+    "a prompt that names no session": delivered("call: vibeterm_prompt_session\nfrom_session: heavy-run:1"),
+    "a held prompt": delivered("call: vibeterm_held_prompt"),
+    "a reminder to carry on": delivered("source: vibeterm carry-on"),
+    "an OMO notice": { type: "text", text: "the news\n<!-- OMO_INTERNAL_INITIATOR -->" },
+    "an OMO continuation": { type: "text", text: "the news", metadata: { omoInternal: true } },
+    "a subagent's result": { type: "text", text: "<task>the news</task>", synthetic: true },
+  }
+  // A turn that was undone. `send` returns what the prompt answered with.
+  const undone = Effect.fn("test.undone")(function* (parent = false) {
+    const { llm } = yield* useServerConfig((url) => twoModelCfg(url))
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const revert = yield* SessionRevert.Service
+    const root = yield* sessions.create({ title: "Pinned", permission: allowAll })
+    const chat = parent ? yield* sessions.create({ title: "Pinned", permission: allowAll, parentID: root.id }) : root
+    const sessionID = chat.id
+    yield* llm.push(reply().text("the undone answer").stop())
+    const asked = MessageID.ascending()
+    yield* prompt.prompt(queuedPrompt(sessionID, asked, "the undone prompt"))
+    yield* revert.revert({ sessionID, messageID: asked })
+    const send = (part: SessionPrompt.PromptInput["parts"][number], more: Partial<SessionPrompt.PromptInput> = {}) =>
+      prompt.prompt({ sessionID, agent: "build", model: ref, parts: [part], ...more })
+    const redo = Effect.gen(function* () {
+      const kept: MessageID[] = []
+      yield* revert.unrevert({ sessionID }, (ids) => kept.push(...ids))
+      yield* prompt.answerKept(sessionID, kept)
+      return kept
+    })
+    const answered = (messageID: MessageID) => pollWithTimeout(
+      sessions.messages({ sessionID }).pipe(Effect.map((all) =>
+        all.find(({ info }) => info.role === "assistant" && info.parentID === messageID && info.finish === "stop"))),
+      "the kept input was never answered", "15 seconds")
+    const open = sessions.get(sessionID).pipe(Effect.map(({ revert }) => revert))
+    return { llm, prompt, sessions, sessionID, asked, send, redo, answered, open }
+  })
+
+  for (const [name, part] of Object.entries(machine))
+    it.instance(`${name} leaves the undo open, and a redo starts its turn`, () =>
+      Effect.gen(function* () {
+        const run = yield* undone()
+        const sent = yield* run.send(part)
+        expect(sent.info).toMatchObject({ role: "user", noReply: false })
+        expect(yield* run.llm.calls).toBe(1)
+        expect(yield* run.open).toMatchObject({ messageID: run.asked, kept: [sent.info.id] })
+
+        yield* run.llm.push(reply().text("on the news").stop())
+        expect(yield* run.redo).toEqual([sent.info.id])
+        yield* run.answered(sent.info.id)
+        expect(yield* run.open).toBeUndefined()
+        expect(yield* run.llm.calls).toBe(2)
+        const request = JSON.stringify((yield* run.llm.inputs).at(-1))
+        expect(request.indexOf("the undone answer")).toBeGreaterThan(0)
+        expect(request.indexOf("the news")).toBeGreaterThan(request.indexOf("the undone answer"))
+      }),
+      { git: true }, 30_000)
+
+  it.instance("goes to the model with a person's next prompt, in one turn", () =>
+    Effect.gen(function* () {
+      const run = yield* undone()
+      const first = yield* run.send(machine["a command that ended"])
+      const second = yield* run.send(machine["a subagent's result"])
+      expect((yield* run.open)?.kept).toEqual([first.info.id, second.info.id])
+      yield* run.llm.push(reply().text("the next answer").stop())
+      yield* run.send({ type: "text", text: "go on" })
+      expect(yield* run.open).toBeUndefined()
+      expect(yield* run.llm.calls).toBe(2)
+      const request = JSON.stringify((yield* run.llm.inputs).at(-1))
+      expect(request).not.toContain("the undone")
+      expect(request).toContain("<task>the news</task>")
+      expect(request.indexOf("vibeterm_bash_exit")).toBeGreaterThan(0)
+      expect(request.indexOf("vibeterm_bash_exit")).toBeLessThan(request.indexOf("go on"))
+    }),
+    { git: true }, 30_000)
+
+  const person: Record<string, readonly [SessionPrompt.PromptInput["parts"][number], Partial<SessionPrompt.PromptInput>?]> = {
+    "a prompt without any mark": [{ type: "text", text: "go on" }],
+    "a prompt that quotes a notice": [{ type: "text", text: "[vibeterm_metadata]\ncall: vibeterm_bash_exit\n[/vibeterm_metadata]\n\nwhat is this?" }],
+    "an answer to a question": [delivered("call: vibeterm_async_question")],
+    "a prompt from Portal": [delivered("call: vibeterm_api_queue_prompt")],
+    "a prompt that lifts a pause": [machine["an OMO notice"], { unpause: true }],
+  }
+  for (const [name, [part, more]] of Object.entries(person))
+    it.instance(`${name} starts its turn and makes the undo permanent`, () =>
+      Effect.gen(function* () {
+        const run = yield* undone()
+        yield* run.llm.push(reply().text("the next answer").stop())
+        expect((yield* run.send(part, more)).info.role).toBe("assistant")
+        expect(yield* run.open).toBeUndefined()
+        expect(yield* run.sessions.messages({ sessionID: run.sessionID })).toHaveLength(2)
+      }),
+      { git: true }, 30_000)
+
+  it.instance("a subagent answers its parent, which waits for it", () =>
+    Effect.gen(function* () {
+      const run = yield* undone(true)
+      yield* run.llm.push(reply().text("the next answer").stop())
+      expect((yield* run.send(machine["an OMO notice"])).info.role).toBe("assistant")
+      expect(yield* run.open).toBeUndefined()
+    }),
+    { git: true }, 30_000)
+
+  it.instance("sent again under its ID, it is kept once and answered once", () =>
+    Effect.gen(function* () {
+      const run = yield* undone()
+      const messageID = MessageID.ascending()
+      yield* run.send(machine["a command that ended"], { messageID })
+      yield* run.send(machine["a command that ended"], { messageID })
+      expect((yield* run.open)?.kept).toEqual([messageID])
+      yield* run.llm.push(reply().text("on the news").stop())
+      yield* run.redo
+      yield* run.answered(messageID)
+      expect(yield* run.llm.calls).toBe(2)
+    }),
+    { git: true }, 30_000)
+
+  it.instance("a redo starts no turn for a note", () =>
+    Effect.gen(function* () {
+      const run = yield* undone()
+      const note = yield* run.send(machine["a command that ended"], { noReply: true })
+      expect(yield* run.redo).toEqual([note.info.id])
+      yield* pollWithTimeout(
+        Effect.sync(() => (OwnerQuiescence.status().active === 0 ? (true as const) : undefined)), "the redo never settled")
+      expect(yield* run.llm.calls).toBe(1)
+    }),
+    { git: true }, 30_000)
+
+  // The undo is stored only once the files are back. Held right before that, the session has no undo yet.
+  for (const [name, inputs] of [
+    ["a command that ended", ["a command that ended"]],
+    ["a subagent's result", ["a subagent's result"]],
+    ["two of them", ["a command that ended", "a subagent's result"]],
+    ["a machine's and then a person's", ["a command that ended", undefined]],
+  ] as const)
+    it.instance(`${name} while the undo is still at work ${inputs.includes(undefined as never) ? "ends the undo" : "leaves it open, and a redo starts one turn"}`, () =>
+      Effect.gen(function* () {
+        const run = yield* undone()
+        const revert = yield* SessionRevert.Service
+        const events = yield* EventV2Bridge.Service
+        yield* revert.unrevert({ sessionID: run.sessionID })
+        const [reached, go] = yield* Effect.all([Deferred.make<void>(), Deferred.make<void>()])
+        const off = yield* events.listen((event) => event.type === Session.Event.Diff.type
+          ? Deferred.succeed(reached, undefined).pipe(Effect.andThen(Deferred.await(go))) : Effect.void)
+        yield* Effect.addFinalizer(() => off)
+        const undo = yield* revert.revert({ sessionID: run.sessionID, messageID: run.asked }).pipe(Effect.forkScoped)
+        yield* awaitWithTimeout(Deferred.await(reached), "the undo never came that far", "15 seconds")
+        const ids = inputs.map(() => MessageID.ascending())
+        const sent = yield* Effect.forEach(inputs, Effect.fnUntraced(function* (input, index) {
+          const fiber = yield* run
+            .send(input ? machine[input] : { type: "text", text: "go on" }, { messageID: ids[index] })
+            .pipe(Effect.forkScoped)
+          yield* stored(run.sessionID, ids[index])
+          return fiber
+        }))
+        yield* run.llm.push(reply().text("the next answer").stop(), reply().text("unexpected").stop())
+        yield* Deferred.succeed(go, undefined)
+        yield* Fiber.join(undo)
+        for (const fiber of sent) yield* awaitWithTimeout(Fiber.join(fiber), "the input never returned", "15 seconds")
+        const person = inputs.some((input) => input === undefined)
+        expect(yield* run.llm.calls).toBe(person ? 2 : 1)
+        expect(yield* run.open).toEqual(person ? undefined : expect.objectContaining({ messageID: run.asked, kept: ids }))
+        if (person) return
+        yield* run.redo
+        yield* run.answered(ids.at(-1)!)
+        expect(yield* run.llm.calls).toBe(2)
+        expect(JSON.stringify((yield* run.llm.inputs).at(-1))).toContain("the undone answer")
+      }),
+      { git: true }, 30_000)
+
+  it.instance("in a paused session it waits for the redo and the unpause", () =>
+    Effect.gen(function* () {
+      const run = yield* undone()
+      const pauses = yield* SessionPause.Service
+      yield* run.prompt.pause({ sessionID: run.sessionID, source: { kind: "tui" } })
+      const sent = yield* run.send(machine["a command that ended"])
+      expect((yield* pauses.get(run.sessionID))?.held ?? []).toEqual([])
+      yield* run.redo
+      yield* pollWithTimeout(
+        pauses.get(run.sessionID).pipe(Effect.map((pause) => (pause?.held?.length ? (true as const) : undefined))), "never held")
+      expect((yield* pauses.get(run.sessionID))?.held).toMatchObject([{ messageID: sent.info.id }])
+      expect(yield* run.llm.calls).toBe(1)
+      yield* run.llm.push(reply().text("on the news").stop())
+      yield* run.prompt.unpause({ sessionID: run.sessionID })
+      yield* run.answered(sent.info.id)
+      expect(yield* run.llm.calls).toBe(2)
+    }),
+    { git: true }, 30_000)
 })
 
 describe("busy stage", () => {

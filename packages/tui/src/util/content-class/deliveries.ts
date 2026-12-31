@@ -122,6 +122,8 @@ export const VT_DELIVERIES: Readonly<Record<string, VtDelivery>> = {
   "vibeterm lost unpause": { tag: "vt-lost-unpause" },
   "vibeterm session priority": { tag: "vt-priority" },
   "meridian-exhausted": { tag: "vt-meridian-resume" },
+  /* What failed on the way to a model, for the session that owns such errors (`../carry-on/reports.ts`). */
+  "vibeterm carry-on": { tag: "vt-carry-on" },
   "ai-access": { tag: "vt-ai-access" },
   "vibeterm-unstucker": { tag: "vt-unstucker" },
   "anthropic-hallucinated-tool-calls-guard": { tag: "vt-tool-call-guard" },

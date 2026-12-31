@@ -54,7 +54,11 @@ export interface Interface {
   readonly revert: (
     input: RevertInput,
   ) => Effect.Effect<Session.Info, Session.BusyError | UndoRefused | MessageHistoryState.Error>
-  readonly unrevert: (input: { sessionID: SessionID }) => Effect.Effect<Session.Info, Session.BusyError | MessageHistoryState.Error>
+  readonly unrevert: (
+    input: { sessionID: SessionID },
+    /** Told what was stored beside the undo, once the undo is gone. Not told when it stays open. */
+    closed?: (kept: readonly MessageID[]) => void,
+  ) => Effect.Effect<Session.Info, Session.BusyError | MessageHistoryState.Error>
   readonly apply: (input: { sessionID: SessionID }) => Effect.Effect<Session.Info, Session.BusyError | MessageHistoryState.Error>
   readonly cleanup: (session: Session.Info) => Effect.Effect<void, MessageHistoryState.Error>
   /** `cleanup` of the session as it is stored, in a transaction of its own, so that no message stored meanwhile is lost. */
@@ -63,7 +67,10 @@ export interface Interface {
     /** Asked once an undo or a redo that is still at work is over and nobody else writes. When it holds, the revert stays open. */
     unless?: () => boolean,
   ) => Effect.Effect<void, MessageHistoryState.Error>
-  /** Lets a pending revert stand beside a message about to be stored that starts no turn. The revert does not take it. */
+  /**
+   * Lets a pending revert stand beside a message about to be stored that starts no turn now. The revert does not take it.
+   * One without `noReply` asked for a turn, which a redo gives it (`SessionPrompt.answerKept`).
+   */
   readonly keep: (session: Session.Info, messageID: MessageID) => Effect.Effect<void>
 }
 
@@ -270,7 +277,8 @@ const layer = Layer.effect(
         open?.messageID !== session.revert?.messageID ||
         open?.partID !== session.revert?.partID ||
         open?.snapshot !== session.revert?.snapshot ||
-        (yield* stored).some(({ info }) => info.role === "assistant" || info.noReply !== true)
+        (yield* stored).some(({ info }) =>
+          info.role === "assistant" || (info.noReply !== true && !open?.kept?.includes(info.id)))
       )
         return yield* refuse(
           input.sessionID,
@@ -366,7 +374,10 @@ const layer = Layer.effect(
       yield* report(sessionID, [...lines, ...(notice ? [notice] : [])].join("\n"))
     })
 
-    const unrevert = Effect.fn("SessionRevert.unrevert")(function* (input: { sessionID: SessionID }) {
+    const unrevert = Effect.fn("SessionRevert.unrevert")(function* (
+      input: { sessionID: SessionID },
+      closed?: (kept: readonly MessageID[]) => void,
+    ) {
       yield* Effect.logInfo("unreverting", { sessionID: input.sessionID })
       yield* FileWork.hold(input.sessionID)
       yield* state.assertNotBusy(input.sessionID)
@@ -395,7 +406,15 @@ const layer = Layer.effect(
         yield* reportFiles(input.sessionID, "Redo", result)
         if (result.unfinished === "open") return yield* stays
       }
-      yield* sessions.clearRevert(input.sessionID)
+      // Read with the write: a message stored beside the undo until now is one of them, and a later one finds no undo.
+      const kept = yield* inTransaction(
+        input.sessionID,
+        sessions.get(input.sessionID).pipe(
+          Effect.orDie,
+          Effect.flatMap(({ revert }) => sessions.clearRevert(input.sessionID).pipe(Effect.as(revert?.kept ?? []))),
+        ),
+      )
+      closed?.(kept)
       return yield* sessions.get(input.sessionID).pipe(Effect.orDie)
     })
 
@@ -457,7 +476,8 @@ const layer = Layer.effect(
     })
 
     const keep: Interface["keep"] = Effect.fn("SessionRevert.keep")(function* (session, messageID) {
-      if (!session.revert) return
+      // Sent again under its ID, it is stored again and noted once.
+      if (!session.revert || session.revert.kept?.includes(messageID)) return
       yield* sessions.setRevert({
         sessionID: session.id,
         revert: { ...session.revert, kept: [...(session.revert.kept ?? []), messageID] },
@@ -485,7 +505,7 @@ const layer = Layer.effect(
 
     return Service.of({
       revert: (input) => withWritableHistory(input.sessionID, Effect.scoped(revert(input))),
-      unrevert: (input) => withWritableHistory(input.sessionID, Effect.scoped(unrevert(input))),
+      unrevert: (input, closed) => withWritableHistory(input.sessionID, Effect.scoped(unrevert(input, closed))),
       apply: (input) => withWritableHistory(input.sessionID, apply(input)),
       cleanup: (session) => withWritableHistory(session.id, cleanup(session)),
       settle: (sessionID, unless) => withWritableHistory(sessionID, settle(sessionID, unless)),
