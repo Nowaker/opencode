@@ -28,7 +28,7 @@ Damian, passed on by the forks coordinator `ses_d63d4bd4cffe1wuhnRs1HsBQAu`:
 - The hook comes after opencode's own retries and before the error is stored or published, so OMO's fallback, finish notices and waiting parents never see a failure that is being retried.
 - A wait is a session pause with the source client `step_failed` and an optional `resumeAt`. The engine that owns the session has one timer for it. A waiting subagent reads its pause every five seconds, any other paused one every two.
 - A step that called a tool is kept and the turn goes on from its results. Any other failed step is dropped and asked again.
-- A Stop ends the wait and its turn. Any other pause takes the wait over, which then no longer ends by itself. A prompt that does not unpause is held whatever model it names.
+- A Stop ends the wait and its turn. Prompts held in the wait stay held, in a pause of whoever stopped (`afterWait`) that has nothing else of the wait; an unpause answers them. Any other pause takes the wait over, which then no longer ends by itself. A prompt that does not unpause is held whatever model it names.
 - The step of a waited-out input is sent once per try (`waitedOut`): the five quick retries would have made six requests of each. After an engine restart one round of them can come again.
 - At most four reroutes in a row, and none for a turn an automatic switch moved.
 - `error.recovery` is Meridian's field. The SDKs read a stream's error by a fixed list of fields, so both patches name it.
@@ -43,6 +43,9 @@ Damian, passed on by the forks coordinator `ses_d63d4bd4cffe1wuhnRs1HsBQAu`:
 - A failure on the other provider after an automatic switch goes back to the session's own provider first. The plugin is asked only when the step fails there as well, or for an error no retry would help with. Its wait then stands: no switch, no way home and no second request to prove a refusal (`waitsOut`).
 - The announced start of an unpause (`Starting.lifting`) means nothing to a Stop until its pause is gone, because the Stop ends the turn that rests there. After that it is a start like any other; only one that ended a wait keeps the Stop that came before.
 - Right before a wait's time ends it, the plugin is asked whether to put that off (`experimental.session.step.retry`). opencode-tools does so while the session is being moved to another machine, which opencode cannot see. A plugin that breaks or hangs puts nothing off, or a wait could last for good. Once its 15 seconds are over it does not hold the owner either, so the process can still be sealed for a move or a replacement.
+- The guarantee for an undo starts once a run has seen it: when an undo and a redo are both over before the resume looks, the input is sent after all.
+- Known: when an engine dies between storing a subagent's wait and storing `stoppedAt`, the parent is not told the result. Other parks have the same gap.
+- Changed without the plugin too: a refusal of Meridian's with `recovery.kind: retry` and a `retry_at` more than 30 seconds away gets no quick retries. Without the plugin, or with `carryOn.enabled: false` in opencode-tools, the turn then ends with that error at once, so opencode-tools must have the plugin on every machine before this build. Also, Sisyphus on a stored GPT model goes back to Claude, even when the prompt names that same model with another effort.
 - Rejected: ending the turn after six hours. A subagent's parent would take the failure for its answer.
 
 ## Changes
@@ -78,6 +81,7 @@ Damian, passed on by the forks coordinator `ses_d63d4bd4cffe1wuhnRs1HsBQAu`:
 | `aed9232d10` | 2026-12-31 | An undo left open outlives the resume that found it | `endedWhole`, `dropTakingUp` in `prompt.ts` |
 | `d6088ff4c5` | 2026-12-31 | A plugin can put off a try whose time has come | `postponed` in `step-failure.ts`; `startWait` in `prompt.ts` |
 | `82c929cd9c` | 2026-12-31 | A plugin that never answers about a due try no longer holds the owner | `trigger` in `plugin/index.ts`; test in `trigger.test.ts` |
+| `3a23ba0ba6` | 2026-12-31 | A Stop that ends a wait keeps the prompts held in it | `afterWait` in `pause.ts`; `endWait`, `waitForUnpause` in `prompt.ts` |
 
 ## Verification
 
@@ -89,6 +93,7 @@ Damian, passed on by the forks coordinator `ses_d63d4bd4cffe1wuhnRs1HsBQAu`:
 - On `8ac068a987`, 2026-12-30: the whole suite on [GitHub](https://github.com/Nowaker/opencode/actions/runs/52655321982). The type check of all packages is green. Red are the files that are red on the base `c3d5302847` too, and two known unstable ones: `prompt-origin.test.ts` (60 s after 19 checks, as without the branch) and `auto-switch.test.tsx` (once, green when repeated).
 - On `5b3adb046b`, 2026-12-31: the whole suite on [GitHub](https://github.com/Nowaker/opencode/actions/runs/52970734325), no file red that is not red on `de8c800ac8` too.
 - On `a5c0308fed`, 2026-12-31 on the desktop: types of all packages green, and 15 test files around the change, 947 pass, none fail.
+- On `3a23ba0ba6`, 2026-12-31 on mini: `step-failed` 61, `pause` 308, `parked-child-resubmission` 255 and `trigger` 13 pass, none fail.
 - `bun check` reports `core/src/plugin/internal.ts(105)` with and without the branch; `tsgo`, which the fork uses, does not.
 - Meridian's `error.recovery` was read from a real refusal by opencode-tools only, on 2026-12-29. opencode itself has seen it from test servers alone.
 
@@ -97,7 +102,7 @@ Damian, passed on by the forks coordinator `ses_d63d4bd4cffe1wuhnRs1HsBQAu`:
 - 2026-12-26 `ses_d4efd2e0bffeWG20iHBbwPauwr` - written.
 - 2026-12-30 `ses_d4efd2e0bffeWG20iHBbwPauwr` - tested on the final code.
 - 2026-12-31 `ses_d4efd2e0bffeWG20iHBbwPauwr` - merged onto `after-build-eight`, with the follow-ups of the review.
-- 2026-12-31 `ses_d4efd2e0bffeWG20iHBbwPauwr` - a try can be put off, for the version after that one.
+- 2026-12-31 `ses_d4efd2e0bffeWG20iHBbwPauwr` - a try can be put off, and a Stop keeps held prompts; both go into the same version.
 
 ## Current maintenance notes
 
