@@ -3782,7 +3782,9 @@ const layer = Layer.effect(
         Effect.gen(function* () {
           const session = yield* sessions.requireExecutionHome(input.sessionID)
           if (!stored) return undefined
-          if (claimedRetry(session, stored) || !(yield* reopenRecovered(session, stored)))
+          // One that waits in another engine since this release looked is not what it was asked for.
+          const foreign = session.time.archived === undefined && !waiting.has(input.sessionID) && ParkedChildRecovery.waitsElsewhere(stored)
+          if (foreign || claimedRetry(session, stored) || !(yield* reopenRecovered(session, stored)))
             return yield* new SessionPause.ChangedError({ sessionID: input.sessionID })
           const current = withoutWithdrawn(input.sessionID, stored)
           // A reopened recovery sends its input on the receipt's own route; the TUI's current choice must not retarget it.
@@ -3851,25 +3853,27 @@ const layer = Layer.effect(
      * takes the turn up, the pause holds every prompt, and a Stop here still ends the wait. Answers whether it is so.
      */
     const leaveToWaiter = Effect.fnUntraced(function* (input: Omit<UnpauseInput, "notice">) {
-      const elsewhere = (pause: SessionPause.Info | undefined) => pause?.waiter !== undefined && SessionPause.waitsOutFailure(pause) &&
-        !waiting.has(input.sessionID) && !ParkedChildRecovery.pauseEngineGone(pause.waiter, true)
-      if (!elsewhere(yield* pauses.get(input.sessionID))) return false
+      const observed = yield* pauses.get(input.sessionID)
+      if (!observed || waiting.has(input.sessionID) || !ParkedChildRecovery.waitsElsewhere(observed)) return false
       const selection = input.selection && { ...input.selection, agent: yield* effectivePrimaryAgent(input.selection) }
       return yield* pauses.mutate(input, (pause) => Effect.gen(function* () {
         const session = yield* sessions.requireExecutionHome(input.sessionID)
-        if (!pause || !elsewhere(pause) || session.time.archived !== undefined) return false
+        if (!pause || !SessionPause.samePause(pause, observed) || pause.waiter?.owner !== observed.waiter?.owner) return false
+        if (session.time.archived !== undefined) return false
         // Only a person ends an open undo, and that engine would wait for its end.
         if (session.revert && !SessionPause.byPerson(sourceOf(input.source)) && hasPauseExpectation(input))
           return yield* new SessionPause.ChangedError({ sessionID: input.sessionID })
         yield* revert.cleanup(session)
         const messageID = pause.error?.retryMessageID
-        if (selection && messageID) {
-          const asked = yield* MessageV2.get({ sessionID: input.sessionID, messageID }).pipe(
-            Effect.provideService(Database.Service, database), Effect.option)
-          if (Option.isSome(asked) && asked.value.info.role === "user") yield* applyResumeSelection(asked.value.info, selection, true)
-        }
-        const now = Date.now()
-        if (pause.resumeAt === undefined || pause.resumeAt > now) yield* pauses.write(input.sessionID, { ...pause, resumeAt: now })
+        const asked = messageID ? yield* MessageV2.get({ sessionID: input.sessionID, messageID }).pipe(
+          Effect.provideService(Database.Service, database), Effect.option) : Option.none<SessionV1.WithParts>()
+        if (selection && Option.isSome(asked) && asked.value.info.role === "user")
+          yield* applyResumeSelection(asked.value.info, selection, true)
+        // Without the input when the undo took it along: that engine then answers what else waits. Written again also for a
+        // wait that is due already, so that a try that engine puts off comes now.
+        yield* pauses.write(input.sessionID, {
+          ...pause, ...(pause.error && Option.isNone(asked) && { error: withoutInput(pause.error) }), resumeAt: Date.now(),
+        })
         return true
       }))
     })
@@ -3878,6 +3882,8 @@ const layer = Layer.effect(
     const refuseFinal = (pause: SessionPause.Info | undefined) => pause && ParkedChildRecovery.isFinal(pause)
       ? Effect.fail(new AdmissionRejected({ message: pause.reason ?? "Relaunch the subagent." }))
       : Effect.void
+
+    const withoutInput = ({ retryMessageID: _, ...error }: SessionPause.Refusal): SessionPause.Refusal => error
 
     const leavePromptToWaiter = (sessionID: SessionID) =>
       leaveToWaiter({ sessionID, source: { kind: "api", client: "prompt" } }).pipe(

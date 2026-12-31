@@ -24,6 +24,7 @@ import { LiveEvents } from "../../src/session/live-events"
 import { Plugin } from "../../src/plugin"
 import { SessionPause } from "../../src/session/pause"
 import { SessionPrompt } from "../../src/session/prompt"
+import { SessionRevert } from "../../src/session/revert"
 import { MessageID, SessionID } from "../../src/session/schema"
 import { SessionRunState } from "../../src/session/run-state"
 import { SessionStatus } from "../../src/session/status"
@@ -54,6 +55,7 @@ beforeEach(() => {
   release.ready = Effect.void
   release.look = Effect.void
   guarded.tries = 0
+  change.before = Effect.void
   plugin.decide = () => undefined
   plugin.ready = Effect.void
   plugin.after = Effect.void
@@ -91,6 +93,8 @@ const decidingPlugin = LayerNode.make({
 const release: { ready: Effect.Effect<void>; look: Effect.Effect<void> } = { ready: Effect.void, look: Effect.void }
 // Unpauses that may only end the very pause they name, as a wait's own timer does.
 const guarded: { tries: number } = { tries: 0 }
+// Runs once, right before a pause is next changed: what another engine wrote since this one read it.
+const change: { before: Effect.Effect<void> } = { before: Effect.void }
 const gatedPause = LayerNode.make({
   service: SessionPause.Service,
   layer: Layer.effect(SessionPause.Service, Effect.map(SessionPause.Service, (real) => SessionPause.Service.of({
@@ -100,9 +104,11 @@ const gatedPause = LayerNode.make({
       release.look = Effect.void
       return look
     }).pipe(Effect.andThen(real.get(sessionID))),
-    mutate: (input, change) => Effect.suspend(() => {
+    mutate: (input, f) => Effect.suspend(() => {
       if (input.expectedPauseAt !== undefined) guarded.tries++
-      return real.mutate(input, change)
+      const { before } = change
+      change.before = Effect.void
+      return before.pipe(Effect.andThen(real.mutate(input, f)))
     }),
     inherited: (...args) => Effect.suspend(() => release.ready).pipe(Effect.andThen(real.inherited(...args))),
   }))).pipe(Layer.provide(SessionPause.node.implementation as Layer.Layer<SessionPause.Service>)),
@@ -129,6 +135,7 @@ const summary = Layer.succeed(
 
 const root = LayerNode.group([
   SessionPrompt.node,
+  SessionRevert.node,
   SessionPause.node,
   Session.node,
   SessionProjector.node,
@@ -637,6 +644,42 @@ it.instance("a wait in another engine is made due by an unpause here, and stays 
     for (const prompt of prompts) expect(yield* ctx.prompt.prompt(prompt)).toMatchObject({ info: { id: prompt.messageID } })
     expect((yield* ctx.pauses.get(sessionID))?.held?.map(({ messageID }) => messageID)).toEqual(prompts.map(({ messageID }) => messageID))
     expect(counted.runs).toBe(0)
+    expect(yield* steps(ctx.llm)).toHaveLength(1)
+  }), { git: true }, 30_000)
+
+it.instance("an unpause here does not end a wait that began in another engine since it looked", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const { sessionID } = yield* waitsElsewhere(ctx)
+    const pause = yield* ctx.pauses.get(sessionID)
+    yield* ctx.pauses.write(sessionID, undefined)
+    change.before = ctx.pauses.write(sessionID, pause)
+    expect((yield* ctx.prompt.unpause({ sessionID, source: { kind: "tui" } }).pipe(Effect.exit))._tag).toBe("Failure")
+    expect(yield* ctx.pauses.get(sessionID)).toEqual(pause)
+  }), { git: true }, 30_000)
+
+it.instance("the input of a wait in another engine cannot be undone here", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const { sessionID, input } = yield* waitsElsewhere(ctx)
+    const undo = yield* SessionRevert.Service
+    const refused = yield* undo.revert({ sessionID, messageID: input.messageID }).pipe(Effect.flip)
+    expect(refused).toMatchObject({ _tag: "SessionBusyError" })
+    expect((yield* ctx.sessions.get(sessionID)).revert).toBeUndefined()
+  }), { git: true }, 30_000)
+
+it.instance("a prompt that ends an undo of what a wait in another engine was about leaves that engine only the prompt", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const { sessionID, input } = yield* waitsElsewhere(ctx)
+    // Undone before that engine began to wait.
+    yield* ctx.sessions.setRevert({ sessionID, revert: { messageID: input.messageID }, summary: { additions: 0, deletions: 0, files: 0 } })
+    const next = ask(sessionID, "something else", { unpause: true })
+    yield* ctx.prompt.prompt(next)
+    const pause = yield* ctx.pauses.get(sessionID)
+    expect(pause?.held?.map(({ messageID }) => messageID)).toEqual([next.messageID])
+    expect(pause?.error).toMatchObject({ code: "step_failed" })
+    expect(pause?.error?.retryMessageID).toBeUndefined()
     expect(yield* steps(ctx.llm)).toHaveLength(1)
   }), { git: true }, 30_000)
 

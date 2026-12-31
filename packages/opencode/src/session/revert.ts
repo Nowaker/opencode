@@ -19,6 +19,7 @@ import { Session } from "./session"
 import { MessageV2 } from "./message-v2"
 import { ParkedChildRecovery } from "./parked-child-recovery"
 import { ParkedChildResubmission } from "./parked-child-resubmission"
+import { SessionPause } from "./pause"
 import { SessionID, MessageID, PartID } from "./schema"
 import { SessionRunState } from "./run-state"
 import { SessionSummary } from "./summary"
@@ -141,6 +142,8 @@ const layer = Layer.effect(
       yield* FileWork.hold(input.sessionID)
       yield* state.assertNotBusy(input.sessionID)
       const undone = yield* sessions.get(input.sessionID).pipe(Effect.orDie)
+      // Busy in that engine, which would try an input that is gone.
+      if (ParkedChildRecovery.waitsElsewhere(SessionPause.read(undone.metadata))) return yield* new Session.BusyError({ sessionID: input.sessionID })
       if (undone.revert?.kept?.includes(input.messageID)) {
         // It was stored beside the open undo. Moving the undo up to it would bring the undone turn back, so it and what
         // was stored after it join the undo instead.
