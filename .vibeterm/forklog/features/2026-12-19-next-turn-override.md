@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `next-turn-admission` (engine and TUI), landed through `next-turn-land`
 - First local commit: `5adda46b22`
-- Current local commit(s): `5adda46b22`, `f416177278`, `668590b0fe`, `f30aed97c4`, `801830b4e0`, `27ddabfae0`, `078e45c8ea`, `dc716c2630`, `26ea86eb47`, `05335961a2`, `98a9ff2a69`, `938fb3032c`, `6f8a50aa09`, `1db7f46a42`
+- Current local commit(s): `5adda46b22`, `f416177278`, `668590b0fe`, `f30aed97c4`, `801830b4e0`, `27ddabfae0`, `078e45c8ea`, `dc716c2630`, `26ea86eb47`, `05335961a2`, `98a9ff2a69`, `938fb3032c`, `6f8a50aa09`, `1db7f46a42`, `accd26db1c`
 - Upstream base when introduced: `006d837c50` (`github/v1`)
 - Last checked against upstream: `006d837c50`
 
@@ -53,6 +53,7 @@ It reached the authoring sessions through the fork coordinator [`ses_ef8235798ff
 | `05335961a2`, `938fb3032c` | 2026-12-19 | TUI reads the override only for sessions it shows, checks the capability once per client; no key hint for an unbound `prompt_options` | `createNextTurn.watch`, `engineNextTurn`, `instant/session.ts` `optionsKey` |
 | `98a9ff2a69` | 2026-12-19 | the composer profile reports a pending override (`profile().nextTurn`); `setProfile` leaves it alone | `TuiComposerProfile.nextTurn` |
 | `1db7f46a42` | 2026-12-19 | docs: the Next turn row of the advanced options | `packages/web/src/content/docs/tui.mdx` |
+| `accd26db1c` | 2026-12-23 | the used notice names the agent that ran, and the receipt records the one the input asked for | `NextTurn.receipt` `requested`, `routes/session/next-turn-notice.tsx` |
 
 opencode-tools `master`: `5482e6b3e` owner-socket `POST /next-turn`, `f4137c497` the `session.nextTurn` catalog row behind `?nextTurn=1` (advertised `sessionOptions.nextTurn: 1`, 409 `{error, catalog}`), `478ebe13b` the isolated end-to-end test `tests/cross-provider-switch/next-turn.test.ts`, `dd634df44` a note that a 503 after a write can hide an applied write.
 
@@ -67,6 +68,7 @@ See the [landing session record](../sessions/2026-12-19-next-turn-landing.md).
 - 2026-12-19 [`ses_d71ec0aeeffey7ILFyfdD3I4Q5`](../sessions/2026-12-19-next-turn-override.md) - engine override, owner route, receipt, TUI wiring, isolated end-to-end check through the Vibeterm catalog on hania-arch.
 - 2026-12-19 [`ses_d7330b9d8ffeRL5ZlHL0O4iIuk`](https://portal.vibeterm.hania-arch.ts.nowaker.net/session/ses_d7330b9d8ffeRL5ZlHL0O4iIuk) - TUI row and transcript notices (`27ddabfae0`).; live end-to-end run on vt-949 passed.
 - 2026-12-19 [`ses_d704963e6ffeyPsW2cERRgHmTq`](https://portal.vibeterm.mini.ts.nowaker.net/session/ses_d704963e6ffeyPsW2cERRgHmTq) - [review and landing](../sessions/2026-12-19-next-turn-landing.md); turnless input fix `dc716c2630`.
+- 2026-12-30 [`ses_d68025cadffeGgP6I9MAZi391s`](../sessions/2026-12-30-first-prompt-picks-and-records.md) - branch `notice-agent-ran`. After a compaction stored the prompt again under a new ID, the notice still names the agent picked at admission.
 
 ## Current maintenance notes
 

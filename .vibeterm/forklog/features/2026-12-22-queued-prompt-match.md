@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `queued-prompt-match` (on `dev-nowaker` `f8770e4435`)
 - First local commit: `62c4e2b7df`
-- Current local commit(s): `62c4e2b7df`, `7fa9f3949d`, `f1bd98893f`, `94c963b16d`, `0cf38a5882`, `55f6ca9bcc`, `e5392ba305`, `082ea6fc72`, `2f68903fbc`, `cadcda5fbc`
+- Current local commit(s): `62c4e2b7df`, `7fa9f3949d`, `f1bd98893f`, `94c963b16d`, `0cf38a5882`, `55f6ca9bcc`, `e5392ba305`, `082ea6fc72`, `2f68903fbc`, `cadcda5fbc`, `638f425cdd`
 - Upstream base when introduced: `f5019b302d`
 - Last checked against upstream: `f5019b302d`
 
@@ -56,6 +56,7 @@ User, in [`ses_d63b75b4fffe55RYk6tGVpL6ds`](https://portal.vibeterm.m4max.ts.now
 | `0cf38a5882`, `e5392ba305` | 2026-12-22 | A prompt that waited through a step or a pause stays out of the summary | `queuedPrompts` in `packages/opencode/src/session/compaction.ts` |
 | `2f68903fbc`, `cadcda5fbc` | 2026-12-22 | A run after an unpause keeps what the pause held or left waiting out of the summary | `takingUp`, `endPause`, `dropTakingUp` in `prompt.ts` |
 | `55f6ca9bcc`, `082ea6fc72` | 2026-12-22 | The match rule after a compaction | `takerOf`, `readsMidTurn` in `packages/opencode/src/session/prompt-profile.ts`; `settleContinuation` in `compaction-continuation.ts` |
+| `638f425cdd` | 2026-12-30 | A prompt moved to the same model of another provider names both providers; both sides read the same before | `packages/tui/src/routes/session/index.tsx` |
 
 ## Verification
 
@@ -69,6 +70,7 @@ User, in [`ses_d63b75b4fffe55RYk6tGVpL6ds`](https://portal.vibeterm.m4max.ts.now
 
 - 2026-12-22 `ses_d63b75b4fffe55RYk6tGVpL6ds` - initial build, four reviews. Evidence: the commits above.
 - 2026-12-26 `ses_d63b75b4fffe55RYk6tGVpL6ds` (branch `prompt-after-rejection`) - a prompt sent after a rejected permission was marked "read mid-turn", because the step before had finished on tool calls. A step with `ended` closes the turn, so the prompt started one (`promptReads`). Seen on vt-1398 in a real tab, gone in one from source. In the same tabs on vt-1398: model matching, order, takeover, failed compaction, rejection, find by message ID, `/editor`, retry and Unqueue over an image behave as recorded.
+- 2026-12-30 [`ses_d68025cadffeGgP6I9MAZi391s`](../sessions/2026-12-30-first-prompt-picks-and-records.md) - branch `notice-agent-ran`.
 
 ## Current maintenance notes
 

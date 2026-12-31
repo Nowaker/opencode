@@ -7,7 +7,7 @@
 - Development branch(es): `feat/tui-composer-read` (worktree
   `/home/nowaker/projekty/webapps/opencode-composer-read`)
 - First local commit: `2638af5a71`
-- Current local commit(s): `2638af5a71`
+- Current local commit(s): `2638af5a71`, `0d3fb20e78`
 - Upstream base when introduced: `2406400f0` (upstream `dev`, contains `v1.18.32`)
 - Last checked against upstream: `dfb56f76c7` (upstream `v1`, contains `v1.19.0`)
 
@@ -55,6 +55,7 @@ Spawned by coordinator `ses_f19c07ea0ffe0BXye8vomz4ZzU`:
 | `2638af5a71` | 2026-09-27 | `api.prompt.read()` returns input, parts, mode, generation, revision, readiness, `reason`, session ID; `replace()` accepts `promptParts` and accepts only an exact readback of text and parts | `packages/plugin/src/tui-prompt.ts` `TuiComposerDraft`, `TuiComposerApi`; `packages/tui/src/plugin/prompt-control.ts` `createPromptControl`; `packages/tui/test/prompt-control.test.ts` |
 | `fe286c02ed` | 2026-11-18 | The interactive native composer exposes count-only `observeTyping`; `read().draftID` and `replace({ draftID })` preserve explicitly restored identity, and prompt/slash submit waits for plugin storage of the intent with the exact outgoing message ID. | `packages/plugin/src/tui-prompt.ts`, `packages/tui/src/component/prompt/typing.ts`, `packages/tui/test/component/prompt-typing.test.tsx` |
 | [`830bf1d14d`](https://github.com/Nowaker/opencode/commit/830bf1d14dc5b6459082f54d48d79cdf2ff45437) | 2026-11-19 | Deleting the last text from the native composer records the deletion, then emits `cleared` for that draft. The next edit starts a new UUID. Previously a full-selection Backspace emptied the visible composer but reused the old UUID, making two drafts look like one. This changes count-only telemetry, not prompt history or draft recovery. | `packages/tui/src/component/prompt/typing.ts` (`createComposerTyping().capture`); `packages/tui/test/component/prompt-typing.test.tsx` (full-selection deletion regression) |
+| `0d3fb20e78` | 2026-12-30 | The optional `beforeDispatch` tells a plugin of a shell command, and of what goes out again under the same message ID after an unarchive, and hands over the text. When it fails, nothing is sent and the text stays | `packages/plugin/src/tui-prompt.ts`, `component/prompt/index.tsx`, `component/prompt/typing.ts` |
 
 ## Verification
 
@@ -92,6 +93,8 @@ Spawned by coordinator `ses_f19c07ea0ffe0BXye8vomz4ZzU`:
 - 2026-10-11 [`ses_ed5f9f826ffeno6fI51rL96d5Q`](../sessions/2026-10-11-upstream-v1-19.md) -
   rebased unchanged onto upstream `v1` `dfb56f76c7` (`v1.19.0`).
   Evidence: patch-identical in `git range-diff`; that session's gates.
+
+- 2026-12-30 [`ses_d68025cadffeGgP6I9MAZi391s`](../sessions/2026-12-30-first-prompt-picks-and-records.md) - branch `record-every-send`. Its other half is in opencode-tools (`5c6f865a40`); either one alone changes nothing.
 
 ## Current maintenance notes
 
