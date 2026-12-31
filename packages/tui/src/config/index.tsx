@@ -284,22 +284,24 @@ const footerElement = (description: string) =>
   Schema.optional(FooterValue).annotate({ description: `${description} Value: ${footerValueHelp}` })
 
 export const Footer = Schema.Struct({
-  agent: footerElement("The agent that ran a turn, in assistant footers. Applies to: assistant. Default: all."),
+  agent: footerElement(
+    "The agent a message ran on, or was sent with until a turn reads it, named per agent_display.footer. Applies to: user, assistant, error (a prompt that was not sent), compaction. Default: assistant.",
+  ),
   model: footerElement(
-    "The model a turn ran on, in assistant footers and in the box of a failed turn; model_label picks its name or id. Applies to: assistant, error. Default: all.",
+    "The model a message ran on, or was sent with until a turn reads it; model_label picks its name or id. A notice, which no model reads, shows none. Applies to: user, assistant, error (a failed turn, and a prompt that was not sent when set here), compaction. Default: assistant, error.",
   ),
   variant: footerElement(
-    "The variant a turn ran with, such as its reasoning effort ('high'), after the model; turns without a variant show nothing. Applies to: assistant. Default: none, or all with the legacy footer_variant: true.",
+    "The variant a message ran with, such as its reasoning effort ('high'), after the model; one without a variant shows nothing. Applies to: user, assistant, error (a prompt that was not sent), compaction. Default: none, or assistant with the legacy footer_variant: true.",
   ),
   machine: footerElement(
-    "The Vibeterm machine that wrote the message, as it was named when it was written, drawn dim as '@mini' after the variant; a message that names no machine shows nothing. Shown to you only, never sent to the model. Applies to: user, assistant. Default: assistant.",
+    "The Vibeterm machine that wrote the message, as it was named when it was written, drawn dim as '@mini' after the variant; a message that names no machine shows nothing. Shown to you only, never sent to the model. Applies to: user, assistant, compaction. Default: assistant.",
   ),
   time: footerElement(
     [
       "When an entry happened: the time of day if today, the date and time otherwise. A running tool call shows when it started.",
       "Applies to: user (prompt sent), assistant (turn finished, in its footer), text (text block finished, below it),",
       "reasoning (thinking block finished), tool (every tool call, plugin and MCP tools included, when it finished),",
-      "error (turn failed, in its error box),",
+      "error (turn failed, or prompt that was not sent, in its error box),",
       "compaction (compaction started, in its divider).",
       "Default: the legacy timestamps list when set; otherwise prompts and turns follow /timestamps and /turn-times",
       "(turn_timing.time for turns), a failed turn shows its time, and the other types are hidden.",
@@ -318,11 +320,12 @@ export const Footer = Schema.Struct({
     "Time from the prompt to the end of the turn. Applies to: assistant, and only on a turn's final message, so 'important' and 'assistant' select the same footers as 'all'. Default: all.",
   ),
   message_id: footerElement(
-    "The message ID (msg_...), selectable for drag-to-copy, at the end of the footer. Applies to: user, assistant, tool. A tool call shows the ID of the message it belongs to only when that message's own footer does not show it, so each ID appears once. Default: none.",
+    "The message ID (msg_...), selectable for drag-to-copy, at the end of the footer. Applies to: user, assistant, tool, error (a prompt that was not sent), compaction. A tool call shows the ID of the message it belongs to only when that message's own footer does not show it, so each ID appears once. Default: none.",
   ),
 }).annotate({
   description: [
     "Which details message footers show. Every element takes the same value.",
+    "Prompts, answers, prompts on their way or not sent, resubmissions and compactions all take them.",
     "Assistant footers always show on a turn's last message; time, duration and message_id also show them on",
     "the turn's earlier messages they select.",
     "An element set here decides on every start, and its runtime toggle (/timestamps, /turn-times,",
@@ -397,9 +400,9 @@ export function footerSelections(
     return value === undefined ? fallback : footerSelection(value)
   }
   return {
-    agent: element("agent", footerSelection(true)),
-    model: element("model", footerSelection(true)),
-    variant: element("variant", footerSelection(config.footer_variant ?? false)),
+    agent: element("agent", pick(["assistant"])),
+    model: element("model", pick(["assistant", "error"])),
+    variant: element("variant", pick([config.footer_variant === true && "assistant"])),
     machine: element("machine", pick(["assistant"])),
     time: element(
       "time",
@@ -941,12 +944,12 @@ export const AgentDisplay = Schema.Struct({
   }),
   footer: Schema.optional(
     Schema.Struct({
-      name: AgentDisplayName("an assistant message footer", "'full'"),
+      name: AgentDisplayName("a message footer", "'full'"),
       square: Schema.optional(Schema.Boolean).annotate({
-        description: "Start the footer with its '▣' in the agent's colour (default: true)",
+        description: "Start the footer with its '▣' in the agent's colour; outside assistant footers, where footer.agent selects the entry (default: true)",
       }),
     }),
-  ).annotate({ description: "The agent in assistant message footers; footer.agent still decides which footers name it" }),
+  ).annotate({ description: "The agent in message footers; footer.agent still decides which footers name it" }),
   notices: Schema.optional(
     Schema.Struct({
       name: AgentDisplayName(

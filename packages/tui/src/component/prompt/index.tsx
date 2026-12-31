@@ -48,7 +48,7 @@ import { expandPastedTextPlaceholders, expandTrackedPastedText, freePlaceholder,
 import { pasteLabel, pasteSummary } from "../../prompt/paste"
 import { copyPromptParts, createPromptUndo, PromptUndoDepthDefault, type PromptUndoState } from "../../prompt/undo"
 import { usePromptStash } from "../../prompt/stash"
-import { serverAnswer, usePromptAdmission, type FailedRun, type Refusal, type ServerAnswer } from "../../prompt/admission"
+import { serverAnswer, usePromptAdmission, type FailedRun, type Refusal, type ServerAnswer, type SubmittedProfile } from "../../prompt/admission"
 import { withoutFences, type SubmitKey } from "../../prompt/human-submission"
 import { mergeFailedPrompt, type FailedPromptPlace } from "../../prompt/merge"
 import { Identifier } from "@opencode-ai/core/id/id"
@@ -254,6 +254,7 @@ type SentKind = {
   readonly parts: readonly (TextPartInput | FilePartInput | AgentPartInput | SubtaskPartInput)[]
   readonly sessionID: string
   readonly created: number
+  readonly profile?: SubmittedProfile
 }
 /** Where a refused draft went, as the notice says it. */
 const givenBack = {
@@ -2068,8 +2069,8 @@ export function Prompt(props: PromptProps) {
   }
 
   // The toast and the note below the prompt go away; the chat keeps the reason.
-  function keepRefusal(sent: Pick<SentKind, "messageID" | "sessionID" | "created">, answer: ServerAnswer | undefined, returned: Refusal["returned"]) {
-    if (answer) admission.refuse({ ...answer, messageID: sent.messageID, sessionID: sent.sessionID, created: sent.created, returned })
+  function keepRefusal(sent: Pick<SentKind, "messageID" | "sessionID" | "created" | "profile">, answer: ServerAnswer | undefined, returned: Refusal["returned"]) {
+    if (answer) admission.refuse({ ...answer, messageID: sent.messageID, sessionID: sent.sessionID, created: sent.created, returned, ...(sent.profile && { profile: sent.profile }) })
   }
 
   // The engine refused the prompt because this copy is not the session's execution home. Only a person who typed it
@@ -2773,7 +2774,7 @@ export function Prompt(props: PromptProps) {
         model: pick.model,
         command: inputText,
         unarchive,
-      }), unarchive, { draft, typed: options.typed === true, messageID, sessionID, created: timeMs, kind: "shell", parts: [] })
+      }), unarchive, { draft, typed: options.typed === true, messageID, sessionID, created: timeMs, kind: "shell", parts: [], profile: { agent: pick.agent, model: pick.model } })
       setStore("mode", "normal")
     } else if (serverCommand) {
       move.startSubmit()
@@ -2796,7 +2797,7 @@ export function Prompt(props: PromptProps) {
         parts: fileParts,
         unpause: true,
         unarchive,
-      }), unarchive, { draft, typed: options.typed === true, messageID, sessionID, created: timeMs, kind: "command", parts: fileParts })
+      }), unarchive, { draft, typed: options.typed === true, messageID, sessionID, created: timeMs, kind: "command", parts: fileParts, profile: { agent: pick.agent, model: pick.model, variant: pick.variant } })
     } else {
       // The claim is the last step before admission, with no await between, so nothing it allowed is left unsent.
       if (admissionRequest) {
@@ -3464,12 +3465,14 @@ export function Prompt(props: PromptProps) {
         prompt: draft, body: { ...body, unarchive: true }, claim, typed: entry.typed,
       })
     }, place)
+    const { agent, model, variant } = body
+    const profile = agent !== undefined || model !== undefined || variant !== undefined ? { agent, model, variant } : undefined
     if (divergence)
       return refuseDivergence(divergence, draft, {
-        typed: entry.typed === true, messageID, sessionID, created, kind: "prompt", parts: body.parts ?? [],
+        typed: entry.typed === true, messageID, sessionID, created, kind: "prompt", parts: body.parts ?? [], profile,
       }, answer, place)
     const returned = giveBack(draft, place)
-    keepRefusal({ messageID, sessionID, created }, answer, returned)
+    keepRefusal({ messageID, sessionID, created, profile }, answer, returned)
     const notice = `Not sent (${error}) - ${givenBack[returned]}`
     setUnsent(notice)
     toast.show({ title: "Failed to send prompt", message: notice, variant: "error" })

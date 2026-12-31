@@ -1,5 +1,5 @@
 import { MouseButton, type MouseEvent, type TextRenderable } from "@opentui/core"
-import { createSignal, Show, type JSX } from "solid-js"
+import { createRenderEffect, createSignal, Show, type JSX } from "solid-js"
 import { useTheme } from "../../context/theme"
 import { onClick } from "../../ui/click"
 import { markCollapsed } from "../../ui/collapsed-copy"
@@ -18,17 +18,22 @@ export function TranscriptDisclosure(props: {
   readonly findReveal?: object
   /** Whether it starts open. */
   readonly open?: boolean
+  readonly onBodyVisible?: (visible: boolean) => void
   /** What opening it shows, as text, for a copy that takes collapsed parts in full. */
   readonly copyText?: () => string | undefined
   /** Draws the label as a piece of the box around it, such as a tool call's. */
   readonly frame?: (label: JSX.Element) => JSX.Element
   readonly children?: JSX.Element
 }) {
+  const expanded = () => {
+    props.onBodyVisible?.(true)
+    return props.children
+  }
   return (
     <Show
       when={props.compact ? (props.expandable === false ? "opaque" : "disclosure") : undefined}
       keyed
-      fallback={props.children}
+      fallback={expanded()}
     >
       {(mode) => {
         const { theme } = useTheme()
@@ -36,6 +41,7 @@ export function TranscriptDisclosure(props: {
         // Full and opaque modes retire the local reveal. Label and body updates do not.
         const fold = createFindFold(() => (mode === "disclosure" ? props.findReveal : undefined), props.open === true)
         const open = fold.open
+        if (props.onBodyVisible) createRenderEffect(() => props.onBodyVisible?.(open()))
         const label = () => props.label.replace(/\s+/g, " ").trim()
         const collapsed = () => {
           const content = open() || mode === "opaque" ? undefined : props.copyText?.()
