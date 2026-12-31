@@ -34,6 +34,7 @@ Assigned by the forks coordinator (`ses_d63d4bd4cffe1wuhnRs1HsBQAu`, 2026-12-31 
 |---|---|---|---|
 | `ec3149d90b` | 2026-12-31 | see the release note | `nobodyTyped` in `packages/opencode/src/session/sender.ts`; `waits` in `createUserMessage`, `admit` and `retryMoved`, and `answerKept`, in `prompt.ts`; `closed` of `unrevert` and `keep` in `revert.ts`; `unrevert` and `summarize` in `handlers/session.ts`; "input nobody typed while an undo is open" in `prompt.test.ts` |
 | the commit that adds this row | 2026-12-31 | after the review: input that arrives while the undo is still putting files back leaves it open too; `vibeterm carry-on` counts as a machine | `keptOnly` and the start of `runLoop` in `prompt.ts`; `packages/tui/src/util/content-class/deliveries.ts`, again the byte copy; "... while the undo is still at work ..." in `prompt.test.ts` |
+| the commit that adds this row | 2026-12-31 | the revert card says how many messages below it the model has not read yet, asked for by the forks coordinator (2026-12-31 03:19Z); notices such as that of /pause are not counted | `keptLabel` in `packages/tui/src/routes/session/index.tsx`; "the card says how many messages below it ..." in `apply-revert.test.tsx` |
 
 ## Verification
 
@@ -47,10 +48,6 @@ Assigned by the forks coordinator (`ses_d63d4bd4cffe1wuhnRs1HsBQAu`, 2026-12-31 
 - Complete GitHub run on `ec3149d90b`, nothing red beyond the 31 known files: https://github.com/Nowaker/opencode/actions/runs/52892583266
 - The cases for an undo still at work and for carry-on fail on `ec3149d90b` and pass three times with the repair; a person's prompt in the same moment ends the undo with and without it.
 - `revert-compact.test.ts` 81, `task.test.ts` 24 and `test/background` 43 pass whole.
-
-## Next step
-
-- The revert card says how many messages wait below it. Asked for by the forks coordinator (2026-12-31 03:19Z). Not built: today the messages are shown below the card without a count.
 
 ## Current maintenance notes
 
