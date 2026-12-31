@@ -34,7 +34,8 @@ Assigned by the forks coordinator (`ses_d63d4bd4cffe1wuhnRs1HsBQAu`, 2026-12-31 
 |---|---|---|---|
 | `ec3149d90b` | 2026-12-31 | see the release note | `nobodyTyped` in `packages/opencode/src/session/sender.ts`; `waits` in `createUserMessage`, `admit` and `retryMoved`, and `answerKept`, in `prompt.ts`; `closed` of `unrevert` and `keep` in `revert.ts`; `unrevert` and `summarize` in `handlers/session.ts`; "input nobody typed while an undo is open" in `prompt.test.ts` |
 | `179a40550a` | 2026-12-31 | after the review: input that arrives while the undo is still putting files back leaves it open too; `vibeterm carry-on` counts as a machine | `keptOnly` and the start of `runLoop` in `prompt.ts`; `packages/tui/src/util/content-class/deliveries.ts`, again the byte copy; "... while the undo is still at work ..." in `prompt.test.ts` |
-| the commit that adds this row | 2026-12-31 | an undo that takes back what a run was asked for, before that run begins, no longer deletes the undone turn; found by `ses_d3a0adb81ffeHTKcNzq6lvIRc6` | `keptOnly` in `prompt.ts`; "an undo that ... loses no message" and "an undo in a paused session ..." in `prompt.test.ts` |
+| `de8c800ac8` | 2026-12-31 | an undo that takes back what a run was asked for, before that run begins, no longer deletes the undone turn; found by `ses_d3a0adb81ffeHTKcNzq6lvIRc6` | `keptOnly` in `prompt.ts`; "an undo that ... loses no message" and "an undo in a paused session ..." in `prompt.test.ts` |
+| `802aa162e5` | 2026-12-31 | the revert card says how many messages below it the model has not read yet, asked for by the forks coordinator (2026-12-31 03:19Z); notices such as that of /pause are not counted | `keptLabel` in `packages/tui/src/routes/session/index.tsx`; "the card says how many messages below it ..." in `apply-revert.test.tsx` |
 
 ## Verification
 
@@ -49,10 +50,6 @@ Assigned by the forks coordinator (`ses_d63d4bd4cffe1wuhnRs1HsBQAu`, 2026-12-31 
 - The cases for an undo still at work and for carry-on fail on `ec3149d90b` and pass three times with the repair; a person's prompt in the same moment ends the undo with and without it.
 - `revert-compact.test.ts` 81, `task.test.ts` 24 and `test/background` 43 pass whole.
 - An undo right behind a redo, in two ways: on `179a40550a` and `0e35059fd7` the undo reported success, and then the session was empty. The five new cases fail there and pass three times with the repair.
-
-## Next step
-
-- The revert card says how many messages wait below it. Asked for by the forks coordinator (2026-12-31 03:19Z). Not built: today the messages are shown below the card without a count.
 
 ## Current maintenance notes
 

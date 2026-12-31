@@ -128,6 +128,29 @@ test("Apply revert is unavailable while the session is busy and once nothing is 
   expect(rig.posts(applyPath)).toBe(0)
 })
 
+test("the card says how many messages below it the model has not read yet", async () => {
+  await withApp({ width: 80, reverted: true }, async (rig: Rig) => {
+    await rig.ready("1 message reverted")
+    expect(rig.frame()).not.toContain("not read by the model yet")
+    const store = (id: string, text: string, ignored = false) => {
+      const time = { created: session.time.created + 10 + Number(id.at(-1)) }
+      const info = { id, sessionID, role: "user" as const, agent: "build", model: { providerID: "test", modelID: "model" }, time }
+      const part = { id: `prt_${id}`, sessionID, messageID: id, type: "text" as const, text, ignored }
+      rig.emit({ id: `evt_${id}`, type: "message.updated", properties: { sessionID, info } })
+      rig.emit({ id: `evt_part_${id}`, type: "message.part.updated", properties: { sessionID, part, time: time.created } })
+    }
+    store("msg_0005", "a command has ended")
+    rig.updated({ messageID: "msg_0003", kept: ["msg_0005"] })
+    await rig.until("one message", () => cardText(rig.frame()).includes("1 message below, not read by the model yet"))
+    // The model never sees a notice such as that of /pause.
+    store("msg_0006", "Paused in the TUI", true)
+    store("msg_0007", "a subagent has reported")
+    rig.updated({ messageID: "msg_0003", kept: ["msg_0005", "msg_0006", "msg_0007"] })
+    await rig.until("two messages", () => cardText(rig.frame()).includes("2 messages below, not read by the model yet"))
+    expect(cardText(rig.frame())).toContain("1 message reverted")
+  })
+})
+
 for (const width of [80, 40])
   for (const mode of ["dark", "light"] as const)
     test(`the card keeps its hint whole at ${width} columns in the ${mode} theme`, async () => {
