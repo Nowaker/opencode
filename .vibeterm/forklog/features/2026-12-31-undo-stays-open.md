@@ -31,12 +31,22 @@ Assigned by the forks coordinator (`ses_d63d4bd4cffe1wuhnRs1HsBQAu`, 2026-12-31 
 
 | Commit | Workday | Change | Stable seam |
 |---|---|---|---|
-| the commit that adds this file | 2026-12-31 | see the release note | `nobodyTyped` in `packages/opencode/src/session/sender.ts`; `waits` in `createUserMessage`, `admit` and `retryMoved`, and `answerKept`, in `prompt.ts`; `closed` of `unrevert` and `keep` in `revert.ts`; `unrevert` and `summarize` in `handlers/session.ts`; "input nobody typed while an undo is open" in `prompt.test.ts` |
+| `ec3149d90b` | 2026-12-31 | see the release note | `nobodyTyped` in `packages/opencode/src/session/sender.ts`; `waits` in `createUserMessage`, `admit` and `retryMoved`, and `answerKept`, in `prompt.ts`; `closed` of `unrevert` and `keep` in `revert.ts`; `unrevert` and `summarize` in `handlers/session.ts`; "input nobody typed while an undo is open" in `prompt.test.ts` |
 
 ## Verification
 
 - `prompt.test.ts`, the cases of this change and of `91953a8644`: 35 pass, three times. With the rule switched off 10 of them fail, and both new cases in `httpapi-session.test.ts`. The case of a note that starts no turn after a redo fails when notes are not left out.
+- In a real tab on the desktop, from source against a scripted model server (2026-12-31). While the undo was open, a delivered `vibeterm_bash_exit` notice and the result of the engine's own background subagent came in:
+  - `/undo`, then `/redo`: no turn before the redo; the undone messages came back, and one turn read them and both reports.
+  - `/undo`, then a typed prompt: one turn read both reports and the prompt, not the undone messages.
+  - `/undo`, `/pause`, both reports, `/unpause`: no turn and the undo still open; `/redo` then started the turn.
+  - `/undo-files`, then `/redo`: the file the undone turn wrote was back as well.
+  - On `9d5eb6ba8c`, without the change, the notice started a turn at once, the undone messages were gone, and `/redo` did nothing.
 - `revert-compact.test.ts` 81, `task.test.ts` 24 and `test/background` 43 pass whole.
+
+## Next step
+
+- The revert card says how many messages wait below it. Asked for by the forks coordinator (2026-12-31 03:19Z). Not built: today the messages are shown below the card without a count.
 
 ## Current maintenance notes
 
