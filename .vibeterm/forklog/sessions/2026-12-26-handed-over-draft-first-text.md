@@ -7,9 +7,9 @@
 - Agent/platform: `Sisyphus - ultraworker` / `darwin`
 - Repository: `vibeterm/opencode`
 - Integration branch: `dev-nowaker`
-- Development branch(es): `hold-early-enter`, then `hold-early-enter-on-startup-prompt`
+- Development branch(es): `hold-early-enter`, then `hold-early-enter-on-startup-prompt`, then `hold-moves-with-text` on top of it
 - Upstream base: `v1.19.6`; the first branch is cut from `dev-nowaker` at `e351c93275`, the second from `startup-prompt-sent` at `f71190c592`, then moved to `ed794d2a3f`
-- Source result commit(s): `7272a87dfe`, `891356683f`, `caaa941cfc`, `342ca91e58`, `426e22f1e3`, `d931db2f3d`, `2663ebc944`, `8fd8f57a0d`, `2ff8e8d43f`, `3fe4ca9c2a`; before the move to `ed794d2a3f`: `f3d221d636`, `48121287d9`, `b290a96ca9`, `b322e245a2`, `3909cb5615`, `4f4500d2cf`, `ca8403e204`
+- Source result commit(s): `7272a87dfe`, `891356683f`, `caaa941cfc`, `342ca91e58`, `426e22f1e3`, `d931db2f3d`, `2663ebc944`, `8fd8f57a0d`, `2ff8e8d43f`, `3fe4ca9c2a`, `16221c3315`; before the move to `ed794d2a3f`: `f3d221d636`, `48121287d9`, `b290a96ca9`, `b322e245a2`, `3909cb5615`, `4f4500d2cf`, `ca8403e204`
 - Forklog commit: this file's introducing commit
 
 ## User requests
@@ -63,7 +63,8 @@ TBD - no single user prompt. The work follows from a review finding of the coord
 - `2ff8e8d43f`: an older text whose final one is missing or was refused is no longer offered with "press Enter to send it".
 - `3fe4ca9c2a` adds the tests named as missing: Enter in the popup (`holdCommand()`), an edit while the draft goes out, the home screen, the two minutes in the loaded prompt. Each fails once the behaviour it is for is taken out.
 - `3fe4ca9c2a`, desktop: types of `tui` clean; `prompt-startup-draft`, `home-startup-prompt` and `test/instant/startup-draft` 136 passed, 0 failed.
-- Later commit: a first text that moves into another session, or that has something pasted to it when a permission comes, keeps its hold there, and Vibeterm gets its answer. Where the final text was refused, the line tells of the newer text also when it came without an Enter.
+- `16221c3315`, a later commit: a first text that moves into another session, or that has something pasted to it when a permission comes, keeps its hold there, and Vibeterm gets its answer. Where the final text was refused, the line tells of the newer text also when it came without an Enter.
+- `16221c3315`, desktop: types of `plugin`, `tui` and `opencode` clean; the whole of `packages/tui` 2444 passed, 1 skipped, 0 failed.
 
 ## Build and install
 
