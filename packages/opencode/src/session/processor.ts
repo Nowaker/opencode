@@ -1574,6 +1574,16 @@ const layer = Layer.effect(
         if (snapshotSkipped) yield* summarizeSnapshots
       })
 
+      const failStep = Effect.fnUntraced(function* (error: NonNullable<SessionV1.Assistant["error"]>, replacement: boolean) {
+        ctx.assistantMessage.error = error
+        // Another try at the summary can follow. The compaction announces the failure once none does.
+        if (ctx.assistantMessage.summary && !aborted) return
+        if (!replacement) {
+          yield* events.publish(Session.Event.Error, { sessionID: ctx.sessionID, error })
+        }
+        yield* status.set(ctx.sessionID, { type: "idle" })
+      })
+
       const halt = Effect.fn("SessionProcessor.halt")(function* (e: unknown, replacement: boolean) {
         yield* mutateTool(Effect.sync(clearRaw))
         if (e instanceof MeridianRouting.DispatchBlocked) {
@@ -1589,6 +1599,9 @@ const layer = Layer.effect(
           ...(sqlite ? { sqlite } : {}),
         })
         const error = parse(e)
+        // A hosted-only result cannot be replayed automatically, including after a compaction.
+        if (hostedCalled && !toolCalled) return yield* failStep(error, replacement)
+
         if (!replacement && SessionV1.ContextOverflowError.isInstance(error)) {
           if ((yield* config.get()).compaction?.auto === false && !ctx.assistantMessage.summary) {
             ctx.assistantMessage.error = error
@@ -1604,9 +1617,8 @@ const layer = Layer.effect(
             yield* events.publish(Session.Event.Error, { sessionID: ctx.sessionID, error })
           return
         }
-        // A compaction's summary is not a step to run again later, so its refusal fails it as before. Neither is a step
-        // in which only the provider ran calls.
-        const refusal = ctx.assistantMessage.summary || (hostedCalled && !toolCalled) ? undefined : e instanceof MeridianRouting.TierEmpty ? {
+        // A compaction's summary is not a step to run again later, so its refusal fails it as before.
+        const refusal = ctx.assistantMessage.summary ? undefined : e instanceof MeridianRouting.TierEmpty ? {
           code: "loaner_tier_unavailable" as const,
           message: e.message,
           api_error: { name: error.name, statusCode: e.statusCode },
@@ -1619,7 +1631,7 @@ const layer = Layer.effect(
         const away = !refusal && !retry && elsewhere && !hasEffects &&
           SessionRetry.next({ attempt: 1, cause: e, provider: input.model.providerID, parse }) !== undefined
         // A request on another route that is too large there is for the switch to undo.
-        const taken = !refusal && !retry && !away && (!hostedCalled || toolCalled) && !ctx.assistantMessage.summary && !ctx.blocked &&
+        const taken = !refusal && !retry && !away && !ctx.assistantMessage.summary && !ctx.blocked &&
           !SessionV1.AbortedError.isInstance(error) && !SessionV1.ContextOverflowError.isInstance(error) &&
           input.takeFailure !== undefined && (yield* input.takeFailure({ error, toolCalled }))
         if (toolCalled && (retry || refusal || taken)) {
@@ -1656,13 +1668,7 @@ const layer = Layer.effect(
           if (!toolCalled) ctx.assistantMessage.finish = undefined
           return
         }
-        ctx.assistantMessage.error = error
-        // Another try at the summary can follow. The compaction announces the failure once none does.
-        if (ctx.assistantMessage.summary && !aborted) return
-        if (!replacement) {
-          yield* events.publish(Session.Event.Error, { sessionID: ctx.sessionID, error })
-        }
-        yield* status.set(ctx.sessionID, { type: "idle" })
+        yield* failStep(error, replacement)
       })
 
       /** Follows a call from the start of its tool to its end. */
@@ -1903,14 +1909,16 @@ const layer = Layer.effect(
             })
 
             if (!stopSequences) {
-              const stalled = yield* stream.pipe(
+              const drain = stream.pipe(
                 Stream.tap((event) => handleStreamed(event)),
                 Stream.takeUntil(() => ctx.needsCompaction),
                 Stream.runDrain,
                 Effect.as(false),
-                Effect.raceFirst(Effect.as(stalledStream, true)),
-                Effect.onExit(() => storeEnds),
               )
+              // Responses can hide a hosted call until its result arrives, so inactivity cannot tell whether work is running.
+              const watchesSilence = !Object.values(tools).some((tool) => tool.type === "provider")
+              const stalled = yield* (watchesSilence ? drain.pipe(Effect.raceFirst(Effect.as(stalledStream, true))) : drain)
+                .pipe(Effect.onExit(() => storeEnds))
               if (stalled)
                 yield* Effect.fail(
                   new Error(`The model's stream timed out: it was silent for ${ToolTimeout.format(STALLED_STREAM_MS)} in the middle of its step`),

@@ -3,8 +3,9 @@ import { Database } from "@opencode-ai/core/database/database"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { expect } from "bun:test"
-import { tool } from "ai"
-import { Cause, Effect, Exit, Fiber, Layer, Stream } from "effect"
+import { jsonSchema, tool } from "ai"
+import { Cause, Clock, Effect, Exit, Fiber, Layer, Stream } from "effect"
+import { TestClock } from "effect/testing"
 import path from "path"
 import z from "zod"
 import type { Agent } from "../../src/agent/agent"
@@ -19,7 +20,7 @@ import { SessionStatus } from "../../src/session/status"
 import { SessionSummary } from "../../src/session/summary"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { provideTmpdirInstance, provideTmpdirServer } from "../fixture/fixture"
-import { testEffect } from "../lib/effect"
+import { awaitWithTimeout, pollWithTimeout, testEffect } from "../lib/effect"
 import { raw, reply, TestLLMServer } from "../lib/llm-server"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { ProviderV2 } from "@opencode-ai/core/provider"
@@ -188,6 +189,11 @@ const env = LayerNode.compile(
 
 const it = testEffect(env)
 
+const itNative = testEffect(LayerNode.compile(root, [
+  [SessionSummary.node, summary],
+  [RuntimeFlags.node, RuntimeFlags.layer({ experimentalEventSystem: true, experimentalNativeLlm: true })],
+]))
+
 const providerErrorLLM = Layer.succeed(
   LLM.Service,
   LLM.Service.of({
@@ -275,6 +281,95 @@ const boot = Effect.fn("test.boot")(function* () {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+itNative.live("Responses watchdog waits through five silent minutes for an unannounced hosted search", () =>
+  Effect.gen(function* () {
+    const release = defer<void>()
+    const requests: string[] = []
+    const search = (id: string, status: string) => ({ type: "web_search_call", id, status })
+    const added = (item: object) => ({ type: "response.output_item.added", item })
+    const done = (item: object) => ({ type: "response.output_item.done", item })
+    const marker = { type: "reasoning", id: "marker" }
+    const resultB = search("search_b", "completed")
+    const sse = (...events: object[]) => new TextEncoder().encode(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""))
+    const server = yield* Effect.acquireRelease(Effect.sync(() => Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(request) {
+        const pathname = new URL(request.url).pathname
+        if (pathname === "/v1/models") return Response.json({ object: "list", data: [] })
+        requests.push(pathname)
+        return new Response(new ReadableStream({
+          async start(controller) {
+            controller.enqueue(sse(
+              { type: "response.created", response: { id: "response_search" } },
+              added(search("search_a", "in_progress")),
+              done(search("search_a", "completed")),
+              added(search("search_b", "in_progress")),
+              // This later wire item proves the adapter consumed B's start, even though it emits nothing for B yet.
+              added(marker),
+              { type: "response.reasoning_summary_text.delta", item_id: marker.id, summary_index: 0, delta: "Searching" },
+              done(marker),
+            ))
+            await release.promise
+            controller.enqueue(sse(done(resultB), {
+              type: "response.completed",
+              response: { id: "response_search", usage: { input_tokens: 5, output_tokens: 1 } },
+            }))
+            controller.close()
+          },
+        }), { headers: { "content-type": "text/event-stream" } })
+      },
+    })), (value) => Effect.sync(() => { release.resolve(); void value.stop(true) }))
+
+    yield* provideTmpdirInstance((dir) => Effect.gen(function* () {
+      const { processors, session, provider } = yield* boot()
+      const chat = yield* session.create({ title: "Hosted search" })
+      const parent = yield* user(chat.id, "Search twice")
+      const model = yield* provider.getModel(ProviderV2.ID.openai, ModelV2.ID.make("gpt-5.2"))
+      const msg = { ...(yield* assistant(chat.id, parent.id, dir)), providerID: model.providerID, modelID: model.id }
+      const clock = yield* TestClock.make()
+      yield* clock.setTime(Date.now())
+      const handle = yield* processors.create({ assistantMessage: msg, sessionID: chat.id, model }).pipe(
+        Effect.provideService(Clock.Clock, clock),
+      )
+      const run = yield* handle.process({
+        user: { ...parent, model: { providerID: model.providerID, modelID: model.id } },
+        sessionID: chat.id,
+        model,
+        agent: agent(),
+        system: [],
+        messages: [{ role: "user", content: "Search twice" }],
+        tools: { web_search: {
+          type: "provider",
+          id: "openai.web_search",
+          args: {},
+          inputSchema: jsonSchema({ type: "object", properties: {} }),
+        } },
+      }).pipe(Effect.provideService(Clock.Clock, clock), Effect.forkScoped)
+
+      yield* pollWithTimeout(MessageV2.parts(msg.id).pipe(Effect.map((parts) =>
+        parts.some((part) => part.type === "reasoning" && part.text === "Searching" && part.time.end !== undefined)
+          ? true : undefined,
+      )), "the Responses adapter never consumed the wire checkpoint after B started", "10 seconds")
+      yield* clock.adjust("301 seconds")
+      release.resolve()
+      yield* awaitWithTimeout(Fiber.join(run), "the Responses step did not finish", "10 seconds")
+
+      expect(requests).toEqual(["/v1/responses"])
+      expect(handle.message.error).toBeUndefined()
+      expect(yield* MessageV2.parts(msg.id)).toContainEqual(expect.objectContaining({
+        type: "tool",
+        callID: resultB.id,
+        state: expect.objectContaining({ status: "completed", output: JSON.stringify(resultB) }),
+      }))
+    }), { config: { provider: { openai: {
+      npm: "@ai-sdk/openai",
+      models: { "gpt-5.2": { name: "GPT 5.2", limit: { context: 100_000, output: 10_000 } } },
+      options: { baseURL: `${server.url.origin}/v1`, apiKey: "test-key" },
+    } } } })
+  }),
+)
 
 it.live("session.processor effect tests capture llm input cleanly", () =>
   provideTmpdirServer(

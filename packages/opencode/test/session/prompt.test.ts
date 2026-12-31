@@ -10764,6 +10764,48 @@ for (const [breaks, message, running] of [
     60_000,
   )
 
+it.instance("a finished hosted result stops typed overflow without compaction or resend", () =>
+  Effect.gen(function* () {
+    yield* useServerConfig((url) => ({ ...providerCfg(url), compaction: { auto: true } }))
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const llm = yield* LLM.Service
+    const chat = yield* sessions.create({ title: "Pinned" })
+    const failure = { type: "error", error: { code: "context_length_exceeded", message: "Too much." } }
+    const stream = spyOn(llm, "stream").mockImplementation(() =>
+      stream.mock.calls.length === 1
+        ? Stream.make(hosted("one"), found("one")).pipe(Stream.concat(Stream.fail(failure)))
+        : Stream.make(
+            LLMEvent.textStart({ id: "final" }),
+            LLMEvent.textDelta({ id: "final", text: "went on" }),
+            LLMEvent.textEnd({ id: "final" }),
+            LLMEvent.stepFinish({ index: 0, reason: "stop" }),
+          ),
+    )
+    yield* Effect.addFinalizer(() => Effect.sync(() => stream.mockRestore()))
+    yield* user(chat.id, "go")
+    yield* awaitWithTimeout(prompt.loop({ sessionID: chat.id }), "the turn never ended", "20 seconds")
+
+    const messages = yield* sessions.messages({ sessionID: chat.id })
+    const step = messages[1]
+    expect(step.parts.flatMap((part) => (part.type === "tool" ? [part.state] : []))).toMatchObject([
+      { status: "completed", output: "found" },
+    ])
+    expect({
+      error: step.info.role === "assistant" && step.info.error,
+      requests: stream.mock.calls.length,
+      compacted: messages.some(({ parts, info }) =>
+        (info.role === "assistant" && info.summary) || parts.some((part) => part.type === "compaction"),
+      ),
+    }).toMatchObject({
+      error: { name: "ContextOverflowError", data: { responseBody: JSON.stringify(failure) } },
+      requests: 1,
+      compacted: false,
+    })
+  }),
+  60_000,
+)
+
 it.instance("a repeated request is watched only once a call has ended in it", () =>
   Effect.gen(function* () {
     yield* useServerConfig(providerCfg)
