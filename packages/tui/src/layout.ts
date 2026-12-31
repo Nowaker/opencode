@@ -133,6 +133,8 @@ export const StartupNotice = {
   unknown: "Not run: no such command here",
   unavailable: "Agent/model you chose is not available here",
   reading: "Reading commands…",
+  notRun: "Not run: OpenCode is still loading",
+  waiting: "Opens once loaded",
   unread: "Commands aren't loaded yet, press Enter again",
   sessionLoading: "Loading session…",
   gap: 1,

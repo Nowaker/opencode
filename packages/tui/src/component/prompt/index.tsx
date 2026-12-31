@@ -97,7 +97,7 @@ import { archiveDetails, archiveError, archiveRecord } from "../../prompt/archiv
 import { divergenceNotice, executionHomeDivergence, type ExecutionHomeDivergence } from "../../prompt/execution-home"
 import type { SessionArchive } from "@opencode-ai/schema/session-archive"
 import { useArgs } from "../../context/args"
-import { OPENCODE_BASE_MODE, SLASH_COMMAND, useBindings, useCommandShortcut, useCommandSlashes, useLeaderActive, useOpencodeKeymap } from "../../keymap"
+import { OPENCODE_BASE_MODE, pressKey, SLASH_COMMAND, useBindings, useCommandShortcut, useCommandSlashes, useLeaderActive, useOpencodeKeymap } from "../../keymap"
 import { useTuiConfig } from "../../config"
 import { AdvancedLine } from "./advanced-line"
 import { StatusButton, StatusMessage } from "./status-message"
@@ -128,6 +128,7 @@ import { PromptFrame } from "./frame"
 import { createSessionTitle, SessionTitleField, type SessionTitleDraft } from "./session-title"
 import { InstantPrompt } from "../../instant"
 import { InstantCaret } from "../../instant/caret"
+import type { InstantKeys } from "../../instant/keys"
 import { InstantCache } from "../../instant/cache"
 import { InstantRecord } from "../../instant/record"
 import { awaitsCommit, sameDraft, watchStartupDraft, type StartupDraft, type Transfer } from "../../instant/startup-draft"
@@ -3163,6 +3164,8 @@ export function Prompt(props: PromptProps) {
   const [startupNotice, setStartupNotice] = createSignal<StartupNotice>()
   const [startupDraft, setStartupDraft] = createSignal<StartupDraft>()
   const [edits, setEdits] = createSignal(0)
+  // The command the instant screen queued, and the edit count of the text it came with.
+  const [startupAction, setStartupAction] = createSignal<{ command: string; edits: number }>()
   const [startupSubmission, setStartupSubmission] = createSignal<number>()
   // The Enter the text of this prompt was taken over with.
   let startupTaken: InstantSession.Queued | undefined
@@ -3227,7 +3230,11 @@ export function Prompt(props: PromptProps) {
       !Object.keys(promptOptions()).length
     if (instant) {
       setStore("placeholder", instant.placeholder)
-      setStartupAction(instant.action)
+      // Given to the TUI's own keymap once this prompt is in place and before another key is read, so that that one counts.
+      const { leader } = instant
+      if (leader) queueMicrotask(() => {
+        if (!renderer.isDestroyed) pressKey(renderer, leader)
+      })
     }
     const offered = instant?.draft
     const restored = !!offered && pristine && ownsStartup(target) && store.mode === "normal"
@@ -3247,6 +3254,7 @@ export function Prompt(props: PromptProps) {
         startupEdits = edits()
       }
     }
+    if (instant?.action) setStartupAction({ command: instant.action, edits: edits() })
     const initialID = typing.draftID
     let baseline = untrack(handoffRevision)
     let offeredAt = restored && offered.revision === instant.revision ? edits() : undefined
@@ -3536,15 +3544,20 @@ export function Prompt(props: PromptProps) {
 
   function submitTyped() {
     if (enterHeld()) return true
+    setStartupAction(undefined)
     return queueStartupEnter() || submit({ typed: true }, admission.submitKey())
   }
 
-  // As on the instant screen, Escape takes back an Enter that is still waiting.
+  // As on the instant screen, Escape takes back an Enter that is still waiting, and a command.
   useBindings(() => ({
     mode: OPENCODE_BASE_MODE,
-    enabled: (startupNotice()?.type === "queued" || startupNotice()?.type === "reading") && !disabled(),
+    enabled: (startupNotice()?.type === "queued" || startupNotice()?.type === "reading" || !!startupAction()) && !disabled(),
     priority: 2,
-    bindings: [{ key: "escape", desc: "Cancel the waiting Enter", group: "Prompt", cmd: () => setStartupNotice(undefined) }],
+    bindings: [{ key: "escape", desc: "Cancel what waits", group: "Prompt", cmd: () => {
+      const notice = startupNotice()?.type
+      if (notice === "queued" || notice === "reading") setStartupNotice(undefined)
+      setStartupAction(undefined)
+    } }],
   }))
 
   // Options chosen for a handed-over draft go with a prompt; a command would drop them, so it is not run.
@@ -3752,6 +3765,7 @@ export function Prompt(props: PromptProps) {
     setStartupSubmission(revision)
     setStartupNotice(undefined)
     void untrack(() => whilePending(async () => {
+      let sent = false
       try {
         await Bun.sleep(0)
         await Bun.sleep(0)
@@ -3768,22 +3782,33 @@ export function Prompt(props: PromptProps) {
         // and the next impatient Enter would pick one. With a space after the name it is sent, as when typed here.
         if (mode === "normal" && /^\/\S+$/.test(expected.input) && !ownCommand(true) &&
           !sync.data.command.some((item) => `/${item.name}` === expected.input)) return setStartupNotice({ type: "unknown" })
-        await submit({ typed: true, expected, startupGuard })
+        sent = await submit({ typed: true, expected, startupGuard })
       } finally {
-        setStartupSubmission(undefined)
+        // In a session a command waiting for this Enter runs now, on the emptied prompt. The home screen gives way to the
+        // new session, and text typed since is the person's.
+        const clear = sent && !!props.sessionID && !input.isDestroyed && !input.plainText
+        if (clear) startupTextChanged("")
+        batch(() => {
+          if (sent) setStartupAction((action) => (action && clear ? { ...action, edits: edits() } : undefined))
+          setStartupSubmission(undefined)
+        })
       }
     }))
   })
-  // A click on the instant startup screen's agent, model, variant, hints or
-  // session title runs its command once the TUI has what that command shows.
-  const [startupAction, setStartupAction] = createSignal<string>()
+  // A click on the instant startup screen's agent, model, variant, hints or session title, and a leader key pressed there,
+  // run their command once the TUI has what that command shows. An Enter that waits goes first. Whatever the person does
+  // meanwhile takes the command back, since it would open over that.
   createEffect(() => {
-    const command = startupAction()
-    if (!command) return
+    const action = startupAction()
+    if (!action) return
+    const notice = startupNotice()?.type
+    if (notice === "queued" || notice === "reading" || startupSubmission() !== undefined) return
+    const failed = props.sessionID && sync.data.history_error[props.sessionID] !== undefined
+    if (failed || action.edits !== edits() || dialog.stack.length > 0 || disabled()) return void setStartupAction(undefined)
     if (!sync.ready || !local.model.ready) return
     if (props.sessionID && !sync.data.message[props.sessionID]) return
     setStartupAction(undefined)
-    keymap.dispatchCommand(command)
+    keymap.dispatchCommand(action.command)
   })
 
   const titleModelLabel = () => {

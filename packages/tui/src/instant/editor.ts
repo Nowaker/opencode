@@ -125,6 +125,8 @@ export function parseBinding(value: unknown): InstantKeys.Key[] {
     return []
   }
   if (typeof value !== "string") return []
+  // The key itself, not an empty list.
+  if (value.trim() === ",") return [{ name: ",", ctrl: false, alt: false, shift: false, super: false }]
   return value
     .split(",")
     .map((item) => item.trim().toLowerCase())

@@ -4,6 +4,7 @@ import fs, { existsSync } from "node:fs"
 import { readFile, rename, rm, writeFile } from "node:fs/promises"
 import path from "node:path"
 import { InstantPrompt } from "../../src/instant"
+import { InstantKeys } from "../../src/instant/keys"
 import { TuiLayout } from "../../src/layout"
 import { transfer, type StartupDraft } from "../../src/instant/startup-draft"
 import { tmpdir } from "../fixture/fixture"
@@ -289,12 +290,12 @@ async function empty(rig: Rig) {
 
 // What the instant screen hands the real prompt, once: the text typed there and an Enter queued on `agent`.
 async function takenOver(
-  input: { text: string; width?: number; agent?: string; variants?: { shown?: string; pinned: string }; enter?: boolean; sessionID?: string; expired?: { sessionID: string | null | undefined }; session?: () => Promise<Response>; commands?: () => Promise<Response>; onCommand?: (body: string) => void },
+  input: { text: string; width?: number; agent?: string; variants?: { shown?: string; pinned: string }; enter?: boolean; action?: string; leader?: InstantKeys.Key; sessionID?: string; expired?: { sessionID: string | null | undefined }; session?: () => Promise<Response>; commands?: () => Promise<Response>; onCommand?: (body: string) => void },
   body: Parameters<typeof whileRunning>[1],
 ) {
   const selection = { agent: input.agent ?? "build", providerID: "test", modelID: "model", variant: undefined, defaultVariant: input.variants?.shown }
   const claims = [
-    { screen: true, text: input.text, caret: input.text.length, placeholder: 0, queued: input.enter === false ? undefined : { selection }, revision: 1, homeBottomRows: 3, expired: input.expired },
+    { screen: true, text: input.text, caret: input.text.length, placeholder: 0, queued: input.enter === false ? undefined : { selection }, action: input.action, leader: input.leader, revision: 1, homeBottomRows: 3, expired: input.expired },
   ]
   const claim = spyOn(InstantPrompt, "claim").mockImplementation((target) => (target ? claims.shift() : undefined))
   try {
@@ -401,6 +402,66 @@ test("a key typed after the TUI took over, before the session has loaded, cancel
     await rig.advance(0)
     expect(rig.api.prompt.read().input).toBe("not finishedx")
     expect(rig.prompts).toHaveLength(0)
+  })
+})
+
+test("in a session a command from the instant screen waits for the Enter pressed there, then opens", async () => {
+  await takenOver({ text: "send it", sessionID, action: "model.list" }, async (rig) => {
+    const history = await rig.history()
+    await shows(rig, TuiLayout.StartupNotice.queued)
+    expect(await rig.show()).not.toContain("Select model")
+    await history.answer(Response.json([]))
+    expect(typed((await rig.post()).sent)?.text).toBe("send it")
+    await shows(rig, "Select model")
+    expect([rig.api.prompt.read().input, rig.prompts.length]).toEqual(["", 1])
+  })
+})
+
+test("a command from the instant screen opens after an Enter that is refused, and the text stays", async () => {
+  await takenOver({ text: "typed for another agent", agent: "plan", sessionID, action: "model.list" }, async (rig) => {
+    const history = await rig.history()
+    await shows(rig, TuiLayout.StartupNotice.queued)
+    await history.answer(Response.json([]))
+    await shows(rig, "Select model")
+    expect([rig.api.prompt.read().input, rig.prompts]).toEqual(["typed for another agent", []])
+    rig.input.pressKey(ESCAPE)
+    await hides(rig, "Select model")
+    await shows(rig, TuiLayout.StartupNotice.changed)
+  })
+})
+
+test("on the home screen an Enter that starts a session takes a waiting command along", async () => {
+  await takenOver({ text: "start it", action: "model.list" }, async (rig) => {
+    expect(typed((await rig.post()).sent)?.text).toBe("start it")
+    for (let turns = 0; turns < 40; turns++) await rig.advance(10)
+    expect(await rig.show()).not.toContain("Select model")
+  })
+})
+
+test.each([
+  { ends: "Escape", act: async (rig: Rig) => rig.input.pressKey(ESCAPE), text: "a text" },
+  { ends: "an edit", act: async (rig: Rig) => rig.input.pressKey("x"), text: "a textx" },
+  { ends: "an Enter", act: async (rig: Rig) => rig.input.pressEnter(), text: "" },
+  { ends: "a history that fails to load", act: async () => {}, text: "a text", failed: true },
+])("a command from the instant screen that still waits ends with $ends", async ({ act, text, failed }) => {
+  await takenOver({ text: "a text", enter: false, sessionID, action: "model.list" }, async (rig) => {
+    const history = await rig.history()
+    await act(rig)
+    await reaches(rig, "the text", () => rig.api.prompt.read().input === text)
+    await history.answer(failed ? Response.json({ name: "UnknownError", data: { message: "gone" } }, { status: 500 }) : Response.json([]))
+    for (let turns = 0; turns < 40; turns++) await rig.advance(0)
+    expect(await rig.show()).not.toContain("Select model")
+    expect([rig.api.prompt.read().input, rig.prompts.length]).toEqual([text, text ? 0 : 1])
+  })
+})
+
+test("a leader key read last by the instant screen counts for the first key after it", async () => {
+  await takenOver({ text: "a text", enter: false, leader: InstantKeys.key("x", { ctrl: true }) }, async (rig) => {
+    rig.input.pressKey("m")
+    await shows(rig, "Select model")
+    expect(rig.api.prompt.read().input).toBe("a text")
+    rig.input.pressKey(ESCAPE)
+    await hides(rig, "Select model")
   })
 })
 
