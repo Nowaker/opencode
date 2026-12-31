@@ -113,9 +113,8 @@ export function revertSession(input: {
       files: input.files,
       ...(input.exact ? { exact: true } : {}),
     })
-    if (result.data && !result.error) {
-      update(result.data)
-      if (reverted(result.data.revert)) input.confirmed?.()
+    if (result.data && !result.error && update(result.data) && reverted(result.data.revert)) {
+      input.confirmed?.()
     }
     return result
   }
@@ -145,9 +144,8 @@ export function unrevertSession(input: {
   const update = showRevert(input.sync, input.sessionID, undefined)
   const request = async () => {
     const result = await input.sdk.client.session.unrevert({ sessionID: input.sessionID })
-    if (result.data && !result.error) {
-      update(result.data)
-      if (!result.data.revert) input.confirmed?.()
+    if (result.data && !result.error && update(result.data) && !result.data.revert) {
+      input.confirmed?.()
     }
     return result
   }
@@ -211,12 +209,15 @@ function showRevert(sync: Sync, sessionID: string, revert: Session["revert"]) {
   const shown = sync.data.session[index].revert
   const shownState = JSON.stringify(shown)
   return (confirmed?: Session) => {
+    if (confirmed && confirmed.id !== sessionID) return false
     const at = find()
-    if (at === -1) return
+    if (at === -1) return false
     const current = sync.data.session[at]
-    if (current.revert !== shown || current.time.updated !== updated || JSON.stringify(current.revert) !== shownState) return
-    if (confirmed && confirmed.id !== sessionID) return
+    if (current.revert !== shown || current.time.updated !== updated || JSON.stringify(current.revert) !== shownState) {
+      return !!confirmed && Bun.deepEquals(unwrap(current.revert), confirmed.revert)
+    }
     assign(at, confirmed ? confirmed.revert : previous)
+    return true
   }
 }
 
