@@ -128,7 +128,7 @@ test("a waiting override is named by Advanced alone: the line keeps the session'
   const row = (rig: Rig) => lines(rig.frame()).findLast((line) => line.includes("Build · Model Test"))?.replace(/[┃│█]/g, "").trim()
   await withApp({ width: 120, choices: true, nextTurn: owner(pending).source }, async (rig) => {
     await rig.ready("second answer")
-    await rig.until("the override", () => /^Build · Model Test {2,}≡ Advanced next turn Plan · test\/other max ctrl\+o$/.test(row(rig) ?? ""))
+    await rig.until("the override", () => /^Build · Model Test {2,}≡ Advanced next turn Plan · test\/other max \^o$/.test(row(rig) ?? ""))
   })
   // Without room for more, what is left says that something is changed, and still opens the options.
   await withApp({ width: 34, choices: true, nextTurn: owner(pending).source }, async (rig) => {
@@ -386,8 +386,8 @@ test("a model default opened before the owner answered says Loading, then become
 })
 
 test.each([
-  ["used", "session", "≡ Advanced session spawn model ctrl+o"],
-  ["not used", "agent-pin", "≡ Advanced session spawn model not used ctrl+o"],
+  ["used", "session", "≡ Advanced session spawn model ^o"],
+  ["not used", "agent-pin", "≡ Advanced session spawn model not used ^o"],
 ] as const)("the prompt line names a saved spawn default that is %s here, as its owner says", async (_name, kind, line) => {
   const plugin: BuiltinTuiPlugin = {
     id: "test.saved-spawn",
@@ -434,7 +434,7 @@ test("a saved spawn model dropped from another client leaves the prompt line wit
   }
   await withApp({ width: 120, choices: true, plugins: [plugin] }, async (rig) => {
     await rig.ready("second answer")
-    await rig.until("the summary", () => rig.frame().includes("≡ Advanced session spawn model ctrl+o"))
+    await rig.until("the summary", () => rig.frame().includes("≡ Advanced session spawn model ^o"))
     saved = false
     await rig.press(CTRL_O)
     await rig.until("the advanced options", () => rig.frame().includes("Advanced options"))
@@ -500,7 +500,7 @@ test("the read-only subtask row becomes the owner's list once it answers, and th
     await rig.press(ESC)
     await rig.until("the count in the advanced options", () => rig.frame().includes("Advanced options") && rig.frame().includes("2 of 2 picked"))
     await rig.press(ESC)
-    await rig.until("the prompt line", () => rig.frame().includes("≡ Advanced session subtask models 2 ctrl+o"))
+    await rig.until("the prompt line", () => rig.frame().includes("≡ Advanced session subtask models 2 ^o"))
   })
 })
 

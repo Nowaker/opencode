@@ -206,7 +206,7 @@ describe("instant session", () => {
     const frame = always.compute(120, 40)
     const target = frame.targets.find((item) => item.command === "prompt.options")!
     const row = frame.grid[target.y].map((cell) => cell.ch).join("")
-    expect(row).toMatch(/ P {2,}≡ Advanced ctrl\+o +$/)
+    expect(row).toMatch(/ P {2,}≡ Advanced \^o +$/)
     expect(target.y).toBe(frame.targets.find((item) => item.command === "model.list")!.y)
     always.input(bytes(`\x1b[<0;${target.x + 1};${target.y + 1}M\x1b[<0;${target.x + 1};${target.y + 1}m`))
     expect(always.action).toBe("prompt.options")

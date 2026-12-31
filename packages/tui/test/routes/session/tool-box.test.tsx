@@ -320,6 +320,8 @@ test("a click on Send to background only sends it there and leaves the output be
   const moved: string[] = []
   await withApp({ width: 80, height: 60, config: collapsed, bashBackground: owner(moved) }, async (rig) => {
     await turn(rig, [running(lines("result", 5).join("\n"))], "Send to background")
+    // The command has a line of its own for it, which comes last and moves the button.
+    await rig.until("the whole box", () => rig.frame().split("Click to expand").length === 3)
     await rig.click("Send to background")
     await rig.until("the move", () => moved.length > 0 && rig.frame().includes("Sending to background..."))
     // A second click, on the button while it is at it, does nothing either.
@@ -438,6 +440,8 @@ test("a move that fails says so below the last row", async () => {
   const failing = { ...owner(), move: async () => undefined }
   await withApp({ width: 60, height: 60, config: collapsed, bashBackground: failing }, async (rig) => {
     await turn(rig, [running("so far")], "Send to background")
+    // It comes last and moves the button.
+    await rig.until("the whole box", () => rig.frame().includes("Click to expand"))
     await rig.click("Send to background")
     await rig.until("the reason", () => rig.frame().includes("Could not move this Bash command to the background."))
     expect(rowOf(rig, "Could not move")).toBe(rowOf(rig, "so far") + 4)
