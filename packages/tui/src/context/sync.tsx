@@ -391,26 +391,25 @@ export const {
       return match.found ? JSON.stringify(store.session[match.index]) : undefined
     }
     let connected = false
+    let historyEpoch = 0
     let statusRevision = 0
     let bootstrapStatusRequest = 0
     event.subscribe((event, { directory, workspace }) => {
       switch (event.type) {
         case "server.connected":
-          if (residency) {
-            if (connected) {
-              residency.invalidate()
-              fullSyncedSessions.clear()
-              resyncHeld()
-            }
-            connected = true
-          }
-          break
-        case "server.instance.disposed":
-          if (residency) {
-            residency.invalidate()
+          if (connected) {
+            historyEpoch++
+            residency?.invalidate()
             fullSyncedSessions.clear()
             resyncHeld()
           }
+          connected = true
+          break
+        case "server.instance.disposed":
+          historyEpoch++
+          residency?.invalidate()
+          fullSyncedSessions.clear()
+          resyncHeld()
           void bootstrap()
           break
         case "permission.replied": {
@@ -857,8 +856,7 @@ export const {
           return residency?.hold(sessionID) ?? (() => {})
         },
         resident(sessionID: string) {
-          return store.hidden[sessionID] !== undefined &&
-            (fullSyncedSessions.has(sessionID) || residency?.widened(sessionID) === true)
+          return store.hidden[sessionID] !== undefined && result.session.hydrated(sessionID)
         },
         get(sessionID: string) {
           const match = search(store.session, sessionID, (s) => s.id)
@@ -891,15 +889,16 @@ export const {
           return last.time.completed ? "idle" : "working"
         },
         async sync(sessionID: string, options?: { force?: boolean; wait: <T>(request: Promise<T>) => Promise<T> }): Promise<void> {
-          if (!options?.force && (fullSyncedSessions.has(sessionID) || residency?.widened(sessionID))) return
+          if (!options?.force && result.session.hydrated(sessionID)) return
           const syncing = syncingSessions.get(sessionID)
           if (!options?.force && syncing?.current()) return options?.wait(syncing.task) ?? syncing.task
           const entry = residency?.entry(sessionID)
           const release = residency?.hold(sessionID)
           const residencyEpoch = residency?.epoch
+          const epoch = historyEpoch
           const moved = entry?.moved
           const tracker = { messages: new Set<string>(), parts: new Set<string>() }
-          const current = () => hydratingSessions.get(sessionID) === tracker && (!entry ||
+          const current = () => epoch === historyEpoch && hydratingSessions.get(sessionID) === tracker && (!entry ||
             (residency?.current(sessionID, entry) === true && residencyEpoch === residency.epoch && moved === entry.moved))
           // A reconnect, disposal or move during the read makes its result stale; while the session's
           // history is still tracked, read it again instead of resolving with nothing applied.
@@ -911,12 +910,15 @@ export const {
           const todoBefore = todoWrites.get(sessionID)
           const diffBefore = diffWrites.get(sessionID)
           hydratingSessions.set(sessionID, tracker)
+          const headBefore = store.hidden[sessionID]?.head ?? 0
+          const limit = Math.max(maxMessages(), store.hidden[sessionID]?.limit ?? 0)
+          const firstLimit = Math.max(headBefore, keepFirstPrompt() ? 1 : 0)
+          const widenedDuringRead = () => (store.hidden[sessionID]?.limit ?? 0) > limit ||
+            (store.hidden[sessionID]?.head ?? 0) > firstLimit
           const task = (async (): Promise<void> => {
-            const widened = options?.force && entry?.widened
-            const limit = widened ? Infinity : maxMessages()
             const progress = startup.progress?.running() ? startup.progress : undefined
             const readSession = () => sdk.client.session.get({ sessionID }, { throwOnError: true })
-            const readMessages = () => sdk.client.session.messages(widened ? { sessionID } : { sessionID, limit })
+            const readMessages = () => sdk.client.session.messages(limit === Infinity ? { sessionID } : { sessionID, limit })
             const readTodo = () => sdk.client.session.todo({ sessionID })
             const readDiff = () => sdk.client.session.diff({ sessionID })
             const reads = Promise.all([
@@ -930,23 +932,22 @@ export const {
             const history = messages.data
             const total = Number(messages.response?.headers.get("x-total-count") ?? Number.NaN)
             const cropped = history !== undefined && total > history.length
-            const readFirst = () => sdk.client.session.messages({ sessionID, limit: 1, order: "asc" })
-            const firstRead = cropped && keepFirstPrompt()
+            const readFirst = () => sdk.client.session.messages({ sessionID, limit: firstLimit, order: "asc" })
+            const firstRead = cropped && firstLimit > 0
               ? progress ? progress.track("Load first message", readFirst, (result) => result.data !== undefined) : readFirst()
               : undefined
             const first = firstRead && await (options?.wait(firstRead) ?? firstRead)
-            const oldest = first?.data?.[0]
-            const pinned =
-              oldest?.info.role === "user" && !(history ?? []).some((message) => message.info.id === oldest.info.id)
-                ? oldest
-                : undefined
-            const loaded = [...(pinned ? [pinned] : []), ...(history ?? [])]
-            if (entry?.widened && !options?.force) return
+            const prefix = (first?.data ?? []).filter((message) =>
+              (headBefore > 0 || message.info.role === "user") &&
+              !history?.some((item) => item.info.id === message.info.id),
+            )
+            const loaded = [...prefix, ...(history ?? [])]
             if (!current()) return retry()
-            if (options?.force && (session.data?.id !== sessionID || !history || (cropped && keepFirstPrompt() && !oldest)))
+            if (!options?.force && widenedDuringRead()) return
+            if (options?.force && (session.data?.id !== sessionID || !history || (firstRead && !first?.data?.length)))
               throw new Error("Could not reread session history for revert recovery")
             const committed = progress?.start("Apply session history")
-            if (entry && cropped && keepFirstPrompt() && !oldest) {
+            if ((entry || headBefore > 0) && firstRead && !first?.data?.length) {
               setStore("history_error", sessionID, errorMessage(first?.error))
               committed?.("error")
               return
@@ -988,16 +989,18 @@ export const {
                     ),
                   )
                   infos.sort(compareMessage)
-                  const head = pinned && infos[0]?.id === pinned.info.id ? 1 : 0
-                  const tail = infos.slice(head)
+                  const firstIDs = new Set(prefix.map((message) => message.info.id))
+                  const head = infos.findIndex((message) => !firstIDs.has(message.id))
+                  const prefixSize = head === -1 ? infos.length : head
+                  const tail = infos.slice(prefixSize)
                   const removed = tail.slice(0, -limit)
-                  const visible = [...infos.slice(0, head), ...tail.slice(-limit)]
+                  const visible = [...infos.slice(0, prefixSize), ...tail.slice(-limit)]
                   const visibleIDs = new Set(visible.map((message) => message.id))
                   const servedIDs = new Set(loaded.map((message) => message.info.id))
                   const count = Number.isFinite(total)
                     ? Math.max(0, total - visible.filter((message) => servedIDs.has(message.id)).length)
                     : 0
-                  draft.hidden[sessionID] = { head: count > 0 ? head : 0, count, limit: maxMessages() }
+                  draft.hidden[sessionID] = { head: count > 0 ? prefixSize : 0, count, limit: Math.max(limit, visible.length - (count > 0 ? prefixSize : 0)) }
                   for (const message of loaded) {
                     if (!visibleIDs.has(message.info.id)) {
                       delete draft.part[message.info.id]
@@ -1050,10 +1053,11 @@ export const {
             }
             committed?.(history ? "ok" : "error")
           })()
-          const guarded: Promise<void> = entry ? task.catch((error: unknown) => {
+          const guarded: Promise<void> = task.catch((error: unknown) => {
+            if (!options?.force && widenedDuringRead()) return
             if (current()) throw error
             return retry()
-          }) : task
+          })
           const pending = guarded.finally(() => {
             if (hydratingSessions.get(sessionID) === tracker) {
               syncingSessions.delete(sessionID)
@@ -1124,6 +1128,7 @@ export const {
           if (!hidden || hidden.count === 0 || hidden.loading) return
           const entry = residency?.entry(sessionID)
           const epoch = residency?.epoch
+          const historyReadEpoch = historyEpoch
           const moved = entry?.moved
           const release = residency?.hold(sessionID)
           try {
@@ -1149,11 +1154,11 @@ export const {
             if (entry && residency && (
               !residency.current(sessionID, entry) || epoch !== residency.epoch || moved !== entry.moved
             )) return
-            if (!result.data) return
-            if (entry) entry.widened = true
+            if (historyReadEpoch !== historyEpoch || !result.data) return
             const total = Number(result.response?.headers.get("x-total-count") ?? Number.NaN)
             setStore(
               produce((draft) => {
+                delete draft.history_error[sessionID]
                 const list = draft.message[sessionID] ?? []
                 const known = new Set(list.map((message) => message.id))
                 const fresh = result.data.filter((message) => !known.has(message.info.id))

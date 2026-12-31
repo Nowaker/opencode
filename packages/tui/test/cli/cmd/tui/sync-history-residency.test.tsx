@@ -2,9 +2,111 @@ import { expect, test } from "bun:test"
 import type { AssistantMessage, GlobalEvent, Part, Session, SnapshotFileDiff, Todo, UserMessage } from "@opencode-ai/sdk/v2"
 import { tmpdir } from "../../../fixture/fixture"
 import { directory, json, mount, wait } from "./sync-fixture"
+import { requirePromptHistory } from "../../../../src/routes/session/prompt-target"
 
 const optIn = { transcript: { bound_offscreen_history: true, max_messages: 3 } }
 type Harness = Awaited<ReturnType<typeof mount>>
+
+test.each([
+  { bounded: true, edge: "all" },
+  { bounded: false, edge: "all" },
+  { bounded: true, edge: "above" },
+  { bounded: false, edge: "above" },
+] as const)("undo waits for widened history to be reread after reconnect (%j)", async ({ bounded, edge }) => {
+  await using tmp = await tmpdir()
+  await Bun.write(`${tmp.path}/kv.json`, "{}")
+  const sessionID = "ses_widened_undo"
+  const rows = [1, 3, 5, 7, 9, 11].map((created) => prompt(sessionID, created))
+  const newest = prompt(sessionID, 13)
+  const requested = Promise.withResolvers<void>()
+  const response = Promise.withResolvers<void>()
+  let reconnected = false
+  const { app, sync, delivered, emit } = await mount(async (url, request) => {
+    if (url.pathname === "/session/status") return scopedStatus(url, request)
+    if (url.pathname === `/session/${sessionID}`) return json(fixtureSession(sessionID))
+    if (url.pathname === `/session/${sessionID}/todo` || url.pathname === `/session/${sessionID}/diff`) return json([])
+    if (url.pathname !== `/session/${sessionID}/message`) return
+    if (reconnected && url.searchParams.get("order") !== "asc") {
+      requested.resolve()
+      await response.promise
+    }
+    const stored = reconnected ? [...rows, newest] : rows
+    const limit = url.searchParams.get("limit")
+    const page = limit === null ? stored : url.searchParams.get("order") === "asc"
+      ? stored.slice(0, Number(limit)) : stored.slice(-Number(limit))
+    return json(page, { headers: { "x-total-count": String(stored.length) } })
+  }, tmp.path, { transcript: { ...optIn.transcript, bound_offscreen_history: bounded, keep_first_prompt: false } })
+  const leave = sync.session.hold(sessionID)
+  const toast = { show() {}, error() {}, currentToast: null }
+  try {
+    await sync.session.sync(sessionID)
+    await sync.session.load(sessionID, edge, 2)
+    expect(requirePromptHistory(sync, toast, sessionID)).toBe(true)
+    reconnected = true
+    await delivered(() => {
+      for (const id of ["evt_connected_undo", "evt_reconnected_undo"])
+        emit({ directory, project: "proj_test", payload: { id, type: "server.connected", properties: {} } })
+      return "evt_reconnected_undo"
+    })
+    expect(requirePromptHistory(sync, toast, sessionID)).toBe(false)
+    await within(requested.promise, "the widened reconnect read")
+    expect(sync.data.message[sessionID]).toEqual((edge === "all" ? rows : [...rows.slice(0, 2), ...rows.slice(-3)]).map((row) => row.info))
+    response.resolve()
+    await sync.session.sync(sessionID)
+    expect(requirePromptHistory(sync, toast, sessionID)).toBe(true)
+    const updated = edge === "all" ? [...rows, newest] : [...rows.slice(0, 2), ...rows.slice(-2), newest]
+    expect(sync.data.message[sessionID]).toEqual(updated.map((row) => row.info))
+    expect(sync.session.hidden(sessionID)).toMatchObject(edge === "all"
+      ? { head: 0, count: 0, limit: Infinity } : { head: 2, count: 2, limit: 3 })
+  } finally {
+    response.resolve()
+    leave()
+    app.renderer.destroy()
+  }
+})
+
+test.each([true, false])("a late narrow load error cannot replace a successful Load All (bounded: %s)", async (bounded) => {
+  await using tmp = await tmpdir()
+  await Bun.write(`${tmp.path}/kv.json`, "{}")
+  const sessionID = "ses_load_all_error"
+  const rows = [1, 3, 5, 7].map((created) => prompt(sessionID, created))
+  const requested = Promise.withResolvers<void>()
+  const failed = Promise.withResolvers<Response>()
+  let refreshing = false
+  const { app, sync, delivered, emit } = await mount((url, request) => {
+    if (url.pathname === "/session/status") return scopedStatus(url, request)
+    if (url.pathname === `/session/${sessionID}`) return json(fixtureSession(sessionID))
+    if (url.pathname === `/session/${sessionID}/todo` || url.pathname === `/session/${sessionID}/diff`) return json([])
+    if (url.pathname !== `/session/${sessionID}/message`) return
+    const headers = { "x-total-count": String(rows.length) }
+    if (!url.searchParams.has("limit")) return json(rows, { headers })
+    if (!refreshing) return json(rows.slice(-3), { headers })
+    requested.resolve()
+    return failed.promise
+  }, tmp.path, { transcript: { ...optIn.transcript, bound_offscreen_history: bounded, keep_first_prompt: false } })
+  const leave = sync.session.hold(sessionID)
+  const error = () => json({ data: { message: "Old connection failed" } }, { status: 400 })
+  try {
+    await sync.session.sync(sessionID)
+    refreshing = true
+    await delivered(() => {
+      for (const id of ["evt_connected_error", "evt_reconnected_error"])
+        emit({ directory, project: "proj_test", payload: { id, type: "server.connected", properties: {} } })
+      return "evt_reconnected_error"
+    })
+    const read = sync.session.sync(sessionID)
+    await within(requested.promise, "the narrow reconnect read")
+    await sync.session.load(sessionID, "all")
+    failed.resolve(error())
+    await read
+    expect(sync.data.history_error[sessionID]).toBeUndefined()
+    expect(sync.data.message[sessionID]).toEqual(rows.map((row) => row.info))
+  } finally {
+    failed.resolve(error())
+    leave()
+    app.renderer.destroy()
+  }
+})
 
 function row(sessionID: string, created = 1) {
   const info = {
