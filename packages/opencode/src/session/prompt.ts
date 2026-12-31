@@ -5527,13 +5527,22 @@ const layer = Layer.effect(
       }
     })
 
-    // Whether all that asks for a turn beside an open undo is input nobody typed.
-    const keptOnly = Effect.fnUntraced(function* (sessionID: SessionID, kept: readonly MessageID[] = []) {
+    // Whether a run has nothing to answer but what an open undo keeps from it: input nobody typed beside the undo, and what
+    // the undo has taken back since the run was asked for, as right behind a redo. To end the undo would delete that.
+    // A lifted pause names in `released` what it lets go. A turn that it had cut goes on.
+    const keptOnly = Effect.fnUntraced(function* (
+      sessionID: SessionID,
+      { messageID, kept }: NonNullable<Session.Info["revert"]>,
+      released: SessionPause.Info | undefined,
+    ) {
+      if (released && (released.stoppedAt !== undefined || released.cutTurn || !released.held?.length)) return false
       const history = yield* MessageV2.filterCompactedEffect(sessionID).pipe(
         Effect.provideService(Database.Service, database), Effect.orDie)
-      const asking = MessageV2.unread(history).filter(({ info }) =>
-        kept.includes(info.id) && info.role === "user" && info.noReply !== true)
-      return asking.length > 0 && asking.every(({ parts }) => nobodyTyped(parts))
+      const first = history.findIndex(({ info }) => info.id === messageID)
+      const asking = MessageV2.unread(history.slice(Math.max(first, 0)))
+        .filter(({ info }) => info.role === "user" && info.noReply !== true)
+      return asking.length > 0 && asking.every(({ info, parts }) => !kept?.includes(info.id) || nobodyTyped(parts)) &&
+        (released?.held ?? []).every((held) => asking.some(({ info }) => info.id === held.messageID))
     })
 
     // A redo puts files back as they were at the undo, so work that can change some ends the undo first.
@@ -5642,9 +5651,11 @@ const layer = Layer.effect(
         const session = yield* sessions.requireExecutionHome(sessionID)
         // A turn can begin without a prompt of its own, such as one that only reads stored notes.
         if (session.revert) {
-          // It came while the undo was still at work, which has stored it beside itself since. A redo gives it its turn.
-          if (!takesUp && !session.parentID && !requested.has(sessionID) && (yield* keptOnly(sessionID, session.revert.kept)))
+          // A redo gives it its turn, or brings it back for the next prompt.
+          if (!session.parentID && !requested.has(sessionID) && (yield* keptOnly(sessionID, session.revert, takesUp))) {
+            releasedInput.delete(sessionID)
             return yield* lastAssistant(sessionID)
+          }
           yield* endUndo(sessionID).pipe(Effect.catchIf((error) => error instanceof MessageHistoryState.Error, Effect.die))
         }
         yield* inheritPause(session)

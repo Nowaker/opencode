@@ -15431,6 +15431,75 @@ describe("input nobody typed while an undo is open", () => {
       }),
       { git: true }, 30_000)
 
+  // A redo asks for the turn of what waited. Until that run is registered the session is not busy, so an undo goes through.
+  const quiet = pollWithTimeout(
+    Effect.sync(() => (OwnerQuiescence.status().active === 0 ? (true as const) : undefined)), "the session never came to rest", "20 seconds")
+  for (const [when, answered] of [
+    ["waits behind the redo", true], ["comes right after the redo", true], ["comes right after the redo", false],
+  ] as const)
+    it.instance(`an undo that ${when} loses no message${answered ? "" : ", also when the undone prompt never got an answer"}`, () =>
+      Effect.gen(function* () {
+        const run = yield* undone()
+        const revert = yield* SessionRevert.Service
+        if (!answered)
+          for (const { info } of (yield* run.sessions.messages({ sessionID: run.sessionID })).filter(({ info }) => info.role === "assistant"))
+            yield* run.sessions.removeMessage({ sessionID: run.sessionID, messageID: info.id })
+        const sent = yield* run.send(machine["a command that ended"])
+        const before = (yield* run.sessions.messages({ sessionID: run.sessionID })).map(({ info }) => info.id)
+        const undo = revert.revert({ sessionID: run.sessionID, messageID: run.asked })
+        if (when === "waits behind the redo") {
+          const [reached, go] = yield* Effect.all([Deferred.make<void>(), Deferred.make<void>()])
+          const clear = run.sessions.clearRevert
+          yield* Effect.acquireRelease(
+            Effect.sync(() => spyOn(run.sessions, "clearRevert").mockImplementation((id) =>
+              Deferred.succeed(reached, undefined).pipe(Effect.andThen(Deferred.await(go)), Effect.andThen(clear(id))))),
+            (spy) => Effect.sync(() => spy.mockRestore()),
+          )
+          const redo = yield* run.redo.pipe(Effect.forkScoped)
+          yield* awaitWithTimeout(Deferred.await(reached), "the redo never came that far", "15 seconds")
+          const again = yield* undo.pipe(Effect.forkScoped({ startImmediately: true }))
+          yield* Deferred.succeed(go, undefined)
+          yield* Effect.all([Fiber.join(redo), Fiber.join(again)])
+        } else yield* run.redo.pipe(Effect.andThen(undo))
+        yield* quiet
+        expect((yield* run.sessions.messages({ sessionID: run.sessionID })).map(({ info }) => info.id)).toEqual(before)
+        expect(yield* run.open).toMatchObject({ messageID: run.asked })
+        expect(yield* run.llm.calls).toBe(1)
+
+        yield* run.redo
+        yield* run.llm.push(reply().text("the next answer").stop())
+        yield* run.send({ type: "text", text: "go on" })
+        const request = JSON.stringify((yield* run.llm.inputs).at(-1))
+        for (const text of ["the undone prompt", "the news", "go on"]) expect(request).toContain(text)
+        expect((yield* run.sessions.messages({ sessionID: run.sessionID })).map(({ info }) => info.id)).toContain(sent.info.id)
+      }),
+      { git: true }, 30_000)
+
+  // The pause holds what asks for a turn, and the session is free. An undo then takes that back with the turn before it.
+  for (const typed of [false, true])
+    it.instance(`an undo in a paused session that takes back ${typed ? "a held prompt" : "a notice a redo left to the pause"} loses no message at the unpause`, () =>
+      Effect.gen(function* () {
+        const run = yield* undone()
+        const revert = yield* SessionRevert.Service
+        const pauses = yield* SessionPause.Service
+        yield* run.prompt.pause({ sessionID: run.sessionID, source: { kind: "tui" } })
+        if (typed) yield* run.redo
+        yield* run.send(typed ? { type: "text", text: "go on" } : machine["a command that ended"])
+        if (!typed) yield* run.redo
+        yield* pollWithTimeout(
+          pauses.get(run.sessionID).pipe(Effect.map((pause) => (pause?.held?.length ? (true as const) : undefined))), "never held")
+        const before = (yield* run.sessions.messages({ sessionID: run.sessionID })).map(({ info }) => info.id)
+        yield* revert.revert({ sessionID: run.sessionID, messageID: run.asked })
+        yield* run.llm.push(reply().text("unexpected").stop())
+        yield* run.prompt.unpause({ sessionID: run.sessionID })
+        yield* quiet
+        const stored = (yield* run.sessions.messages({ sessionID: run.sessionID })).map(({ info }) => info.id)
+        expect(before.filter((id) => !stored.includes(id))).toEqual([])
+        expect(yield* run.open).toMatchObject({ messageID: run.asked })
+        expect(yield* run.llm.calls).toBe(1)
+      }),
+      { git: true }, 30_000)
+
   it.instance("in a paused session it waits for the redo and the unpause", () =>
     Effect.gen(function* () {
       const run = yield* undone()
