@@ -600,16 +600,31 @@ export function Prompt(props: PromptProps) {
   )
   // An open session's options follow what is saved on its row and its auto-switch. Both arrive anew with every model
   // step, mostly unchanged, and each read starts a worker (0.3 CPU-s, 2026-12-31): so their values are compared.
-  const savedOptions = createMemo(() =>
-    props.sessionID ? savedOptionValues(sync.session.get(props.sessionID)?.metadata) : undefined)
-  createEffect(on(savedOptions, () => props.sessionID && readSessionOptions(), { defer: true }))
-  const switchValues = createMemo<string | undefined>((last) => {
-    const status = autoSwitch.state.status
-    // No answer yet, or none this time: the options were read without it, or still hold.
-    if (!status) return last
-    return JSON.stringify([status.sessionID, status.revision, status.preference, status.enabled, status.returnPreference, status.returnEnabled])
+  const rowValues = createMemo(() => {
+    const session = props.sessionID ? sync.session.get(props.sessionID) : undefined
+    // A settings rule can match the title and the directory.
+    return session && JSON.stringify([session.title, session.directory, savedOptionValues(session.metadata)])
   })
-  createEffect(on(switchValues, (_, last) => last !== undefined && props.sessionID && readSessionOptions(), { defer: true }))
+  const switchValues = createMemo<{ sessionID: string; values: string } | undefined>((last) => {
+    const status = autoSwitch.state.status
+    // No answer this time: the last one of this session still holds.
+    if (!status) return last?.sessionID === props.sessionID ? last : undefined
+    const values = [status.ownerEpoch, status.revision, status.preference, status.enabled, status.returnPreference, status.returnEnabled]
+    return { sessionID: status.sessionID, values: JSON.stringify(values) }
+  })
+  createEffect(
+    on(
+      () => ({ sessionID: props.sessionID, row: rowValues(), auto: switchValues()?.values, busy: status().type !== "idle" }),
+      (now, before) => {
+        // Another session is read for its own sake, above. What arrives for the first time was there when it was read.
+        if (!now.sessionID || now.sessionID !== before?.sessionID) return
+        const changed = (["row", "auto"] as const).some((key) => before[key] !== undefined && now[key] !== before[key])
+        // Nothing tells of a changed setting, so the end of a turn reads what the comparison cannot see.
+        if (changed || (before.busy && !now.busy)) readSessionOptions()
+      },
+    ),
+  )
+  event.on("server.connected", () => props.sessionID && readSessionOptions())
   const subtaskModels = createSubtaskModels({
     target: optionsTarget,
     // The other catalog says whether anything is picked, and now differs too.

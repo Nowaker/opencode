@@ -43,6 +43,12 @@ const returnRow = (frame: string) => sessionRow(frame, "Auto-return")
 const CTRL_O = "\x0f"
 const ESC = "\x1b"
 
+/** The engine's update of the session's row; what `patch` leaves out stays as it is. */
+function rowUpdate(rig: Rig, patch: Partial<NonNullable<ReturnType<Rig["api"]["state"]["session"]["get"]>>>) {
+  const info = { ...rig.api.state.session.get(sessionID)!, ...patch }
+  rig.emit({ id: `evt_row_${crypto.randomUUID()}`, type: "session.updated", properties: { sessionID, info } })
+}
+
 // Picks `value` for the session row showing `shown`: a click opens its choices, typing filters them.
 async function choose(rig: Rig, row: "Auto-switch" | "Auto-return", shown: string, value: "Inherit" | "On" | "Off") {
   // The list scrolls into place and focuses its filter a tick after it shows; a click before that can miss the row.
@@ -182,12 +188,7 @@ test("an open session asks for its options again only when something they depend
     // The dialog shows when the owner's status has arrived; opening it asks once more.
     await rig.press(CTRL_O)
     await rig.until("the session row", () => switchRow(rig.frame()).includes("On · default"))
-    const session = rig.api.state.session.get(sessionID)!
-    const count = { updates: 0 }
-    const update = (vibeterm: Record<string, unknown>) => {
-      const info = { ...session, metadata: { vibeterm } }
-      rig.emit({ id: `evt_options_${++count.updates}`, type: "session.updated", properties: { sessionID, info } })
-    }
+    const update = (vibeterm: Record<string, unknown>) => rowUpdate(rig, { metadata: { vibeterm } })
     // `detail` is what the row says by then, which shows that the status asked for after the update was taken in.
     const shows = async (vibeterm: Record<string, unknown>, detail: string, patch: Partial<AutoSwitchStatus>) => {
       server.status = status(patch)
@@ -210,10 +211,61 @@ test("an open session asks for its options again only when something they depend
     await asked("a saved priority to be read", start)
     await shows({ lastExecution: { at: 5 }, priority: { value: "low" } }, "Off · by rule", { enabled: false, reason: "rule-off" })
     await asked("a changed rule to be read", start + 1)
-    await shows({ priority: { value: "low" } }, "On · by rule", { enabled: true, reason: "rule-on", revision: 4 })
-    await asked("a saved auto-switch to be read", start + 2)
+    server.status = status({ enabled: false, reason: "rule-off", revision: 4 })
+    update({ priority: { value: "low" } })
+    await asked("a new revision alone to be read", start + 2)
     update({})
     await asked("a removed priority to be read", start + 3)
+    // The two things on the row that a settings rule can match.
+    rowUpdate(rig, { title: "[coordinator] renamed" })
+    await asked("a new title to be read", start + 4)
+    rowUpdate(rig, { directory: "/somewhere/else" })
+    await asked("a new directory to be read", start + 5)
+    // Another process took the session over, or the connection to this one was lost for a while.
+    server.status = status({ enabled: false, reason: "rule-off", revision: 4, ownerEpoch: "epoch-2" })
+    rowUpdate(rig, {})
+    await asked("a new owner to be asked", start + 6)
+    rig.emit({ id: "evt_reconnected", type: "server.connected", properties: {} })
+    await asked("the options to be read after a reconnect", start + 7)
+  })
+})
+
+test("what another tab saved shows with the row's next update, and a changed setting when the turn ends", async () => {
+  const owner = { priority: "Normal", rule: "Off · rule: demos" }
+  await withApp({ width: 100, autoSwitch: () => json(status()) }, async (rig) => {
+    const reads = { count: 0 }
+    const row = (key: string, label: string, summary: string) => ({
+      key, scope: "session" as const, label, value: null, resolved: summary, summary,
+      source: { kind: "default" as const, label: "default" }, changed: false, editable: true,
+    })
+    rig.api.sessionOptions.register({
+      read: async () => {
+        reads.count++
+        return { sessionID, rows: [row("session.priority", "Priority", owner.priority), row("session.spawnModel", "Spawn model", owner.rule)] }
+      },
+    })
+    await rig.ready("second answer")
+    await rig.press(CTRL_O)
+    await rig.until("the rows", () =>
+      sessionRow(rig.frame(), "Priority").includes("Normal") && sessionRow(rig.frame(), "Spawn model").includes("rule: demos") &&
+      switchRow(rig.frame()).includes("On · default"))
+
+    owner.priority = "Low · this session"
+    rowUpdate(rig, { metadata: { vibeterm: { priority: { value: "low" } } } })
+    await rig.until("the saved priority", () => sessionRow(rig.frame(), "Priority").includes("Low · this session"))
+
+    // Settings are in no row and no status, so nothing tells of a change: the end of the turn reads them, its steps do not.
+    const before = reads.count
+    owner.rule = "Off · rule: renamed"
+    const turn = (type: "busy" | "idle") =>
+      rig.emit({ id: `evt_turn_${type}`, type: "session.status", properties: { sessionID, status: { type } } })
+    turn("busy")
+    rowUpdate(rig, { metadata: { vibeterm: { priority: { value: "low" }, lastExecution: { at: 1 } } } })
+    await rig.until("the turn to run", () => rig.api.state.session.status(sessionID)?.type === "busy")
+    expect(reads.count).toBe(before)
+    turn("idle")
+    await rig.until("the changed setting", () => sessionRow(rig.frame(), "Spawn model").includes("rule: renamed"))
+    expect(reads.count).toBe(before + 1)
   })
 })
 
