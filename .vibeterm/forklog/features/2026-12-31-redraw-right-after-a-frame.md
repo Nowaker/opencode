@@ -8,7 +8,7 @@
 - First local commit: this file's introducing commit
 - Upstream base when introduced: `f5019b302d` (upstream `v1`)
 - Last checked against upstream: OpenTUI's `main` on 2026-12-31 schedules its frames in another way, without `updateScheduled`
-- Upstream: none. The defect is in OpenTUI 0.4.5.
+- Upstream: none. The defect is in OpenTUI 0.4.5 and gone since `v0.6.0`.
 
 ## Release note
 
@@ -41,4 +41,4 @@ TBD - no user prompt. Found by `ses_d6dd076b5ffeeAyAwaXUKx2Iwk` behind one faile
 
 ## Current maintenance notes
 
-- An OpenTUI bump must bring its own; `test/ui/redraw-after-frame.test.ts` fails otherwise.
+- OpenTUI `v0.6.0` is the first release without the fault, `v0.5.17` still has it (read by `ses_d63d4bd4cffe1wuhnRs1HsBQAu`'s reviewer). A bump to an older one than `v0.6.0` must keep this change; `test/ui/redraw-after-frame.test.ts` fails otherwise.
