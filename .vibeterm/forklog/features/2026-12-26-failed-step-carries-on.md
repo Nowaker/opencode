@@ -4,7 +4,7 @@
 
 - Status: active
 - Integration branch: `dev-nowaker`
-- Development branch(es): `carry-on` (on `c3d5302847`, `linked-resubmission-next`), `carry-on-on-eight` (merged onto `0e35059fd7` and then `de8c800ac8`, `after-build-eight`)
+- Development branch(es): `carry-on` (on `c3d5302847`, `linked-resubmission-next`), `carry-on-timer-asks` (on `5b3adb046b`), `carry-on-on-eight` (merged onto `0e35059fd7` and then `de8c800ac8`, `after-build-eight`)
 - First local commit: `79f2833699`
 - Current local commit(s): see Changes
 - Upstream base when introduced: `f5019b302d`
@@ -42,6 +42,7 @@ Damian, passed on by the forks coordinator `ses_d63d4bd4cffe1wuhnRs1HsBQAu`:
 - A subagent whose run waits in another living engine is not run here when it is unpaused here: the unpause only makes the wait due (`resumeAt`), and that engine notices at its next look, up to five seconds later, and ends it. Should the session be written to at that moment, it tries again a minute later, or at the next unpause. Until then the pause holds every prompt, also one that asks to go on, and a Stop here ends the wait. Once that engine has ended the wait, the session runs there like any other: no Stop and no prompt sent here reaches a run in another engine, with or without this feature. An undo here of the input it waits with is refused as busy. Under any other pause a subagent in another engine still has the short gap it had before. The pause names that engine from its first write.
 - A failure on the other provider after an automatic switch goes back to the session's own provider first. The plugin is asked only when the step fails there as well, or for an error no retry would help with. Its wait then stands: no switch, no way home and no second request to prove a refusal (`waitsOut`).
 - The announced start of an unpause (`Starting.lifting`) means nothing to a Stop until its pause is gone, because the Stop ends the turn that rests there. After that it is a start like any other; only one that ended a wait keeps the Stop that came before.
+- Right before a wait's time ends it, the plugin is asked whether to put that off (`experimental.session.step.retry`). opencode-tools does so while the session is being moved to another machine, which opencode cannot see. A plugin that breaks or hangs puts nothing off, or a wait could last for good.
 - Rejected: ending the turn after six hours. A subagent's parent would take the failure for its answer.
 
 ## Changes
@@ -75,6 +76,7 @@ Damian, passed on by the forks coordinator `ses_d63d4bd4cffe1wuhnRs1HsBQAu`:
 | `74ebe21dc3` | 2026-12-31 | Each caller gets the result of its own pass | `drive`, `runLoop`, `runAdmitted` in `prompt.ts` |
 | `9a58869fac` | 2026-12-31 | A request too large on another route stays with the switch | `taken` in `halt` in `processor.ts` |
 | `aed9232d10` | 2026-12-31 | An undo left open outlives the resume that found it | `endedWhole`, `dropTakingUp` in `prompt.ts` |
+| `d6088ff4c5` | 2026-12-31 | A plugin can put off a try whose time has come | `postponed` in `step-failure.ts`; `startWait` in `prompt.ts` |
 
 ## Verification
 
@@ -84,6 +86,7 @@ Damian, passed on by the forks coordinator `ses_d63d4bd4cffe1wuhnRs1HsBQAu`:
 - What waiting costs, measured before `10c25c7535` had subagents look every five seconds, on hania-arch under strace, 60 seconds each: ten waiting sessions, five of them subagents, took no database lock and 480 ms CPU. The same server with those ten deleted took 490 and 450 ms. Five subagents under a person's pause, which still polls, took 895 locks.
 - On `35c96fc36f`, 2026-12-30 on the NAS: the 17 test files around the change, 1,064 pass, 2 skip, none fail. Everything in the table but the two test-only commits is in it.
 - On `8ac068a987`, 2026-12-30: the whole suite on [GitHub](https://github.com/Nowaker/opencode/actions/runs/52655321982). The type check of all packages is green. Red are the files that are red on the base `c3d5302847` too, and two known unstable ones: `prompt-origin.test.ts` (60 s after 19 checks, as without the branch) and `auto-switch.test.tsx` (once, green when repeated).
+- On `5b3adb046b`, 2026-12-31: the whole suite on [GitHub](https://github.com/Nowaker/opencode/actions/runs/52970734325), no file red that is not red on `de8c800ac8` too.
 - On `a5c0308fed`, 2026-12-31 on the desktop: types of all packages green, and 15 test files around the change, 947 pass, none fail.
 - `bun check` reports `core/src/plugin/internal.ts(105)` with and without the branch; `tsgo`, which the fork uses, does not.
 - Meridian's `error.recovery` was read from a real refusal by opencode-tools only, on 2026-12-29. opencode itself has seen it from test servers alone.
@@ -93,6 +96,7 @@ Damian, passed on by the forks coordinator `ses_d63d4bd4cffe1wuhnRs1HsBQAu`:
 - 2026-12-26 `ses_d4efd2e0bffeWG20iHBbwPauwr` - written.
 - 2026-12-30 `ses_d4efd2e0bffeWG20iHBbwPauwr` - tested on the final code.
 - 2026-12-31 `ses_d4efd2e0bffeWG20iHBbwPauwr` - merged onto `after-build-eight`, with the follow-ups of the review.
+- 2026-12-31 `ses_d4efd2e0bffeWG20iHBbwPauwr` - a try can be put off, for the version after that one.
 
 ## Current maintenance notes
 
