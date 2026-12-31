@@ -238,13 +238,30 @@ function hasManagedTextareaFocus(renderer: CliRenderer) {
 }
 
 function leaderDisplay(config: FormatConfig) {
-  const key = config.keybinds.get(LEADER_TOKEN)?.[0]?.key
+  const key = leaderKey(config)
   if (!key) return TuiKeybind.LeaderDefault
   return typeof key === "string" ? key : stringifyKeyStroke(key)
 }
 
+// Only one key can lead: the first of a list, the same as on the screen shown while the TUI loads.
 function leaderKey(config: FormatConfig) {
-  return config.keybinds.get(LEADER_TOKEN)?.[0]?.key
+  const key = config.keybinds.get(LEADER_TOKEN)?.[0]?.key
+  if (typeof key !== "string" || key.trim() === ",") return key
+  return key.split(",").map((item) => item.trim()).find(Boolean)
+}
+
+function registerLeader(keymap: OpenTuiKeymap, config: ResolvedKeymapConfig) {
+  const register = (trigger: NonNullable<ReturnType<typeof leaderKey>>) =>
+    registerTimedLeader(keymap, { trigger, name: LEADER_TOKEN, timeoutMs: config.leader_timeout })
+  const leader = leaderKey(config)
+  if (!leader) return () => {}
+  try {
+    return register(leader)
+  } catch (error) {
+    // A setting that names no key must not keep the TUI from starting.
+    console.error(`The leader key setting can't be used, so it is ${TuiKeybind.LeaderDefault}:`, error)
+    return register(TuiKeybind.LeaderDefault)
+  }
 }
 
 function formatOptions(config: FormatConfig) {
@@ -318,14 +335,7 @@ export function registerOpencodeKeymap(keymap: OpenTuiKeymap, renderer: CliRende
   const offAliasExpander = registerKeyAliases(keymap)
   const offBaseLayout = registerBaseLayoutFallback(keymap)
   const offEscapeBursts = registerEscapeBursts(keymap)
-  const leader = leaderKey(config)
-  const offLeader = leader
-    ? registerTimedLeader(keymap, {
-        trigger: leader,
-        name: LEADER_TOKEN,
-        timeoutMs: config.leader_timeout,
-      })
-    : () => {}
+  const offLeader = registerLeader(keymap, config)
   const offVisibilityLeader = registerVisibilityLeader(keymap, config)
   const offEscape = registerEscapeClearsPendingSequence(keymap)
   const offBackspace = registerBackspacePopsPendingSequence(keymap)

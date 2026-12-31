@@ -249,6 +249,8 @@ By default, `ctrl+x` is the leader key and many actions require you to first pre
 
 You don't need to use a leader key for your keybinds but we recommend doing so.
 
+Only one key can be the leader. If `leader` lists several, the first one is used. If it names no key OpenCode knows, `ctrl+x` is used.
+
 Some navigation keybinds intentionally do not use the leader key by default. For subagent sessions, the defaults are `session_child_first` = `<leader>down`, `session_child_cycle` = `right`, `session_child_cycle_reverse` = `left`, and `session_parent` = `up`.
 
 `leader_timeout` controls how long OpenCode waits for the next key after the leader key. It defaults to `2000` milliseconds.
