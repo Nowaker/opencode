@@ -28,6 +28,8 @@ export function Toast() {
       {(current) => (
         <box
           position="absolute"
+          // Above the prompt of the home screen, which has 1000 for its menus.
+          zIndex={2000}
           justifyContent="center"
           alignItems="flex-start"
           top={2}

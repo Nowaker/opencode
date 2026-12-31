@@ -51,6 +51,7 @@ carries every feature forward unchanged. That commit includes the full
 - [What ChatGPT's safety filter refused is not sent again](./features/2026-12-30-chatgpt-refusal-is-final.md)
 - [A failed step passes the model chosen in an unpause on to the prompt behind it](./features/2026-12-25-choice-after-failed-step.md)
 - [A running plugin or MCP call spins, and a queued prompt names what it waits for](./features/2026-12-25-running-tool-visible.md)
+- [What has the highest zIndex is drawn on top, also beside an empty `<Show>`](./features/2026-12-30-drawing-order.md)
 - [The TUI loads lists when somebody needs them, not at every start](./features/2026-12-30-lists-on-demand.md)
 - [A click on a row that was just rebuilt is no longer lost](./features/2026-12-30-click-rebuilt-row.md)
 - [The text given with --prompt goes out once, where it was meant to](./features/2026-12-30-start-prompt-goes-out.md)

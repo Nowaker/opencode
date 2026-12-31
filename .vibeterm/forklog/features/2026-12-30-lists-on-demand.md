@@ -72,10 +72,6 @@ Ordered by [`ses_da82d52cfffeNfgRENYutNhXxD`](https://portal.vibeterm.m1pro.ts.n
 - `c2bcbf9118`: the four new cases fail without it. All of `packages/tui`: 2,422 pass, 0 fail.
 - Manual surface for `c2bcbf9118`: `opencode attach` on the desktop, through a proxy that cut the connection for one list. `@`, the providers and the sign-in methods each said what was missing, and the next opening filled the list. With `/command` held back, the cursor stayed on `/debug` when a longer command arrived.
 
-## Known gap
-
-- On the home screen the logo is drawn over the menus, so it can cover part of a line, also of these messages. That is older than this change.
-
 ## Timeline
 
 - 2026-12-30 [`ses_d44198eccffeHD7UZV7P2p4dkU`](https://portal.vibeterm.mini.ts.nowaker.net/session/ses_d44198eccffeHD7UZV7P2p4dkU) - introduced. The same day, after the review by `ses_d3a0adb81ffeHTKcNzq6lvIRc6`: `c2bcbf9118`.
