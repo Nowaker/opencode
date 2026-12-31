@@ -257,6 +257,7 @@ export function createPluginContext(input: {
         () => host.prompt.observe(),
         { owner: host.owner, owned: input.owned },
         host.prompt.admission,
+        host.prompt.seal,
       ),
       dialog: dialogApi,
       toast: toastApi,

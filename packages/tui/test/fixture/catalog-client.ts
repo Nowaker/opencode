@@ -17,11 +17,14 @@ export function catalogClient(input: {
   readonly source?: CatalogDefault
   readonly rejectPrompt?: boolean
   readonly gate?: "models" | "metadata"
+  /** The server's answer to a prompt waits for `answerPrompt`. */
+  readonly holdPrompt?: boolean
 } = {}) {
   const gate = Promise.withResolvers<void>()
   const requested = new Set<string>()
   const requestedBoth = Promise.withResolvers<void>()
   const received = Promise.withResolvers<void>()
+  const answer = Promise.withResolvers<void>()
   const state: { outcome: CatalogOutcome; capture?: () => string } = { outcome: "ready" }
   const catalog = { models: [model("decoy"), model("intended", ["low", "high"]), model("alternate", ["low", "high"])] }
   const selected = { providerID: "provider", id: "intended", variant: "low" }
@@ -127,6 +130,7 @@ export function catalogClient(input: {
       const body = Schema.decodeUnknownSync(prompt)(await request.json())
       prompts.push({ sessionID, text: body.text, frame: state.capture?.() })
       received.resolve()
+      if (input.holdPrompt) await answer.promise
       return input.rejectPrompt
         ? json({ message: "Admission fixture rejected the prompt" }, { status: 400 })
         : json({
@@ -157,6 +161,7 @@ export function catalogClient(input: {
     capture(read: () => string) {
       state.capture = read
     },
+    answerPrompt: answer.resolve,
     release(outcome: CatalogOutcome = "ready") {
       state.outcome = outcome
       gate.resolve()

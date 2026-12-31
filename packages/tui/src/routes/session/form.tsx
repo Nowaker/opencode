@@ -1,6 +1,7 @@
 import { createStore, unwrap } from "solid-js/store"
 import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-js"
 import { usePaste, useRenderer } from "@opentui/solid"
+import { isDeepEqual } from "remeda"
 import { useTerminalDimensions } from "../../util/terminal-dimensions"
 import {
   decodePasteBytes,
@@ -10,6 +11,7 @@ import {
   type ScrollBoxRenderable,
   type TextareaRenderable,
 } from "@opentui/core"
+import type { ComposerRequest } from "@opencode/plugin/tui/composer"
 import { openUrl } from "@opencode/util/open"
 import { useTheme } from "../../context/theme"
 import type { FormAnswer, FormField, FormValue } from "@opencode/client"
@@ -21,7 +23,10 @@ import { useToast } from "../../ui/toast"
 import { Keymap } from "../../context/keymap"
 import { useInteractivity } from "../../context/interactivity"
 import { useCursorStyle } from "../../config"
+import { useOptionalComposerSeal } from "../../context/composer-seal"
+import { useOptionalPromptRef } from "../../context/prompt"
 import { errorMessage } from "../../util/error"
+import { drafts, type FormDraft } from "./form-drafts"
 import {
   formCustom,
   formDisplayValue,
@@ -43,21 +48,6 @@ function truncate(label: string, max: number) {
   return label.length > max ? label.slice(0, max - 1).trimEnd() + "…" : label
 }
 
-type FormDraft = {
-  tab: number
-  answers: Record<string, FormValue | undefined>
-  custom: Record<string, string | undefined>
-  externalReady: Record<string, boolean>
-  selected: number
-  editing: boolean
-  error: string
-}
-
-// Holds in-progress answers per form across FormPrompt remounts, since the
-// session route is keyed by sessionID and unmounts on tab switch. Mirrors
-// component/prompt/draft-stash.ts: a draft is consumed on take.
-const drafts = new Map<string, FormDraft>()
-
 export function FormPrompt(props: { form: FormWithLocation }) {
   const data = useData()
   const theme = useTheme()
@@ -70,9 +60,10 @@ export function FormPrompt(props: { form: FormWithLocation }) {
   const cursorStyle = useCursorStyle()
   const clipboard = useClipboard()
   const toast = useToast()
+  const composerSeal = useOptionalComposerSeal()
   const configuredFields = props.form.fields.filter(isFormAnswerField)
   const initial = formInitialValues(props.form.fields)
-  const draft = drafts.get(props.form.id)
+  const draft = drafts.get(props.form.id)?.state
   drafts.delete(props.form.id)
 
   const [tabHover, setTabHover] = createSignal<number | "confirm" | null>(null)
@@ -211,6 +202,33 @@ export function FormPrompt(props: { form: FormWithLocation }) {
     return "confirm"
   })
 
+  // An open text field's content is in its editor until it is committed.
+  const [edits, setEdits] = createSignal(0)
+  // The store writes into `initial`, so what the form opened with is its own copy.
+  const opened = formInitialValues(props.form.fields)
+  const entered = (): ComposerRequest => {
+    edits()
+    const open = textual() ? answerField() : undefined
+    const editor = inputTarget()
+    const typed = props.form.fields.filter(isFormAnswerField).flatMap((item) => {
+      const preset = formDisplayValue(item, opened.answers[item.key], "(none)")
+      if (item === open && editor && !editor.isDestroyed) return editor.plainText === preset ? [] : [editor.plainText]
+      if (formTextual(item)) {
+        const value = store.custom[item.key] || formDisplayValue(item, store.answers[item.key], "(none)")
+        return value === preset ? [] : [value]
+      }
+      const value = store.custom[item.key] ?? ""
+      return value === (opened.custom[item.key] ?? "") ? [] : [value]
+    })
+    return {
+      kind: "form",
+      id: props.form.id,
+      text: typed.filter(Boolean).join("\n"),
+      edited: typed.length > 0 || !isDeepEqual({ ...store.answers }, opened.answers),
+    }
+  }
+  useOptionalPromptRef()?.showRequest(entered)
+
   onCleanup(() => {
     // A reply or cancel removes the form from data before this unmount runs, so a
     // form still listed here is only hidden by navigation and worth restoring.
@@ -222,11 +240,14 @@ export function FormPrompt(props: { form: FormWithLocation }) {
     const current = answerField()
     const snapshot = unwrap(store)
     drafts.set(props.form.id, {
-      ...snapshot,
-      custom:
-        current && textarea && !textarea.isDestroyed
-          ? { ...snapshot.custom, [current.key]: textarea.plainText }
-          : snapshot.custom,
+      edited: entered().edited,
+      state: {
+        ...snapshot,
+        custom:
+          current && textarea && !textarea.isDestroyed
+            ? { ...snapshot.custom, [current.key]: textarea.plainText }
+            : snapshot.custom,
+      },
     })
   })
 
@@ -367,7 +388,7 @@ export function FormPrompt(props: { form: FormWithLocation }) {
   })
 
   function pasteClipboard() {
-    return clipboard
+    const pasting = clipboard
       .read()
       .then((content) => {
         if (!active() || content?.mime !== "text/plain") return
@@ -379,6 +400,7 @@ export function FormPrompt(props: { form: FormWithLocation }) {
         pasteCustom(value)
       })
       .catch(toast.error)
+    return composerSeal ? composerSeal.track(pasting) : pasting
   }
 
   function commitInput(text: string) {
@@ -901,6 +923,7 @@ export function FormPrompt(props: { form: FormWithLocation }) {
                   initialValue={
                     input() || formDisplayValue(answerField()!, store.answers[answerField()!.key], "(none)")
                   }
+                  onContentChange={() => setEdits((value) => value + 1)}
                   placeholder={placeholder()}
                   placeholderColor={theme.text.muted}
                   minHeight={1}

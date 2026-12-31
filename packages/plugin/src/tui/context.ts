@@ -39,6 +39,9 @@ export type {
   ComposerAdmissionVerdict,
   ComposerDraft,
   ComposerObservation,
+  ComposerRequest,
+  ComposerSealRefusal,
+  ComposerSealResult,
 } from "./composer.js"
 
 export interface Storage {

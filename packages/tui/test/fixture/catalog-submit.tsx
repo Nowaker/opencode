@@ -31,6 +31,7 @@ export async function mountCatalogSubmit(
     readonly rejectPrompt?: boolean
     readonly width?: number
     readonly gate?: "models" | "metadata"
+    readonly holdPrompt?: boolean
     readonly prompt?: string
   } = {},
 ) {

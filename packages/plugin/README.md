@@ -35,7 +35,7 @@ contract = "1.22"
 
 `ctx.ui.composer` optionally exposes the selected, mounted final native composer. `current()` is reactive in Solid and `subscribe(listener)` synchronously emits current state, then changes. Its returned disposer is idempotent; component cleanup, plugin deactivation and TUI teardown end subscriptions. The API only observes input.
 
-`ComposerObservation` is either `{ status: "ready", kind: "final", sessionID, draft }` or `{ status: "unavailable", reason }`. A ready `sessionID: null` means the final Home composer. Reasons are `unsupported` (an older host lacks the domain), `not-selected` (the route has no composer), `not-mounted` (the selected final composer is absent or still adopting startup input) and `disposed` (the API's lifetime ended). The early startup editor and focused form/question inputs never replace the selected final composer.
+`ComposerObservation` is either `{ status: "ready", kind: "final", sessionID, draft }` or `{ status: "unavailable", reason }`. A ready `sessionID: null` means the final Home composer. Reasons are `unsupported` (an older host lacks the domain), `not-selected` (the route has no composer), `not-mounted` (the selected final composer is absent or still adopting startup input) and `disposed` (the API's lifetime ended). The early startup editor and focused form/question inputs never replace the selected final composer. While a permission or a form waits in the composer's place, the reason is `request`, with the selected `sessionID` and `request: { kind, id, text, edited }`: `text` is what the person typed there and has not sent, and `edited` also covers a cleared default or a picked option.
 
 `ComposerDraft` retains exact `text`, optional native `files` (including local `path`), `agents`, `skills`, `pasted`, `mode`, `caret` and directional `selection: { anchor, focus }`. Snapshots are detached and deeply readonly. Caret, selection, mention and pasted-source ranges use native edit-buffer display offsets: cells measured with the renderer's width method, tab width and control notation, plus one per line break. These are not UTF-16 indices or UTF-8 byte offsets; wide graphemes, tabs and controls may span several cells. A collapsed selection has `anchor === focus === caret`.
 
@@ -61,6 +61,14 @@ Every callback is synchronous and receives a frozen `ComposerAdmissionRequest`: 
 - `release` follows an allowed `claim` only with definite evidence: `not_dispatched` when the prompt request never ran, `rejected` when the server answered it with a declared error. Transport errors and unknown outcomes keep the claim.
 
 A guard that throws or returns anything but a verdict (a Promise included) counts as `unavailable`; a throwing `claim` is also released as `not_dispatched`.
+
+## TUI composer seal
+
+`ctx.ui.composer?.seal?.(onInput)` is for a plugin about to stop this TUI that must not lose what a person entered. It holds keys, pastes, mouse input and text other programs append, and answers what was entered at that moment: `{ status: "sealed", observation, otherDrafts, release }`. `otherDrafts` says that unsent input is also kept in another tab of this TUI, or in the composer behind a request.
+
+A refusal, `{ status: "refused", reason }`, holds nothing. `busy` means something already started can still change the text or lose it, such as a paste being read, the external editor, an undo, or a prompt the server has not taken yet. The others are `dialog` (one is open), `not-mounted`, `sealed` (already held) and `disposed`.
+
+`onInput` runs once, at the first key or paste held. `release()` lets input through and hands on, in order, what was typed and pasted meanwhile; it returns false when the seal had already ended. A seal also ends with the component that took it, the plugin's activation and the TUI.
 
 ## Packaging And Runtime `effect`
 

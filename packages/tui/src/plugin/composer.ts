@@ -1,4 +1,9 @@
-import type { Composer, ComposerAdmissionGuard, ComposerObservation } from "@opencode/plugin/tui/composer"
+import type {
+  Composer,
+  ComposerAdmissionGuard,
+  ComposerObservation,
+  ComposerSealResult,
+} from "@opencode/plugin/tui/composer"
 import {
   createComputed,
   createRoot,
@@ -16,6 +21,7 @@ export function createComposerApi(
   read: () => ComposerObservation,
   lifetime: { readonly owner: Owner | null; readonly owned: Dispose[] },
   admission: { register(guard: ComposerAdmissionGuard): () => void },
+  seal: (onInput?: () => void) => ComposerSealResult,
 ): Composer {
   const [active, setActive] = createSignal(true)
   const subscriptions = new Set<() => void>()
@@ -58,6 +64,18 @@ export function createComposerApi(
       }
       subscriptions.add(dispose)
       return dispose
+    },
+    seal(onInput) {
+      if (!active()) return { status: "refused", reason: "disposed" }
+      const result = seal(onInput)
+      if (result.status === "refused") return result
+      const release = () => {
+        subscriptions.delete(release)
+        return result.release()
+      }
+      subscriptions.add(release)
+      if (getOwner()) onCleanup(release)
+      return { ...result, release }
     },
   }
 }

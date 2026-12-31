@@ -42,6 +42,16 @@ export function savePendingInput(
 // whatever was typed after them.
 const restored = new Map<string, { prompt: PromptInfo; at: number }[]>()
 
+const hasInput = (prompt: PromptInfo) => prompt.text !== "" || !!prompt.files?.length
+
+/** Whether a stash or a mounted composer holds unsent input, `except` the composer of one tab; null spares none. */
+export function unsentElsewhere(except: string | undefined | null) {
+  return (
+    [...byTab.values()].some((entry) => hasInput(entry.prompt) || !!entry.pendingInput?.length) ||
+    [...composers].some(([sessionID, composer]) => sessionID !== except && hasInput(composer.current))
+  )
+}
+
 const composers = new Map<string | undefined, PromptRef>()
 const [composerVersion, setComposerVersion] = createSignal(0)
 

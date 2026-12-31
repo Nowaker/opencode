@@ -1,5 +1,5 @@
 import { createStore } from "solid-js/store"
-import { createMemo, For, Match, Show, Switch } from "solid-js"
+import { createMemo, createSignal, For, Match, Show, Switch } from "solid-js"
 import { Portal, useRenderer, type JSX } from "@opentui/solid"
 import { useTerminalDimensions } from "../../util/terminal-dimensions"
 import type { TextareaRenderable } from "@opentui/core"
@@ -13,6 +13,7 @@ import { getScrollAcceleration } from "../../util/scroll"
 import { useConfig, useCursorStyle } from "../../config"
 import { Keymap } from "../../context/keymap"
 import { useInteractivity } from "../../context/interactivity"
+import { useOptionalPromptRef } from "../../context/prompt"
 import { usePathFormatter } from "../../context/path-format"
 import { SimulationSemantics } from "../../simulation/semantics"
 import { PatchDiff } from "../../component/patch-diff"
@@ -117,6 +118,13 @@ export function PermissionPrompt(props: { request: PermissionRequest; directory?
   const [store, setStore] = createStore({
     stage: "permission" as PermissionStage,
   })
+  const [reason, setReason] = createSignal("")
+  useOptionalPromptRef()?.showRequest(() => ({
+    kind: "permission",
+    id: props.request.id,
+    text: reason(),
+    edited: reason() !== "",
+  }))
   const pathFormatter = usePathFormatter()
   const session = createMemo(() => data.session.get(props.request.sessionID))
 
@@ -146,10 +154,12 @@ export function PermissionPrompt(props: { request: PermissionRequest; directory?
         <RejectPrompt
           action={props.request.action}
           instance={props.request.id}
+          onInput={setReason}
           onConfirm={(message) => {
             reply("reject", message || undefined)
           }}
           onCancel={() => {
+            setReason("")
             setStore("stage", "permission")
           }}
         />
@@ -273,6 +283,7 @@ export function permissionSemanticLabel(action: string, title?: string) {
 function RejectPrompt(props: {
   action: string
   instance: string
+  onInput: (message: string) => void
   onConfirm: (message: string) => void
   onCancel: () => void
 }) {
@@ -354,6 +365,7 @@ function RejectPrompt(props: {
             }))(val)
             val.traits = { status: "REJECT" }
           }}
+          onContentChange={() => props.onInput(input.plainText)}
           focused={enabled()}
           textColor={theme.text.base}
           focusedTextColor={theme.text.base}

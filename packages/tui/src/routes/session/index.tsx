@@ -91,6 +91,7 @@ import parsers from "../../parsers-config"
 import { errorMessage } from "../../util/error"
 import { useToast } from "../../ui/toast"
 import stripAnsi from "strip-ansi"
+import { useComposerSeal } from "../../context/composer-seal"
 import { usePromptRef } from "../../context/prompt"
 import { usePromptRestore } from "../../prompt/restore"
 import { appendToSessionPrompt, clearRestoredSessionPrompt } from "../../component/prompt/draft-stash"
@@ -202,6 +203,7 @@ export function Session(props: {
   const config = configState.data
   const theme = useTheme()
   const promptRef = usePromptRef()
+  const composerSeal = useComposerSeal()
   const session = createMemo(() => data.session.get(route.sessionID))
   const messages = () => data.session.message.list(route.sessionID)
   const messageIndexes = createMemo(() => new Map(messages().map((message, index) => [message.id, index])))
@@ -915,11 +917,13 @@ export function Session(props: {
   // The cancel releases blobs nothing else references, so media refs load into the draft first. Resolves with the
   // composer it wrote to, if any, once the prompt is back; undefined if the cancel failed or was already running.
   const undoPending = (inboxID: string, message: ProjectedPrompt, failureLabel?: string) =>
-    runPendingAction(inboxID, async () => {
-      const restored = await restorePrompt(message)
-      if (!(await requestPending("cancel", inboxID, failureLabel))) return
-      return { composer: appendToSessionPrompt(sessionID, restored, renderer.widthMethod, { redoable: false }) }
-    })
+    composerSeal.track(
+      runPendingAction(inboxID, async () => {
+        const restored = await restorePrompt(message)
+        if (!(await requestPending("cancel", inboxID, failureLabel))) return
+        return { composer: appendToSessionPrompt(sessionID, restored, renderer.widthMethod, { redoable: false }) }
+      }),
+    )
   const openQueuedPrompts = () =>
     dialog.replace(() => (
       <DialogSelect
@@ -1464,7 +1468,7 @@ export function Session(props: {
               await client.api.session.revert.stage({ sessionID, messageID: message.id })
               appendToSessionPrompt(sessionID, restored, renderer.widthMethod)
             })()
-        void undo.catch((error) => toast.show({ message: errorMessage(error), variant: "error", duration: 5000 }))
+        void composerSeal.track<unknown>(undo).catch((error) => toast.show({ message: errorMessage(error), variant: "error", duration: 5000 }))
         dialog.clear()
       },
     },

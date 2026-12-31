@@ -74,7 +74,7 @@ test("subscriptions created by a Solid owner end with that owner while the TUI s
   expect(setup.composer.current()).toMatchObject({ status: "ready", draft: { text: "after owner cleanup" } })
 }, 20000)
 
-test("a selected session with no mounted final composer explicitly reports not-mounted", async () => {
+test("a session whose composer a question replaces reports the request, then the composer again", async () => {
   const form = {
     id: "frm_observation",
     sessionID: "ses_observation_a",
@@ -87,7 +87,12 @@ test("a selected session with no mounted final composer explicitly reports not-m
   })
   await setup.waitForFrame((frame) => frame.includes(form.title))
   await setup.mockInput.typeText("question text")
-  expect(setup.composer.current()).toEqual({ status: "unavailable", reason: "not-mounted" })
+  expect(setup.composer.current()).toEqual({
+    status: "unavailable",
+    reason: "request",
+    sessionID: form.sessionID,
+    request: { kind: "form", id: form.id, text: "question text", edited: true },
+  })
   setup.events.emit({
     id: "evt_observation_settled",
     created: 1,

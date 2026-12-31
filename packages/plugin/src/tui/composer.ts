@@ -25,11 +25,29 @@ export type ComposerDraft = Pick<PromptInput.Prompt, "text" | "agents" | "skills
   }
 }
 
+/** An unanswered permission or form, and what the person has put into it so far. */
+export type ComposerRequest = {
+  readonly kind: "permission" | "form"
+  readonly id: string
+  /** Text typed and not sent: a form's answers one per line, or the reason for a rejection. Defaults are not in it. */
+  readonly text: string
+  /** Something differs from how the request opened: typed text, a cleared default or a picked option. */
+  readonly edited: boolean
+}
+
 /** The actual selected, mounted final composer, independently of keyboard focus. */
 export type ComposerObservation =
   | {
       readonly status: "unavailable"
       readonly reason: "unsupported" | "not-mounted" | "not-selected" | "disposed"
+    }
+  | {
+      /** A request waits for the person in the composer's place, whatever draft is kept for when it is answered. */
+      readonly status: "unavailable"
+      readonly reason: "request"
+      /** The selected session; null on Home. A subagent's request shows in its parent. */
+      readonly sessionID: string | null
+      readonly request: ComposerRequest
     }
   | {
       readonly status: "ready"
@@ -39,7 +57,26 @@ export type ComposerObservation =
       readonly draft: ComposerDraft
     }
 
-/** Read-only access to native composer state; never sends, edits or focuses input. */
+/**
+ * Why {@link Composer.seal} refused; a refused seal changes nothing. `not-mounted`: neither a composer nor a request is
+ * shown. `busy`: something already started can still change the text or lose it, such as a paste being read, the
+ * external editor, an undo, or a prompt the server has not taken yet.
+ */
+export type ComposerSealRefusal = "disposed" | "not-mounted" | "sealed" | "dialog" | "busy"
+
+export type ComposerSealResult =
+  | {
+      readonly status: "sealed"
+      /** What the person had entered at that moment, which nothing they do can change until the release. */
+      readonly observation: Extract<ComposerObservation, { status: "ready" } | { reason: "request" }>
+      /** Unsent input is also kept elsewhere in this TUI: in another tab, or in the composer behind a request. */
+      readonly otherDrafts: boolean
+      /** Lets input through again and hands on, in order, what was typed and pasted meanwhile. False when already ended. */
+      release(): boolean
+    }
+  | { readonly status: "refused"; readonly reason: ComposerSealRefusal }
+
+/** Access to native composer state; never sends, edits or focuses input. */
 export interface Composer {
   /** Reactive in Solid. Returns explicit unavailability while no selected final composer is ready. */
   current(): ComposerObservation
@@ -56,6 +93,12 @@ export interface Composer {
    * disposes it too. Optional on older hosts.
    */
   registerAdmissionGuard?(guard: ComposerAdmissionGuard): () => void
+  /**
+   * Holds keys, pastes, mouse input and text other programs append, for a plugin about to stop this TUI that must not
+   * lose a draft. `onInput` runs once, at the first key or paste held: someone is here. One seal per TUI. It ends with
+   * its release, and with the calling component, the plugin's activation or the TUI. Optional on older hosts.
+   */
+  seal?(onInput?: () => void): ComposerSealResult
 }
 
 /**

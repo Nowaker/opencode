@@ -34,6 +34,7 @@ import { Spinner } from "../spinner"
 import { useClient } from "../../context/client"
 import { useRoute } from "../../context/route"
 import { usePromptRef } from "../../context/prompt"
+import { useComposerSeal } from "../../context/composer-seal"
 import { useSessionTabs } from "../../context/session-tabs"
 import { useEvent } from "../../context/event"
 import { editorSelectionKey, useEditorContext, type EditorSelection } from "../../context/editor"
@@ -317,6 +318,7 @@ export function Prompt(props: PromptProps) {
   const editor = useEditorContext()
   const route = useRoute()
   const promptRef = usePromptRef()
+  const composerSeal = useComposerSeal()
   const sessionTabs = useSessionTabs()
   const data = useData()
   const directoryRecents = useDirectoryRecents()
@@ -458,9 +460,11 @@ export function Prompt(props: PromptProps) {
 
   event.on("tui.prompt.append", (evt, { directory }) => {
     if (directory !== (currentLocation.current?.directory ?? data.location.default().directory)) return
-    if (!input || input.isDestroyed) return
-    input.insertText(evt.data.text)
-    input.gotoBufferEnd()
+    composerSeal.whenOpen(() => {
+      if (!input || input.isDestroyed) return
+      input.insertText(evt.data.text)
+      input.gotoBufferEnd()
+    })
   })
 
   createEffect(() => {
@@ -501,7 +505,7 @@ export function Prompt(props: PromptProps) {
   }
 
   let disposed = false
-  const enqueuePaste = createPasteQueue(
+  const pasteQueue = createPasteQueue(
     () => {
       if (disposed || input.isDestroyed || disabled()) return
       return { input, sessionID: props.sessionID, mode: store.mode }
@@ -510,6 +514,7 @@ export function Prompt(props: PromptProps) {
       if (!disposed) toast.error(error)
     },
   )
+  const enqueuePaste = (...args: Parameters<typeof pasteQueue>) => composerSeal.track(pasteQueue(...args))
   const restorePrompt = usePromptRestore()
   // Interrupting before the model has answered with text or a tool call takes the prompt back, as /undo does: the
   // likeliest reason to stop that early is to reword what was just sent. A draft or a pending prompt means the user
@@ -681,9 +686,9 @@ export function Prompt(props: PromptProps) {
           }, 5000)
 
           if (store.interrupt >= 2) {
-            void interrupt(props.sessionID).catch((error) =>
-              toast.show({ message: errorMessage(error), variant: "error", duration: 5000 }),
-            )
+            void composerSeal
+              .track(interrupt(props.sessionID))
+              .catch((error) => toast.show({ message: errorMessage(error), variant: "error", duration: 5000 }))
             setStore("interrupt", 0)
           }
           dialog.clear()
@@ -716,7 +721,7 @@ export function Prompt(props: PromptProps) {
 
           const editorPrompt = expandPromptInputPastedText(store.prompt, store.prompt.pasted, renderer.widthMethod)
           const value = editorPrompt.text
-          const content = await openEditor({
+          const editing = openEditor({
             renderer,
             value,
             cwd:
@@ -726,6 +731,7 @@ export function Prompt(props: PromptProps) {
           }).catch((error) => {
             toast.show({ title: "Failed to open editor", message: errorMessage(error), variant: "error" })
           })
+          const content = await composerSeal.track(editing)
           if (!content) return
           const normalized = normalizePromptContent(content)
 
@@ -1481,6 +1487,10 @@ export function Prompt(props: PromptProps) {
     retry?: ComposerAdmissionRequest,
   ) {
     if (disabled()) return false
+    if (composerSeal.sealed()) {
+      composerSeal.whenOpen(() => void submit(delivery, binding, requested, retry))
+      return false
+    }
     // Prevent overlapping invocations (e.g. a double-pressed Enter, or the
     // input's native onSubmit racing another dispatch). Without this guard,
     // a second call slips past the empty-input check before the first call
@@ -1493,7 +1503,7 @@ export function Prompt(props: PromptProps) {
     submitIntent.enter()
     submitting = true
     try {
-      return await submitInner(delivery, binding, requested, retry)
+      return await composerSeal.track(submitInner(delivery, binding, requested, retry))
     } finally {
       submitting = false
     }
@@ -1798,9 +1808,9 @@ export function Prompt(props: PromptProps) {
     if (currentMode === "shell") {
       move.startSubmit()
       const send = () => client.api.session.shell({ sessionID: target, command: inputText })
-      void (newSession ? newSession.gate.then(send) : send()).catch((error) =>
-        newSession ? newSession.recover(error) : fail("Failed to run shell command", error),
-      )
+      void composerSeal
+        .track(newSession ? newSession.gate.then(send) : send())
+        .catch((error) => (newSession ? newSession.recover(error) : fail("Failed to run shell command", error)))
       setMode("normal")
     } else if (slashHead && isCommand) {
       const send = async () => {
@@ -1817,9 +1827,9 @@ export function Prompt(props: PromptProps) {
           delivery,
         })
       }
-      void (newSession ? newSession.gate.then(send) : send()).catch((error) =>
-        newSession ? newSession.recover(error) : fail("Failed to run command", error),
-      )
+      void composerSeal
+        .track(newSession ? newSession.gate.then(send) : send())
+        .catch((error) => (newSession ? newSession.recover(error) : fail("Failed to run command", error)))
     } else {
       move.startSubmit()
       if (!(await attempt("Failed to prepare session", prepareAgent))) {
@@ -1860,7 +1870,7 @@ export function Prompt(props: PromptProps) {
       // the composer unless the user has started typing something new.
       // Set once the prompt request is about to be sent: a failure before it means the prompt was never dispatched.
       let dispatched = false
-      data.session
+      const sent = data.session
         .prompt({
           sessionID: target,
           id: admissionRequest?.messageID,
@@ -1883,6 +1893,7 @@ export function Prompt(props: PromptProps) {
           else if (declaredRejection(error)) unclaim("rejected")
           return newSession ? newSession.recover(error) : fail("Failed to send prompt", error)
         })
+      void composerSeal.track(sent)
       if (pendingEditorSelection) editor.markSelectionSent()
     }
 
