@@ -1572,7 +1572,9 @@ const layer = Layer.effect(
         // Only what is worth a retry at all: anything else would fail there too, or is an answer.
         const away = !refusal && !retry && elsewhere && !hasEffects &&
           SessionRetry.next({ attempt: 1, cause: e, provider: input.model.providerID, parse }) !== undefined
-        const taken = !refusal && !retry && !away && !ctx.assistantMessage.summary && !ctx.blocked && !SessionV1.AbortedError.isInstance(error) &&
+        // A request on another route that is too large there is for the switch to undo.
+        const taken = !refusal && !retry && !away && !ctx.assistantMessage.summary && !ctx.blocked &&
+          !SessionV1.AbortedError.isInstance(error) && !SessionV1.ContextOverflowError.isInstance(error) &&
           input.takeFailure !== undefined && (yield* input.takeFailure({ error, toolCalled }))
         if (toolCalled && (retry || refusal || taken)) {
           ctx.assistantMessage.finish = "tool-calls"

@@ -1189,8 +1189,9 @@ for (const { name, home, away, second, homeWire, awayWire } of directions) {
     }))
   }
 
-  it.instance(`a ${name} session waits at home when the first request away is refused as too large`, () => Effect.gen(function* () {
-    const ctx = yield* switched(roomy, { tooLarge: true })
+  for (const [also, decision] of [["", undefined], [", whatever a plugin would do", { kind: "wait", reason: "Not now." }]] as const)
+  it.instance(`a ${name} session waits at home when the first request away is refused as too large${also}`, () => Effect.gen(function* () {
+    const ctx = yield* switched(roomy, { tooLarge: true }).pipe(Effect.provideService(StepDecision, decision))
     const pauses = yield* SessionPause.Service
     expect(yield* pauses.get(ctx.sessionID)).toMatchObject({
       reason: expect.stringContaining("too large"),
