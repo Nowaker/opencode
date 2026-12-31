@@ -172,7 +172,7 @@ const layer = Layer.effect(
                 })
               : Effect.void
             ).pipe(Effect.andThen(stopped)),
-            cancelBackgroundJobs(background, sessionID),
+            options?.keepsPausedTurn ? Effect.void : cancelBackgroundJobs(background, sessionID),
           ],
           { concurrency: "unbounded", discard: true },
         )

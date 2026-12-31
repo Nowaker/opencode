@@ -2541,6 +2541,140 @@ it.instance("a Stop of a shell command in a paused session ends only the command
   60_000,
 )
 
+/** As the terminal sends it for what runs beside a paused turn. */
+const stopBeside = { requester: "tui", endsTurn: true, keepsPausedTurn: true } as const
+
+// 2026-12-31: `!ls` and two Escapes in a paused session. The command took 37 ms and was over 64 ms before the Stop arrived,
+// which then ended the paused turn and dropped its calls.
+for (const keeps of [true, false])
+  it.instance(`a Stop that comes after a shell command has ended ${keeps ? "keeps the paused turn when it says so" : "ends the paused turn"}`, () =>
+    Effect.gen(function* () {
+      const ctx = yield* pausedWithThreeCalls()
+      const sessionID = ctx.chat.id
+      yield* ctx.prompt.shell({ sessionID, agent: "build", model: ref, command: "true" })
+      yield* ctx.prompt.cancel(sessionID, { ...stopBeside, keepsPausedTurn: keeps })
+      expect(toolParts(yield* ctx.sessions.messages({ sessionID })).filter(SessionPause.isDeferred)).toHaveLength(keeps ? 3 : 0)
+      if (!keeps) return
+
+      yield* ctx.llm.text("carried on")
+      expect(yield* ctx.prompt.unpause({ sessionID, source: { kind: "tui" } })).toMatchObject({ changed: true, deferred: 3 })
+      yield* awaitWithTimeout(ctx.llm.wait(2), "the unpaused turn never went on", "15 seconds")
+    }),
+    { git: true },
+    60_000,
+  )
+
+// Its snapshots took 13 s on m4max, 2026-11-16. The session shows as paused and busy all that time.
+it.instance("a Stop that keeps the paused turn leaves it alone while its last step is still being finished", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const sessionID = ctx.chat.id
+    const gate = yield* Deferred.make<void>()
+    const hold = { reached: yield* Deferred.make<void>(), release: yield* Deferred.make<void>() }
+    const release = Effect.suspend(() => {
+      settleHold.current = undefined
+      return Deferred.succeed(hold.release, undefined)
+    })
+    yield* ctx.llm.push(reply().wait(Effect.runPromise(Deferred.await(gate))).tool("bash", { command: "echo ran", description: "work" }))
+    const turn = yield* ctx.prompt.prompt(text(sessionID, "the work")).pipe(Effect.forkScoped)
+    yield* awaitWithTimeout(ctx.llm.wait(1), "the turn never reached the model", "15 seconds")
+    yield* ctx.prompt.pause({ sessionID, source: { kind: "tui" } })
+    settleHold.current = hold
+    yield* Deferred.succeed(gate, undefined)
+    yield* Effect.gen(function* () {
+      yield* awaitWithTimeout(Deferred.await(hold.reached), "the step never waited for its snapshots", "15 seconds")
+      yield* stoppedAtBoundary(ctx.pauses, sessionID)
+      expect((yield* (yield* SessionStatus.Service).get(sessionID)).type).toBe("busy")
+      const stop = yield* ctx.prompt.cancel(sessionID, stopBeside).pipe(Effect.forkScoped)
+      yield* release
+      yield* awaitWithTimeout(Fiber.join(stop), "the Stop never returned", "15 seconds")
+    }).pipe(Effect.ensuring(release))
+    yield* awaitWithTimeout(Fiber.await(turn), "the paused turn never returned", "15 seconds")
+    yield* idle(sessionID)
+    expect(toolParts(yield* ctx.sessions.messages({ sessionID })).map(SessionPause.isDeferred)).toEqual([true])
+
+    yield* ctx.llm.text("carried on")
+    expect(yield* ctx.prompt.unpause({ sessionID, source: { kind: "tui" } })).toMatchObject({ changed: true, deferred: 1 })
+    yield* awaitWithTimeout(ctx.llm.wait(2), "the unpaused turn never went on", "15 seconds")
+  }),
+  { git: true },
+  60_000,
+)
+
+it.instance("a Stop that keeps the paused turn ends the shell command that runs beside it", () =>
+  Effect.gen(function* () {
+    const ctx = yield* pausedWithThreeCalls()
+    const sessionID = ctx.chat.id
+    const started = path.join(ctx.directory, "started")
+    const shell = yield* ctx.prompt.shell({ sessionID, agent: "build", model: ref, command: `touch '${started}'; sleep 30` }).pipe(Effect.forkScoped)
+    yield* pollWithTimeout(
+      Effect.promise(() => Bun.file(started).exists()).pipe(Effect.map((exists) => exists || undefined)), "the command never started", "15 seconds")
+    yield* ctx.prompt.cancel(sessionID, stopBeside)
+    const { parts } = yield* awaitWithTimeout(Fiber.join(shell), "the command never ended", "15 seconds")
+    expect(parts.map((part) => part.type === "tool" && part.state.status === "completed" && part.state.output))
+      .toEqual([expect.stringContaining("User aborted the command")])
+    expect(toolParts(yield* ctx.sessions.messages({ sessionID })).filter(SessionPause.isDeferred)).toHaveLength(3)
+  }),
+  { git: true },
+  60_000,
+)
+
+it.instance("a Stop that keeps the paused turn leaves its background subagent waiting for the unpause", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const root = ctx.chat.id
+    const marker = path.join(ctx.directory, "marker")
+    const child = yield* waitingSubagent(ctx, "background", `echo ran >> '${marker}'`)
+    yield* awaitWithTimeout(ctx.prompt.cancel(root, stopBeside), "the Stop never returned", "15 seconds")
+    expect(toolParts(yield* ctx.sessions.messages({ sessionID: child })).map(SessionPause.isDeferred)).toEqual([true])
+    expect((yield* ctx.pauses.get(child))?.waiter).toBeDefined()
+
+    yield* ctx.llm.textMatch(firstUser("CHILDPROMPT"), "child done")
+    yield* ctx.prompt.unpause({ sessionID: root, source: { kind: "tui" } })
+    yield* pollWithTimeout(
+      Effect.promise(() => Bun.file(marker).exists()).pipe(Effect.map((exists) => exists || undefined)), "the subagent's call never ran", "15 seconds")
+  }),
+  { git: true },
+  60_000,
+)
+
+// The terminal can still show the pause then, and says what it shows.
+for (const [name, begin] of [
+  ["a running turn", (ctx: Effect.Success<ReturnType<typeof setup>>) => Effect.gen(function* () {
+    yield* ctx.llm.push(reply().hang())
+    yield* ctx.prompt.prompt(text(ctx.chat.id, "the work")).pipe(Effect.forkScoped)
+    yield* awaitWithTimeout(ctx.llm.wait(1), "the turn never reached the model", "15 seconds")
+    return ctx.chat.id
+  })],
+  ["a subagent's turn that waits for its parent's unpause", (ctx: Effect.Success<ReturnType<typeof setup>>) => waitingSubagent(ctx, "background")],
+] as const)
+  it.instance(`a Stop that keeps a paused turn still ends ${name}`, () =>
+    Effect.gen(function* () {
+      const ctx = yield* setup()
+      const sessionID = yield* begin(ctx)
+      yield* awaitWithTimeout(ctx.prompt.cancel(sessionID, stopBeside), "the Stop never returned", "15 seconds")
+      yield* idle(sessionID)
+      expect((yield* cancelMarks(ctx, sessionID)).ended).toEqual(["cancel"])
+      expect(toolParts(yield* ctx.sessions.messages({ sessionID })).filter(SessionPause.isDeferred)).toEqual([])
+    }),
+    { git: true },
+    60_000,
+  )
+
+it.instance("a Stop that keeps a paused turn still ends one that an unpause has taken up", () =>
+  Effect.gen(function* () {
+    const ctx = yield* pausedWithThreeCalls()
+    const sessionID = ctx.chat.id
+    yield* ctx.llm.text("unexpected")
+    yield* stopWhileLifted(sessionID, stopBeside)
+    expect(toolParts(yield* ctx.sessions.messages({ sessionID })).map((part) => part.state.status === "error" && part.state.error))
+      .toEqual([SessionPause.STOPPED_CALL, SessionPause.STOPPED_CALL, SessionPause.STOPPED_CALL])
+    expect(yield* ctx.llm.calls).toBe(1)
+  }),
+  { git: true },
+  60_000,
+)
+
 it.instance(
   "the pause and its deferred calls survive reloading the instance, and unpause still runs them",
   () =>
@@ -6294,7 +6428,7 @@ const commandSteps = (messages: SessionV1.WithParts[]) =>
   assistants(messages).filter(({ parts }) => parts.some((part) => part.type === "tool" && part.tool === "task"))
 
 /** Stops the session after `lift` released its pause and before its run begins. */
-const stopWhileLifted = Effect.fn("test.stopWhileLifted")(function* (sessionID: SessionID) {
+const stopWhileLifted = Effect.fn("test.stopWhileLifted")(function* (sessionID: SessionID, how: Partial<typeof stopBeside> = {}) {
   const prompt = yield* SessionPrompt.Service
   const releasing = yield* Deferred.make<void>()
   const go = yield* Deferred.make<void>()
@@ -6306,7 +6440,7 @@ const stopWhileLifted = Effect.fn("test.stopWhileLifted")(function* (sessionID: 
   )
   yield* Effect.addFinalizer(() => Deferred.succeed(go, undefined))
   yield* awaitWithTimeout(Deferred.await(releasing), "the pause was never released", "15 seconds")
-  yield* prompt.cancel(sessionID, { requester: "tui", endsTurn: true })
+  yield* prompt.cancel(sessionID, { requester: "tui", endsTurn: true, ...how })
   yield* Deferred.succeed(go, undefined)
   yield* awaitWithTimeout(Fiber.join(lifting), "the stopped unpause never returned", "15 seconds")
   yield* idle(sessionID)

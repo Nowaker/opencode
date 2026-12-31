@@ -40,6 +40,7 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Active features
 
+- [A Stop beside a paused turn leaves that turn alone](./features/2026-12-31-stop-beside-paused-turn.md)
 - [ESC counts while a turn is still on its way](./features/2026-12-30-early-stop.md)
 - [A long prompt is priced by the model's own rates, and a fast one by fast rates](./features/2026-12-30-long-prompt-price.md)
 - [A note that lands in a turn's last step waits for the next turn](./features/2026-12-24-queued-notes-wait.md)
@@ -300,6 +301,7 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Session records
 
+- [2026-12-31 a Stop beside a paused turn](./sessions/2026-12-31-stop-beside-paused-turn.md) - two Escapes for a `!` command or a `/compact` in a paused session no longer drop the calls the pause kept. Not installed yet.
 - [2026-12-30 ESC counts while a turn is still on its way](./sessions/2026-12-30-early-stop.md) - two Escapes right after an unpause or a `!` command stop its turn, once. Not installed yet.
 - [2026-12-30 a thought without a time](./sessions/2026-12-30-reasoning-without-time.md) - `434ecb9d80`: a null `time` no longer crashes the TUI, a null `end` is no date in 1970. Not installed yet.
 - [2026-12-30 the text given with --prompt goes out once, where it was meant to](./sessions/2026-12-30-start-prompt-goes-out.md) - `8bbd660777` to `ed794d2a3f`: sent as soon as OpenCode takes it and never by itself again, and into the session the TUI was started on. Not installed yet.

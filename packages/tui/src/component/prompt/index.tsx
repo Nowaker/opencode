@@ -1068,7 +1068,10 @@ export function Prompt(props: PromptProps) {
         }, ABORT_TIMEOUT_MS - SHOWS_MS)
       }, SHOWS_MS)
     }
-    void sdk.client.session.abort({ sessionID, requester: "tui" }, { throwOnError: true }).catch((error) => {
+    // What runs while the session rests in a pause is not its turn. It can be over once this arrives, and the paused turn
+    // then stays as it is.
+    const beside = sync.session.reported(sessionID)?.paused?.state === "paused"
+    void sdk.client.session.abort({ sessionID, requester: "tui", ...(beside && { keepsPausedTurn: "true" as const }) }, { throwOnError: true }).catch((error) => {
       if (here) {
         if (gone || store.aborting !== sessionID) return
         endAborting()
@@ -2186,10 +2189,7 @@ export function Prompt(props: PromptProps) {
   function sendRun(send: (unarchive: boolean) => Promise<{ error?: unknown; response?: Response }>, unarchive: boolean, run: Omit<FailedRun, "error" | "status" | "unarchive">) {
     const fail = (error: unknown, status?: number) =>
       admission.failRun({ ...run, error, status, unarchive: () => sendRun(send, true, run) })
-    // A ! command leaves a pause as it is, and a Stop for one that has ended by then would end the paused turn and
-    // drop its deferred calls. The other requests unpause.
-    const request = run.kind === "shell" && paused() ? send(unarchive) : earlyStop.sent(run.sessionID, send(unarchive))
-    void request.then((result) => {
+    void earlyStop.sent(run.sessionID, send(unarchive)).then((result) => {
       if (result.error) fail(result.error, result.response?.status)
     }, fail)
   }

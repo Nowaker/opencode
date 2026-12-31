@@ -41,7 +41,7 @@
 - An unpause is answered before the busy status comes, by about 0.2 s in a real OpenCode. Its Stop goes out with the answer, or at once when the answer is there already, if it says that the session was paused. The engine has the unpause by then. An unpause that was answered and never shows a busy status takes a new ESC for 3 seconds; a Stop that is already kept does not wait for them.
 - The answer to a `!` or `/` command comes when it is over, so nothing goes out with that one.
 - One Stop ends all that is on its way in the session, so it also forgets the session's other requests.
-- A `!` command in a paused session keeps no Stop. The command can be over when the Stop arrives, and the engine would then end the paused turn and drop its deferred calls.
+- A Stop in a paused session says that it is not meant for the paused turn: see [a Stop beside a paused turn](./2026-12-31-stop-beside-paused-turn.md). Until then a `!` command there kept none, because the command can be over when the Stop arrives.
 - "aborting…" stays until the turn has shown and ended, or for 3 seconds after the Stop went out when it never shows. An idle session cleared it at once before, and with it the message of a Stop that failed.
 - When the prompt is gone, or shows another session, a Stop still goes out and a failure is still told, but the 15 s warning is not started.
 - A request is forgotten at the first busy status. It can still be open after its turn ended, and an ESC in between would have hit the next turn.

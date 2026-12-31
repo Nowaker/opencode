@@ -1119,7 +1119,7 @@ const layer = Layer.effect(
 
     // Notes what a cancel ends. Nothing in it waits, so no later run can begin before it is done.
     // What a lifted pause or a selection left belongs to a run that `waits` behind this one, if there is one.
-    const beginCancel = (sessionID: SessionID, endsTurn: boolean, { done, starts, free, paused, waits = false }: {
+    const beginCancel = (sessionID: SessionID, options: SessionAbort.CancelOptions | undefined, { done, starts, free, paused, waits = false }: {
       readonly done: Deferred.Deferred<void>
       readonly starts: number
       readonly free: boolean
@@ -1131,7 +1131,7 @@ const layer = Layer.effect(
       const current = runs.get(sessionID)
       // One that is only finishing its snapshots stores no marks any more.
       const run = current?.closing ? undefined : current
-      const canceled = SessionAbort.canceledNow({ sessionID, newest: current?.abort?.newest }, endsTurn)
+      const canceled = SessionAbort.canceledNow({ sessionID, newest: current?.abort?.newest }, options ?? {})
       // Busy without an entry in `runs`: a shell command, which the Stop is meant for, or a run that stores its own marks.
       const resting = canceled.endsTurn && (free || !!current)
       // The input a lifted pause was to go on with. Left here, it would hide the next prompt from its own run, which can
@@ -1157,22 +1157,28 @@ const layer = Layer.effect(
 
     const cancel = Effect.fn("SessionPrompt.cancel")(function* (
       sessionID: SessionID,
-      options?: SessionAbort.CancelOptions,
+      { keepsPausedTurn, ...asked }: SessionAbort.CancelOptions = {},
     ) {
       yield* Effect.logInfo("cancel", { "session.id": sessionID })
       const done = yield* Deferred.make<void>()
       const idle = yield* state.assertNotBusy(sessionID).pipe(Effect.isSuccess)
-      const paused = (yield* status.get(sessionID)).paused !== undefined
+      const pause = (yield* status.get(sessionID)).paused
+      const paused = pause !== undefined
       const all = [...starting].filter((start) => start.sessionID === sessionID)
+      // Nothing of the paused turn runs, and nobody has taken it up. A subagent's turn that waits for an unpause has a run.
+      const keeps = keepsPausedTurn === true && pause?.state === "paused" && !takingUp.has(sessionID) &&
+        !runs.has(sessionID) && all.every((start) => start.shell)
+      // It then only ends what runs beside that turn, as an abort does.
+      const options: SessionAbort.CancelOptions = keeps ? { ...asked, endsTurn: false, keepsPausedTurn: true } : asked
       for (const start of all) {
         start.stopped = true
         reachWithSubagents(start, options)
       }
       const starts = all.filter((start) => !start.shell).length
-      const begun = beginCancel(sessionID, options?.endsTurn === true, { done, starts, free: idle && starts === all.length, paused })
+      const begun = beginCancel(sessionID, options, { done, starts, free: idle && starts === all.length, paused })
       yield* Effect.all([
         state.cancel(sessionID, options, markCanceled(sessionID, begun)).pipe(Effect.ensuring(endCancel(begun))),
-        stopResumed(sessionID, options),
+        keeps ? Effect.void : stopResumed(sessionID, options),
       ], { concurrency: "unbounded", discard: true })
     }, Effect.uninterruptible)
 
@@ -1200,7 +1206,7 @@ const layer = Layer.effect(
         taken: (waits) => {
           // The start of the run it ends is still there. One of a run that waits behind it gets an answer of its own.
           for (const start of starting) if (start.sessionID === sessionID) reachWithSubagents(start, options)
-          begun = beginCancel(sessionID, options?.endsTurn === true, { done, starts: 0, free: false, paused, waits })
+          begun = beginCancel(sessionID, options, { done, starts: 0, free: false, paused, waits })
         },
         stopped: Effect.suspend(() => (begun ? markCanceled(sessionID, begun) : Effect.void)),
       }).pipe(

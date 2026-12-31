@@ -16,7 +16,7 @@ const paused: SessionPause = { at: 1, mode: "soft", state: "paused", source: { k
  */
 function idleSession(
   body: (rig: PromptRig, engine: Engine) => Promise<void>,
-  options: { paused?: boolean; abort?: () => Response } = {},
+  options: { paused?: boolean; abort?: (url: URL) => Response } = {},
 ) {
   const answers = { unpause: Promise.withResolvers<Response>(), shell: Promise.withResolvers<Response>() }
   const held: { paused?: SessionPause } = options.paused === false ? {} : { paused }
@@ -42,7 +42,7 @@ function idleSession(
         if (url.pathname === "/session/status") return json({ [sessionID]: { type: "idle", ...held } })
         if (url.pathname === `/session/${sessionID}/unpause`) return answers.unpause.promise.then((response) => response.clone())
         if (url.pathname === `/session/${sessionID}/shell`) return answers.shell.promise
-        if (url.pathname === `/session/${sessionID}/abort`) return options.abort?.() ?? json(true)
+        if (url.pathname === `/session/${sessionID}/abort`) return options.abort?.(url) ?? json(true)
       },
     },
   )
@@ -124,14 +124,36 @@ test.each([
   })
 })
 
-test("a ! command in a paused session keeps no Stop, which would end the paused turn behind it", async () => {
+// The command can be over when the Stop arrives, and the paused turn behind it is not what the person stopped.
+test("a Stop of what runs in a paused session keeps the paused turn, and one of its unpaused turn does not", async () => {
+  const kept: (string | null)[] = []
   await idleSession(async (rig, engine) => {
     await shell(rig, engine)
     await stopTwice(rig)
-    await engine.status("busy", true)
-    await engine.status("idle", true)
-    await engine.answer("shell", json({}))
     expect(aborts(rig)).toBe(0)
+    await engine.status("busy", true)
+    await wait(() => aborts(rig) === 1)
+    await engine.answer("shell", json({}))
+    await engine.status("idle", true)
+
+    await engine.status("busy")
+    await stopTwice(rig)
+    await wait(() => aborts(rig) === 2)
+    expect(kept).toEqual(["true", null])
+  }, {
+    abort: (url) => {
+      kept.push(url.searchParams.get("keepsPausedTurn"))
+      return json(true)
+    },
+  })
+})
+
+test("a Stop for a ! command in a paused session that ended before it showed goes nowhere", async () => {
+  await idleSession(async (rig, engine) => {
+    await shell(rig, engine)
+    await stopTwice(rig)
+    await engine.answer("shell", json({}))
+    await nextTurnRuns(rig, engine, 0)
   })
 })
 

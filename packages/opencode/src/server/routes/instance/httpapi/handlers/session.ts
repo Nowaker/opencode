@@ -431,7 +431,11 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       query: typeof AbortQuery.Type
     }) {
       const requester = ctx.query.requester ?? "api"
-      yield* promptSvc.cancel(ctx.params.sessionID, { requester, endsTurn: requester !== "api" || ctx.query.endsTurn === true })
+      yield* promptSvc.cancel(ctx.params.sessionID, {
+        requester,
+        endsTurn: requester !== "api" || ctx.query.endsTurn === true,
+        keepsPausedTurn: ctx.query.keepsPausedTurn === true,
+      })
       return true
     })
 

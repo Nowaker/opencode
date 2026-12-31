@@ -93,6 +93,10 @@ export const AbortQuery = Schema.Struct({
     description:
       "A person asked for this turn to end, so nothing automatic takes its work up again. Recorded as error.data.endsTurn on the assistant message it aborts, or as ended 'cancel' on the last one when it comes between two steps. Implied by requester 'tui' and 'tui-revert'. Omit it for an abort whose caller goes on with the turn, such as a restart or a recovery.",
   }),
+  keepsPausedTurn: Schema.optional(QueryBoolean).annotate({
+    description:
+      "Meant for what runs beside a turn that rests in a pause, such as a '!' command or a compaction. When that is over by the time the abort arrives, nothing is ended: the turn, the tool calls the pause deferred and its background subagents stay for the unpause. An abort without it would end them. A turn that runs, or that an unpause has taken up, is ended as without it.",
+  }),
 })
 const ExactAbortTarget = Schema.Struct({
   ownerGeneration: Schema.NonEmptyString,

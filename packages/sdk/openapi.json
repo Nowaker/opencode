@@ -9343,6 +9343,15 @@
               "enum": ["true", "false"]
             },
             "required": false
+          },
+          {
+            "name": "keepsPausedTurn",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": ["true", "false"]
+            },
+            "required": false
           }
         ],
         "responses": {

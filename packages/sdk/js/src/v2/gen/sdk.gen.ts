@@ -4825,6 +4825,7 @@ export class Session2 extends HeyApiClient {
       workspace?: string
       requester?: "tui" | "tui-revert" | "api"
       endsTurn?: "true" | "false"
+      keepsPausedTurn?: "true" | "false"
     },
     options?: Options<never, ThrowOnError>,
   ) {
@@ -4838,6 +4839,7 @@ export class Session2 extends HeyApiClient {
             { in: "query", key: "workspace" },
             { in: "query", key: "requester" },
             { in: "query", key: "endsTurn" },
+            { in: "query", key: "keepsPausedTurn" },
           ],
         },
       ],

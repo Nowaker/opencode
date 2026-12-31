@@ -10,6 +10,12 @@ export interface CancelOptions {
    * on with it.
    */
   readonly endsTurn?: boolean
+  /**
+   * Meant for what runs beside a turn that rests in a pause, such as a `!` command or a `/compact`. When that is over
+   * by the time the Stop arrives, nothing is ended. Whoever sends it can be behind: `SessionPrompt.cancel` ends a turn that
+   * runs, or that an unpause has taken up, as without it.
+   */
+  readonly keepsPausedTurn?: boolean
 }
 
 export type Metadata =
@@ -26,7 +32,7 @@ export interface State {
    * The cancel behind `metadata`, which is copied into the stored error and so keeps only what belongs there. `newest` is
    * the newest row the run had seen or this engine had stored by then: what comes later may have come in after the cancel.
    */
-  canceled?: { readonly at: number; readonly newest?: number; readonly endsTurn: boolean }
+  canceled?: { readonly at: number; readonly newest?: number; readonly endsTurn: boolean; readonly keepsPausedTurn?: true }
 }
 
 // The newest row this engine has stored in a session, while it is ahead of the clock. With a right clock there is none.
@@ -44,19 +50,22 @@ function newestAhead(sessionID: SessionID | undefined, now: number) {
 }
 
 /** A cancel that comes now, of the run `state` belongs to or, with nothing read, of a session without one. */
-export function canceledNow(state: Pick<State, "sessionID" | "newest">, endsTurn: boolean): NonNullable<State["canceled"]> {
+export function canceledNow(
+  state: Pick<State, "sessionID" | "newest">,
+  { endsTurn, keepsPausedTurn }: Pick<CancelOptions, "endsTurn" | "keepsPausedTurn">,
+): NonNullable<State["canceled"]> {
   const at = Date.now()
   // What came in while a step ran, such as a /compact, is behind what the run has read, and is canceled with it.
   const newest = Math.max(state.newest ?? 0, newestAhead(state.sessionID, at) ?? 0)
-  return { at, ...(newest > 0 && { newest }), endsTurn }
+  return { at, ...(newest > 0 && { newest }), endsTurn: endsTurn === true, ...(keepsPausedTurn && { keepsPausedTurn }) }
 }
 
 /** Records a cancel, unless something stopped the run before it. */
 export function markCanceled(state: State, options: CancelOptions = {}) {
   if (state.metadata) return
-  const { endsTurn = false, ...asked } = options
+  const { endsTurn, keepsPausedTurn, ...asked } = options
   state.metadata = { cause: "cancel", ...asked, ...(endsTurn && { endsTurn }) }
-  state.canceled = canceledNow(state, endsTurn)
+  state.canceled = canceledNow(state, { endsTurn, keepsPausedTurn })
 }
 
 /**
