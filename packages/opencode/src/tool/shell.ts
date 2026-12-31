@@ -655,6 +655,13 @@ export const ShellTool = Tool.define(
         const result = kept.result()
         const info = kept.read()
         const job = yield* background.get(id)
+        // It ended as this process did, and the registry is gone with that: the next one tells the end.
+        if (!job && kept.survives()) {
+          stillRuns = true
+          ToolBackground.noteReleased(id)
+          kept.update({ owner: null })
+          return
+        }
         // Something of it still runs, or its shell died before it could end it. The record goes once it ended.
         if (!result || !info) {
           stillRuns = true
