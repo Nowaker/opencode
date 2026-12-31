@@ -176,6 +176,13 @@ const layer = Layer.effect(
       const starts: { hash: string; step: number }[] = []
       for (const msg of all) {
         if (msg.info.role === "user") lastUser = msg.info
+        if (
+          !rev && !input.partID && msg.info.id === input.messageID && msg.info.role === "user" &&
+          msg.info.resubmittedFrom && msg.parts.length === 0
+        ) {
+          rev = { messageID: msg.info.id }
+          since = msg.info.time.created
+        }
         const remaining = []
         let start: SessionV1.StepStartPart | undefined
         let stepSkipped = false

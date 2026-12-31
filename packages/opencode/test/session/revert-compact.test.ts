@@ -63,7 +63,7 @@ const userAt = Effect.fn("test.userAt")(function* (sessionID: SessionID, id: str
   })
 })
 
-const assistant = Effect.fn("test.assistant")(function* (sessionID: SessionID, parentID: MessageID, dir: string) {
+const assistant = Effect.fn("test.assistant")(function* (sessionID: SessionID, parentID: MessageID, dir: string, created = Date.now()) {
   const session = yield* Session.Service
   return yield* session.updateMessage({
     id: MessageID.ascending(),
@@ -77,7 +77,7 @@ const assistant = Effect.fn("test.assistant")(function* (sessionID: SessionID, p
     modelID: ModelV2.ID.make("gpt-4"),
     providerID: ProviderV2.ID.make("openai"),
     parentID,
-    time: { created: Date.now() },
+    time: { created },
     finish: "end_turn",
   })
 })
@@ -797,6 +797,65 @@ describe("revert + compact workflow", () => {
       yield* fileStep(a, path.join(dir, file), { next, skipped })
       return u.id
     })
+
+  for (const files of [true, false]) {
+    it.live(
+      `undo of a linked resubmission with files=${files} cuts at the linked row and can be redone`,
+      provideTmpdirInstance(
+        (dir) =>
+          Effect.gen(function* () {
+            const session = yield* Session.Service
+            const revert = yield* SessionRevert.Service
+            const file = path.join(dir, "a.txt")
+            yield* write(file, "original\n")
+            const sessionID = (yield* session.create({})).id
+            const source = yield* userAt(sessionID, "msg_aaa", 1)
+            yield* text(sessionID, source.id, "edit a.txt")
+            const before = yield* assistant(sessionID, source.id, dir, 2)
+            yield* fileStep(before, file, { next: "source edit\n" })
+            const linked = yield* session.createMessage({
+              ...source,
+              id: MessageID.make("msg_bbb"),
+              time: { created: 3 },
+              resubmittedFrom: source.id,
+            })
+            const after = yield* assistant(sessionID, linked.id, dir, 4)
+            yield* fileStep(after, file, { next: "resubmitted edit\n" })
+
+            yield* revert.revert({ sessionID, messageID: linked.id, files })
+
+            const undone = (yield* session.get(sessionID)).revert
+            expect(undone?.messageID).toBe(linked.id)
+            expect(undone?.partID).toBeUndefined()
+            if (files) expect(undone?.snapshot).toBeTruthy()
+            if (!files) expect(undone?.snapshot).toBeUndefined()
+            expect(yield* read(file)).toBe(files ? "source edit\n" : "resubmitted edit\n")
+
+            yield* revert.unrevert({ sessionID })
+
+            expect((yield* session.get(sessionID)).revert).toBeUndefined()
+            expect(yield* read(file)).toBe("resubmitted edit\n")
+
+            if (files) {
+              yield* revert.revert({ sessionID, messageID: source.id, files: true })
+              expect((yield* session.get(sessionID)).revert?.messageID).toBe(source.id)
+              expect(yield* read(file)).toBe("original\n")
+
+              yield* revert.unrevert({ sessionID })
+              expect((yield* session.get(sessionID)).revert).toBeUndefined()
+              expect(yield* read(file)).toBe("resubmitted edit\n")
+            }
+            expect((yield* session.messages({ sessionID })).map(({ info }) => info.id)).toEqual([
+              source.id,
+              before.id,
+              linked.id,
+              after.id,
+            ])
+          }),
+        { git: true },
+      ),
+    )
+  }
 
   it.live(
     "a revert whose snapshot failed does not block a later one with file changes",
