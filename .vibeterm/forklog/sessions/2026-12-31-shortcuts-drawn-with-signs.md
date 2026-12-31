@@ -38,6 +38,7 @@ Relayed by the coordinator `ses_d63d4bd4cffe1wuhnRs1HsBQAu`, quoting the user:
 ## Verification
 
 - Desktop: `shortcut-signs`, `home-layout`, `next-turn`, `model-list`, `keymap`, `visibility-keymap`, `prompt-options` and `test/instant/` 279 passed, 0 failed; `packages/opencode` `footer.view` and `plugin-loader` 38 passed, 0 failed; types of `tui` clean.
+- `284c34448e`, desktop: types of `plugin`, `tui` and `opencode` clean; the whole of `packages/tui` 2540 passed, 1 skipped, 1 failed: "a move that fails says so below the last row" in `tool-box.test.tsx`. Under load it fails without this branch too (9 of 30 on `9d5eb6ba8c`), and so does "a click on Send to background only sends it there ..." (7 of 30, measured here only): both clicked before the box was drawn whole, and the button moved away. `0007635ba2` lets them wait; both 30 of 30 under the same load, the whole file 47 passed.
 - In a real OpenCode run from source with `command_list` on `alt+p`: `⌥p commands` on the loading screen and in the loaded prompt, `^x m` and the others flush right in the command list, and alt+p opened it.
 
 ## Commit provenance
