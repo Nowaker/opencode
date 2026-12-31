@@ -42,7 +42,7 @@ Damian, passed on by the forks coordinator `ses_d63d4bd4cffe1wuhnRs1HsBQAu`:
 - A subagent whose run waits in another living engine is not run here when it is unpaused here: the unpause only makes the wait due (`resumeAt`), and that engine notices at its next look, up to five seconds later, and ends it. Should the session be written to at that moment, it tries again a minute later, or at the next unpause. Until then the pause holds every prompt, also one that asks to go on, and a Stop here ends the wait. Once that engine has ended the wait, the session runs there like any other: no Stop and no prompt sent here reaches a run in another engine, with or without this feature. An undo here of the input it waits with is refused as busy. Under any other pause a subagent in another engine still has the short gap it had before. The pause names that engine from its first write.
 - A failure on the other provider after an automatic switch goes back to the session's own provider first. The plugin is asked only when the step fails there as well, or for an error no retry would help with. Its wait then stands: no switch, no way home and no second request to prove a refusal (`waitsOut`).
 - The announced start of an unpause (`Starting.lifting`) means nothing to a Stop until its pause is gone, because the Stop ends the turn that rests there. After that it is a start like any other; only one that ended a wait keeps the Stop that came before.
-- Right before a wait's time ends it, the plugin is asked whether to put that off (`experimental.session.step.retry`). opencode-tools does so while the session is being moved to another machine, which opencode cannot see. A plugin that breaks or hangs puts nothing off, or a wait could last for good.
+- Right before a wait's time ends it, the plugin is asked whether to put that off (`experimental.session.step.retry`). opencode-tools does so while the session is being moved to another machine, which opencode cannot see. A plugin that breaks or hangs puts nothing off, or a wait could last for good. Once its 15 seconds are over it does not hold the owner either, so the process can still be sealed for a move or a replacement.
 - Rejected: ending the turn after six hours. A subagent's parent would take the failure for its answer.
 
 ## Changes
@@ -77,6 +77,7 @@ Damian, passed on by the forks coordinator `ses_d63d4bd4cffe1wuhnRs1HsBQAu`:
 | `9a58869fac` | 2026-12-31 | A request too large on another route stays with the switch | `taken` in `halt` in `processor.ts` |
 | `aed9232d10` | 2026-12-31 | An undo left open outlives the resume that found it | `endedWhole`, `dropTakingUp` in `prompt.ts` |
 | `d6088ff4c5` | 2026-12-31 | A plugin can put off a try whose time has come | `postponed` in `step-failure.ts`; `startWait` in `prompt.ts` |
+| `82c929cd9c` | 2026-12-31 | A plugin that never answers about a due try no longer holds the owner | `trigger` in `plugin/index.ts`; test in `trigger.test.ts` |
 
 ## Verification
 
