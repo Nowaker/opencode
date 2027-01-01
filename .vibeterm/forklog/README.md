@@ -44,6 +44,7 @@ carries every feature forward unchanged. That commit includes the full
 - [What ChatGPT's safety filter refused is not sent again](./features/2026-12-30-chatgpt-refusal-is-final.md)
 - [A failed step passes the model chosen in an unpause on to the prompt behind it](./features/2026-12-25-choice-after-failed-step.md)
 - [A running plugin or MCP call spins, and a queued prompt names what it waits for](./features/2026-12-25-running-tool-visible.md)
+- [A tab opened in the background knows that nobody sees it](./features/2026-12-31-unseen-tab-focus.md)
 - [The wheel over a tool call always scrolls the chat](./features/2026-12-29-wheel-scrolls-chat.md)
 - [Parallel calls that end after a stop no longer throw](./features/2026-12-29-parallel-calls-after-stop.md)
 - [The saved context of a summary is one line until it is clicked](./features/2026-12-28-saved-context-folded.md)
@@ -281,6 +282,7 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Session records
 
+- [2026-12-31 a tab opened in the background knows that nobody sees it](./sessions/2026-12-31-unseen-tab-focus.md) - `81b89a843e`: it costs as much as a tab that was left, 2.0 s of 18.3 s CPU less for a one-minute turn. Not installed yet.
 - [2026-12-29 a command ended by a signal keeps its last output](./sessions/2026-12-29-signal-keeps-output.md) - `9befeb36d4`. Not installed yet.
 - [2026-12-28 a failed bash command says how it ended](./sessions/2026-12-28-bash-exit-code.md) - `f1a3064268` ends the result of a failed command with its exit code or signal. Not installed yet.
 - [2026-12-29 a click folds what find opened, everywhere in the chat](./sessions/2026-12-29-click-folds-what-find-opened.md) - `d00d23ef8a` gives commands, tool input and output, reads, written files, thoughts and error details the fold of the other labels. Not installed yet.
