@@ -984,7 +984,9 @@ export const {
               setStore(
                 produce((draft) => {
                   const match = search(draft.session, sessionID, (s) => s.id)
-                  if (match.found && !sessionKept) draft.session[match.index] = session.data!
+                  if (match.found && (!sessionKept || (options?.force && tracker.sessionUpdated && session.data &&
+                    session.data.time.updated > draft.session[match.index].time.updated)))
+                    draft.session[match.index] = session.data!
                   if (match.found && sessionKept && options?.force && !tracker.sessionUpdated && session.data)
                     draft.session[match.index].revert = session.data.revert
                   if (!match.found) draft.session.splice(match.index, 0, session.data!)

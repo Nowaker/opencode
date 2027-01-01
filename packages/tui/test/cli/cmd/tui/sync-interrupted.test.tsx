@@ -4,15 +4,26 @@ import { directory, json, mount } from "./sync-fixture"
 import type { Session } from "@opencode-ai/sdk/v2"
 
 for (const bounded of [true, false]) {
-  for (const confirmation of ["new cut", "clear", "exact optimistic cut"] as const) {
+  for (const confirmation of ["new cut", "clear", "exact optimistic cut", "tie", "newer read"] as const) {
     test(`forced history preserves engine confirmation: ${confirmation}, bounded=${bounded}`, async () => {
       await using tmp = await tmpdir()
       await Bun.write(`${tmp.path}/kv.json`, "{}")
       const sessionID = "ses_confirmed_cut"
       const path = `/session/${sessionID}`
-      const stored = { id: sessionID, slug: "cut", directory, projectID: "proj_test", version: "1", title: "Cut", time: { created: 1, updated: 1 }, revert: { messageID: "msg_2" } } satisfies Session
-      const answer = { ...stored, revert: confirmation === "clear" ? { messageID: "msg_1" } : undefined }
-      const updated = { ...stored, revert: confirmation === "new cut" ? { messageID: "msg_3", snapshot: "engine snapshot" } : confirmation === "clear" ? undefined : stored.revert }
+      const stored = { id: sessionID, slug: "cut", directory, projectID: "proj_test", version: "1", title: "Cut", time: { created: 1, updated: 3 }, revert: { messageID: "msg_2" } } satisfies Session
+      const answer = {
+        ...stored,
+        title: "Session from read",
+        time: { created: 1, updated: confirmation === "newer read" ? 4 : confirmation === "tie" ? 3 : 2 },
+        revert: confirmation === "clear" || confirmation === "newer read"
+          ? { messageID: "msg_1", snapshot: "read snapshot" }
+          : undefined,
+      }
+      const updated = confirmation === "exact optimistic cut" ? stored : {
+        ...stored,
+        title: "Session from event",
+        revert: confirmation === "clear" ? undefined : { messageID: "msg_3", snapshot: "event snapshot" },
+      }
       const sessionDelivered = Promise.withResolvers<void>()
       const messagesRequested = Promise.withResolvers<void>()
       const messages = Promise.withResolvers<Response>()
@@ -46,10 +57,10 @@ for (const bounded of [true, false]) {
           emit({ directory, project: "proj_test", payload: { id, type: "session.updated", properties: { sessionID, info: updated } } })
           return id
         })
-        expect(sync.session.get(sessionID)?.revert).toEqual(updated.revert)
+        expect(sync.session.get(sessionID)).toEqual(updated)
         messages.resolve(json([]))
         await read
-        expect(sync.session.get(sessionID)?.revert).toEqual(updated.revert)
+        expect(sync.session.get(sessionID)).toEqual(confirmation === "newer read" ? answer : updated)
       } finally {
         messages.resolve(json([]))
         leave()
