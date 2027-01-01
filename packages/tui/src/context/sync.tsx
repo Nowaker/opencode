@@ -200,6 +200,7 @@ export const {
       messages: Set<string>
       parts: Set<string>
       moved: boolean
+      sessionUpdated: boolean
       replacement?: Promise<void>
     }
     const hydratingSessions = new Map<string, HydratingHistory>()
@@ -376,12 +377,14 @@ export const {
         for (const sessionID of sessions) {
           const previous = syncingSessions.get(sessionID)
           const tracker = hydratingSessions.get(sessionID)
+          // Disposal bursts share one follow-up behind the active request.
           if (previous?.current() || (!replace && tracker?.replacement)) continue
           const start = () => {
             if (syncingSessions.get(sessionID) === previous) syncingSessions.delete(sessionID)
             return result.session.sync(sessionID)
           }
           // Wait for the request, not the caller: an ordinary caller may itself await this replacement.
+          // Reconnect replaces the request immediately because the lost connection may never answer.
           const read: Promise<void> = previous && !replace ? previous.settled.then(() => {
             if (tracker?.replacement !== read) return tracker?.replacement
             return start()
@@ -545,6 +548,8 @@ export const {
           break
         }
         case "session.updated": {
+          const tracker = hydratingSessions.get(event.properties.info.id)
+          if (tracker) tracker.sessionUpdated = true
           residency?.sweep(event.properties.info.id)
           const result = search(store.session, event.properties.info.id, (s) => s.id)
           if (result.found) {
@@ -912,7 +917,7 @@ export const {
           const residencyEpoch = residency?.epoch
           const epoch = historyEpoch
           const moved = entry?.moved
-          const tracker: HydratingHistory = { messages: new Set<string>(), parts: new Set<string>(), moved: false }
+          const tracker: HydratingHistory = { messages: new Set<string>(), parts: new Set<string>(), moved: false, sessionUpdated: false }
           const current = () => !tracker.moved && epoch === historyEpoch && hydratingSessions.get(sessionID) === tracker && (!entry ||
             (residency?.current(sessionID, entry) === true && residencyEpoch === residency.epoch && moved === entry.moved))
           // A reconnect, disposal or move during the read makes its result stale; while the session's
@@ -973,14 +978,14 @@ export const {
             // Messages and parts are reconciled by ID, so a reread keeps every unchanged object and the
             // transcript keeps its rows (and their expanded output) instead of remounting them.
             const next: { messages?: Message[] } = {}
-            const sessionKept = sessionSnapshot(sessionID) !== sessionBefore
+            const sessionKept = (options?.force && tracker.sessionUpdated) || sessionSnapshot(sessionID) !== sessionBefore
             const nextParts: [string, Part[]][] = []
             batch(() => {
               setStore(
                 produce((draft) => {
                   const match = search(draft.session, sessionID, (s) => s.id)
                   if (match.found && !sessionKept) draft.session[match.index] = session.data!
-                  if (match.found && sessionKept && options?.force && session.data)
+                  if (match.found && sessionKept && options?.force && !tracker.sessionUpdated && session.data)
                     draft.session[match.index].revert = session.data.revert
                   if (!match.found) draft.session.splice(match.index, 0, session.data!)
                   if (todoWrites.get(sessionID) === todoBefore) draft.todo[sessionID] = todo.data ?? []

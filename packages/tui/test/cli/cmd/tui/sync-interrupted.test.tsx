@@ -1,6 +1,63 @@
 import { expect, test } from "bun:test"
 import { tmpdir } from "../../../fixture/fixture"
 import { directory, json, mount } from "./sync-fixture"
+import type { Session } from "@opencode-ai/sdk/v2"
+
+for (const bounded of [true, false]) {
+  for (const confirmation of ["new cut", "clear", "exact optimistic cut"] as const) {
+    test(`forced history preserves engine confirmation: ${confirmation}, bounded=${bounded}`, async () => {
+      await using tmp = await tmpdir()
+      await Bun.write(`${tmp.path}/kv.json`, "{}")
+      const sessionID = "ses_confirmed_cut"
+      const path = `/session/${sessionID}`
+      const stored = { id: sessionID, slug: "cut", directory, projectID: "proj_test", version: "1", title: "Cut", time: { created: 1, updated: 1 }, revert: { messageID: "msg_2" } } satisfies Session
+      const answer = { ...stored, revert: confirmation === "clear" ? { messageID: "msg_1" } : undefined }
+      const updated = { ...stored, revert: confirmation === "new cut" ? { messageID: "msg_3", snapshot: "engine snapshot" } : confirmation === "clear" ? undefined : stored.revert }
+      const sessionDelivered = Promise.withResolvers<void>()
+      const messagesRequested = Promise.withResolvers<void>()
+      const messages = Promise.withResolvers<Response>()
+      let recovering = false
+      const { app, sync, emit, delivered } = await mount((url) => {
+        if (url.pathname === "/session/status") return json({})
+        if (url.pathname === path) {
+          if (!recovering) return json(stored)
+          return new Response(new ReadableStream<Uint8Array>({
+            pull(controller) {
+              controller.enqueue(new TextEncoder().encode(JSON.stringify(answer)))
+              controller.close()
+              sessionDelivered.resolve()
+            },
+          }, { highWaterMark: 0 }), { headers: { "content-type": "application/json" } })
+        }
+        if (url.pathname === `${path}/todo` || url.pathname === `${path}/diff`) return json([])
+        if (url.pathname !== `${path}/message`) return
+        if (!recovering) return json([])
+        messagesRequested.resolve()
+        return messages.promise
+      }, tmp.path, { transcript: { bound_offscreen_history: bounded } })
+      const leave = sync.session.hold(sessionID)
+      try {
+        await sync.session.sync(sessionID)
+        recovering = true
+        const read = sync.session.sync(sessionID, { force: true, wait: (request) => request })
+        await Promise.all([sessionDelivered.promise, messagesRequested.promise])
+        await delivered(() => {
+          const id = "evt_confirmed_cut"
+          emit({ directory, project: "proj_test", payload: { id, type: "session.updated", properties: { sessionID, info: updated } } })
+          return id
+        })
+        expect(sync.session.get(sessionID)?.revert).toEqual(updated.revert)
+        messages.resolve(json([]))
+        await read
+        expect(sync.session.get(sessionID)?.revert).toEqual(updated.revert)
+      } finally {
+        messages.resolve(json([]))
+        leave()
+        app.renderer.destroy()
+      }
+    })
+  }
+}
 
 for (const bounded of [true, false]) {
   for (const event of ["reconnect", "disposal then reconnect", "disposed", "failure", "replacement", "forced", "move", "forced move"] as const) {
