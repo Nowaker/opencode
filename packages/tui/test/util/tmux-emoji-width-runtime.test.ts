@@ -1,6 +1,5 @@
 import { expect, setDefaultTimeout, test } from "bun:test"
 import { mkdtemp, readFile, rm } from "node:fs/promises"
-import { tmpdir } from "node:os"
 import path from "node:path"
 
 setDefaultTimeout(60_000)
@@ -15,7 +14,8 @@ function tmux(home: string, ...args: string[]) {
 }
 
 async function scratch<A>(run: (home: string) => Promise<A>) {
-  const home = await mkdtemp(path.join(tmpdir(), "tew-"))
+  // Not under the temporary folder: with a longer path the tmux socket could not be opened.
+  const home = await mkdtemp("/tmp/tew-")
   try {
     return await run(home)
   } finally {

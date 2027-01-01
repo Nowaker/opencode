@@ -31,10 +31,10 @@ const LOCAL_KEYS = [
 ]
 
 /** The environment keys to forward with the switch, or undefined when OpenTUI's own choice stands. */
-export async function tmuxWidthKeys(env: NodeJS.ProcessEnv = process.env) {
+export async function tmuxWidthKeys(env: NodeJS.ProcessEnv = process.env, answerMs = TMUX_ANSWER_MS) {
   if (!inTmux(env)) return
   if ([FORCE_WIDE, "OPENTUI_FORCE_WCWIDTH", "OPENTUI_FORCE_NOZWJ"].some((key) => env[key] !== undefined)) return
-  if ((await askTmux(env, ["show-options", "-sv", "variation-selector-always-wide"], TMUX_ANSWER_MS)) !== "on") return
+  if ((await askTmux(env, ["show-options", "-sv", "variation-selector-always-wide"], answerMs)) !== "on") return
   const ssh = ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "MOSH_CONNECTION"].some((key) => env[key] !== undefined)
   return [...(ssh ? SSH_KEYS : LOCAL_KEYS), FORCE_WIDE]
 }
