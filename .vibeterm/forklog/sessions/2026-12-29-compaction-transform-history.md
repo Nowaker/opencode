@@ -3,6 +3,7 @@
 - Development branch: `fix/compaction-transform-history`, based on `3220680687`.
 - Session: [`ses_d3f2fb603ffepbcmOtR2oQ3Hi3`](https://portal.vibeterm.nas.ts.nowaker.net/session/ses_d3f2fb603ffepbcmOtR2oQ3Hi3). Tools consumer: [`ses_d3fa93bdeffeUg4cxNyISRQBru`](https://portal.vibeterm.nas.ts.nowaker.net/session/ses_d3fa93bdeffeUg4cxNyISRQBru).
 - Feature: [Let the compacting hook project the prior summary](../features/2026-10-18-compacting-hook-summary.md).
+- Landed commits: `ce84d4009c` adds the callback, `68ab7d90ce` is the review follow-up that narrows its reads.
 
 `PluginInput.transformHistoricalPrompts === 1` advertises the v1 capability. `experimental.session.compacting` gets the optional in-process callback `transformHistoricalPrompts(ids)`. It makes normal message-ID reads scoped to the current session, accepts only stored user messages, and projects final same-ID text parts after `experimental.chat.messages.transform`. Missing rows are omitted; removed or invalidated parts yield an explicit empty result. Plugins work on clones. The callback shares the memoized head transform across all requests in this compaction; provider retries also reuse that head. There is no public HTTP, protocol, or generated SDK change. V2 uses a separate compaction path and does not advertise this capability.
 

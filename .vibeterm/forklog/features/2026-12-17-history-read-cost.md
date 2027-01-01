@@ -55,6 +55,7 @@ Damian, relayed verbatim by coordinator [`ses_d797831efffeXjbIxgnRvQ39Nn`](https
 - `bun test test/session/history-read-bound.test.ts` - unchanged `packages/opencode/src`: 0 pass, 4 fail (revert cleanup `Received: 60` page statements; the summary filter hit `malformed JSON` in earlier rows); with the fix: 4 pass.
 - Real copy of `ses_db3847fb5ffejnoEK26vSvBe4c` (rows copied read-only from the mini's `opencode.db` into a scratch database): see the [session record](../sessions/2026-12-17-history-read-cost.md#measurements).
 - `bun typecheck` in `packages/opencode` and `packages/core` - clean.
+- `5b04f34737` (2026-12-23), test only: the rewritten rows in `message-v2-part-cache.test.ts` are named objects. The type of a stored part refused an inline one with `text`.
 
 ## Timeline
 

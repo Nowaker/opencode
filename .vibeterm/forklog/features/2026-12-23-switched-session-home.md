@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `switch-home-again` (on `5b04f34737`, after `retry-followups`)
 - First local commit: `eec48aa52b`
-- Current local commit(s): `eec48aa52b`, `303bfa714e`, `6dbc2e9fdd`
+- Current local commit(s): `eec48aa52b`, `4aa2563663`, `a2e023a176` (the last two were `303bfa714e` and `6dbc2e9fdd` on the branch)
 - Upstream base when introduced: fork only, the automatic switch is ours
 
 ## Original request
@@ -34,8 +34,8 @@ Follow-up of [failed calls and the automatic switch](./2026-12-23-auto-switch-fa
 | Commit | Workday | Change | Stable seam |
 |---|---|---|---|
 | `eec48aa52b` | 2026-12-23 | Ordinary history and compaction back home | `projectHistory`, `requestMessages` and the two `sticky` checks in `runLoop` in `packages/opencode/src/session/prompt.ts`; `withoutForeignReasoning` in `auto-switch-transcript.ts`; `preferredReturn` in `llm.ts` |
-| `303bfa714e` | 2026-12-23 | Review follow-ups: compaction behind a prompt, manual thinking, record from the session, models outside the switch, summary request | `hasSwitched`, `recordReturn` and `returnRoute` in `runLoop` |
-| `6dbc2e9fdd` | 2026-12-23 | Manual thinking left out only after a tool call of the other provider | `continuesForeignCalls` in `auto-switch-transcript.ts`, `withoutManualThinking` in `llm/request.ts` |
+| `4aa2563663` | 2026-12-23 | Review follow-ups: compaction behind a prompt, manual thinking, record from the session, models outside the switch, summary request | `hasSwitched`, `recordReturn` and `returnRoute` in `runLoop` |
+| `a2e023a176` | 2026-12-23 | Manual thinking left out only after a tool call of the other provider | `continuesForeignCalls` in `auto-switch-transcript.ts`, `withoutManualThinking` in `llm/request.ts` |
 
 ## Verification
 

@@ -47,6 +47,7 @@ Found while fixing [the history of errored steps](./2026-12-23-errored-step-tool
 
 - `prompt.test.ts`: over HTTP, a command that ran before a `server_error` runs once and its result is in the next request. Also the limit and its reset, an unfinished call, text after the tool, interrupt, pause and prompt during the wait, the step limit, both compaction checks, a rejected permission and a structured answer. `message-v2.test.ts`: reasoning after the tool.
 - `pause.test.ts`: a refusal after a command ran, followed by unpause, a newer prompt on another model, or another model chosen on unpause. The command runs once and its result is in the next request.
+- `455b13ef07`, test only: the same refusal in a subagent keeps its step; the subagent waits with its turn marked as cut and answers after the unpause.
 - The result of an old step's call that arrives while the next step runs changes neither step (`late result`).
 - Taking out a rule makes a test for it fail.
 - "cancel preserves the exact foreground result" asserted a second attempt within the same step. Its retry cases now expect each call in its own step.

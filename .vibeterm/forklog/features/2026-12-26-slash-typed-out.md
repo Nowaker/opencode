@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `slash-typed-out`
 - First local commit: `3fd833b9ca`
-- Current local commit(s): `3fd833b9ca`, `76f68d19b3` and the one that adds this line (its SHA is in the next forklog change)
+- Current local commit(s): `3fd833b9ca`, `76f68d19b3`, `8e78564496`
 - Upstream base when introduced: `f5019b302d` (upstream `v1`)
 - Last checked against upstream: not checked
 - Upstream: none.
@@ -47,7 +47,7 @@ Damian, on the off switch for login codes, 2026-12-26 at 12:57Z:
 |---|---|---|---|
 | `3fd833b9ca` | 2026-12-26 | `submitInner` runs `ownCommand()` | `packages/tui/src/component/prompt/index.tsx` |
 | `76f68d19b3` | 2026-12-29 | `commandNamesKnown()` waits for the server's commands; `decided` in `PromptSubmission`; `usePromptUp()`; `onSubmit` compares the draft | `packages/tui/src/component/prompt/index.tsx`, `packages/tui/src/layout.ts` |
-| this one | 2026-12-29 | The wait ends as soon as a dialog opens or the prompt is taken away | `commandNamesKnown()` in `packages/tui/src/component/prompt/index.tsx` |
+| `8e78564496` | 2026-12-29 | The wait ends as soon as a dialog opens or the prompt is taken away | `commandNamesKnown()` in `packages/tui/src/component/prompt/index.tsx` |
 
 ## Verification
 

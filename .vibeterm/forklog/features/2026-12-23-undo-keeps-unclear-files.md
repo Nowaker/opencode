@@ -4,9 +4,9 @@
 
 - Status: active
 - Integration branch: `dev-nowaker`
-- Development branch(es): `undo-symlinked-paths`, `undo-hidden-files`, `undo-recover-followups`
+- Development branch(es): `undo-symlinked-paths`, `undo-hidden-files`, `undo-recover-followups`; for redo not stated (merge `9df089524d`, "redo keeps files")
 - First local commit: `e44fcbc0ae`
-- Current local commit(s): `e44fcbc0ae`, `943c64ae7f`, `dc3a2cc9de`, `24169c9510`, `6c5e40a399`, `083ea97de1`, `12652186af`, `288022d5bd`, `f8d61ccbe7`, `4dcdd42013`, `754604138a`
+- Current local commit(s): `e44fcbc0ae`, `943c64ae7f`, `dc3a2cc9de`, `24169c9510`, `6c5e40a399`, `083ea97de1`, `12652186af`, `288022d5bd`, `f8d61ccbe7`, `4dcdd42013`, `754604138a`, `43f71109be`, `4101079324`, `116518e338`
 - Upstream base when introduced: `f5019b302d`
 - Last checked against upstream: TBD
 
@@ -21,13 +21,14 @@ From the cluster coordinator `ses_db3847fb5ffejnoEK26vSvBe4c`: undo has to work 
 - A file listed through a symlink to the worktree is undone like any other, and one file under two spellings takes its earliest version.
 - Undo deletes only a file that a readable snapshot does not have.
 - Every file that undo leaves alone is reported with the true reason.
+- A redo that does not finish says so and can be tried again, and it changes nothing outside the session's folder.
 
 - Whatever undo or redo removes or overwrites can be brought back for 30 days, whether the guess was right or not.
 
 ## Non-goals
 
 - No stored patch is rewritten.
-- Redo and the shown diff are unchanged: they work on whole snapshots, not on stored paths.
+- The shown diff is unchanged. Redo still writes back a whole snapshot rather than stored paths; what changed in it since is under [Redo](#redo).
 
 ## Rationale and constraints
 
@@ -54,7 +55,7 @@ From the cluster coordinator `ses_db3847fb5ffejnoEK26vSvBe4c`: undo has to work 
   - Expiry runs with the snapshot cleanup, a minute after a project opens and every hour. The first run past the 30 days marks an undo, and one at least a day later drops it. Otherwise a clock that is far ahead for some hours would take every copy at once. File times do not help there, because they are all old for such a clock.
   - All copies together take at most 2 GiB, or a tenth of the free space (with what the copies take counted as free) when that is less. Undos of two real sessions with 43 and 191 files took 3 and 10 MB, so 2 GiB hold hundreds of them, and undo needs room itself to bring files back. At the limit undo and redo leave the file as it is. Older copies are never dropped early.
 - Redo and a second undo write the whole snapshot from before the undo back. What the person edited since is saved first.
-  - A file that is as in the snapshot of the first undone patch that lists it is undo's own work and not saved again. The comparison uses the blob id with git's filters.
+  - A file that is as in the snapshot of the first undone patch that lists it is undo's own work and not saved again. Since `43f71109be` that means its content is the stored one, or exactly what git writes for it. The blob id with git's filters alone was not enough: a filter that drops a part of the file, such as a notebook's output, hid an edit to that part, and redo overwrote it for good.
   - `read-tree --reset` keeps what the index knows of equal files, so they are not rewritten and keep their change time.
   - `opencode recover` leaves out what undo changed back unless asked with `--changed`, because that is what the undo was for.
 - Portal cannot start such an undo: vibeterm-api refuses `/session/{id}/revert`, and Portal's own undo only changes messages. It has no handling for `tui.toast.show`.
@@ -74,10 +75,27 @@ From the cluster coordinator `ses_db3847fb5ffejnoEK26vSvBe4c`: undo has to work 
 | `f8d61ccbe7` | 2026-12-24 | A clock far ahead no longer drops every saved undo | `expireRemoved` in `packages/opencode/src/snapshot/removed.ts` |
 | `4dcdd42013` | 2026-12-24 | Save what redo, a second undo and changing back overwrite; refuse records that name files outside the project | `restoreFiles` and `undoneVersions` in `packages/opencode/src/snapshot/revert.ts`; `report` in `packages/opencode/src/session/revert.ts` |
 | `754604138a` | 2026-12-24 | Limit and show the space that the copies take | `copyLimit`, `spaceLimit` and `refused` in `packages/opencode/src/snapshot/removed.ts` |
+| `43f71109be` | 2026-12-29 | Redo saves an edit that git's filters leave out of a file before it overwrites the file | `undoneVersions` and `asWritten` in `packages/opencode/src/snapshot/revert.ts` |
+| `4101079324` | 2026-12-29 | A redo that does not finish names the files that are not back and leaves the undo open. When the snapshot itself is gone, it says so and brings back the messages. A file whose earlier content is gone from the store stays as it is; git deleted it before | `Unfinished`, `snapshotGone` and `missingContent` in `snapshot/revert.ts`; `unfinished` and `unrevert` in `packages/opencode/src/session/revert.ts` |
+| `116518e338` | 2026-12-29 | Redo writes back only files below the session's folder. In a project that also had a session of the whole, a redo in a subfolder took the other folders back to an old state, edits of other people included | `different` in `restoreFiles` and in `packages/opencode/src/snapshot/index.ts` |
+
+### Redo
+
+- Redo writes back the snapshot from before the undo, but only the files below the session's folder that differ from it. What was edited since the undo is saved first, and `opencode recover` brings it back.
+- When git fails or a file cannot be written, redo reports the files that are not back, and the undo stays open so that another redo can bring back the rest. Its state is stored again, so that a client that already shows the undo as gone puts it back.
+- When no other try can help, because the snapshot is gone from the store, redo says that the files were not brought back and returns only the messages.
+- A file whose earlier content the store no longer has is kept and reported, and does not keep the undo open.
 
 ## Verification
 
 See the [session record](../sessions/2026-12-23-undo-keeps-unclear-files.md).
+
+The three redo commits of 2026-12-29 state no test result. Their tests are in `revert-compact.test.ts` (an edit that filters leave out, a file that filters write differently, a redo that git refuses, one file that cannot be written, a snapshot that is gone, earlier content that is gone) and `snapshot.test.ts` ("restore in a subfolder leaves the rest of the project alone").
+
+Test only:
+
+- `f75e66ed9e` (2026-12-23): two recoveries into the same place at once keep both files (`removed.test.ts`).
+- `c201357864` (2026-12-29): the test of a moved folder waits for the clock that stamps files instead of `Date.now()`. Linux stamps files up to one tick behind, and the test failed 21 of 75 times alone on a loaded machine. Undo itself only errs towards keeping such a file.
 
 ### Case table
 
@@ -141,6 +159,7 @@ Other:
 ## Timeline
 
 - 2026-12-23 [`ses_d6592fd18ffelC1AL9Kxpn221f`](../sessions/2026-12-23-undo-keeps-unclear-files.md) - introduced.
+- 2026-12-29 [`ses_d6592fd18ffelC1AL9Kxpn221f`](https://portal.vibeterm.m4max.ts.nowaker.net/session/ses_d6592fd18ffelC1AL9Kxpn221f) - three redo fixes: `43f71109be`, `4101079324`, `116518e338`. The commits do not say how they were found.
 
 ## Current maintenance notes
 

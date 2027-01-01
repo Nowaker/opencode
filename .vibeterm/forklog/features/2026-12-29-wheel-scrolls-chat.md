@@ -5,8 +5,8 @@
 - Status: active
 - Integration branch: `dev-nowaker`
 - Development branch(es): `running-call-wheel`
-- First local commit: the commit that added this file
-- Current local commit(s): the commit that added this file
+- First local commit: `f569fbc613`
+- Current local commit(s): `f569fbc613`, `b7fc5c777e`
 - Upstream base when introduced: `f5019b302d` (upstream `v1`)
 - Last checked against upstream: not checked
 - Upstream: none
@@ -44,9 +44,9 @@ Damian, 2026-12-29, about a running `bash` call on m4max, relayed verbatim by co
 
 | Commit | Workday | Change | Stable seam |
 |---|---|---|---|
-| the commit that added this row | 2026-12-29 | a text in a scroll box never takes the vertical wheel | `handleScroll` of `TextBufferRenderable` in both chunks of `patches/@opentui%2Fcore@0.4.5.patch`; it finds the box by `verticalScrollBar` |
-| the commit that added this row | 2026-12-29 | one text for a running and a finished command; folded before the first output | `Shell`, `ShellCommand` in `routes/session/index.tsx` |
-| the commit that added this row | 2026-12-29 | after an outside review: a command whose request waits behind another no longer looks as if it runs; a call that fails before its first output keeps its box | `boxed` in `Shell`, `useAsksPermission`, `refusedCall` in `routes/session/index.tsx` |
+| `f569fbc613` | 2026-12-29 | a text in a scroll box never takes the vertical wheel | `handleScroll` of `TextBufferRenderable` in both chunks of `patches/@opentui%2Fcore@0.4.5.patch`; it finds the box by `verticalScrollBar` |
+| `f569fbc613` | 2026-12-29 | one text for a running and a finished command; folded before the first output | `Shell`, `ShellCommand` in `routes/session/index.tsx` |
+| `b7fc5c777e` | 2026-12-29 | after an outside review: a command whose request waits behind another no longer looks as if it runs; a call that fails before its first output keeps its box | `boxed` in `Shell`, `useAsksPermission`, `refusedCall` in `routes/session/index.tsx` |
 
 ## Verification
 

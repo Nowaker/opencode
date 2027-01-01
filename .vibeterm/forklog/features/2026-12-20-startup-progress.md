@@ -54,6 +54,8 @@ The commits state no test results. The tests they add:
 - `packages/opencode/test/cli/tui/startup-summary.test.ts`: the progress file's size limit, replacement and removal.
 - `packages/tui/test/startup-progress.test.ts`, `test/instant/session.test.ts` and `test/instant/config.test.ts`: the three endings, the drawn line without moving the prompt, and the setting against the variable.
 
+Later, `9f98fb1c30` (2026-12-28), test only: `packages/opencode/test/plugin/auth-override.test.ts` looks for `Reflect.apply`, which calls a plugin's config hook since `9fe27cce66`. Each hook is still isolated: without `Effect.ignore` the test fails.
+
 ## Timeline
 
 - 2026-12-20 [`ses_d696c5c56ffe1i9ucGvssPZfHr`](https://portal.vibeterm.mini.ts.nowaker.net/session/ses_d696c5c56ffe1i9ucGvssPZfHr) - introduced. The commits carry a review trailer for `ses_ef8235798ffejGr4sa22eXmVNv`.

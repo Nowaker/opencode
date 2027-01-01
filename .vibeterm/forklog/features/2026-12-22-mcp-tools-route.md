@@ -32,6 +32,7 @@ From the Portal coordinator [`ses_d899fd6f5ffesJHXGcHPvgrW4G`](https://portal.vi
 ## Rationale and constraints
 
 - The answer copies three named fields and nothing else. A status error is left out because it can quote the server's configuration; `GET /mcp` still has it.
+- opencode adds no credentials, but the MCP server's own names, descriptions and schemas are passed on as they are, so a secret a server writes there is in the answer. `3cb58e37e8` (docs, 2026-12-22) says so in `server.mdx`, which had promised that the answer never carries credentials.
 - Names are the MCP server's own, without the `<server>_` prefix the model sees.
 - An engine without the route gives the path to the web UI and answers 200, so a client must read `mcpTools` in the health answer first. Vibeterm's spawn plugin does.
 - An absent `description` must be left out of the object: the response encoder writes `undefined` as `null`.

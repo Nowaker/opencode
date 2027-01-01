@@ -181,6 +181,9 @@ The coordinator asked for a `git merge-tree` check against four changes for late
 - `ee49305228` - keep unread input after summary, preserve explicit cuts, and commit summary completion with the replay boundary.
 - `8e652e6920` - avoid unrelated replies and honor `unpause` on retries. `73c46dca72` removes the unshipped index from `7bce17e514`.
 - `9e4ed87f9a` - store bounded retry aliases in session metadata without changing the message table.
+- `121c4201a3` - a moved retry applies a pending revert through ordinary admission, and a finished answer or a deleted input retires its aliases.
+- `b606370913` - aliases stay through the turn after the answer: a finished answer marks its prompts in `metadata.answeredMovedPrompts`, and the next finished turn removes them.
+- `de6ce2aee6` - by the fork coordinator: retiring or finishing an alias gives the session a new time ([why](../features/2026-12-29-unchanged-metadata-not-written.md)).
 - Related work: `5502c974b0` stores the same `noReply` mark and `4a99586fcb` answers an unread prompt after a `/compact` at rest. Neither is in this branch's base. When `compact-answers-waiting` lands, keep one copy of each.
 - Required trailer: `AI-Session-ID: ses_d41877f63ffeRrgiWWRj7pWG8w`
 

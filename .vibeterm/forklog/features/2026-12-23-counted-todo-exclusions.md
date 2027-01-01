@@ -5,8 +5,8 @@
 - Status: active
 - Integration branch: `dev-nowaker`
 - Development branch(es): `omit-event-keys`
-- First local commit: `b2c932fe8f`
-- Current local commit(s): `b2c932fe8f`
+- First local commit: `da7535de53` (`b2c932fe8f` on the branch)
+- Current local commit(s): `da7535de53`
 - Upstream base when introduced: `f5019b302d`
 - Last checked against upstream: TBD
 
@@ -39,7 +39,7 @@ From the fork coordinator [`ses_d63d4bd4cffe1wuhnRs1HsBQAu`](https://portal.vibe
 
 | Commit | Workday | Change | Stable seam |
 |---|---|---|---|
-| `b2c932fe8f` | 2026-12-23 | marker instead of the list in stored `session.updated` events | `storedData` in `packages/core/src/event/stored.ts`, called in `commitDurableEvent` in `packages/core/src/event.ts` |
+| `da7535de53` | 2026-12-23 | marker instead of the list in stored `session.updated` events | `storedData` in `packages/core/src/event/stored.ts`, called in `commitDurableEvent` in `packages/core/src/event.ts` |
 
 ## Verification
 

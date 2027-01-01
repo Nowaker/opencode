@@ -9,6 +9,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `fix/omo-idle-named-plugins`, on `e351c93275`; rebased onto `3220680687` on 2026-12-29
 - Upstream base: `f5019b302d`
+- Source result commit(s): `1f95584c73`
 - Forklog commit: this file's introducing commit
 
 ## Goals
@@ -23,6 +24,7 @@
 
 - `idleIdentity` read a file plugin's nearest `package.json` but used its name only to recognise OMO. A plugin with any other name and no module `id` stayed `unknown`, and one unknown plugin keeps the instance's slot from ever becoming ready. Meridian's plugin and two of Vibeterm's were such plugins, so no process that loaded them could be proven idle. A name now counts as "other", as it already did for npm plugins. A plugin without an id that no `package.json` names stays `unknown`.
 - `acquireOmoIdle()` says why it refuses: `reason` on `unknown` names the plugin or the missing report, and on `busy` lists the counts ("1 running task, 2 monitors"). Ordinary `acquire()` and the HTTP API are unchanged.
+- Later, on 2026-12-29, `b8dea9bc0d` reworded one of these counts: "OMO operation" instead of "OMO start in progress".
 
 ## Verification
 

@@ -74,18 +74,18 @@ load about 60:
 | 2 ms | 6.3 s -> 2.3 s | 60.0 s -> 14.0 s | 1 -> 0 |
 | 15 ms | 3.6 s -> 0.5 s | 28.7 s -> 6.3 s | not reported |
 
-A turn can still die at 60 s if it never catches a gap. A longer wait for turns is
-separate work, not landed. Reviewed before landing; `database-acquisition.test.ts`
+A turn could still die at 60 s if it never caught a gap. Since `4c8e3cbf05` a running
+turn waits up to ten minutes, see [A turn waits out a busy SQLite writer](./2026-12-22-turn-waits-for-writer.md). Reviewed before landing; `database-acquisition.test.ts`
 hit Bun's 5 s test limit once on a cold start at load about 100 and passed
 otherwise.
 
 ## 2026-12-26: read, write and corruption errors keep their code
 
-The code list held no extended code of `SQLITE_IOERR` or `SQLITE_CORRUPT`, so a failed read (266, 522) or a broken index (779) was reported as `UnknownError` without a code. Branch `sqlite-io-error-codes` (`ses_d63b75b4fffe55RYk6tGVpL6ds`, found by `ses_d4d28078fffe`) adds all 39, with the numbers from `sqlite3.h`; the 36 that sqlite.org's `rescode.html` lists agree. None of them is retried.
+The code list held no extended code of `SQLITE_IOERR` or `SQLITE_CORRUPT`, so a failed read (266, 522) or a broken index (779) was reported as `UnknownError` without a code. `750b73f96c` (branch `sqlite-io-error-codes`, `ses_d63b75b4fffe55RYk6tGVpL6ds`, found by `ses_d4d28078fffe`) adds all 39, with the numbers from `sqlite3.h`; the 36 that sqlite.org's `rescode.html` lists agree. None of them is retried.
 
 ## Limits and maintenance
 
-- 60 seconds is elapsed admission budget, not a hard request timeout.
+- 60 seconds is elapsed admission budget, not a hard request timeout. A running turn has ten minutes since `4c8e3cbf05`, and after the first minute a waiting write retries every 10-40 ms.
 - Retry sleep is asynchronous, a random 2-8 ms; `busy_timeout=5000` stays.
 - A waiting write costs about 4% of a core (0.7% with the 100 ms sleep), per
   waiting write: ten in one process used up to about 14%.

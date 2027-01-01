@@ -39,6 +39,7 @@
 ## Verification
 
 - The new test in `test/feature-plugins/sidebar-sections.test.tsx` failed before the change; all 45 tests of `test/feature-plugins` pass after it. `bun typecheck` in `packages/tui` is clean.
+- `c8f36502f3` (2026-12-28), test only: that test reads the Todo heading as it is drawn, because the grip of [side bar headings](./2026-12-20-sidebar-heading-selection.md) takes the heading's last column.
 - Manual surface, from source on the NAS in a throwaway tmux at 160, 120 and 60 columns: a click on `[✓]` left the three open to-dos and turned the button red, a click on `[ ]` left the current one.
 
 ## Timeline

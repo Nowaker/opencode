@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `error-report-dsn`, `error-report-survived`
 - First local commit: `25903a3c70`
-- Current local commit(s): `25903a3c70`, `8926e29795`
+- Current local commit(s): `25903a3c70`, `8926e29795`, `2490017f33`
 - Upstream base when introduced: `f5019b302d` (upstream `v1`, `v1.19.6`)
 - Last checked against upstream: `f5019b302d`
 - Upstream: queued as [pr-queue 100](../pr-queue/100-error-report-dsn.md), holding.
@@ -51,7 +51,7 @@ See the [session record](../sessions/2026-12-21-error-report-dsn.md).
 
 - 2026-12-21 [`ses_d721526c6ffeaXmV9lPCDxrq2x`](../sessions/2026-12-21-error-report-dsn.md) - initial build, survived-exception level, Vibeterm wiring; vt-1025 on mini, hania-arch and m4max.
 
-- 2026-12-26 `ses_d63b75b4fffe55RYk6tGVpL6ds` (branch `closed-terminal-exit`) - `EIO: i/o error, write` was one report per closed tab, up to 1,500 a day on five machines, not a tab that keeps writing: `app.tsx` prints the session epilogue after the terminal is gone, and Bun turns the failed write into an unhandled rejection, even when `write` has a callback. An `error` listener (`ignoreClosedTerminal`) drops EIO for these last writes and rethrows everything else. Tried with a real tab on a throwaway tmux server: one report before, none after, and the listener did catch an EIO.
+- 2026-12-26 `ses_d63b75b4fffe55RYk6tGVpL6ds` (branch `closed-terminal-exit`, landed as `2490017f33`) - `EIO: i/o error, write` was one report per closed tab, up to 1,500 a day on five machines, not a tab that keeps writing: `app.tsx` prints the session epilogue after the terminal is gone, and Bun turns the failed write into an unhandled rejection, even when `write` has a callback. An `error` listener (`ignoreClosedTerminal`) drops EIO for these last writes and rethrows everything else. Tried with a real tab on a throwaway tmux server: one report before, none after, and the listener did catch an EIO.
 
 ## Current maintenance notes
 

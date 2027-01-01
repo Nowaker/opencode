@@ -36,7 +36,7 @@
 
 - `ec175003dd` - end the file watchers before the worker is terminated
 - `cd637b0bf7` - wait for the file watchers when disposal is refused too
-- `2225e1badc` - test only, on branch `watcher-test-error`: the worker says what failed instead of running into the timeout
+- `daa6f585e0` - test only, from branch `watcher-test-error` (`2225e1badc` there): the worker says what failed instead of running into the timeout
 - Required trailer: `AI-Session-ID: ses_d63614081ffe82fwaUbRl4Y8KI`
 
 ## Unknowns and blocked verification

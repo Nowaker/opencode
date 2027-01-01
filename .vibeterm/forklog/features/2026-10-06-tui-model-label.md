@@ -4,9 +4,9 @@
 
 - Status: active
 - Integration branch: `dev-nowaker`
-- Development branch(es): `tui-model-id` (also the upstream PR head); landing branch `model-id-land`; model lists on `model-list-search` (not landed)
+- Development branch(es): `tui-model-id` (also the upstream PR head); landing branch `model-id-land`; model lists on `model-list-search` (landed with `3220680687`)
 - First local commit: `66ce641060` (cherry-pick of `8c2d0bde91` on `tui-model-id`)
-- Current local commit(s): `66ce641060`; picker extension `351a2ef80d`, `5e11b4903f`, `82e87d8bcb`
+- Current local commit(s): `66ce641060`; picker extension `351a2ef80d`, `5e11b4903f`, `82e87d8bcb`, `80e36c5f33`, `302236ff0e`, `487e9ca214`, `f80c106c62`, `7b0fd8093e`, `7e8edfe521`
 - Upstream base when introduced: `ecc4916b5a` (upstream `dev`, `tui-model-id`); `dev-nowaker` stays on `907b3bc518`
 - Last checked against upstream: `dfb56f76c7` (upstream `v1`, contains `v1.19.0`)
 - Upstream: issue [#53638](https://github.com/anomalyco/opencode/issues/53638), PR [#53639](https://github.com/anomalyco/opencode/pull/53639)
@@ -28,7 +28,8 @@ Extended to the model lists on 2026-12-28, relayed by coordinator [`ses_d63d4bd4
 - `model_label: "id"` in `tui.json` shows `providerID/modelID` in every
   assistant message footer and in the prompt's model indicator.
 - `"name"` (default) keeps upstream's display names.
-- The same setting labels both model lists: `/models`, and the prompt's Ctrl+O **Advanced options** > **Next turn** > **Model**. On `model-list-search`, not landed yet.
+- The same setting labels both model lists: `/models`, and the prompt's Ctrl+O **Advanced options** > **Next turn** > **Model**. Landed on 2026-12-28.
+- In both lists, models of one provider that share a display name can be told apart, and a refresh of the list does not put another model under the cursor.
 
 ## Non-goals
 
@@ -51,6 +52,12 @@ Extended to the model lists on 2026-12-28, relayed by coordinator [`ses_d63d4bd4
 |---|---|---|---|
 | `66ce641060` | 2026-10-06 | `model_label` setting; footer and prompt labels | `ModelLabel` / `Info.model_label` in `packages/tui/src/config/index.tsx`; `label` in `packages/tui/src/util/model.ts`; the `model` memo in `AssistantMessage` in `packages/tui/src/routes/session/index.tsx`; `currentModelID` in `packages/tui/src/component/prompt/index.tsx`; `test/util/model.test.ts` |
 | `351a2ef80d`, `5e11b4903f`, `82e87d8bcb` | 2026-12-28 | both model lists follow `model_label`, search model and provider together and highlight the matches | `searchedModel` and `searchModels` in `packages/tui/src/util/model-search.ts`; `createModelLines` in `packages/tui/src/component/model-line.tsx`; `draw` of `DialogSelectOption` in `packages/tui/src/ui/dialog-select.tsx`; `DialogModel`; `ModelSelect` in `packages/tui/src/component/dialog-next-turn.tsx`; `test/routes/session/model-list.test.tsx` |
+| `80e36c5f33` | 2026-12-28 | A search word that folds to nothing, such as an accent alone, is ignored. An empty word sent the highlighting into a loop that never ended | `searchWords` and `piece` in `packages/tui/src/util/model-search.ts` |
+| `302236ff0e` | 2026-12-28 | When the server lists its models again, the cursor stays on its model. If that model is gone, the cursor goes to the first row and the next Enter takes nothing, as it may have been meant for the row that was there | `selectFirstMatch` and `selectionGone` in `packages/tui/src/ui/dialog-select.tsx` |
+| `487e9ca214` | 2026-12-28 | Models of one provider with the same display name also show their model ID, with room for the part that differs | `twinSpans` in `packages/tui/src/component/model-line.tsx`; `differingSpans` and `leastWidth` in `packages/tui/src/util/marked-text.ts` |
+| `f80c106c62` | 2026-12-28 | Until someone moves the cursor or types, it follows the model another client sets for the next turn. A model that goes and comes back has the cursor again, and the first Enter takes it | `cursorOwned` and `followed` in `dialog-select.tsx`; `current` of `ModelSelect` in `dialog-next-turn.tsx` |
+| `7b0fd8093e` | 2026-12-28 | A long ID of one word that differs in a single character keeps the shortest piece that no other has, where the whole difference does not fit | `ownPiece` and `Telling.least` in `marked-text.ts` |
+| `7e8edfe521` | 2026-12-28 | A model that was already set for the next turn but not listed yet when the picker opened gets the cursor once it is listed | `followed` in `dialog-select.tsx` |
 
 ## Verification
 
@@ -70,10 +77,12 @@ Extended to the model lists on 2026-12-28, relayed by coordinator [`ses_d63d4bd4
   total`.
 
 - Model lists, 2026-12-28: 170 focused tests and the TUI typecheck passed; see the [session record](../sessions/2026-12-28-model-list-search.md) for real-terminal checks.
+- The six follow-ups have no text beyond their titles: the reason is not stated, and neither is a test result. Each adds cases to `test/routes/session/model-list.test.tsx`, or to `test/util/model-search.test.ts` for `80e36c5f33`.
 
 ## Timeline
 
-- 2026-12-28 [Model list session record](../sessions/2026-12-28-model-list-search.md) - `5e11b4903f` extends `model_label` to both model lists, with a search across model and provider. Not landed or installed.
+- 2026-12-28 [Model list session record](../sessions/2026-12-28-model-list-search.md) - `5e11b4903f` extends `model_label` to both model lists, with a search across model and provider. Not landed or installed when it was written.
+- 2026-12-28 [`ses_d41877f63ffeRrgiWWRj7pWG8w`](https://portal.vibeterm.nas.ts.nowaker.net/session/ses_d41877f63ffeRrgiWWRj7pWG8w) - `80e36c5f33` to `7e8edfe521`: six follow-ups to the search and the cursor, landed with it in merge `3220680687`.
 - 2026-10-07
   [`ses_ee68aab01ffei41gwUGJ5ESj6W`](../sessions/2026-10-07-tui-footer-elements.md)
   - `1ca196f2b2`: tui.mdx gains the missing `model_label` entry; the model is the `model` entry of `details()`. Re-verified with `model_label: "id"` captures.

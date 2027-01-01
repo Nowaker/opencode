@@ -5,8 +5,8 @@
 - Status: active
 - Integration branch: `dev-nowaker`
 - Development branch(es): `prompt-info-line`
-- First local commit: the commit that added this file
-- Current local commit(s): the same
+- First local commit: `df4a209149`
+- Current local commit(s): `df4a209149`, `731ce1ee78`, `0512d5fa9d`
 - Upstream base when introduced: `e351c93275` (`dev-nowaker`, vt-1398)
 - Last checked against upstream: `e351c93275`
 
@@ -40,7 +40,9 @@
 
 | Commit | Workday | Change | Stable seam |
 |---|---|---|---|
-| the commit that added this file | 2026-12-25 | the shown variant, its startup cache field and the instant frame | `local.model.variant.shown()` in `context/local.tsx`; `shownVariant` and `sameDefaultVariant` in `component/prompt/index.tsx`; `Selected.defaultVariant` in `instant/cache.ts`; `paintPrompt` in `instant/frame.ts`; `readSmallJsonSync` in `util/persistence.ts` |
+| `df4a209149` | 2026-12-25 | the shown variant, its startup cache field and the instant frame | `local.model.variant.shown()` in `context/local.tsx`; `shownVariant` and `sameDefaultVariant` in `component/prompt/index.tsx`; `Selected.defaultVariant` in `instant/cache.ts`; `paintPrompt` in `instant/frame.ts`; `readSmallJsonSync` in `util/persistence.ts` |
+| `731ce1ee78` | 2026-12-25 | The line names the session's own agent, model and variant again, not a waiting next-turn override, whose parts opened the pickers of the session's choice | the prompt's info line in `component/prompt/index.tsx` |
+| `0512d5fa9d` | 2026-12-25 | A `model.json` that is read late (over 1 MB, or not a regular file) is loaded as before, with its known race. Merging picks into it, as `731ce1ee78` did, could throw on a damaged entry and leave the model state unready | `context/local.tsx` |
 
 ## Limits
 

@@ -4,9 +4,9 @@
 
 - Status: active
 - Integration branch: `dev-nowaker`
-- Development branch(es): `native-human-activity`, `activity-observer-followups`
+- Development branch(es): `native-human-activity`, `activity-observer-followups`, `activity-dialog-jumps`
 - First local commit: `1e2b1f8837`
-- Current local commit(s): `1e2b1f8837`, `cd3f07d409`, `7da751db84`, `20fde32d63`, `ad1889d1ab`, `95a0a7b466`
+- Current local commit(s): `1e2b1f8837`, `cd3f07d409`, `7da751db84`, `20fde32d63`, `ad1889d1ab`, `95a0a7b466`, `5db15d4146`
 - Upstream base when introduced: `f5019b302d` (upstream `v1`)
 - Last checked against upstream: `f5019b302d`
 - Upstream: none.
@@ -36,6 +36,7 @@ The first prompt that asked for it was not looked up. Reconstructed goal: scroll
 - `activity` is optional in the plugin API. A plugin checks for it, so older engines record nothing and rollout order does not matter.
 - Keys a program sends to the pane with `tmux send-keys` cannot be told from typing here. The recorder in opencode-tools leaves them out by checking that a terminal showing the tab had input (`gesture-presence.ts`).
 - A command counts only when a key press ran it: `moveTranscript` checks for the key's raw input, which a dispatched command does not have.
+- The page, half-page and line keys work while a dialog is open: they close it and move the transcript, and that counts. Only the wheel is checked for an open dialog, because it can turn over one.
 - Dragging the scrollbar or a selection is left out on purpose: one drag is many events, and wheel and keys already show the reader is there.
 
 ## Changes
@@ -47,6 +48,9 @@ The first prompt that asked for it was not looked up. Reconstructed goal: scroll
 | `7da751db84`, `20fde32d63` | 2026-12-22 | real PTY test against the real collector | `packages/opencode/test/cli/tui/native-activity-runtime.test.ts` |
 | `ad1889d1ab` | 2026-12-22 | transcript jumps count; the PTY test types through an attached terminal that owns its tmux server; `api.activity` documented | `moveTranscript` in `routes/session/index.tsx`; `### Activity` in `packages/opencode/specs/tui-plugins.md` |
 | `95a0a7b466` | 2026-12-22 | tests for a throwing observer and removal on dispose | `packages/tui/test/component/prompt-activity.test.tsx`; `packages/opencode/test/cli/tui/plugin-lifecycle.test.ts` |
+| `5db15d4146` | 2026-12-22 | a scroll key that closes a dialog and moves the transcript is reported; the check for an open dialog ran before the move and dropped it | `observeTranscriptScroll` and the wheel's `processMouseEvent` in `routes/session/index.tsx` |
+| `b582a1c6be` | 2026-12-22 | test only: `withPrompt` empties its prompt before it ends, so the next test file does not start with its text. `prompt-startup-draft` failed after `prompt-activity` | `packages/tui/test/fixture/prompt-app.ts` |
+| `7e8bc0a081` | 2026-12-24 | test only: the PTY test expects one recorded gesture per 15 s for each kind and session, as the opencode-tools recorder stores them now; `api.activity` still reports every event | `packages/opencode/test/cli/tui/native-activity-runtime.test.ts` |
 
 ## Verification
 
@@ -60,6 +64,7 @@ The first prompt that asked for it was not looked up. Reconstructed goal: scroll
 
 - 2026-12-22 [`ses_d63d4bd4cffe1wuhnRs1HsBQAu`](https://portal.vibeterm.mini.ts.nowaker.net/session/ses_d63d4bd4cffe1wuhnRs1HsBQAu) - reviewed and landed.
 - 2026-12-22 [`ses_d6eb0a726ffeq6i2hMgTnqvLtl`](https://portal.vibeterm.m4max.ts.nowaker.net/session/ses_d6eb0a726ffeq6i2hMgTnqvLtl) - counted transcript jumps, closed the test and documentation gaps found in review.
+- 2026-12-22 [`ses_d6eb0a726ffeq6i2hMgTnqvLtl`](https://portal.vibeterm.m4max.ts.nowaker.net/session/ses_d6eb0a726ffeq6i2hMgTnqvLtl) - scroll keys over a dialog (`5db15d4146`). The PTY test has a case for it; the commit states no result.
 - 2026-12-22 [`ses_d63b75b4fffe55RYk6tGVpL6ds`](https://portal.vibeterm.m4max.ts.nowaker.net/session/ses_d63b75b4fffe55RYk6tGVpL6ds) - `0ad19fb81e`, test only: three type errors in `native-activity-runtime.test.ts` failed the pre-push typecheck of every branch cut from `dev-nowaker`.
 
 ## Current maintenance notes

@@ -2,11 +2,11 @@
 
 ## Identity
 
-- Status: in review, not landed
+- Status: active
 - Integration branch: `dev-nowaker`
 - Development branch(es): `default-by-name`, on `spawn-row-restart-hint` merged with `open-keeps-bump`
-- First local commit: the commit that added this file
-- Current local commit(s): the same
+- First local commit: `07a4a7ff59`
+- Current local commit(s): `07a4a7ff59`, `db4a2ebb24`
 - Upstream base when introduced: `e351c93275` (`dev-nowaker`, vt-1398)
 - Last checked against upstream: not checked
 
@@ -39,8 +39,8 @@
 
 | Commit | Workday | Change | Stable seam |
 |---|---|---|---|
-| the commit after it | 2026-12-25 | first load of a history told from a new message, home's unsent pick across visits, the engine's rule for what chose something, old entries dropped | `Adopted.loaded`, `opened` and `unsent`; `lastSelectionMessage`; `isMachineInput` and `sameStamp`, moved to `packages/core/src/v1/derived-input.ts` |
-| the commit that added this file | 2026-12-25 | a pick per screen, Default by name, the engine's two rules, a mark on the message of a `!command` | `enter`, `capture`, `start`, `unsend`, `adopted` and `model.variant.submitted()` in `packages/tui/src/context/local.tsx`; the adopting effect and `submitInner` in `component/prompt/index.tsx`; `isShellInput` in `packages/core/src/v1/derived-input.ts`; `createUserMessage`, `command` and `shellImpl` in `packages/opencode/src/session/prompt.ts` |
+| `db4a2ebb24` | 2026-12-25 | first load of a history told from a new message, home's unsent pick across visits, the engine's rule for what chose something, old entries dropped | `Adopted.loaded`, `opened` and `unsent`; `lastSelectionMessage`; `isMachineInput` and `sameStamp`, moved to `packages/core/src/v1/derived-input.ts` |
+| `07a4a7ff59` | 2026-12-25 | a pick per screen, Default by name, the engine's two rules, a mark on the message of a `!command` | `enter`, `capture`, `start`, `unsend`, `adopted` and `model.variant.submitted()` in `packages/tui/src/context/local.tsx`; the adopting effect and `submitInner` in `component/prompt/index.tsx`; `isShellInput` in `packages/core/src/v1/derived-input.ts`; `createUserMessage`, `command` and `shellImpl` in `packages/opencode/src/session/prompt.ts` |
 
 ## Verification
 

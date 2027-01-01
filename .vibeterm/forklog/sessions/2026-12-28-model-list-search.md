@@ -141,6 +141,7 @@ Portal's model picker, which this branch does not change:
 - `82e87d8bcb` - config help and user documentation.
 - `0334ab6b56` - keep recognizable and distinguishing provider text when the row is too narrow.
 - `a84e94fd0e` - stack complete model-list footer actions and shortcuts when space runs out.
+- After this record: `80e36c5f33`, `302236ff0e`, `487e9ca214`, `f80c106c62`, `7b0fd8093e` and `7e8edfe521`, each described in [the feature](../features/2026-10-06-tui-model-label.md#changes). The branch landed with merge `3220680687`.
 - Required trailer: `AI-Session-ID: ses_d41877f63ffeRrgiWWRj7pWG8w`
 
 ```sh

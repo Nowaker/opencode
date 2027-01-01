@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `fix/model-choice-after-failed-step`, `fix/moved-prompt-keeps-choice`, `fix/waiting-prompt-choice-follow-up`
 - First local commit: `4853b704c3`
-- Current local commit(s): `4853b704c3`
+- Current local commit(s): `4853b704c3`, `d946b1799e`, `5a21f3404d`, `5a44fc2296`
 - Upstream base when introduced: `3220680687` (fork)
 - Last checked against upstream: TBD
 
@@ -42,9 +42,9 @@ Found while building this request of 2026-12-25, in `ses_d53094934ffelXtLzkvjBJn
 |---|---|---|---|
 | `4853b704c3` | 2026-12-29 | The failed run leaves the choice for the run that follows | `LeftSelection` in `src/session/left-selection.ts`; `leaveSelection` and `takeSelection` in `src/session/prompt.ts`; `LeftSelection.rest` in `src/session/run-state.ts` |
 | `4853b704c3` | 2026-12-29 | A run that has just begun takes over a choice whose pause names no work | `needsResume` in `clearPause` and `releaseGuarded`, `src/session/prompt.ts` |
-| "keep the choice of a moved prompt", the commit that adds this row | 2026-12-29 | A prompt stored under a new ID keeps the choice made for it | `storedNow` in `src/session/prompt.ts` |
-| "a waiting prompt keeps its choice", the commit that adds this row | 2026-12-29 | Every end of a run hands an unread choice on, and the choice goes to the newest unanswered prompt it was meant for | `leaveSelection` and `meantIn` in `src/session/prompt.ts` |
-| "read a choice that blocked a request", the commit that adds this row | 2026-12-29 | A switched session whose next request was held back by an unpause with a choice goes on as chosen, instead of stopping in the middle of its turn | the `blocked` outcome in `src/session/prompt.ts` |
+| `d946b1799e` | 2026-12-29 | A prompt stored under a new ID keeps the choice made for it | `storedNow` in `src/session/prompt.ts` |
+| `5a21f3404d` | 2026-12-29 | Every end of a run hands an unread choice on, and the choice goes to the newest unanswered prompt it was meant for | `leaveSelection` and `meantIn` in `src/session/prompt.ts` |
+| `5a44fc2296` | 2026-12-29 | A switched session whose next request was held back by an unpause with a choice goes on as chosen, instead of stopping in the middle of its turn | the `blocked` outcome in `src/session/prompt.ts` |
 
 ## Verification
 

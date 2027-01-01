@@ -5,7 +5,7 @@
 - Status: active
 - Integration branch: `dev-nowaker`
 - Development branch(es): `location-lists-kept` (on `6b432bee62`)
-- First local commit: the one that adds this file
+- First local commit: `8d6edcfeb3`
 - Upstream base when introduced: `f5019b302d`
 - Last checked against upstream: `f5019b302d`; its `v1` has the same lines
 - Upstream: none, needs the user's word
@@ -27,9 +27,9 @@ The forks coordinator [`ses_d63d4bd4cffe1wuhnRs1HsBQAu`](https://portal.vibeterm
 
 ## Changes
 
-| Workday | Change | Stable seam |
-|---|---|---|
-| 2026-12-28 | All seven lists are stored as an object | `result.location.*.refresh` in `packages/tui/src/context/data.tsx` |
+| Commit | Workday | Change | Stable seam |
+|---|---|---|---|
+| `8d6edcfeb3` | 2026-12-28 | All seven lists are stored as an object | `result.location.*.refresh` in `packages/tui/src/context/data.tsx` |
 
 ## Verification
 

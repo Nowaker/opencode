@@ -9,7 +9,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `omit-event-keys`
 - Upstream base: `f5019b302d`
-- Source result commit(s): `b2c932fe8f`
+- Source result commit(s): `b2c932fe8f`, landed as `da7535de53`
 - Forklog commit: this file's introducing commit
 
 ## User requests
@@ -48,7 +48,7 @@ The fork coordinator `ses_d63d4bd4cffe1wuhnRs1HsBQAu`, after a proposal with num
 
 ## Commit provenance
 
-- `b2c932fe8f` - count a session's excluded todo texts in its stored events
+- `da7535de53` (`b2c932fe8f` before landing) - count a session's excluded todo texts in its stored events
 - Required trailer: `AI-Session-ID: ses_d63614081ffe82fwaUbRl4Y8KI`
 
 ## Unknowns and blocked verification

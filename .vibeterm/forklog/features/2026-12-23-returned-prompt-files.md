@@ -36,7 +36,7 @@ TBD - no request of the user names this. It came out of the reviews of bringing 
 
 ## Verification
 
-- On m4max, on `9a2637208f`: `merge.test.ts`, `automatic-input-view.test.tsx` and `revert.test.ts` in `packages/tui` 29 pass; `prompt.test.ts` in `packages/opencode` 249 of 250, the other one downloads from npm and ran into its 30 s limit (fixed on `prompt-tests-without-npm`). `bun typecheck` clean in both.
+- On m4max, on `9a2637208f`: `merge.test.ts`, `automatic-input-view.test.tsx` and `revert.test.ts` in `packages/tui` 29 pass; `prompt.test.ts` in `packages/opencode` 249 of 250, the other one downloads from npm and ran into its 30 s limit (fixed by `7edd3eab05`, test only, from `prompt-tests-without-npm`: the npm service that installs nothing brings that test from 17-30 s to 1-2 s). `bun typecheck` clean in both.
 - The tab width was measured on OpenTUI's textarea: `a<tab>b` is four cells, `abc<tab>b` six. With the last commit, `display`, `revert`, `merge`, `automatic-input-view`, `prompt-paste` and `prompt-paste-dialog` pass (70 tests).
 - `b74f2e4600`, on m4max: `revert`, `automatic-input` and everything in `test/prompt` 193 pass, `prompt-mention` and `prompt-paste` pass. Before it, the tests for agents and bracketed paths failed; the ones for `/editor` test the new function, not the command itself.
 - Not yet tried in a real tab.

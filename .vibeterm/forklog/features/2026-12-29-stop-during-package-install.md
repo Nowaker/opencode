@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `fix/stop-during-package-install`, `fix/stop-signal-once`
 - First local commit: `786bc81479`
-- Current local commit(s): `786bc81479`, `3b1d45a097`
+- Current local commit(s): `786bc81479`, `26977b4897` (test), `3b1d45a097`
 - Upstream base when introduced: `f5019b302d`
 - Last checked against upstream: not checked
 
@@ -40,6 +40,7 @@ No user prompt. `test/cli/serve/prompt-origin.test.ts` was red on the plain buil
 |---|---|---|---|
 | `786bc81479` | 2026-12-29 | The signal is noted during an install and sent again once the last one has ended | `passOn` in `packages/core/src/npm-signals.ts`; `reify` in `packages/core/src/npm.ts` |
 | `3b1d45a097` | 2026-12-30 | A listener added during the install gets the signal once | `end` in `packages/core/src/npm-signals.ts` |
+| `26977b4897` | 2026-12-29 | Test only: SIGHUP and SIGINT during the download of a package end the process too, beside SIGTERM | "a process told to stop with ..." in `packages/core/test/npm.test.ts` |
 
 ## Verification
 
@@ -51,6 +52,7 @@ No user prompt. `test/cli/serve/prompt-origin.test.ts` was red on the plain buil
 ## Timeline
 
 - 2026-12-29 [`ses_d4db291bdffehWu2pACjNqDGuk`](https://portal.vibeterm.mini.ts.nowaker.net/session/ses_d4db291bdffehWu2pACjNqDGuk) found the cause and fixed it.
+- 2026-12-29 [`ses_d4db291bdffehWu2pACjNqDGuk`](https://portal.vibeterm.nas.ts.nowaker.net/session/ses_d4db291bdffehWu2pACjNqDGuk) - tests for SIGHUP and SIGINT (`26977b4897`).
 - 2026-12-30 an outside review ([`ses_d3f17933affe6G8dyOmqH8wS3T`](https://portal.vibeterm.hania-arch.ts.nowaker.net/session/ses_d3f17933affe6G8dyOmqH8wS3T)) cleared `29e65bb814` and found that a late listener got the signal twice.
 
 ## Current maintenance notes

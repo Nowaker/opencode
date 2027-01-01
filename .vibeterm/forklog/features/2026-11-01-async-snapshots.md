@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `async-snapshots` (upstreamable, on `github/v1`; pushed to `nowaker-github`), merged through `async-snapshots-merge`
 - First local commit: `5890ad1411`
-- Current local commit(s): `5890ad1411`, merge `6977deacde`, `26a1bdae2e`
+- Current local commit(s): `5890ad1411`, merge `6977deacde`, `26a1bdae2e`, `f6a7a378bf`
 - Upstream base when introduced: `006d837c50` (`v1.19.5`, `github/v1`)
 - Last checked against upstream: `006d837c50`
 
@@ -50,14 +50,18 @@ Relayed by coordinator `ses_ef8235798ffejGr4sa22eXmVNv`, which recorded the user
 | `6977deacde` | 2026-11-01 | Fork merge: `call.hold` around the wait, `sessionID` on snapshot calls | `beforeWrite(options, call)`, `snapshot.track(sessionID)` / `snapshot.patch(hash, sessionID)` in `processor.ts` |
 | `5bb04a7ecf` | 2026-11-27 | Share adjacent queued tracks with ordered fallback and independent cancellation | `snapshot/cohort.ts`, `snapshot/writers.ts`, `test/snapshot/track-cohorts.test.ts` |
 | `26a1bdae2e` | 2026-12-21 | `opencode run --format json` reports each step once. Since `5890ad1411` a step part is written when the step starts or ends and again with its snapshot hash, so every step came out as two `step_start` and two `step_finish` records | `steps` in `loop`, `packages/opencode/src/cli/cmd/run.ts`; three existing cases in `run-process.test.ts` |
+| `f6a7a378bf` | 2026-12-29 | The list of files for a step's undo comes from comparing the step's start tree with its end tree, in the same capture that takes the end tree. Before, a second operation staged the worktree again, so the patch also listed what was written between the two. Without a usable end capture, or when a path that the trees call deleted still exists, the patch is taken the old way | `Snapshot.stepEnd` and `patchFiles` in `packages/opencode/src/snapshot/index.ts`; `from` in `snapshot/cohort.ts`; `recordPatch` and its `captured` in `processor.ts` |
 
 ## Verification
 
 See [the session record](../sessions/2026-11-01-async-snapshots.md#verification).
 
+`f6a7a378bf` states neither its reason beyond the title ("build step undo patches from captured trees", a `perf` commit) nor a test result. Its tests: "undo and redo use the processor's end capture without claiming a delayed writer's file" in `snapshot-preflight.test.ts`, and "step-end patch matches the fresh patch and undo leaves later files alone" in `snapshot.test.ts`.
+
 ## Timeline
 
 - 2026-12-21 [`ses_d6362f978ffemZ6vIGXk1wJroX`](https://portal.vibeterm.mini.ts.nowaker.net/session/ses_d6362f978ffemZ6vIGXk1wJroX) - fix of an interaction: duplicate step records in `run --format json` (`26a1bdae2e`).
+- 2026-12-29 [`ses_d41877f63ffeRrgiWWRj7pWG8w`](https://portal.vibeterm.nas.ts.nowaker.net/session/ses_d41877f63ffeRrgiWWRj7pWG8w) - undo patches from captured trees (`f6a7a378bf`, merge `a21d651ea7`). It closes the gap between the step-finish track and the patch that the [reliability check](#reliability-check-2026-11-05) found to over-attribute files.
 - 2026-11-27 [snapshot preflight verification](../sessions/2026-11-27-snapshot-preflight.md) - bound tool snapshot wait and refuse file undo across an explicit gap (`0518402385`, integration `fb97c606d4`).
 - 2026-11-27 [track coalescing verification](../sessions/2026-11-27-snapshot-preflight.md#follow-up-share-adjacent-queued-track-captures) - measured duplicate captures and verified sharing, restore order and independent cancellation (`5bb04a7ecf`).
 - 2026-11-01 [`ses_e6649eb52ffeWA5U81qVUQP5Td`](../sessions/2026-11-01-async-snapshots.md) - initial build on `github/v1`, merge into `dev-nowaker`, install on desktop and m4max. Evidence: `5890ad1411`, `6977deacde`.

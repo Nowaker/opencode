@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `answer-colors` (on `6b432bee62`)
 - First local commit: `9bbc336e54`
-- Current local commit(s): `9bbc336e54`
+- Current local commit(s): `9bbc336e54`, `6482cf7994`
 - Upstream base when introduced: `f5019b302d`
 - Last checked against upstream: `f5019b302d`
 
@@ -33,6 +33,7 @@
 | Commit | Workday | Change | Stable seam |
 |---|---|---|---|
 | `9bbc336e54` | 2026-12-28 | `syntax.answer_colors` | `linkColor`, `_colorLinkHighlights` and the `link` case of `renderInlineToken` in `patches/@opentui%2Fcore@0.4.5.patch`; `answerColor` in `packages/tui/src/theme/answer-color.ts` |
+| `6482cf7994` | 2026-12-29 | An address that starts with `color:` and is no color stays a link with its address, also with the setting off. It had lost both | `packages/tui/src/theme/answer-color.ts` |
 
 ## Verification
 

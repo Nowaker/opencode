@@ -93,6 +93,7 @@ carries every feature forward unchanged. That commit includes the full
 - [Only a button unpauses, and a cut-off status message opens whole](./features/2026-12-23-status-row-messages.md)
 - [`key: value` text in the chat is colored as YAML](./features/2026-12-28-yaml-text.md)
 - [A running turn reads queued prompts on its own model](./features/2026-12-22-queued-prompt-match.md)
+- [A turn waits out a busy SQLite writer, and Stop still ends it](./features/2026-12-22-turn-waits-for-writer.md)
 - [A route lists one MCP server's tools as opencode holds them](./features/2026-12-22-mcp-tools-route.md)
 - [The file finder scans when searched, not on every file change](./features/2026-12-22-file-finder-on-demand.md)
 - [Each directory's location services start once](./features/2026-12-22-location-services-once.md)
@@ -319,7 +320,7 @@ carries every feature forward unchanged. That commit includes the full
 - [2026-12-24 a person's pause wins, a hand pick stays, and the status row is safe to click](./sessions/2026-12-24-pauses-picks-status-row.md) - the reviewed work of three sessions put together, plus `ca7a9b5979`, which stops a clicked status message from crashing the TUI. Installed as `1.19.6-vt-1354-f5019b302d` on m4max, m1pro, m2pro and mini.
 - [2026-12-23 summary requests that fit the model](./sessions/2026-12-23-summary-request-fits.md) - `d90e338280` sizes a compaction's request for the model, repeats a refused one smaller and compacts a session before its history is too large to summarize; a 4.9 MB history becomes a request of 1.69 MB.
 - [2026-12-23 ESC during an automatic compaction ends the work](./sessions/2026-12-23-ended-compactions.md) - `1b9a01046c` marks a compaction that a person canceled with ESC, so their next prompt no longer gets "Continue if you have next steps" in front of it.
-- [2026-12-23 stored session events stop repeating the excluded todo texts](./sessions/2026-12-23-counted-todo-exclusions.md) - `b2c932fe8f` stores a count instead of Vibeterm's list of excluded todo texts in `session.updated` events; 20 updates of real coordinator sessions take 0.59 MB instead of 5.84 MB.
+- [2026-12-23 stored session events stop repeating the excluded todo texts](./sessions/2026-12-23-counted-todo-exclusions.md) - `da7535de53` stores a count instead of Vibeterm's list of excluded todo texts in `session.updated` events; 20 updates of real coordinator sessions take 0.59 MB instead of 5.84 MB.
 - [2026-12-23 closing a tab ends its file watchers first](./sessions/2026-12-23-watchers-end-first.md) - `ec175003dd` ends every `@parcel/watcher` subscription before the worker is terminated; a script that aborted in 26 of 60 runs no longer does.
 - [2026-12-23 undo keeps files it cannot place](./sessions/2026-12-23-undo-keeps-unclear-files.md) - `e44fcbc0ae` undoes files listed through a symlink; `943c64ae7f` keeps and reports every file undo cannot tell the session made. Real sessions on mini and m2pro: every file right. Not installed yet.
 - [2026-12-23 stored turn diffs stop holding whole files](./sessions/2026-12-23-bounded-turn-diffs.md) - `011457a5b2` stores 3 context lines instead of whole files on user messages and in their events, at most 1 MiB per message; a one-line change in a 2.8 MB file takes 1,055 bytes instead of 2.86 MB.
