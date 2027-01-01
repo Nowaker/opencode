@@ -3,7 +3,7 @@ import { tmpdir } from "../../../fixture/fixture"
 import { directory, json, mount } from "./sync-fixture"
 
 for (const bounded of [true, false]) {
-  for (const event of ["reconnect", "disposed", "failure", "replacement", "forced"] as const) {
+  for (const event of ["reconnect", "disposed", "failure", "replacement", "forced", "move", "forced move"] as const) {
     test(`first history read: ${event}, bounded=${bounded}`, async () => {
       await using tmp = await tmpdir()
       await Bun.write(`${tmp.path}/kv.json`, "{}")
@@ -36,8 +36,9 @@ for (const bounded of [true, false]) {
         return event === "replacement" ? replacement.promise : json([rows[1]])
       }, tmp.path, { transcript: { bound_offscreen_history: bounded, max_messages: 3 } })
       const forcedOptions = { force: true, wait: <T,>(request: Promise<T>) => request }
+      const forced = event === "forced" || event === "forced move"
       try {
-        const read = sync.session.sync(sessionID, event === "forced" ? forcedOptions : event === "replacement" ? {
+        const read = sync.session.sync(sessionID, forced ? forcedOptions : event === "replacement" ? {
           wait<T>(request: Promise<T>) {
             if (waiting) joined.resolve()
             waiting = true
@@ -56,22 +57,36 @@ for (const bounded of [true, false]) {
           expect(sync.data.message[sessionID]).toEqual([rows[1]?.info])
           await newer
         } else {
+          if (event === "disposed") await delivered(() => {
+            emit({ directory, project: "proj_test", payload: { id: "evt_connected", type: "server.connected", properties: {} } })
+            return "evt_connected"
+          })
           await delivered(() => {
             const source = { directory, project: "proj_test" }
+            if (event === "move" || event === "forced move") {
+              emit({ ...source, payload: { id: "evt_move", type: "session.next.moved", properties: { sessionID, timestamp: 9, location: { directory }, subdirectory: "moved" } } })
+              return "evt_move"
+            }
             if (event === "disposed") {
-              emit({ ...source, payload: { id: "evt_disposed", type: "server.instance.disposed", properties: { directory } } })
-              return "evt_disposed"
+              for (const id of ["evt_disposed_1", "evt_disposed_2"])
+                emit({ ...source, payload: { id, type: "server.instance.disposed", properties: { directory } } })
+              return "evt_disposed_2"
             }
             for (const id of ["evt_connected", "evt_reconnected"])
               emit({ ...source, payload: { id, type: "server.connected", properties: {} } })
             return "evt_reconnected"
           })
-          if (event === "forced") {
+          if (forced) {
+            if (event === "forced") await replacementStarted.promise
             answer.resolve(json([rows[0]]))
             await expect(read).rejects.toThrow("Session changed during revert recovery")
-            // Bounded mode independently refreshes held history after reconnect.
-            expect(reads).toBe(bounded ? 2 : 1)
+            expect(reads).toBe(event === "forced move" ? 1 : 2)
             return
+          }
+          if (event === "reconnect" || event === "disposed") {
+            await replacementStarted.promise
+            await sync.session.sync(sessionID)
+            expect(sync.data.message[sessionID]).toEqual([rows[1]?.info])
           }
           answer.resolve(event === "failure" ? json({ data: { message: "old connection failed" } }, { status: 400 }) : json([rows[0]]))
           await read
@@ -86,4 +101,47 @@ for (const bounded of [true, false]) {
       }
     })
   }
+}
+
+for (const bounded of [true, false]) {
+  for (const widen of [true, false]) test(`forced recovery applies the engine cut, bounded=${bounded}, widen=${widen}`, async () => {
+    await using tmp = await tmpdir()
+    await Bun.write(`${tmp.path}/kv.json`, "{}")
+    const sessionID = "ses_recovery_width"
+    const path = `/session/${sessionID}`
+    const rows = [1, 2, 3, 4].map((created) => ({ info: { id: `msg_${created}`, sessionID, role: "user" as const, agent: "build", model: { providerID: "test", modelID: "test" }, time: { created } }, parts: [] }))
+    const stored = { id: sessionID, directory, slug: "width", title: "Width", projectID: "proj_test", version: "1", time: { created: 1, updated: 1 } }
+    const started = Promise.withResolvers<void>()
+    const answer = Promise.withResolvers<Response>()
+    const page = (limit: number) => json(rows.slice(-limit), { headers: { "x-total-count": "4" } })
+    let reads = 0
+    const { app, sync } = await mount((url) => {
+      if (url.pathname === "/session/status") return json({})
+      if (url.pathname === path) return json(stored)
+      if (url.pathname === `${path}/todo` || url.pathname === `${path}/diff`) return json([])
+      if (url.pathname !== `${path}/message`) return
+      if (++reads === 2) {
+        started.resolve()
+        return answer.promise
+      }
+      return page(Number(url.searchParams.get("limit")))
+    }, tmp.path, { transcript: { bound_offscreen_history: bounded, max_messages: 3, keep_first_prompt: false } })
+    const leave = sync.session.hold(sessionID)
+    try {
+      await sync.session.sync(sessionID)
+      const recovering = sync.session.sync(sessionID, { force: true, wait: (request) => request })
+      await started.promise
+      sync.set("session", (session) => session.id === sessionID, "revert", { messageID: "msg_3" })
+      if (widen) await sync.session.load(sessionID, "all")
+      answer.resolve(page(3))
+      await recovering
+      expect(sync.data.message[sessionID]).toEqual((widen ? rows : rows.slice(-3)).map((row) => row.info))
+      expect(sync.session.get(sessionID)?.revert).toBeUndefined()
+      expect(reads).toBe(widen ? 4 : 2)
+    } finally {
+      answer.resolve(page(3))
+      leave()
+      app.renderer.destroy()
+    }
+  })
 }

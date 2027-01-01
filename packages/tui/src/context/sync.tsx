@@ -196,7 +196,13 @@ export const {
     const fullSyncedSessions = new Set<string>()
     const hydrationRevision = startup.progress ? createSignal(0) : undefined
     const syncingSessions = new Map<string, { task: Promise<void>; current: () => boolean }>()
-    const hydratingSessions = new Map<string, { messages: Set<string>; parts: Set<string> }>()
+    type HydratingHistory = {
+      messages: Set<string>
+      parts: Set<string>
+      moved: boolean
+      replacement?: Promise<void>
+    }
+    const hydratingSessions = new Map<string, HydratingHistory>()
     const pagingTextChanges = new Map<string, Set<string>>()
     const promptReads = new Set<{ sessionID: string; messageID: string; removed: boolean; parts: Set<string>; removedParts: Set<string> }>()
     const residency = config.transcript?.bound_offscreen_history === true
@@ -353,33 +359,26 @@ export const {
         .then((x) => (x.data ?? []).toSorted((a, b) => a.id.localeCompare(b.id)))
     }
 
-    // An invalidation forgets which sessions are hydrated; whatever is on screen reads its history again.
-    // Invalidations arrive in bursts (one per disposed instance): one reread per held session answers
-    // a whole flush, and a burst during a session's reread gets exactly one more for that session.
-    // Each session waits only for its own reread, so one that hangs never stalls the others.
-    const resyncing = new Map<string, { again: boolean }>()
     let resyncQueued = false
-    const resyncOne = (sessionID: string) => {
-      const running = resyncing.get(sessionID)
-      if (running) {
-        running.again = true
-        return
-      }
-      const state = { again: false }
-      resyncing.set(sessionID, state)
-      void result.session.sync(sessionID).catch((error: unknown) =>
-        console.error("tui history reread failed", { sessionID, error: errorMessage(error) }),
-      ).then(() => {
-        resyncing.delete(sessionID)
-        if (state.again && residency?.held().includes(sessionID)) resyncOne(sessionID)
-      })
-    }
-    const resyncHeld = () => {
+    const resyncHistory = () => {
       if (resyncQueued) return
       resyncQueued = true
       queueMicrotask(() => {
         resyncQueued = false
-        for (const sessionID of residency?.held() ?? []) resyncOne(sessionID)
+        const sessions = new Set([
+          ...syncingSessions.keys(),
+          ...(residency?.held().filter((id) => store.hidden[id] !== undefined) ?? []),
+        ])
+        for (const sessionID of sessions) {
+          const previous = syncingSessions.get(sessionID)
+          const tracker = hydratingSessions.get(sessionID)
+          const replacing = previous && !previous.current()
+          const read = result.session.sync(sessionID)
+          if (replacing && tracker) tracker.replacement = read
+          void read.catch((error: unknown) =>
+            console.error("tui history reread failed", { sessionID, error: errorMessage(error) }),
+          )
+        }
       })
     }
     // Writes a reread must not undo: an event, or an optimistic revert, that lands while the read runs.
@@ -389,6 +388,12 @@ export const {
     const sessionSnapshot = (sessionID: string) => {
       const match = search(store.session, sessionID, (session) => session.id)
       return match.found ? JSON.stringify(store.session[match.index]) : undefined
+    }
+    const invalidateMovedHistory = (sessionID: string) => {
+      residency?.move(sessionID)
+      fullSyncedSessions.delete(sessionID)
+      const hydration = hydratingSessions.get(sessionID)
+      if (hydration) hydration.moved = true
     }
     let connected = false
     let historyEpoch = 0
@@ -401,7 +406,7 @@ export const {
             historyEpoch++
             residency?.invalidate()
             fullSyncedSessions.clear()
-            resyncHeld()
+            resyncHistory()
           }
           connected = true
           break
@@ -409,7 +414,7 @@ export const {
           historyEpoch++
           residency?.invalidate()
           fullSyncedSessions.clear()
-          resyncHeld()
+          resyncHistory()
           void bootstrap()
           break
         case "permission.replied": {
@@ -532,11 +537,8 @@ export const {
           const result = search(store.session, event.properties.info.id, (s) => s.id)
           if (result.found) {
             const previous = store.session[result.index]
-            if (residency && (previous.directory !== event.properties.info.directory ||
-              previous.workspaceID !== event.properties.info.workspaceID)) {
-              residency.move(previous.id)
-              fullSyncedSessions.delete(previous.id)
-            }
+            if (previous.directory !== event.properties.info.directory || previous.workspaceID !== event.properties.info.workspaceID)
+              invalidateMovedHistory(previous.id)
             setStore("session", result.index, reconcile(event.properties.info))
             break
           }
@@ -550,8 +552,7 @@ export const {
         }
 
         case "session.next.moved": {
-          residency?.move(event.properties.sessionID)
-          if (residency) fullSyncedSessions.delete(event.properties.sessionID)
+          invalidateMovedHistory(event.properties.sessionID)
           const result = search(store.session, event.properties.sessionID, (s) => s.id)
           if (!result.found) break
           setStore(
@@ -897,14 +898,15 @@ export const {
           const residencyEpoch = residency?.epoch
           const epoch = historyEpoch
           const moved = entry?.moved
-          const tracker = { messages: new Set<string>(), parts: new Set<string>() }
-          const current = () => epoch === historyEpoch && hydratingSessions.get(sessionID) === tracker && (!entry ||
+          const tracker: HydratingHistory = { messages: new Set<string>(), parts: new Set<string>(), moved: false }
+          const current = () => !tracker.moved && epoch === historyEpoch && hydratingSessions.get(sessionID) === tracker && (!entry ||
             (residency?.current(sessionID, entry) === true && residencyEpoch === residency.epoch && moved === entry.moved))
           // A reconnect, disposal or move during the read makes its result stale; while the session's
           // history is still tracked, read it again instead of resolving with nothing applied.
           const retry = (): Promise<void> | undefined => {
             if (options?.force) throw new Error("Session changed during revert recovery")
             if (entry && !residency?.current(sessionID, entry)) return
+            if (tracker.replacement) return options?.wait(tracker.replacement) ?? tracker.replacement
             return result.session.sync(sessionID, options)
           }
           const sessionBefore = sessionSnapshot(sessionID)
@@ -916,7 +918,7 @@ export const {
           const firstLimit = Math.max(headBefore, keepFirstPrompt() ? 1 : 0)
           const widenedDuringRead = () => (store.hidden[sessionID]?.limit ?? 0) > limit ||
             (store.hidden[sessionID]?.head ?? 0) > firstLimit
-          const task = (async (): Promise<"stale" | void> => {
+          const task = (async (): Promise<"stale" | "widened" | void> => {
             const progress = startup.progress?.running() ? startup.progress : undefined
             const readSession = () => sdk.client.session.get({ sessionID }, { throwOnError: true })
             const readMessages = () => sdk.client.session.messages(limit === Infinity ? { sessionID } : { sessionID, limit })
@@ -944,7 +946,7 @@ export const {
             )
             const loaded = [...prefix, ...(history ?? [])]
             if (!current()) return "stale"
-            if (!options?.force && widenedDuringRead()) return
+            if (widenedDuringRead()) return options?.force ? "widened" : undefined
             if (options?.force && (session.data?.id !== sessionID || !history || (firstRead && !first?.data?.length)))
               throw new Error("Could not reread session history for revert recovery")
             const committed = progress?.start("Apply session history")
@@ -964,6 +966,8 @@ export const {
                 produce((draft) => {
                   const match = search(draft.session, sessionID, (s) => s.id)
                   if (match.found && !sessionKept) draft.session[match.index] = session.data!
+                  if (match.found && sessionKept && options?.force && session.data)
+                    draft.session[match.index].revert = session.data.revert
                   if (!match.found) draft.session.splice(match.index, 0, session.data!)
                   if (todoWrites.get(sessionID) === todoBefore) draft.todo[sessionID] = todo.data ?? []
                   // The engine answers an empty list without a message ID, so it never replaces files
@@ -1060,6 +1064,7 @@ export const {
             return "stale" as const
           }).then((outcome) => {
             if (outcome === "stale") return retry()
+            if (outcome === "widened") return current() ? result.session.sync(sessionID, options) : retry()
           })
           const pending = guarded.finally(() => {
             if (hydratingSessions.get(sessionID) === tracker) {
