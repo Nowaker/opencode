@@ -75,7 +75,7 @@ const setup = Effect.gen(function* () {
     .pipe(Effect.orDie)
 })
 
-const call = (todos: ReadonlyArray<SessionTodo.Info>, id = "call-todowrite") => ({
+const call = (todos: ReadonlyArray<SessionTodo.Change>, id = "call-todowrite") => ({
   sessionID,
   ...toolIdentity,
   call: { type: "tool-call" as const, id, name: TodoWriteTool.name, input: { todos } },
@@ -87,20 +87,17 @@ describe("TodoWriteTool", () => {
       yield* setup
       const registry = yield* ToolRegistry.Service
       const service = yield* SessionTodo.Service
-      const todoList: ReadonlyArray<SessionTodo.Info> = [
-        { content: "Implement slice", status: "in_progress", priority: "high" },
-      ]
+      const item = { id: 1, content: "Implement slice", status: "in_progress", priority: "high" }
 
       expect((yield* toolDefinitions(registry)).map((tool) => tool.name)).toEqual([TodoWriteTool.name])
-      expect(yield* settleTool(registry, call(todoList))).toEqual({
-        result: { type: "text", value: JSON.stringify(todoList, null, 2) },
-        output: {
-          structured: { todos: todoList },
-          content: [{ type: "text", text: JSON.stringify(todoList, null, 2) }],
-        },
-      })
+      const settled = yield* settleTool(
+        registry,
+        call([{ content: "Implement slice", status: "in_progress", priority: "high" }]),
+      )
+      expect(settled.output?.structured).toMatchObject({ todos: [item], changed: [item] })
+      expect(settled.result).toMatchObject({ type: "text", value: expect.stringContaining("1 added as 1") })
       expect(assertions).toMatchObject([{ sessionID, action: "todowrite", resources: ["*"], save: ["*"] }])
-      expect(yield* service.get(sessionID)).toEqual(todoList)
+      expect(yield* service.get(sessionID)).toEqual([item])
     }),
   )
 
@@ -118,7 +115,7 @@ describe("TodoWriteTool", () => {
         type: "error",
         value: "Unable to update todos",
       })
-      expect(yield* service.get(sessionID)).toEqual([{ content: "keep", status: "pending", priority: "low" }])
+      expect(yield* service.get(sessionID)).toEqual([{ id: 1, content: "keep", status: "pending", priority: "low" }])
       expect(assertions).toMatchObject([{ sessionID, action: "todowrite", resources: ["*"], save: ["*"] }])
     }),
   )

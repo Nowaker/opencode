@@ -245,6 +245,13 @@ Manage todo lists during coding sessions.
 
 Creates and updates task lists to track progress during complex operations. The LLM uses this to organize multi-step tasks.
 
+Every item keeps its number for good. A call names only what changes, and items it doesn't mention stay as they are:
+
+- `todos` - The items to change or add. An item with an `id` changes the fields that are sent (`content`, `status`, `priority`); one without an `id` is added, and the answer gives its number.
+- `show` - Also returns items: `"open"`, `"all"`, or numbers such as `"12, 40-44"`.
+
+The answer says how many items are open and finished instead of repeating the list. A call that sends the whole list without numbers still works: its items are found by their text.
+
 :::note
 This tool is disabled for subagents by default, but you can enable it manually. [Learn more](/docs/agents/#permissions)
 :::

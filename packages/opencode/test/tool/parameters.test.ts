@@ -251,12 +251,13 @@ describe("tool parameters", () => {
   describe("todo", () => {
     test("accepts todos array", () => {
       const parsed = parse(Todo, {
-        todos: [{ id: "t1", content: "do x", status: "pending", priority: "medium" }],
+        todos: [{ content: "do x", status: "pending", priority: "medium" }],
       })
-      expect(parsed.todos.length).toBe(1)
+      expect(parsed.todos?.length).toBe(1)
     })
-    test("rejects missing todos", () => {
-      expect(accepts(Todo, {})).toBe(false)
+    test("accepts a change by number alone, and a call that only reads", () => {
+      expect(accepts(Todo, { todos: [{ id: 12, status: "completed" }] })).toBe(true)
+      expect(accepts(Todo, { show: "open" })).toBe(true)
     })
   })
 

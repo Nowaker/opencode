@@ -1,3 +1,4 @@
+import type { ToolExecutionOptions } from "ai"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { Busy } from "@/busy"
 import { KeyedMutex } from "@opencode-ai/core/effect/keyed-mutex"
@@ -202,12 +203,17 @@ type EarlyToolResult =
   | { readonly type: "completed"; readonly output: ToolOutput }
   | { readonly type: "error"; readonly error: unknown }
 
+type CallEnd = Extract<LLMEvent, { type: "tool-result" | "tool-error" }>
+
 /** A call followed from its start on. */
 type FollowedCall = {
   readonly tool: string
   readonly input: Record<string, unknown>
-  /** How it ended: the event with which the stream reports that, and whether it had passed its limit. */
-  end?: { readonly event: Extract<LLMEvent, { type: "tool-result" | "tool-error" }>; readonly at: number; readonly late: boolean }
+  /**
+   * How it ended by itself: the event with which the stream reports that, and whether it had passed its limit. One that
+   * failed because the end of the stream aborted it has none, like one that still runs.
+   */
+  end?: { readonly event: CallEnd; readonly at: number; readonly late: boolean }
 }
 
 // A result is stored in several steps that each take their processor's tool permit. Whoever holds it goes on without
@@ -241,6 +247,8 @@ type ToolDeferral = NonNullable<ReturnType<typeof SessionPause.deferredOf>>
 
 /** As long as the default `chunkTimeout`. */
 export const STALLED_STREAM_MS = 300_000
+/** How long a plugin may take over a finished text. While it does, nothing else ends the wait. */
+const TEXT_HOOK_LIMIT_MS = 300_000
 
 const UNREADABLE_END = "The tool ended, but what it returned could not be read. It may have taken effect: check before repeating it."
 
@@ -371,6 +379,7 @@ const layer = Layer.effect(
       let singleDispatch = false
       let goesOnAfterTool = false
       let toolCalled = false
+      let hostedCalled = false
       let streamAttempt: object | undefined
       // The model request of the current attempt and what it is doing: waiting for its first byte, reasoning, text.
       let request: Busy.Span | undefined
@@ -379,8 +388,8 @@ const layer = Layer.effect(
       // When the current attempt's request left for Meridian, and what Meridian said it spent on its own stages.
       let meridian: { sent: number; ms?: number; batches: { at: number; timing: MeridianTiming.Timing }[] } | undefined
       // Server-Timing carries durations only, and a batch ended when it arrived, unless it arrived together with the
-      // next one (a proxy holding the headers back until the first body chunk): then it ended where the next began.
-      // So the batches are laid out backward from the last, once the wait is over.
+      // next one (Bun.serve before 1.5.0 holds a stream's headers back until its first body chunk): then it ended
+      // where the next began. So a request's batches are laid out backward from the last, once it has them all.
       const layMeridian = (wait: Busy.Span | undefined) => {
         if (!meridian?.batches.length || !wait || wait.closed) return
         const ends: number[] = []
@@ -474,6 +483,8 @@ const layer = Layer.effect(
         }
         return {
           sent: () => {
+            // The SDK may resend within one attempt: what Meridian said about the earlier send is kept.
+            layMeridian(wait)
             own = meridian = { sent: Date.now(), batches: [] }
             // Said of each request anew: a second attempt may have reached the model whole.
             delete ctx.assistantMessage.historyOmitted
@@ -520,18 +531,28 @@ const layer = Layer.effect(
       const foreground = new Map<ToolCall["done"], ForegroundPublication>()
       let acceptingToolCalls = true
       const clock = yield* Clock.Clock
-      // The calls whose input the model is still sending, and when it last sent anything.
-      const receiving = new Set<string>()
+      // Input can end without a tool-call event. Keep that distinction for recovery without extending the limit watch.
+      const receiving = new Map<string, "receiving" | "ended">()
       let heardAt = 0
       // What runs and what has ended, by the tools themselves: the stream may be behind, or stuck. Only of the calls the
       // provider runs does nobody but the stream know.
       const executing = new Set<string>()
       const followed = new Map<string, FollowedCall>()
       const limitPassed = Latch.makeUnsafe(false)
-      // The calls whose `tool-call` was handled, and whether one is being handled: that may ask for a permission.
+      // The calls whose `tool-call` was handled.
       const announced = new Set<string>()
-      let announcing = false
-      let givenUp = false
+      // Whether an event of the stream is being handled. That can wait for a person who is asked for a permission, for
+      // SQLite's writer or for a plugin, and none of it is the model's silence. All but the person have a limit of their own.
+      let handling = false
+      // From here on no call starts, and what has ended is stored without its announcement.
+      let streamOver = false
+      // The parts written once the stream is over. They go into one transaction with the step's completion: one wait for
+      // SQLite's writer, which outlasts a Stop, and no part that gives up on it can leave the step without its completion,
+      // or a finished call without its result.
+      const closing = new Map<PartID, SessionV1.Part>()
+      const close = (part: SessionV1.Part) => Effect.sync(() => void closing.set(part.id, part))
+      const storeCall = (part: SessionV1.ToolPart) =>
+        streamOver ? close(part).pipe(Effect.as(part)) : session.updatePart(part)
       const snapshotWork = (watched: readonly SnapshotWork<unknown>[] = []) => {
         const entries = [...watched, ...(pending.get(ctx.sessionID) ?? [])]
         if (ctx.snapshot) entries.push(ctx.snapshot)
@@ -692,11 +713,11 @@ const layer = Layer.effect(
       const readToolCall = Effect.fn("SessionProcessor.readToolCall")(function* (toolCallID: string) {
         const call = ctx.toolcalls[toolCallID]
         if (!call) return undefined
-        const part = yield* session.getPart({
+        const part = closing.get(call.partID) ?? (yield* session.getPart({
           partID: call.partID,
           messageID: call.messageID,
           sessionID: call.sessionID,
-        })
+        }))
         if (!part || part.type !== "tool") {
           yield* settleToolCall(toolCallID)
           return undefined
@@ -734,7 +755,7 @@ const layer = Layer.effect(
           }
           ctx.toolcalls[toolCallID] = match.call
           yield* Deferred.succeed(replaced, undefined)
-          yield* session.updatePart(match.part)
+          yield* storeCall(match.part)
         }
         if (!match) {
           if (tool === undefined) return undefined
@@ -746,7 +767,7 @@ const layer = Layer.effect(
           match.call.raw = ""
           match.call.pending = undefined
         }
-        const part = yield* session.updatePart(next)
+        const part = yield* storeCall(next)
         ctx.toolcalls[toolCallID] = {
           ...match.call,
           partID: part.id,
@@ -762,7 +783,6 @@ const layer = Layer.effect(
         toolCallID: string,
         output: ToolOutput,
         publication?: ForegroundPublication,
-        write: (part: SessionV1.ToolPart) => Effect.Effect<unknown> = session.updatePart,
       ) {
         const match = yield* readToolCall(toolCallID)
         if (!match) return
@@ -785,7 +805,7 @@ const layer = Layer.effect(
           : undefined)
         if (!execution) return
         const engine = state.metadata?.engine
-        yield* write({
+        yield* storeCall({
           ...match.part,
           tool: publication ? ShellID.ToolID : match.part.tool,
           state: {
@@ -859,7 +879,7 @@ const layer = Layer.effect(
           early.set(toolCallID, deferred)
           return
         }
-        yield* session.updatePart({
+        yield* storeCall({
           ...match.part,
           state: { status: "pending", input: match.part.state.input, raw: "", metadata: { deferred } },
         })
@@ -881,7 +901,7 @@ const layer = Layer.effect(
         match.call.raw = ""
         match.call.pending = undefined
         if (state.status !== "running") return false
-        yield* session.updatePart({
+        yield* storeCall({
           ...match.part,
           state: {
             status: "error",
@@ -918,7 +938,7 @@ const layer = Layer.effect(
         const existing = yield* readToolCall(input.id)
         if (existing) {
           if (!input.providerExecuted || existing.part.metadata?.providerExecuted) return existing
-          const part = yield* session.updatePart({
+          const part = yield* storeCall({
             ...existing.part,
             metadata: { ...existing.part.metadata, providerExecuted: true },
           })
@@ -937,7 +957,7 @@ const layer = Layer.effect(
         }
         const next = initialize ? initialize(initial) : initial
         if (initialize && next === initial) return undefined
-        const part = yield* session.updatePart(next)
+        const part = yield* storeCall(next)
         ctx.toolcalls[input.id] = {
           done: yield* Deferred.make<void>(),
           partID: part.id,
@@ -997,7 +1017,8 @@ const layer = Layer.effect(
           }
         }
         completingText = !draft
-        const text = draft ? ctx.currentText.text : (
+        const written = ctx.currentText.text
+        const text = draft ? written : (
           yield* plugin.trigger(
             "experimental.text.complete",
             {
@@ -1005,7 +1026,16 @@ const layer = Layer.effect(
               messageID: ctx.assistantMessage.id,
               partID: ctx.currentText.id,
             },
-            { text: ctx.currentText.text },
+            { text: written },
+          ).pipe(
+            Effect.timeoutOrElse({
+              duration: TEXT_HOOK_LIMIT_MS,
+              orElse: () =>
+                Effect.logWarning("a plugin did not finish with a text in time; it stays as the model wrote it", {
+                  "session.id": ctx.sessionID,
+                  messageID: ctx.assistantMessage.id,
+                }).pipe(Effect.as({ text: written })),
+            }),
           )
         ).text
         completingText = false
@@ -1059,9 +1089,49 @@ const layer = Layer.effect(
         }
       }
 
+      /** Unlike the other events, the end of a call asks nobody and cannot fail, so the clean-up can store one too. */
+      const handleCallEnd = Effect.fnUntraced(function* (value: CallEnd) {
+        executing.delete(value.id)
+        if (value.type === "tool-error") {
+          yield* failToolCall(value.id, value.error ?? new Error(value.message))
+          return
+        }
+        if (value.result.type === "error") {
+          yield* failToolCall(value.id, value.result.value)
+          return
+        }
+        const rawOutput = toolResultOutput(value)
+        const deferred = SessionPause.deferredOf(rawOutput.metadata)
+        if (deferred) {
+          yield* deferToolCall(value.id, deferred)
+          return
+        }
+        const normalized = yield* Effect.forEach(rawOutput.attachments ?? [], (attachment) =>
+          attachment.mime.startsWith("image/")
+            ? image.normalize(attachment).pipe(
+                Effect.catchIf(
+                  (error) => error instanceof Image.ResizerUnavailableError,
+                  () => Effect.succeed(attachment),
+                ),
+                Effect.exit,
+              )
+            : Effect.succeed(Exit.succeed<SessionV1.FilePart>(attachment)),
+        )
+        const omitted = normalized.filter(Exit.isFailure).length
+        const attachments = normalized.filter(Exit.isSuccess).map((item) => item.value)
+        const output = {
+          ...rawOutput,
+          output:
+            omitted === 0
+              ? rawOutput.output
+              : `${rawOutput.output}\n\n[${omitted} image${omitted === 1 ? "" : "s"} omitted: could not be resized below the image size limit.]`,
+          attachments: attachments.length ? attachments : undefined,
+        }
+        yield* completeToolCall(value.id, output)
+      })
+
       const handleEvent = Effect.fnUntraced(function* (value: StreamEvent) {
         if (value.type !== "step-start" && value.type !== "provider-error") hasEffects = true
-        if (value.type !== "tool-result" && value.type !== "tool-error") heardAt = yield* Clock.currentTimeMillis
         switch (value.type) {
           case "reasoning-start":
             setPhase("llm.reasoning")
@@ -1117,7 +1187,7 @@ const layer = Layer.effect(
               throw new Error(`Tool call not allowed while generating summary: ${value.name}`)
             }
             yield* mutateTool(ensureToolCall(value))
-            receiving.add(value.id)
+            receiving.set(value.id, "receiving")
             return
 
           case "tool-input-delta":
@@ -1133,7 +1203,7 @@ const layer = Layer.effect(
 
           case "tool-input-end": {
             setPhase(undefined)
-            receiving.delete(value.id)
+            if (receiving.has(value.id)) receiving.set(value.id, "ended")
             yield* mutateTool(ensureToolCall(value))
             return
           }
@@ -1144,6 +1214,7 @@ const layer = Layer.effect(
             if (ctx.assistantMessage.summary) {
               throw new Error(`Tool call not allowed while generating summary: ${value.name}`)
             }
+            if (value.providerExecuted) hostedCalled = true
             const attempt = value.name === ShellID.ToolID && !value.providerExecuted ? streamAttempt : undefined
             if (!attempt && promotedTools.has(value.id)) return
             if (value.providerExecuted) yield* mutateTool(ensureToolCall(value))
@@ -1238,48 +1309,10 @@ const layer = Layer.effect(
             return
           }
 
-          case "tool-result": {
-            executing.delete(value.id)
-            if (value.result.type === "error") {
-              yield* failToolCall(value.id, value.result.value)
-              return
-            }
-            const rawOutput = toolResultOutput(value)
-            const deferred = SessionPause.deferredOf(rawOutput.metadata)
-            if (deferred) {
-              yield* deferToolCall(value.id, deferred)
-              return
-            }
-            const normalized = yield* Effect.forEach(rawOutput.attachments ?? [], (attachment) =>
-              attachment.mime.startsWith("image/")
-                ? image.normalize(attachment).pipe(
-                    Effect.catchIf(
-                      (error) => error instanceof Image.ResizerUnavailableError,
-                      () => Effect.succeed(attachment),
-                    ),
-                    Effect.exit,
-                  )
-                : Effect.succeed(Exit.succeed<SessionV1.FilePart>(attachment)),
-            )
-            const omitted = normalized.filter(Exit.isFailure).length
-            const attachments = normalized.filter(Exit.isSuccess).map((item) => item.value)
-            const output = {
-              ...rawOutput,
-              output:
-                omitted === 0
-                  ? rawOutput.output
-                  : `${rawOutput.output}\n\n[${omitted} image${omitted === 1 ? "" : "s"} omitted: could not be resized below the image size limit.]`,
-              attachments: attachments.length ? attachments : undefined,
-            }
-            yield* completeToolCall(value.id, output)
+          case "tool-result":
+          case "tool-error":
+            yield* handleCallEnd(value)
             return
-          }
-
-          case "tool-error": {
-            executing.delete(value.id)
-            yield* failToolCall(value.id, value.error ?? new Error(value.message))
-            return
-          }
 
           case "provider-error":
             throw new Error(value.message)
@@ -1429,12 +1462,9 @@ const layer = Layer.effect(
           ctx.snapshot = undefined
         }
 
-        // Every part this closes is written with the step's completion, in one transaction: one wait for SQLite's
-        // writer, and no part that gives up on it can leave the step without its completion.
-        const closing: SessionV1.Part[] = []
-        const close = (part: SessionV1.Part) => Effect.sync(() => closing.push(part))
         yield* mutateTool(
           Effect.gen(function* () {
+            streamOver = true
             acceptingToolCalls = false
             clearRaw()
             if (ctx.currentText) {
@@ -1478,9 +1508,11 @@ const layer = Layer.effect(
               Effect.gen(function* () {
                 if (ctx.toolcalls[toolCallID]?.done !== call.done) return
                 if (output && owner && foreground.get(call.done) === owner) {
-                  yield* completeToolCallNow(toolCallID, output, owner, close)
+                  yield* completeToolCallNow(toolCallID, output, owner)
                   return
                 }
+                // It can have ended by itself during that wait, which nothing but its record tells once the stream is over.
+                if (followed.get(toolCallID)?.end) yield* storeEnd(toolCallID)
                 const match = yield* readToolCall(toolCallID)
                 if (!match) return
                 const { part } = match
@@ -1497,7 +1529,11 @@ const layer = Layer.effect(
                     // OMO tells a stop by the user from `interrupted: true` below, not from this text (its
                     // prompt-message-state.ts); keep that mark on every call stopped this way.
                     error: started ? yield* MessageV2.interruptedCall(part) : "Tool execution aborted",
-                    metadata: { ...metadata, interrupted: true },
+                    metadata: {
+                      ...metadata,
+                      interrupted: true,
+                      ...(!started && receiving.has(toolCallID) && !followed.has(toolCallID) && { incomplete: true }),
+                    },
                     time: { start: part.state.status === "running" ? part.state.time.start : end, end },
                   },
                 })
@@ -1518,15 +1554,24 @@ const layer = Layer.effect(
           mutate(
             DatabaseTransaction.boundedBatch(
               database.db,
-              Effect.forEach(closing, session.updatePart, { discard: true }).pipe(
+              Effect.forEach([...closing.values()], session.updatePart, { discard: true }).pipe(
                 Effect.andThen(session.updateMessage(storedMessage())),
               ),
             ),
           ).pipe(Effect.catchTag("SqlError", Effect.die), Effect.withSpan("SessionProcessor.closeStep")),
           ctx.sessionID,
           ctx.assistantMessage.id,
+          abort?.cause === "cancel",
         )
         if (snapshotSkipped) yield* summarizeSnapshots
+      })
+
+      const failStep = Effect.fnUntraced(function* (error: NonNullable<SessionV1.Assistant["error"]>, replacement: boolean) {
+        ctx.assistantMessage.error = error
+        // Another try at the summary can follow. The compaction announces the failure once none does.
+        if (ctx.assistantMessage.summary && !aborted) return
+        if (!replacement) yield* events.publish(Session.Event.Error, { sessionID: ctx.sessionID, error })
+        yield* status.set(ctx.sessionID, { type: "idle" })
       })
 
       const halt = Effect.fn("SessionProcessor.halt")(function* (e: unknown, replacement: boolean) {
@@ -1544,6 +1589,11 @@ const layer = Layer.effect(
           ...(sqlite ? { sqlite } : {}),
         })
         const error = parse(e)
+        // A hosted-only result cannot be replayed automatically, including after a compaction.
+        if (hostedCalled && !toolCalled) {
+          ctx.needsCompaction = false
+          return yield* failStep(error, replacement)
+        }
         if (!replacement && SessionV1.ContextOverflowError.isInstance(error)) {
           if ((yield* config.get()).compaction?.auto === false && !ctx.assistantMessage.summary) {
             ctx.assistantMessage.error = error
@@ -1610,22 +1660,16 @@ const layer = Layer.effect(
           if (!toolCalled) ctx.assistantMessage.finish = undefined
           return
         }
-        ctx.assistantMessage.error = error
-        // Another try at the summary can follow. The compaction announces the failure once none does.
-        if (ctx.assistantMessage.summary && !aborted) return
-        if (!replacement) {
-          yield* events.publish(Session.Event.Error, { sessionID: ctx.sessionID, error })
-        }
-        yield* status.set(ctx.sessionID, { type: "idle" })
+        yield* failStep(error, replacement)
       })
 
       /** Follows a call from the start of its tool to its end. */
-      const follow = (tool: string, input: unknown, id: string, work: unknown) => {
+      const follow = (tool: string, input: unknown, { toolCallId: id, abortSignal }: ToolExecutionOptions, work: unknown) => {
         const call: FollowedCall = { tool, input: isRecord(input) ? input : { value: input } }
         executing.add(id)
         followed.set(id, call)
         // The event is checked while it is built, and what a tool returns or throws can fail that. The call is over all the same.
-        const end = (read: () => Pick<NonNullable<FollowedCall["end"]>, "event" | "late">) => {
+        const end = (read: () => Omit<NonNullable<FollowedCall["end"]>, "at">) => {
           executing.delete(id)
           const at = clock.currentTimeMillisUnsafe()
           try {
@@ -1641,64 +1685,78 @@ const layer = Layer.effect(
             event: LLMEvent.toolResult({ id, name: tool, result: ToolResultValue.make(value) }),
             late: stoppedAtLimit(tool, value),
           })),
-          (error) => end(() => ({
-            event: LLMEvent.toolError({ id, name: tool, message: errorMessage(error), error }),
-            late: endedByLimit(error),
-          })),
+          (error) => {
+            const late = endedByLimit(error)
+            // Stopped halfway: the clean-up says so, and that it may have run.
+            if (abortSignal?.aborted && !late) return void executing.delete(id)
+            end(() => ({ event: LLMEvent.toolError({ id, name: tool, message: errorMessage(error), error }), late }))
+          },
         )
       }
 
       /**
-       * Stores how a call ended, unless the stream has brought that already. What it still brings of it is ignored. Until
-       * the stream is given up, that waits for the call's announcement, which gives it its place and checks it.
+       * Stores how a call ended, unless the stream has brought that already. What it still brings of it is ignored. While
+       * the stream lives, that waits for the call's announcement, which gives it its place and checks it. Once the stream is
+       * over, a call without an end gets its place and its input too, and the clean-up closes it.
        */
       const storeEnd = Effect.fnUntraced(function* (id: string) {
         const call = followed.get(id)
-        if (!call?.end || settledTools.has(id) || !(announced.has(id) || givenUp)) return
+        if (!call || settledTools.has(id) || !(streamOver || (call.end && announced.has(id)))) return
         const match = yield* ensureToolCall({ id, name: call.tool })
         if (!match) return
         const { part } = match
-        promotedTools.add(id)
-        if (part.state.status === "pending")
-          yield* session.updatePart({
+        // What its announcement would have done. The tool itself may have reported progress before.
+        if (!promotedTools.has(id) && (part.state.status === "pending" || part.state.status === "running")) {
+          // One that still waited for its snapshot has not run, and must not read as if it might have.
+          const waited = !call.end && part.state.status === "pending" && part.state.metadata?.engine?.phase === "waiting-for-snapshot"
+          yield* storeCall({
             ...part,
             tool: call.tool,
-            state: { status: "running", input: call.input, metadata: part.state.metadata, time: { start: Date.now() } },
+            state: waited
+              ? { ...part.state, input: call.input }
+              : {
+                  status: "running",
+                  input: call.input,
+                  metadata: part.state.metadata,
+                  time: part.state.status === "running" ? part.state.time : { start: Date.now() },
+                },
           })
-        yield* handleEvent(call.end.event)
+        }
+        promotedTools.add(id)
+        if (call.end) yield* handleCallEnd(call.end.event)
       }, mutateTool)
 
       const storeOverdue = Effect.suspend(() =>
         Effect.forEach([...followed].filter(([, { end }]) => end?.late), ([id]) => storeEnd(id), { discard: true }))
 
       const handleStreamed = Effect.fnUntraced(function* (event: StreamEvent) {
-        if (event.type !== "tool-call") return yield* handleEvent(event)
-        announcing = true
+        handling = true
         yield* handleEvent(event)
-        announcing = false
-        announced.add(event.id)
-        yield* storeOverdue
+        if (event.type === "tool-call") {
+          announced.add(event.id)
+          yield* storeOverdue
+        }
+        handling = false
+        // Only now is the next event asked for.
+        heardAt = clock.currentTimeMillisUnsafe()
       })
 
       /*
-       * From the first call that passed its limit on, the step no longer depends on its stream: the end of an announced
-       * call is stored at once. And this ends, for the stream to be given up, once the model was silent for `STALLED_STREAM_MS` in the
-       * middle of a call, or has not taken up a result for as long. The provider's own `chunkTimeout` misses that when
-       * keepalives still arrive. A call that runs, or waits for a permission, is waited for. From the moment that none
-       * does, none is started any more.
+       * Only after a local call passes its limit, watch for silence mid-input or while an unstored result waits. The
+       * provider's own `chunkTimeout` misses that when keepalives still arrive. Do not count time spent handling an event.
        */
       const stalledStream = limitPassed.await.pipe(
         Effect.andThen(
           Effect.gen(function* () {
             while (true) {
               yield* storeOverdue
-              const now = yield* Clock.currentTimeMillis
+              const now = clock.currentTimeMillisUnsafe()
               const waiting = [...followed].flatMap(([id, { end }]) => (end && !settledTools.has(id) ? [end.at] : []))
               const silent =
-                (receiving.size > 0 && now - heardAt >= STALLED_STREAM_MS) ||
+                ([...receiving.values()].includes("receiving") && now - heardAt >= STALLED_STREAM_MS) ||
                 (waiting.length > 0 && now - Math.max(heardAt, ...waiting) >= STALLED_STREAM_MS)
-              if (silent && executing.size === 0 && !announcing) {
-                givenUp = true
+              if (silent && executing.size === 0 && !handling) {
+                streamOver = true
                 return
               }
               yield* Effect.sleep("1 second")
@@ -1707,13 +1765,16 @@ const layer = Layer.effect(
         ),
       )
 
-      /** Fails a stream that was given up as if it had broken, once the results it never brought are stored. */
-      const giveUp = Effect.gen(function* () {
-        // Those it never announced get their place now, behind all others and in the order they started.
-        for (const id of followed.keys()) yield* storeEnd(id)
-        return yield* Effect.fail(
-          new Error(`The model's stream timed out: it was silent for ${ToolTimeout.format(STALLED_STREAM_MS)} in the middle of its step`),
-        )
+      /**
+       * Whichever way the stream ended, takes up the ends it did not bring: a call that has run must not read as cut off, and
+       * a retry has to know of it. The SDK delivers them all before it closes a stream that ends well, but not when it
+       * fails or is interrupted. Calls it never announced get their place now, behind all others and in the order they
+       * started. One that still runs, or that the end of the stream stopped, gets its input here, and the clean-up closes it.
+       * All of that is written with the step's completion.
+       */
+      const storeEnds = Effect.suspend(() => {
+        streamOver = true
+        return Effect.forEach([...followed.keys()], storeEnd, { discard: true })
       })
 
       const process = Effect.fn("SessionProcessor.process")(function* (
@@ -1738,6 +1799,10 @@ const layer = Layer.effect(
         tierRefusedBeforeInference = false
         hasEffects = false
         toolCalled = false
+        hostedCalled = false
+        // A compaction sends all its requests with one processor and removes from the message what a refused one left.
+        // Nothing of that may be written again.
+        closing.clear()
         dispatchBlocked = false
         attempts = 0
         singleDispatch = !!streamInput.beforeDispatch && streamInput.retries === 0
@@ -1749,12 +1814,12 @@ const layer = Layer.effect(
           const execute = tool.execute
           if (execute)
             observed.execute = observeTool(function (this: unknown, ...args: Parameters<typeof execute>) {
-              if (givenUp) throw new DOMException("The step was given up before this call started", "AbortError")
+              if (streamOver) throw new DOMException("The step was over before this call started", "AbortError")
               toolCalled = true
               const work = Busy.within("tool.run", { parent: request, session: ctx.sessionID, detail: name }, () =>
                 execute.apply(this, args),
               )
-              follow(name, args[0], args[1].toolCallId, work)
+              follow(name, args[0], args[1], work)
               return work
             })
           if (tool.onInputStart) observed.onInputStart = observeTool(tool.onInputStart)
@@ -1809,8 +1874,11 @@ const layer = Layer.effect(
               }),
             )
             stopped = undefined
-            // No attempt follows one that ran a tool of ours. A call the provider ran for a broken one never ends any more.
+            streamOver = false
+            // No attempt follows one that ran a call. A compaction's next request can follow one that broke off in a call.
             executing.clear()
+            handling = false
+            limitPassed.closeUnsafe()
             acceptedNarrative = false
             if (deferCompletion) delete ctx.assistantMessage.finish
             yield* status.set(ctx.sessionID, { type: "busy" })
@@ -1840,8 +1908,12 @@ const layer = Layer.effect(
                 Stream.runDrain,
                 Effect.as(false),
                 Effect.raceFirst(Effect.as(stalledStream, true)),
+                Effect.onExit(() => storeEnds),
               )
-              if (stalled) yield* giveUp
+              if (stalled)
+                yield* Effect.fail(
+                  new Error(`The model's stream timed out: it was silent for ${ToolTimeout.format(STALLED_STREAM_MS)} in the middle of its step`),
+                )
               return
             }
             yield* stream.pipe(
@@ -1866,6 +1938,7 @@ const layer = Layer.effect(
                 while: (error) =>
                   !singleDispatch &&
                   !toolCalled &&
+                  !hostedCalled &&
                   !(away && hasEffects) &&
                   !(error instanceof MeridianRouting.DispatchBlocked) &&
                   !(error instanceof MeridianRouting.TierEmpty) &&
@@ -1973,12 +2046,14 @@ const layer = Layer.effect(
 // waited out: retried with backoff for about ten more minutes, and finally logged with the step left uncompleted.
 // Only an acquisition timeout is retried; it wrote nothing. The retries run interruptible, so a Stop lands in a
 // backoff or while a retry waits for the writer; DatabaseTransaction itself keeps an admitted transaction whole.
+// A run that was stopped already would not get any of them. It tries once more, for the few seconds its deadline still
+// gives a write: the results of finished calls are lost with this one.
 const COMPLETION_RETRY = Schedule.exponential("1 second").pipe(
   Schedule.either(Schedule.spaced("30 seconds")),
   Schedule.take(9),
 )
 
-function recordCompletion(write: Effect.Effect<unknown>, sessionID: SessionID, messageID: MessageID) {
+function recordCompletion(write: Effect.Effect<unknown>, sessionID: SessionID, messageID: MessageID, canceled: boolean) {
   const attempt = DatabaseTransaction.Deadline.use((deadline) =>
     write.pipe(
       // One minute an attempt, as COMPLETION_RETRY assumes, and less once the run was stopped.
@@ -2001,7 +2076,7 @@ function recordCompletion(write: Effect.Effect<unknown>, sessionID: SessionID, m
         sqlite: TransactionDiagnostic.get(defect),
       }),
     ),
-    Effect.catch(() => attempt.pipe(Effect.retry(COMPLETION_RETRY), Effect.interruptible)),
+    Effect.catch(() => canceled ? attempt : attempt.pipe(Effect.retry(COMPLETION_RETRY), Effect.interruptible)),
     Effect.catch((defect) =>
       Effect.logError("step completion not recorded", {
         "session.id": sessionID,

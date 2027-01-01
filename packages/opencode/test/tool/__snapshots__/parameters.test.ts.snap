@@ -375,36 +375,38 @@ exports[`tool parameters JSON Schema (wire shape) todo 1`] = `
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "properties": {
+    "show": {
+      "description": "Also return items: "open", "all", or numbers such as "12, 40-44" for their full text",
+      "type": "string",
+    },
     "todos": {
-      "description": "The updated todo list",
+      "description": "Only the items that change or are new. All others stay as they are",
       "items": {
         "properties": {
           "content": {
-            "description": "Brief description of the task",
+            "description": "The item's text. Only for a new item or a new text",
             "type": "string",
           },
+          "id": {
+            "description": "The item's number. Leave it out to add an item: the answer gives its number",
+            "maximum": 9007199254740991,
+            "minimum": -9007199254740991,
+            "type": "integer",
+          },
           "priority": {
-            "description": "Priority level of the task: high, medium, low",
+            "description": "high, medium (default for a new item) or low",
             "type": "string",
           },
           "status": {
-            "description": "Current status of the task: pending, in_progress, completed, cancelled",
+            "description": "pending (default for a new item), in_progress, completed or cancelled",
             "type": "string",
           },
         },
-        "required": [
-          "content",
-          "status",
-          "priority",
-        ],
         "type": "object",
       },
       "type": "array",
     },
   },
-  "required": [
-    "todos",
-  ],
   "type": "object",
 }
 `;

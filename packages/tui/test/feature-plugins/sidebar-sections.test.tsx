@@ -301,7 +301,7 @@ test("a selection across the Todo section copies its arrow, heading and counts w
     },
   })
   try {
-    const shown = ["▼ Todo 1+1/3", "[✓] Task 1", "[•] Task 2", "[ ] Task 3"]
+    const shown = ["▼ Todo 1+1/3", "[•] Task 2", "[ ] Task 3", "[✓] Task 1"]
     expect(view.text()).toEqual(shown)
     expect(await view.select(shown[3].length, 3, 0, 0)).toBe(shown.join("\n"))
     expect(view.kv().get(SIDEBAR_ORDER_KEY)).toBeUndefined()
@@ -402,16 +402,16 @@ test("the Todo buttons show and hide todos by state, and the choice is remembere
     const heading = view.text()[0]
     expect(heading).toMatch(/^▼ Todo {20,}\[ \] \[•\] \[✓\]$/)
     const press = (button: string) => view.click(heading.indexOf(button) + 1, 0)
-    expect(view.text().slice(1)).toEqual(["[✓] Task 1", "[•] Task 2", "[ ] Task 3", "[ ] Task 4"])
+    expect(view.text().slice(1)).toEqual(["[•] Task 2", "[ ] Task 3", "[✓] Task 1", "[-] Task 4"])
     expect(view.fg("[✓]")).toEqual(view.theme().success)
 
     await press("[✓]")
-    expect(view.text()).toEqual([heading, "[•] Task 2", "[ ] Task 3", "[ ] Task 4"])
+    expect(view.text()).toEqual([heading, "[•] Task 2", "[ ] Task 3"])
     expect(view.fg("[✓]")).toEqual(view.theme().error)
     await press("[ ]")
     expect(view.text()).toEqual([heading, "[•] Task 2"])
     await press("[✓]")
-    expect(view.text()).toEqual([heading, "[✓] Task 1", "[•] Task 2"])
+    expect(view.text()).toEqual([heading, "[•] Task 2", "[✓] Task 1", "[-] Task 4"])
     expect(await view.select(heading.indexOf("[ ]"), 0, heading.length, 0)).toBe("[ ] [•] [✓]")
     view.app.renderer.clearSelection()
 
@@ -424,7 +424,7 @@ test("the Todo buttons show and hide todos by state, and the choice is remembere
   const kv = { ...view.kv().store }
   const reopened = await mountSidebar({ ...options, kv })
   try {
-    expect(reopened.text().slice(1)).toEqual(["[✓] Task 1", "[•] Task 2"])
+    expect(reopened.text().slice(1)).toEqual(["[•] Task 2", "[✓] Task 1", "[-] Task 4"])
   } finally {
     reopened.destroy()
   }
@@ -432,16 +432,17 @@ test("the Todo buttons show and hide todos by state, and the choice is remembere
   // Without the buttons nothing could bring a hidden todo back, so everything shows.
   const plain = await mountSidebar({ ...options, kv, config: {} })
   try {
-    expect(plain.text()).toEqual(["▼ Todo", "[✓] Task 1", "[•] Task 2", "[ ] Task 3", "[ ] Task 4"])
+    expect(plain.text()).toEqual(["▼ Todo", "[•] Task 2", "[ ] Task 3", "[✓] Task 1", "[-] Task 4"])
   } finally {
     plain.destroy()
   }
 
   // Nor does a list too short for the buttons hide anything; the choice stays for longer ones.
-  const todo = () => [{ content: "Only one", status: "pending", priority: "medium" }]
+  const todo = () => [{ id: 12, content: "Only one", status: "pending", priority: "medium" }]
   const short = await mountSidebar({ ...options, kv, state: { session: { todo } } })
   try {
-    expect(short.text()).toEqual(["Todo", "[ ] Only one"])
+    // Its number is what a prompt can call it by.
+    expect(short.text()).toEqual(["Todo", "[ ] 12 Only one"])
     expect(short.kv().store).toEqual(kv)
   } finally {
     short.destroy()

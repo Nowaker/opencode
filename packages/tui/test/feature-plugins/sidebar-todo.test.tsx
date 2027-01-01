@@ -83,6 +83,7 @@ test("hides an all-completed list by default", async () => {
   try {
     expect(await view.frame(todos("completed", "in_progress", "pending"))).toContain("Task 2")
     expect(await view.frame(todos("completed", "completed", "completed"))).not.toContain("Todo")
+    expect(await view.frame(todos("completed", "cancelled", "completed"))).not.toContain("Todo")
   } finally {
     view.cleanup()
   }

@@ -36,6 +36,7 @@ import * as OtelTracer from "@effect/opentelemetry/Tracer"
 import { LLMAISDK } from "./llm/ai-sdk"
 import { LLMNativeRuntime } from "./llm/native-runtime"
 import { LLMRequestPrep } from "./llm/request"
+import { AutoSwitchTranscript } from "./auto-switch-transcript"
 
 export const OUTPUT_TOKEN_MAX = ProviderTransform.OUTPUT_TOKEN_MAX
 const isSessionID = Schema.is(SessionID)
@@ -58,6 +59,7 @@ export type StreamInput = {
   permission?: PermissionV1.Ruleset
   system: string[]
   messages: ModelMessage[]
+  readonly requestTail?: string
   small?: boolean
   tools: Record<string, Tool>
   retries?: number
@@ -176,17 +178,26 @@ const live: Layer.Layer<
         autoSwitch: input.autoSwitch,
       }).pipe(Busy.track("llm.prepare", { detail: `${input.messages.length} messages` }))
 
+      const budget = {
+        model: input.model,
+        system: prepared.system,
+        tools: prepared.tools,
+        maxOutputTokens: prepared.params.maxOutputTokens,
+        options: prepared.params.options,
+      }
+      const requestTail = input.requestTail
+      const tail = requestTail
+        ? yield* Effect.promise(() => AutoSwitchTranscript.keepRequestTail({ ...budget, messages: prepared.messages }, requestTail))
+        : undefined
+      const messages: ModelMessage[] = tail ? [...prepared.messages, { role: "user", content: tail }] : prepared.messages
+
       // Wire up toolExecutor for DWS workflow models so that tool calls
       // from the workflow service are executed via opencode's tool system
       // and results sent back over the WebSocket.
       const bridge = yield* EffectBridge.make()
       const validate = () => validateRequest?.({
-        model: input.model,
-        messages: prepared.messages,
-        system: prepared.system,
-        tools: prepared.tools,
-        maxOutputTokens: prepared.params.maxOutputTokens,
-        options: prepared.params.options,
+        ...budget,
+        messages,
       }) ?? Effect.succeed(true)
       const fenced = (() => {
         if (!beforeDispatch || !target) return undefined
@@ -335,7 +346,7 @@ const live: Layer.Layer<
           provider: item,
           auth: info,
           llmClient,
-          messages: prepared.messages,
+          messages,
           tools: prepared.tools,
           toolChoice: input.toolChoice,
           temperature: prepared.params.temperature,
@@ -430,7 +441,7 @@ const live: Layer.Layer<
           abortSignal: input.abort,
           headers,
           maxRetries: input.retries ?? 0,
-          messages: prepared.messages,
+          messages,
           model: wrapLanguageModel({
             model: language,
             middleware: [

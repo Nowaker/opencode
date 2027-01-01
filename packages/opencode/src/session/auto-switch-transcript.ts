@@ -245,6 +245,12 @@ function unknownPart(_part: never): BlockReason {
   return "unsafe-history"
 }
 
+export async function keepRequestTail(input: BudgetInput, tail: string): Promise<string | undefined> {
+  if ((await checkBudget(input)).kind !== "fits") return undefined
+  const messages: ModelMessage[] = [...input.messages, { role: "user", content: tail }]
+  return (await checkBudget({ ...input, messages })).kind === "fits" ? tail : undefined
+}
+
 // The prepared request holds a picture as an image or file part, or inside the output of a tool.
 function isPicture(part: unknown) {
   if (!isRecord(part)) return false

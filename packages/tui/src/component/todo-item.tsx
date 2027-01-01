@@ -4,12 +4,16 @@ import type { TextRenderable } from "@opentui/core"
 export interface TodoItemProps {
   status: string
   content: string
+  /** The item's number on the list, by which a prompt can name it. */
+  number?: number
   textRef?: (target: TextRenderable) => void
 }
 
+const marks: Record<string, string> = { completed: "✓", in_progress: "•", cancelled: "-" }
+
 /** The mark before a todo, such as "[✓]". */
 export function todoMark(status: string) {
-  return `[${status === "completed" ? "✓" : status === "in_progress" ? "•" : " "}]`
+  return `[${marks[status] ?? " "}]`
 }
 
 export function TodoItem(props: TodoItemProps) {
@@ -23,7 +27,8 @@ export function TodoItem(props: TodoItemProps) {
           fg: props.status === "in_progress" ? theme.warning : theme.textMuted,
         }}
       >
-        {todoMark(props.status)}{" "}
+        {todoMark(props.status)}
+        {props.number === undefined ? " " : ` ${props.number} `}
       </text>
       <text
         flexGrow={1}
