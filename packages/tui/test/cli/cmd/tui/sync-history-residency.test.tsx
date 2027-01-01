@@ -906,16 +906,19 @@ test("a finished part of a new message is kept after loading a page above", asyn
 
 test("a reread that hangs on one held session does not stop rereads of the others", async () => {
   await using tmp = await tmpdir()
-  const stuck = { sessionID: "ses_hung", stored: row("ses_hung"), reads: 0, hang: Promise.withResolvers<Response>() }
+  const stuck = { sessionID: "ses_hung", stored: row("ses_hung"), reads: 0, hang: Promise.withResolvers<void>() }
   const moving = { sessionID: "ses_reread_on", stored: row("ses_reread_on"), reads: 0, asked: [1, 2, 3].map(() => Promise.withResolvers<void>()) }
-  const harness = await mount((url, request) => {
+  const harness = await mount(async (url, request) => {
     if (url.pathname === "/session/status") return scopedStatus(url, request)
     for (const session of [stuck, moving]) {
       const path = `/session/${session.sessionID}`
       if (url.pathname === path) return json(fixtureSession(session.sessionID))
       if (url.pathname === `${path}/todo` || url.pathname === `${path}/diff`) return json([])
     }
-    if (url.pathname === `/session/${stuck.sessionID}/message`) return ++stuck.reads === 1 ? json([stuck.stored]) : stuck.hang.promise
+    if (url.pathname === `/session/${stuck.sessionID}/message`) {
+      if (++stuck.reads === 2) await stuck.hang.promise
+      return json([stuck.stored])
+    }
     if (url.pathname === `/session/${moving.sessionID}/message`) {
       moving.asked[moving.reads++]?.resolve()
       return json([moving.stored])
@@ -934,8 +937,16 @@ test("a reread that hangs on one held session does not stop rereads of the other
     await sync.session.sync(moving.sessionID)
     expect(sync.session.hydrated(moving.sessionID)).toBe(true)
     expect(sync.session.hydrated(stuck.sessionID)).toBe(false)
+    expect(stuck.reads).toBe(2)
+    await harness.delivered(() => events.disposed(`${directory}/other-3`))
+    expect(stuck.reads).toBe(2)
+    const recovered = sync.session.sync(stuck.sessionID)
+    stuck.hang.resolve()
+    await recovered
+    expect(stuck.reads).toBe(3)
+    expect(sync.session.hydrated(stuck.sessionID)).toBe(true)
   } finally {
-    stuck.hang.resolve(json([stuck.stored]))
+    stuck.hang.resolve()
     for (const leave of leaves) leave()
     app.renderer.destroy()
   }

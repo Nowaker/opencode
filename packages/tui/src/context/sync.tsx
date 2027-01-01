@@ -195,7 +195,7 @@ export const {
 
     const fullSyncedSessions = new Set<string>()
     const hydrationRevision = startup.progress ? createSignal(0) : undefined
-    const syncingSessions = new Map<string, { task: Promise<void>; current: () => boolean }>()
+    const syncingSessions = new Map<string, { task: Promise<void>; settled: Promise<void>; current: () => boolean }>()
     type HydratingHistory = {
       messages: Set<string>
       parts: Set<string>
@@ -360,21 +360,33 @@ export const {
     }
 
     let resyncQueued = false
-    const resyncHistory = () => {
+    let reconnectQueued = false
+    const resyncHistory = (reconnect: boolean) => {
+      reconnectQueued ||= reconnect
       if (resyncQueued) return
       resyncQueued = true
       queueMicrotask(() => {
         resyncQueued = false
+        const replace = reconnectQueued
+        reconnectQueued = false
         const sessions = new Set([
           ...syncingSessions.keys(),
-          ...(residency?.held().filter((id) => store.hidden[id] !== undefined) ?? []),
+          ...(residency?.held() ?? []),
         ])
         for (const sessionID of sessions) {
           const previous = syncingSessions.get(sessionID)
           const tracker = hydratingSessions.get(sessionID)
-          const replacing = previous && !previous.current()
-          const read = result.session.sync(sessionID)
-          if (replacing && tracker) tracker.replacement = read
+          if (previous?.current() || (!replace && tracker?.replacement)) continue
+          const start = () => {
+            if (syncingSessions.get(sessionID) === previous) syncingSessions.delete(sessionID)
+            return result.session.sync(sessionID)
+          }
+          // Wait for the request, not the caller: an ordinary caller may itself await this replacement.
+          const read: Promise<void> = previous && !replace ? previous.settled.then(() => {
+            if (tracker?.replacement !== read) return tracker?.replacement
+            return start()
+          }) : start()
+          if (previous && tracker) tracker.replacement = read
           void read.catch((error: unknown) =>
             console.error("tui history reread failed", { sessionID, error: errorMessage(error) }),
           )
@@ -406,7 +418,7 @@ export const {
             historyEpoch++
             residency?.invalidate()
             fullSyncedSessions.clear()
-            resyncHistory()
+            resyncHistory(true)
           }
           connected = true
           break
@@ -414,7 +426,7 @@ export const {
           historyEpoch++
           residency?.invalidate()
           fullSyncedSessions.clear()
-          resyncHistory()
+          resyncHistory(false)
           void bootstrap()
           break
         case "permission.replied": {
@@ -892,6 +904,8 @@ export const {
         async sync(sessionID: string, options?: { force?: boolean; wait: <T>(request: Promise<T>) => Promise<T> }): Promise<void> {
           if (!options?.force && result.session.hydrated(sessionID)) return
           const syncing = syncingSessions.get(sessionID)
+          const replacement = hydratingSessions.get(sessionID)?.replacement
+          if (!options?.force && syncing && replacement) return options?.wait(replacement) ?? replacement
           if (!options?.force && syncing?.current()) return options?.wait(syncing.task) ?? syncing.task
           const entry = residency?.entry(sessionID)
           const release = residency?.hold(sessionID)
@@ -1073,7 +1087,7 @@ export const {
             }
             release?.()
           })
-          syncingSessions.set(sessionID, { task: pending, current })
+          syncingSessions.set(sessionID, { task: pending, settled: task.then(() => {}, () => {}), current })
           return pending
         },
         async readPrompt(input: { sessionID: string; messageID: string; textPartID: string }, pending: () => boolean) {

@@ -3,7 +3,7 @@ import { tmpdir } from "../../../fixture/fixture"
 import { directory, json, mount } from "./sync-fixture"
 
 for (const bounded of [true, false]) {
-  for (const event of ["reconnect", "disposed", "failure", "replacement", "forced", "move", "forced move"] as const) {
+  for (const event of ["reconnect", "disposal then reconnect", "disposed", "failure", "replacement", "forced", "move", "forced move"] as const) {
     test(`first history read: ${event}, bounded=${bounded}`, async () => {
       await using tmp = await tmpdir()
       await Bun.write(`${tmp.path}/kv.json`, "{}")
@@ -57,6 +57,10 @@ for (const bounded of [true, false]) {
           expect(sync.data.message[sessionID]).toEqual([rows[1]?.info])
           await newer
         } else {
+          if (event === "disposal then reconnect") await delivered(() => {
+            emit({ directory, project: "proj_test", payload: { id: "evt_disposed_first", type: "server.instance.disposed", properties: { directory } } })
+            return "evt_disposed_first"
+          })
           if (event === "disposed") await delivered(() => {
             emit({ directory, project: "proj_test", payload: { id: "evt_connected", type: "server.connected", properties: {} } })
             return "evt_connected"
@@ -83,7 +87,14 @@ for (const bounded of [true, false]) {
             expect(reads).toBe(event === "forced move" ? 1 : 2)
             return
           }
-          if (event === "reconnect" || event === "disposed") {
+          if (event === "disposed") {
+            await delivered(() => {
+              emit({ directory, project: "proj_test", payload: { id: "evt_disposed_later", type: "server.instance.disposed", properties: { directory } } })
+              return "evt_disposed_later"
+            })
+            expect(reads).toBe(1)
+          }
+          if (event === "reconnect" || event === "disposal then reconnect") {
             await replacementStarted.promise
             await sync.session.sync(sessionID)
             expect(sync.data.message[sessionID]).toEqual([rows[1]?.info])
