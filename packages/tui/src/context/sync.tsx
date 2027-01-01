@@ -904,7 +904,8 @@ export const {
           // history is still tracked, read it again instead of resolving with nothing applied.
           const retry = (): Promise<void> | undefined => {
             if (options?.force) throw new Error("Session changed during revert recovery")
-            return entry && residency?.current(sessionID, entry) ? result.session.sync(sessionID, options) : undefined
+            if (entry && !residency?.current(sessionID, entry)) return
+            return result.session.sync(sessionID, options)
           }
           const sessionBefore = sessionSnapshot(sessionID)
           const todoBefore = todoWrites.get(sessionID)
@@ -915,7 +916,7 @@ export const {
           const firstLimit = Math.max(headBefore, keepFirstPrompt() ? 1 : 0)
           const widenedDuringRead = () => (store.hidden[sessionID]?.limit ?? 0) > limit ||
             (store.hidden[sessionID]?.head ?? 0) > firstLimit
-          const task = (async (): Promise<void> => {
+          const task = (async (): Promise<"stale" | void> => {
             const progress = startup.progress?.running() ? startup.progress : undefined
             const readSession = () => sdk.client.session.get({ sessionID }, { throwOnError: true })
             const readMessages = () => sdk.client.session.messages(limit === Infinity ? { sessionID } : { sessionID, limit })
@@ -928,7 +929,7 @@ export const {
               progress ? progress.track("Load diff", readDiff, (result) => result.data !== undefined) : readDiff(),
             ])
             const [session, messages, todo, diff] = await (options?.wait(reads) ?? reads)
-            if (!current()) return retry()
+            if (!current()) return "stale"
             const history = messages.data
             const total = Number(messages.response?.headers.get("x-total-count") ?? Number.NaN)
             const cropped = history !== undefined && total > history.length
@@ -942,7 +943,7 @@ export const {
               !history?.some((item) => item.info.id === message.info.id),
             )
             const loaded = [...prefix, ...(history ?? [])]
-            if (!current()) return retry()
+            if (!current()) return "stale"
             if (!options?.force && widenedDuringRead()) return
             if (options?.force && (session.data?.id !== sessionID || !history || (firstRead && !first?.data?.length)))
               throw new Error("Could not reread session history for revert recovery")
@@ -1053,10 +1054,12 @@ export const {
             }
             committed?.(history ? "ok" : "error")
           })()
-          const guarded: Promise<void> = task.catch((error: unknown) => {
-            if (!options?.force && widenedDuringRead()) return
+          const guarded = task.catch((error: unknown) => {
+            if (current() && !options?.force && widenedDuringRead()) return
             if (current()) throw error
-            return retry()
+            return "stale" as const
+          }).then((outcome) => {
+            if (outcome === "stale") return retry()
           })
           const pending = guarded.finally(() => {
             if (hydratingSessions.get(sessionID) === tracker) {
