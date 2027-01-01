@@ -3,6 +3,7 @@ import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import type { NamedError } from "@opencode-ai/core/util/error"
 import { APICallError } from "ai"
+import { createAnthropic } from "@ai-sdk/anthropic"
 import { setTimeout as sleep } from "node:timers/promises"
 import { Effect, Schedule, Schema } from "effect"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
@@ -33,6 +34,47 @@ function wrap(message: unknown): ReturnType<NamedError["toObject"]> {
 }
 
 describe("session.retry.delay", () => {
+  test.each([
+    { provider: "anthropic", afterStart: false },
+    { provider: "anthropic-meridian", afterStart: true },
+  ])("honors Anthropic SSE retry hints ($provider)", async ({ provider, afterStart }) => {
+    const errorFrame = { type: "error", error: { type: "rate_limit_error", message: "Slow down", retry_after: 42 } }
+    const startFrame = {
+      type: "message_start",
+      message: { id: "msg_test", role: "assistant", usage: { input_tokens: 1, output_tokens: 0 } },
+    }
+    const frames = afterStart ? [startFrame, errorFrame] : [errorFrame]
+    const model = createAnthropic({
+      apiKey: "test-key",
+      fetch: Object.assign(
+        async () =>
+          new Response(frames.map((frame) => `event: ${frame.type}\ndata: ${JSON.stringify(frame)}\n\n`).join(""), {
+            headers: { "content-type": "text/event-stream" },
+          }),
+        { preconnect: () => undefined },
+      ),
+    })("claude-test")
+    const error = await (async () => {
+      try {
+        const { stream } = await model.doStream({ prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }] })
+        const reader = stream.getReader()
+        try {
+          for (let next = await reader.read(); !next.done; next = await reader.read()) {
+            if (next.value.type === "error") return next.value.error
+          }
+        } finally {
+          await reader.cancel()
+        }
+      } catch (error) {
+        return error
+      }
+    })()
+    const parsed = MessageV2.fromError(error, { providerID: ProviderV2.ID.make(provider) })
+    const apiError = Schema.decodeUnknownSync(SessionV1.APIError.Schema)(parsed)
+    expect(apiError.data.isRetryable).toBe(true)
+    expect(SessionRetry.delay(1, apiError, 0)).toBe(42_000)
+  })
+
   test("caps delay at 30 seconds when headers missing", () => {
     const error = apiError()
     const delays = Array.from({ length: 10 }, (_, index) => SessionRetry.delay(index + 1, error, 0))

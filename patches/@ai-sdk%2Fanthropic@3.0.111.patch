@@ -51,7 +51,7 @@ index a66d061f466c89a57efec33f37b7daabaaba2892..15f1b2aca0c0b43e5e1f8baddd2669c0
          type: z.ZodLiteral<"disabled">;
      }, z.core.$strip>]>>;
 diff --git a/dist/index.js b/dist/index.js
-index 88c1aa865339baa320cf80ec543bed865825bc61..5006e82b0edd9676d1650cc94ecb573a2810acce 100644
+index 88c1aa865339baa320cf80ec543bed865825bc61..ab39489ae54608d0e3d8f41decc335e9128027a0 100644
 --- a/dist/index.js
 +++ b/dist/index.js
 @@ -85,6 +85,13 @@ var anthropicMessagesResponseSchema = (0, import_provider_utils2.lazySchema)(
@@ -82,7 +82,17 @@ index 88c1aa865339baa320cf80ec543bed865825bc61..5006e82b0edd9676d1650cc94ecb573a
            usage: import_v42.z.looseObject({
              input_tokens: import_v42.z.number(),
              cache_creation_input_tokens: import_v42.z.number().nullish(),
-@@ -923,12 +937,18 @@ var anthropicLanguageModelOptions = import_v43.z.object({
+@@ -754,7 +768,8 @@ var anthropicMessagesChunkSchema = (0, import_provider_utils2.lazySchema)(
+         type: import_v42.z.literal("error"),
+         error: import_v42.z.object({
+           type: import_v42.z.string(),
+-          message: import_v42.z.string()
++          message: import_v42.z.string(),
++          retry_after: import_v42.z.unknown().optional()
+         })
+       }),
+       import_v42.z.object({
+@@ -923,12 +938,18 @@ var anthropicLanguageModelOptions = import_v43.z.object({
         * - `"omitted"`: Thinking blocks are present but text is empty (default for Opus 4.7+).
         * - `"summarized"`: Thinking content is returned. Required to see reasoning output.
         */
@@ -103,7 +113,7 @@ index 88c1aa865339baa320cf80ec543bed865825bc61..5006e82b0edd9676d1650cc94ecb573a
      }),
      import_v43.z.object({
        type: import_v43.z.literal("disabled")
-@@ -3568,6 +3588,7 @@ var AnthropicMessagesLanguageModel = class {
+@@ -3568,6 +3589,7 @@ var AnthropicMessagesLanguageModel = class {
      const sendThinking = isThinking || thinkingType === "disabled";
      let thinkingBudget = thinkingType === "enabled" ? (_g = anthropicOptions == null ? void 0 : anthropicOptions.thinking) == null ? void 0 : _g.budgetTokens : void 0;
      const thinkingDisplay = thinkingType === "adaptive" ? (_h = anthropicOptions == null ? void 0 : anthropicOptions.thinking) == null ? void 0 : _h.display : void 0;
@@ -111,7 +121,7 @@ index 88c1aa865339baa320cf80ec543bed865825bc61..5006e82b0edd9676d1650cc94ecb573a
      const maxTokens = maxOutputTokens != null ? maxOutputTokens : maxOutputTokensForModel;
      const baseArgs = {
        // model id:
-@@ -3583,7 +3604,12 @@ var AnthropicMessagesLanguageModel = class {
+@@ -3583,7 +3605,12 @@ var AnthropicMessagesLanguageModel = class {
          thinking: {
            type: thinkingType,
            ...thinkingBudget != null && { budget_tokens: thinkingBudget },
@@ -125,7 +135,7 @@ index 88c1aa865339baa320cf80ec543bed865825bc61..5006e82b0edd9676d1650cc94ecb573a
          }
        },
        ...((anthropicOptions == null ? void 0 : anthropicOptions.effort) || (anthropicOptions == null ? void 0 : anthropicOptions.taskBudget) || useStructuredOutput && (responseFormat == null ? void 0 : responseFormat.type) === "json" && responseFormat.schema != null) && {
-@@ -3798,6 +3824,9 @@ var AnthropicMessagesLanguageModel = class {
+@@ -3798,6 +3825,9 @@ var AnthropicMessagesLanguageModel = class {
      } else if ((anthropicOptions == null ? void 0 : anthropicOptions.fallbacks) && anthropicOptions.fallbacks.length > 0) {
        betas.add("server-side-fallback-2026-06-01");
      }
@@ -135,7 +145,7 @@ index 88c1aa865339baa320cf80ec543bed865825bc61..5006e82b0edd9676d1650cc94ecb573a
      const defaultEagerInputStreaming = stream && ((_j = anthropicOptions == null ? void 0 : anthropicOptions.toolStreaming) != null ? _j : true);
      const {
        tools: anthropicTools2,
-@@ -4364,6 +4393,7 @@ var AnthropicMessagesLanguageModel = class {
+@@ -4364,6 +4394,7 @@ var AnthropicMessagesLanguageModel = class {
            cacheCreationInputTokens: (_a2 = response.usage.cache_creation_input_tokens) != null ? _a2 : null,
            stopSequence: (_b2 = response.stop_sequence) != null ? _b2 : null,
            ...stopDetails != null ? { stopDetails } : {},
@@ -143,7 +153,7 @@ index 88c1aa865339baa320cf80ec543bed865825bc61..5006e82b0edd9676d1650cc94ecb573a
            iterations: response.usage.iterations ? response.usage.iterations.map(
              (iter) => ({
                type: iter.type,
-@@ -4453,6 +4483,7 @@ var AnthropicMessagesLanguageModel = class {
+@@ -4453,6 +4484,7 @@ var AnthropicMessagesLanguageModel = class {
      let cacheCreationInputTokens = null;
      let stopSequence = null;
      let stopDetails = void 0;
@@ -151,7 +161,7 @@ index 88c1aa865339baa320cf80ec543bed865825bc61..5006e82b0edd9676d1650cc94ecb573a
      let container = null;
      let isJsonResponseFromTool = false;
      let isMessageOpen = false;
-@@ -5111,6 +5142,9 @@ var AnthropicMessagesLanguageModel = class {
+@@ -5111,6 +5143,9 @@ var AnthropicMessagesLanguageModel = class {
                isMessageOpen = true;
                activeMessageId = value.message.id;
                usage.input_tokens = value.message.usage.input_tokens;
@@ -161,7 +171,7 @@ index 88c1aa865339baa320cf80ec543bed865825bc61..5006e82b0edd9676d1650cc94ecb573a
                usage.cache_read_input_tokens = (_e = value.message.usage.cache_read_input_tokens) != null ? _e : 0;
                usage.cache_creation_input_tokens = (_f = value.message.usage.cache_creation_input_tokens) != null ? _f : 0;
                rawUsage = {
-@@ -5231,6 +5265,7 @@ var AnthropicMessagesLanguageModel = class {
+@@ -5231,6 +5266,7 @@ var AnthropicMessagesLanguageModel = class {
                  cacheCreationInputTokens,
                  stopSequence,
                  ...stopDetails != null ? { stopDetails } : {},
@@ -170,7 +180,7 @@ index 88c1aa865339baa320cf80ec543bed865825bc61..5006e82b0edd9676d1650cc94ecb573a
                    (iter) => ({
                      type: iter.type,
 diff --git a/dist/index.mjs b/dist/index.mjs
-index 593b030c7f2adbe0cd38556b7a74f5ede6a5435e..1fa36ccb119715df3cd00976e479c679c66d2261 100644
+index 593b030c7f2adbe0cd38556b7a74f5ede6a5435e..58fbcdcca98a72b57fc2c4156fa7060c7716e303 100644
 --- a/dist/index.mjs
 +++ b/dist/index.mjs
 @@ -85,6 +85,13 @@ var anthropicMessagesResponseSchema = lazySchema2(
@@ -201,7 +211,17 @@ index 593b030c7f2adbe0cd38556b7a74f5ede6a5435e..1fa36ccb119715df3cd00976e479c679
            usage: z2.looseObject({
              input_tokens: z2.number(),
              cache_creation_input_tokens: z2.number().nullish(),
-@@ -923,12 +937,18 @@ var anthropicLanguageModelOptions = z3.object({
+@@ -754,7 +768,8 @@ var anthropicMessagesChunkSchema = lazySchema2(
+         type: z2.literal("error"),
+         error: z2.object({
+           type: z2.string(),
+-          message: z2.string()
++          message: z2.string(),
++          retry_after: z2.unknown().optional()
+         })
+       }),
+       z2.object({
+@@ -923,12 +938,18 @@ var anthropicLanguageModelOptions = z3.object({
         * - `"omitted"`: Thinking blocks are present but text is empty (default for Opus 4.7+).
         * - `"summarized"`: Thinking content is returned. Required to see reasoning output.
         */
@@ -222,7 +242,7 @@ index 593b030c7f2adbe0cd38556b7a74f5ede6a5435e..1fa36ccb119715df3cd00976e479c679
      }),
      z3.object({
        type: z3.literal("disabled")
-@@ -3620,6 +3640,7 @@ var AnthropicMessagesLanguageModel = class {
+@@ -3620,6 +3641,7 @@ var AnthropicMessagesLanguageModel = class {
      const sendThinking = isThinking || thinkingType === "disabled";
      let thinkingBudget = thinkingType === "enabled" ? (_g = anthropicOptions == null ? void 0 : anthropicOptions.thinking) == null ? void 0 : _g.budgetTokens : void 0;
      const thinkingDisplay = thinkingType === "adaptive" ? (_h = anthropicOptions == null ? void 0 : anthropicOptions.thinking) == null ? void 0 : _h.display : void 0;
@@ -230,7 +250,7 @@ index 593b030c7f2adbe0cd38556b7a74f5ede6a5435e..1fa36ccb119715df3cd00976e479c679
      const maxTokens = maxOutputTokens != null ? maxOutputTokens : maxOutputTokensForModel;
      const baseArgs = {
        // model id:
-@@ -3635,7 +3656,12 @@ var AnthropicMessagesLanguageModel = class {
+@@ -3635,7 +3657,12 @@ var AnthropicMessagesLanguageModel = class {
          thinking: {
            type: thinkingType,
            ...thinkingBudget != null && { budget_tokens: thinkingBudget },
@@ -244,7 +264,7 @@ index 593b030c7f2adbe0cd38556b7a74f5ede6a5435e..1fa36ccb119715df3cd00976e479c679
          }
        },
        ...((anthropicOptions == null ? void 0 : anthropicOptions.effort) || (anthropicOptions == null ? void 0 : anthropicOptions.taskBudget) || useStructuredOutput && (responseFormat == null ? void 0 : responseFormat.type) === "json" && responseFormat.schema != null) && {
-@@ -3850,6 +3876,9 @@ var AnthropicMessagesLanguageModel = class {
+@@ -3850,6 +3877,9 @@ var AnthropicMessagesLanguageModel = class {
      } else if ((anthropicOptions == null ? void 0 : anthropicOptions.fallbacks) && anthropicOptions.fallbacks.length > 0) {
        betas.add("server-side-fallback-2026-06-01");
      }
@@ -254,7 +274,7 @@ index 593b030c7f2adbe0cd38556b7a74f5ede6a5435e..1fa36ccb119715df3cd00976e479c679
      const defaultEagerInputStreaming = stream && ((_j = anthropicOptions == null ? void 0 : anthropicOptions.toolStreaming) != null ? _j : true);
      const {
        tools: anthropicTools2,
-@@ -4416,6 +4445,7 @@ var AnthropicMessagesLanguageModel = class {
+@@ -4416,6 +4446,7 @@ var AnthropicMessagesLanguageModel = class {
            cacheCreationInputTokens: (_a2 = response.usage.cache_creation_input_tokens) != null ? _a2 : null,
            stopSequence: (_b2 = response.stop_sequence) != null ? _b2 : null,
            ...stopDetails != null ? { stopDetails } : {},
@@ -262,7 +282,7 @@ index 593b030c7f2adbe0cd38556b7a74f5ede6a5435e..1fa36ccb119715df3cd00976e479c679
            iterations: response.usage.iterations ? response.usage.iterations.map(
              (iter) => ({
                type: iter.type,
-@@ -4505,6 +4535,7 @@ var AnthropicMessagesLanguageModel = class {
+@@ -4505,6 +4536,7 @@ var AnthropicMessagesLanguageModel = class {
      let cacheCreationInputTokens = null;
      let stopSequence = null;
      let stopDetails = void 0;
@@ -270,7 +290,7 @@ index 593b030c7f2adbe0cd38556b7a74f5ede6a5435e..1fa36ccb119715df3cd00976e479c679
      let container = null;
      let isJsonResponseFromTool = false;
      let isMessageOpen = false;
-@@ -5163,6 +5194,9 @@ var AnthropicMessagesLanguageModel = class {
+@@ -5163,6 +5195,9 @@ var AnthropicMessagesLanguageModel = class {
                isMessageOpen = true;
                activeMessageId = value.message.id;
                usage.input_tokens = value.message.usage.input_tokens;
@@ -280,7 +300,7 @@ index 593b030c7f2adbe0cd38556b7a74f5ede6a5435e..1fa36ccb119715df3cd00976e479c679
                usage.cache_read_input_tokens = (_e = value.message.usage.cache_read_input_tokens) != null ? _e : 0;
                usage.cache_creation_input_tokens = (_f = value.message.usage.cache_creation_input_tokens) != null ? _f : 0;
                rawUsage = {
-@@ -5283,6 +5317,7 @@ var AnthropicMessagesLanguageModel = class {
+@@ -5283,6 +5318,7 @@ var AnthropicMessagesLanguageModel = class {
                  cacheCreationInputTokens,
                  stopSequence,
                  ...stopDetails != null ? { stopDetails } : {},
@@ -289,7 +309,7 @@ index 593b030c7f2adbe0cd38556b7a74f5ede6a5435e..1fa36ccb119715df3cd00976e479c679
                    (iter) => ({
                      type: iter.type,
 diff --git a/dist/internal/index.js b/dist/internal/index.js
-index 701ca5a333d83d384f682667b9976b7f72b0de37..ce53d0c9fe5c00a092b0347b45d61d8ce9c3a79a 100644
+index 701ca5a333d83d384f682667b9976b7f72b0de37..1df7df28233642c2cdbb35be8dc125c7fe6d713a 100644
 --- a/dist/internal/index.js
 +++ b/dist/internal/index.js
 @@ -79,6 +79,13 @@ var anthropicMessagesResponseSchema = (0, import_provider_utils2.lazySchema)(
@@ -320,7 +340,17 @@ index 701ca5a333d83d384f682667b9976b7f72b0de37..ce53d0c9fe5c00a092b0347b45d61d8c
            usage: import_v42.z.looseObject({
              input_tokens: import_v42.z.number(),
              cache_creation_input_tokens: import_v42.z.number().nullish(),
-@@ -917,12 +931,18 @@ var anthropicLanguageModelOptions = import_v43.z.object({
+@@ -748,7 +762,8 @@ var anthropicMessagesChunkSchema = (0, import_provider_utils2.lazySchema)(
+         type: import_v42.z.literal("error"),
+         error: import_v42.z.object({
+           type: import_v42.z.string(),
+-          message: import_v42.z.string()
++          message: import_v42.z.string(),
++          retry_after: import_v42.z.unknown().optional()
+         })
+       }),
+       import_v42.z.object({
+@@ -917,12 +932,18 @@ var anthropicLanguageModelOptions = import_v43.z.object({
         * - `"omitted"`: Thinking blocks are present but text is empty (default for Opus 4.7+).
         * - `"summarized"`: Thinking content is returned. Required to see reasoning output.
         */
@@ -341,7 +371,7 @@ index 701ca5a333d83d384f682667b9976b7f72b0de37..ce53d0c9fe5c00a092b0347b45d61d8c
      }),
      import_v43.z.object({
        type: import_v43.z.literal("disabled")
-@@ -3562,6 +3582,7 @@ var AnthropicMessagesLanguageModel = class {
+@@ -3562,6 +3583,7 @@ var AnthropicMessagesLanguageModel = class {
      const sendThinking = isThinking || thinkingType === "disabled";
      let thinkingBudget = thinkingType === "enabled" ? (_g = anthropicOptions == null ? void 0 : anthropicOptions.thinking) == null ? void 0 : _g.budgetTokens : void 0;
      const thinkingDisplay = thinkingType === "adaptive" ? (_h = anthropicOptions == null ? void 0 : anthropicOptions.thinking) == null ? void 0 : _h.display : void 0;
@@ -349,7 +379,7 @@ index 701ca5a333d83d384f682667b9976b7f72b0de37..ce53d0c9fe5c00a092b0347b45d61d8c
      const maxTokens = maxOutputTokens != null ? maxOutputTokens : maxOutputTokensForModel;
      const baseArgs = {
        // model id:
-@@ -3577,7 +3598,12 @@ var AnthropicMessagesLanguageModel = class {
+@@ -3577,7 +3599,12 @@ var AnthropicMessagesLanguageModel = class {
          thinking: {
            type: thinkingType,
            ...thinkingBudget != null && { budget_tokens: thinkingBudget },
@@ -363,7 +393,7 @@ index 701ca5a333d83d384f682667b9976b7f72b0de37..ce53d0c9fe5c00a092b0347b45d61d8c
          }
        },
        ...((anthropicOptions == null ? void 0 : anthropicOptions.effort) || (anthropicOptions == null ? void 0 : anthropicOptions.taskBudget) || useStructuredOutput && (responseFormat == null ? void 0 : responseFormat.type) === "json" && responseFormat.schema != null) && {
-@@ -3792,6 +3818,9 @@ var AnthropicMessagesLanguageModel = class {
+@@ -3792,6 +3819,9 @@ var AnthropicMessagesLanguageModel = class {
      } else if ((anthropicOptions == null ? void 0 : anthropicOptions.fallbacks) && anthropicOptions.fallbacks.length > 0) {
        betas.add("server-side-fallback-2026-06-01");
      }
@@ -373,7 +403,7 @@ index 701ca5a333d83d384f682667b9976b7f72b0de37..ce53d0c9fe5c00a092b0347b45d61d8c
      const defaultEagerInputStreaming = stream && ((_j = anthropicOptions == null ? void 0 : anthropicOptions.toolStreaming) != null ? _j : true);
      const {
        tools: anthropicTools2,
-@@ -4358,6 +4387,7 @@ var AnthropicMessagesLanguageModel = class {
+@@ -4358,6 +4388,7 @@ var AnthropicMessagesLanguageModel = class {
            cacheCreationInputTokens: (_a2 = response.usage.cache_creation_input_tokens) != null ? _a2 : null,
            stopSequence: (_b2 = response.stop_sequence) != null ? _b2 : null,
            ...stopDetails != null ? { stopDetails } : {},
@@ -381,7 +411,7 @@ index 701ca5a333d83d384f682667b9976b7f72b0de37..ce53d0c9fe5c00a092b0347b45d61d8c
            iterations: response.usage.iterations ? response.usage.iterations.map(
              (iter) => ({
                type: iter.type,
-@@ -4447,6 +4477,7 @@ var AnthropicMessagesLanguageModel = class {
+@@ -4447,6 +4478,7 @@ var AnthropicMessagesLanguageModel = class {
      let cacheCreationInputTokens = null;
      let stopSequence = null;
      let stopDetails = void 0;
@@ -389,7 +419,7 @@ index 701ca5a333d83d384f682667b9976b7f72b0de37..ce53d0c9fe5c00a092b0347b45d61d8c
      let container = null;
      let isJsonResponseFromTool = false;
      let isMessageOpen = false;
-@@ -5105,6 +5136,9 @@ var AnthropicMessagesLanguageModel = class {
+@@ -5105,6 +5137,9 @@ var AnthropicMessagesLanguageModel = class {
                isMessageOpen = true;
                activeMessageId = value.message.id;
                usage.input_tokens = value.message.usage.input_tokens;
@@ -399,7 +429,7 @@ index 701ca5a333d83d384f682667b9976b7f72b0de37..ce53d0c9fe5c00a092b0347b45d61d8c
                usage.cache_read_input_tokens = (_e = value.message.usage.cache_read_input_tokens) != null ? _e : 0;
                usage.cache_creation_input_tokens = (_f = value.message.usage.cache_creation_input_tokens) != null ? _f : 0;
                rawUsage = {
-@@ -5225,6 +5259,7 @@ var AnthropicMessagesLanguageModel = class {
+@@ -5225,6 +5260,7 @@ var AnthropicMessagesLanguageModel = class {
                  cacheCreationInputTokens,
                  stopSequence,
                  ...stopDetails != null ? { stopDetails } : {},
@@ -408,7 +438,7 @@ index 701ca5a333d83d384f682667b9976b7f72b0de37..ce53d0c9fe5c00a092b0347b45d61d8c
                    (iter) => ({
                      type: iter.type,
 diff --git a/dist/internal/index.mjs b/dist/internal/index.mjs
-index c11f29fa42a9ce6a5681d43c609020f1f4a616da..df7f7a01992a56826eb809e6cdfb1e50a87a1b90 100644
+index c11f29fa42a9ce6a5681d43c609020f1f4a616da..a62f778bda34c07a52ddf79dfed1acf46c27d93f 100644
 --- a/dist/internal/index.mjs
 +++ b/dist/internal/index.mjs
 @@ -69,6 +69,13 @@ var anthropicMessagesResponseSchema = lazySchema2(
@@ -439,7 +469,17 @@ index c11f29fa42a9ce6a5681d43c609020f1f4a616da..df7f7a01992a56826eb809e6cdfb1e50
            usage: z2.looseObject({
              input_tokens: z2.number(),
              cache_creation_input_tokens: z2.number().nullish(),
-@@ -907,12 +921,18 @@ var anthropicLanguageModelOptions = z3.object({
+@@ -738,7 +752,8 @@ var anthropicMessagesChunkSchema = lazySchema2(
+         type: z2.literal("error"),
+         error: z2.object({
+           type: z2.string(),
+-          message: z2.string()
++          message: z2.string(),
++          retry_after: z2.unknown().optional()
+         })
+       }),
+       z2.object({
+@@ -907,12 +922,18 @@ var anthropicLanguageModelOptions = z3.object({
         * - `"omitted"`: Thinking blocks are present but text is empty (default for Opus 4.7+).
         * - `"summarized"`: Thinking content is returned. Required to see reasoning output.
         */
@@ -460,7 +500,7 @@ index c11f29fa42a9ce6a5681d43c609020f1f4a616da..df7f7a01992a56826eb809e6cdfb1e50
      }),
      z3.object({
        type: z3.literal("disabled")
-@@ -3604,6 +3624,7 @@ var AnthropicMessagesLanguageModel = class {
+@@ -3604,6 +3625,7 @@ var AnthropicMessagesLanguageModel = class {
      const sendThinking = isThinking || thinkingType === "disabled";
      let thinkingBudget = thinkingType === "enabled" ? (_g = anthropicOptions == null ? void 0 : anthropicOptions.thinking) == null ? void 0 : _g.budgetTokens : void 0;
      const thinkingDisplay = thinkingType === "adaptive" ? (_h = anthropicOptions == null ? void 0 : anthropicOptions.thinking) == null ? void 0 : _h.display : void 0;
@@ -468,7 +508,7 @@ index c11f29fa42a9ce6a5681d43c609020f1f4a616da..df7f7a01992a56826eb809e6cdfb1e50
      const maxTokens = maxOutputTokens != null ? maxOutputTokens : maxOutputTokensForModel;
      const baseArgs = {
        // model id:
-@@ -3619,7 +3640,12 @@ var AnthropicMessagesLanguageModel = class {
+@@ -3619,7 +3641,12 @@ var AnthropicMessagesLanguageModel = class {
          thinking: {
            type: thinkingType,
            ...thinkingBudget != null && { budget_tokens: thinkingBudget },
@@ -482,7 +522,7 @@ index c11f29fa42a9ce6a5681d43c609020f1f4a616da..df7f7a01992a56826eb809e6cdfb1e50
          }
        },
        ...((anthropicOptions == null ? void 0 : anthropicOptions.effort) || (anthropicOptions == null ? void 0 : anthropicOptions.taskBudget) || useStructuredOutput && (responseFormat == null ? void 0 : responseFormat.type) === "json" && responseFormat.schema != null) && {
-@@ -3834,6 +3860,9 @@ var AnthropicMessagesLanguageModel = class {
+@@ -3834,6 +3861,9 @@ var AnthropicMessagesLanguageModel = class {
      } else if ((anthropicOptions == null ? void 0 : anthropicOptions.fallbacks) && anthropicOptions.fallbacks.length > 0) {
        betas.add("server-side-fallback-2026-06-01");
      }
@@ -492,7 +532,7 @@ index c11f29fa42a9ce6a5681d43c609020f1f4a616da..df7f7a01992a56826eb809e6cdfb1e50
      const defaultEagerInputStreaming = stream && ((_j = anthropicOptions == null ? void 0 : anthropicOptions.toolStreaming) != null ? _j : true);
      const {
        tools: anthropicTools2,
-@@ -4400,6 +4429,7 @@ var AnthropicMessagesLanguageModel = class {
+@@ -4400,6 +4430,7 @@ var AnthropicMessagesLanguageModel = class {
            cacheCreationInputTokens: (_a2 = response.usage.cache_creation_input_tokens) != null ? _a2 : null,
            stopSequence: (_b2 = response.stop_sequence) != null ? _b2 : null,
            ...stopDetails != null ? { stopDetails } : {},
@@ -500,7 +540,7 @@ index c11f29fa42a9ce6a5681d43c609020f1f4a616da..df7f7a01992a56826eb809e6cdfb1e50
            iterations: response.usage.iterations ? response.usage.iterations.map(
              (iter) => ({
                type: iter.type,
-@@ -4489,6 +4519,7 @@ var AnthropicMessagesLanguageModel = class {
+@@ -4489,6 +4520,7 @@ var AnthropicMessagesLanguageModel = class {
      let cacheCreationInputTokens = null;
      let stopSequence = null;
      let stopDetails = void 0;
@@ -508,7 +548,7 @@ index c11f29fa42a9ce6a5681d43c609020f1f4a616da..df7f7a01992a56826eb809e6cdfb1e50
      let container = null;
      let isJsonResponseFromTool = false;
      let isMessageOpen = false;
-@@ -5147,6 +5178,9 @@ var AnthropicMessagesLanguageModel = class {
+@@ -5147,6 +5179,9 @@ var AnthropicMessagesLanguageModel = class {
                isMessageOpen = true;
                activeMessageId = value.message.id;
                usage.input_tokens = value.message.usage.input_tokens;
@@ -518,7 +558,7 @@ index c11f29fa42a9ce6a5681d43c609020f1f4a616da..df7f7a01992a56826eb809e6cdfb1e50
                usage.cache_read_input_tokens = (_e = value.message.usage.cache_read_input_tokens) != null ? _e : 0;
                usage.cache_creation_input_tokens = (_f = value.message.usage.cache_creation_input_tokens) != null ? _f : 0;
                rawUsage = {
-@@ -5267,6 +5301,7 @@ var AnthropicMessagesLanguageModel = class {
+@@ -5267,6 +5302,7 @@ var AnthropicMessagesLanguageModel = class {
                  cacheCreationInputTokens,
                  stopSequence,
                  ...stopDetails != null ? { stopDetails } : {},
