@@ -63,6 +63,7 @@ Damian, relayed verbatim by coordinator `ses_d797831efffeXjbIxgnRvQ39Nn`:
 | `e7697f15d5` | 2026-12-19 | a Claude stream's `: meridian-server-timing` SSE comment is read as the body passes, bytes unchanged; after a `before-upstream` flush the wait stays Meridian's until it arrives | `comments` in `provider/meridian-timing.ts`; `take`/`answered` in `observeMeridian` |
 | `d40ccedef6` | 2026-12-22 | Meridian's timing batches are laid out once the wait ends, backward from the last, so a header that arrives together with the first comment (a proxy holding headers until the first body chunk) no longer overlaps it; sums, `llm.model` and labels unchanged | `layMeridian` in `session/processor.ts`; test `lays out header and comment stages without overlap ...` in `test/session/processor-meridian.test.ts` |
 | `47db412ca7` | 2026-12-22 | the blocking-attribution tests no longer depend on how fast the host runs SQLite | `LOADED_HOST` and the scaled hold in `test/busy/blocked.test.ts` |
+| `37da293887` | 2027-01-01 | an HTTP span names the client a request says it is in `x-opencode-client`, before the user agent: the TUI's own requests read `· tui`, and one without any name came through the client all plugins share | `requestDetail` in `middleware/busy.ts`; `test/server/httpapi-busy-caller.test.ts` |
 
 The Vibeterm consumer is opencode-tools `64cef96`: `_lib/vibeterm-status/busy-stage.ts` reads the state files and `computeHybridStatusEvidence` returns `busyStage`, shown in the title bar's `[info]`. Later opencode-tools commits: `b2a5aee`/`8924e04` (stage on vibeterm-api statuses), `aac1da7` (`vibeterm-busy now|history`), `ce34cf7` (blocked culprit in `vibeterm-busy now`, `[info]` and vibeterm-api), `6082699` (collector step `busy logs`: `busy_span`, `busy_span_10m`, `busy_span_1h`), `2c6dc93`/`bcb6739`/`4932a11` (dashboard stage 20 "Busy", `GET /api/busy`).
 
@@ -81,6 +82,7 @@ Reported by `ses_d796085acffep5eLopLOaiGt75`; see its [session record](../sessio
 - 2026-12-18 [`ses_d776daa89ffeZOpD6q3Pw5bKdg`](../sessions/2026-12-18-write-on-read.md#follow-up-statement-blame-share) - statement blame only for a block it mostly filled (on vt-876/878, 271 of 310 statement-blamed blocks had it run under a fifth of the block).
 - 2026-12-19 [`ses_d6f263205ffesodGf9EpIPBqXf`](../sessions/2026-12-19-meridian-timing.md) - the wait for a Meridian answer split into Meridian's stages (`meridian.*` from `Server-Timing` and the Claude stream comment) and the model's (`llm.model`), joined to Meridian's telemetry by `requestID`.
 - 2026-12-22 [`ses_d6f263205ffesodGf9EpIPBqXf`](../sessions/2026-12-19-meridian-timing.md#follow-up-2026-12-22) - live check of 1,593 turns, then the batch layout fix and the host-speed fix for the blocking tests.
+- 2027-01-01 [`ses_d797831efffeXjbIxgnRvQ39Nn`](https://portal.vibeterm.mini.ts.nowaker.net/session/ses_d797831efffeXjbIxgnRvQ39Nn) - caller name from `x-opencode-client`, because 72,164 of 87,924 history pages in three days on m4max named nobody. Seen in a TUI run from source: `GET /config · tui`.
 
 ## Current maintenance notes
 
