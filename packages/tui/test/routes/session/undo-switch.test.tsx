@@ -38,9 +38,14 @@ test.each([false, true].flatMap((bound) => ["stay", "switch", "return"].map((nav
       }
       abort.resolve(json(true))
       await rig.api.client.session.get({ sessionID })
-      if (navigation === "stay") await rig.until("A's revert", () => rig.posts(revertPath) === 1)
+      if (navigation === "stay") {
+        await rig.until("A's revert", () => rig.posts(revertPath) === 1)
+        revert.resolve(json({ ...session, revert: { messageID: "msg_0003" } }))
+        await rig.until("A's confirmed undo in the composer", () => rig.draft().input === "second question")
+      } else {
+        revert.resolve(json(session))
+      }
       observed.draft = rig.draft().input
-      revert.resolve(json(session))
       other.resolve(json({ ...session, id: forkID }))
     })
     expect({ ...observed, aborts: rig.posts(abortPath), a: rig.bodies(revertPath), b: rig.bodies(otherRevert) }).toEqual({

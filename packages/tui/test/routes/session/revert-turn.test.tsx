@@ -40,10 +40,10 @@ test.each([
     const first = rig.gate(revertPath)
     await rig.press(UNDO + UNDO)
     await rig.until("the abort request", () => rig.posts(abortPath) === 1)
-    rig.api.route.navigate("session", { sessionID: forkID })
-    await rig.until("the other session", () => rig.api.prompt.snapshot().sessionID === forkID && rig.api.prompt.snapshot().ready)
     abort.resolve(json(true))
     await rig.until("the first undo", () => rig.posts(revertPath) === 1)
+    rig.api.route.navigate("session", { sessionID: forkID })
+    await rig.until("the other session", () => rig.api.prompt.snapshot().sessionID === forkID && rig.api.prompt.snapshot().ready)
     if (idle === "seen") await report(rig, "idle")
     await (prompt === "a new" ? nextTurn(rig) : report(rig, "busy"))
 
@@ -53,6 +53,33 @@ test.each([
     const seen = { aborts: rig.posts(abortPath), reverts: rig.bodies(revertPath).length, said: saysAnotherTurn(rig) }
     wrongAbort.resolve(json(true))
     expect(seen).toEqual({ aborts: 1, reverts: 1, said: true })
+  })
+})
+
+test("an undo already queued before leaving still targets its session if no new turn starts", async () => {
+  await withApp({ width: 100 }, async (rig) => {
+    await rig.ready("second answer")
+    await report(rig, "busy")
+    const abort = rig.gate(abortPath)
+    const first = rig.gate(revertPath)
+    const second = rig.gate(revertPath)
+    await rig.press(UNDO + UNDO)
+    await rig.until("the abort request", () => rig.posts(abortPath) === 1)
+    abort.resolve(json(true))
+    await rig.until("the first undo", () => rig.posts(revertPath) === 1)
+    rig.api.route.navigate("session", { sessionID: forkID })
+    await rig.until("the other session", () => rig.api.prompt.snapshot().sessionID === forkID && rig.api.prompt.snapshot().ready)
+    rig.setDraft("draft in the other session")
+    first.resolve(revertedTo("msg_0003"))
+    await rig.until("the queued undo for the original session", () => rig.posts(revertPath) === 2)
+    expect(rig.bodies(revertPath)).toEqual([
+      { messageID: "msg_0003", files: false },
+      { messageID: "msg_0001", files: false },
+    ])
+    second.resolve(json({ ...session, revert: { messageID: "msg_0001", diff: "confirmed" } }))
+    await rig.until("the queued undo was confirmed", () => rig.api.state.session.get(sessionID)?.revert?.diff === "confirmed")
+    expect(rig.posts(abortPath)).toBe(1)
+    expect(rig.draft().input).toBe("draft in the other session")
   })
 })
 
