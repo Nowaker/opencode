@@ -3,6 +3,7 @@ import type { Part, Session } from "@opencode-ai/sdk/v2"
 import { createStore } from "solid-js/store"
 import { messagePrompt, promptTitle, revertChoices, revertSession, unrevertSession } from "../../../src/routes/session/revert"
 import { resolve, revertFiles } from "../../../src/config"
+import { delivered, partsOf } from "../../fixture/user-messages"
 
 const sessionID = "ses_test"
 
@@ -157,6 +158,35 @@ describe("messagePrompt with agents", () => {
       input: "look around @explore ", parts: [{ type: "agent", name: "explore", source: { value: "@explore", start: 12, end: 20 } }],
     })
     expect(messagePrompt([text("ask @explore"), agent("explore")]).input).toBe("ask @explore")
+  })
+})
+
+describe("messagePrompt with deliveries", () => {
+  const fromSession = { call: "vibeterm_prompt_session", from_session: "ses_other" }
+  const input = (...parts: Parameters<typeof partsOf>[1]) => messagePrompt(partsOf("msg_1", parts)).input
+
+  test("takes back what was sent, without the block that says who sent it", () => {
+    expect(input(delivered(fromSession, "fix the build\n\n---\n\nand the tests"))).toBe("fix the build\n\n---\n\nand the tests")
+    expect(input(delivered({ call: "vibeterm_api_prompt" }, "typed in Portal"))).toBe("typed in Portal")
+  })
+
+  test("keeps deliveries joined in one message apart", () => {
+    expect(input(delivered(fromSession, "first"), delivered(fromSession, "second"))).toBe("first\n\nsecond")
+  })
+
+  test("leaves a block that a person pasted, and one on a text that was changed since", () => {
+    const sent = delivered(fromSession, "fix the build")
+    expect(input({ text: sent.text })).toBe(sent.text)
+    expect(input({ ...sent, text: `${sent.text} now` })).toBe(`${sent.text} now`)
+  })
+
+  test("places a file by its label in what is left", () => {
+    const file = { id: "prt_9", messageID: "msg_1", sessionID, type: "file", mime: "image/png", url: "data:,", source: {
+      type: "file", path: "shot.png", text: { start: 90, end: 99, value: "[Image 1]" },
+    } } as Part
+    const prompt = messagePrompt([...partsOf("msg_1", [delivered(fromSession, "see [Image 1]")]), file])
+    expect(prompt.input).toBe("see [Image 1]")
+    expect(prompt.parts.map((part) => part.type === "file" && part.source?.text)).toEqual([{ start: 4, end: 13, value: "[Image 1]" }])
   })
 })
 

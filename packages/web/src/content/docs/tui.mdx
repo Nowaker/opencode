@@ -471,7 +471,7 @@ This command only controls whether thinking blocks are **displayed** - it does n
 
 Undo last message in the conversation. Removes the most recent user message and all subsequent responses, with the notices and automatic continuations that came after it. A prompt that another session, a schedule or an app sent is undone on its own, like yours, when it asked for a turn. When only notices come before this point, `/undo` says that there is no prompt to undo. Files stay as they are unless [`revert.files`](#options) is `true`, which also reverts the file changes those messages made.
 
-The undone prompt goes back into the prompt box. So that one Enter too many does not send it again, Enter does nothing there until you press another key or change the text.
+The undone prompt goes back into the prompt box. One that another session or Portal sent comes back without the block that says who sent it, so what you send next is your own prompt. So that one Enter too many does not send it again, Enter does nothing there until you press another key or change the text.
 
 :::tip
 `/undo-messages` always keeps the files and `/undo-files` always reverts them, whatever `revert.files` says.

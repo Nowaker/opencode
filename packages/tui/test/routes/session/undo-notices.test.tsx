@@ -88,6 +88,7 @@ test("a prompt another session started a turn with is a step of its own", async 
     await rig.press("\x18u")
     await rig.until("the first undo", () => rig.posts(revertPath) === 1)
     first.resolve(revertedTo("msg_0003"))
+    await rig.until("only what the session wrote", () => rig.draft().input === "from a session")
     rig.updated({ messageID: "msg_0003" })
     await rig.until("the stored undo", () => rig.api.state.session.get(sessionID)?.revert?.messageID === "msg_0003")
     const second = rig.gate(revertPath)

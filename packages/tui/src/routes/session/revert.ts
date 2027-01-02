@@ -1,4 +1,5 @@
 import type { Part, Session } from "@opencode-ai/sdk/v2"
+import { splitVibetermHead } from "@opencode-ai/core/util/vibeterm-head"
 import type { useSync } from "../../context/sync"
 import type { useSDK } from "../../context/sdk"
 import type { useToast } from "../../ui/toast"
@@ -7,7 +8,7 @@ import { promptOffsetWidth } from "../../prompt/display"
 import { freePlaceholder, placePart, stripPromptPartIDs } from "../../prompt/part"
 import { errorMessage } from "../../util/error"
 import { requireMessageCut } from "./compact-cut"
-import { AutomaticInput } from "./automatic-input"
+import { readPartProvenance } from "../../util/vibeterm-provenance"
 import type { RevertLifetime } from "./revert-queue"
 import { produce, unwrap } from "solid-js/store"
 
@@ -34,12 +35,13 @@ export function revertChoices(filesByDefault: boolean) {
 
 /**
  * A message as a prompt the composer can take back: what the user wrote, the files and the mentioned agents. Automatic
- * input stays out, as the next submit would send it as if the user had typed it. A file or agent sent without a label in
- * the text, as Portal and API clients send one, gets one after it: the composer keeps either only while its label is there.
- * The place of one it has is looked up in the text, as a stored position is off once a pasted text was expanded.
+ * input stays out, as the next submit would send it as if the user had typed it, and so does the block that says who sent
+ * a delivery: what goes out next is the user's own prompt. A file or agent sent without a label in the text, as Portal
+ * and API clients send one, gets one after it: the composer keeps either only while its label is there. The place of one
+ * it has is looked up in the text, as a stored position is off once a pasted text was expanded.
  */
 export function messagePrompt(parts: readonly Part[]) {
-  let input = AutomaticInput.typedText(parts)
+  let input = sentText(parts)
   const taken = new Set<number>()
   const append = (value: string) => {
     if (input && !/\s$/.test(input)) input += " "
@@ -62,6 +64,16 @@ export function messagePrompt(parts: readonly Part[]) {
     return [{ ...file, source: file.source ? { ...file.source, text } : { type: "file", path: file.filename ?? "", text } }]
   })
   return { input, parts: labelled }
+}
+
+function sentText(parts: readonly Part[]) {
+  return parts.reduce((text, part) => {
+    if (part.type !== "text" || part.synthetic) return text
+    // Without a record that fits it, a block is a text someone pasted.
+    const body = readPartProvenance(part) && splitVibetermHead(part.text)?.body
+    if (body === undefined) return text + part.text
+    return text ? `${text}\n\n${body}` : body
+  }, "")
 }
 
 /** A message's prompt on one line, for a list. One that is only files goes by their names, which their labels hide. */
