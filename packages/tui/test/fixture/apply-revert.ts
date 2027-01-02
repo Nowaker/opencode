@@ -113,6 +113,7 @@ export async function withApp(
     /** tui.json settings the scenario runs under, beside the defaults. */
     config?: Parameters<typeof createTuiResolvedConfig>[0]
     history?: (url: URL, messages: readonly (typeof transcript)[number][]) => Response | Promise<Response>
+    forkHistory?: (messages: readonly (typeof transcript)[number][]) => Response
     /** The agent and model the server has on the session's row; none without it. */
     row?: Pick<Session, "agent" | "model">
     /** Messages the server holds that no page of `history` returned yet. */
@@ -149,7 +150,8 @@ export async function withApp(
     if (url.pathname === `/session/${sessionID}`) return json(server.session)
     // The empty session a fork leaves for.
     if (url.pathname === `/session/${forkID}`) return json({ ...server.session, id: forkID, ...(options.subagent ? { parentID: sessionID } : {}) })
-    if (url.pathname === `/session/${forkID}/message` || url.pathname === `/session/${forkID}/todo` || url.pathname === `/session/${forkID}/diff`) return json([])
+    if (url.pathname === `/session/${forkID}/message`) return options.forkHistory?.(server.messages) ?? json([])
+    if (url.pathname === `/session/${forkID}/todo` || url.pathname === `/session/${forkID}/diff`) return json([])
     if (url.pathname === `/session/${sessionID}/message`) return options.history?.(url, server.messages) ?? json(server.messages)
     if (url.pathname.startsWith(`/session/${sessionID}/message/`)) {
       if (options.unreadable && url.pathname.endsWith(`/${options.unreadable}`)) return json({}, { status: 500 })

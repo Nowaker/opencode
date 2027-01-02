@@ -98,6 +98,7 @@ import { DialogTimeline } from "./dialog-timeline"
 import { ResubmittedMessage } from "./resubmitted-message"
 import { DialogForkFromTimeline } from "./dialog-fork-from-timeline"
 import { useBackgroundFork } from "./fork-background"
+import { promptTarget, requirePromptHistory } from "./prompt-target"
 import { takeDraft } from "../../component/prompt/draft-stash"
 import { DialogSessionRename } from "../../component/dialog-session-rename"
 import {
@@ -864,15 +865,35 @@ export function Session(props: {
     )
   }
 
+  let undoViewOpen = true
+  onCleanup(() => { undoViewOpen = false })
   const undo = async (files: boolean) => {
-    const status = sync.data.session_status?.[route.sessionID]
-    if (status?.type !== "idle")
-      await sdk.client.session.abort({ sessionID: route.sessionID, requester: "tui-revert" }).catch(() => {})
-    const message = messagesBeforeRevert().findLast((item) => item.role === "user")
+    const sessionID = route.sessionID
+    const current = () => undoViewOpen && route.sessionID === sessionID
+    const select = () => {
+      if (!requirePromptHistory(sync, toast, sessionID)) return
+      const target = promptTarget(
+        sync.data.message[sessionID] ?? [],
+        { cut: sync.session.get(sessionID)?.revert?.messageID, gap: sync.session.hidden(sessionID) },
+        (item) => item.role === "user",
+      )
+      if (typeof target !== "string") return target
+      toast.show({ variant: "warning", message: target === "hidden"
+        ? "Load all hidden messages before undoing another message."
+        : "The reverted message is missing." })
+    }
+    const beforeAbort = select()
+    if (!beforeAbort) return
+    const status = sync.data.session_status?.[sessionID]
+    const stopping = status?.type !== "idle"
+    if (stopping)
+      await sdk.client.session.abort({ sessionID, requester: "tui-revert" }).catch(() => {})
+    if (!current()) return
+    const message = stopping ? select() : beforeAbort
     if (!message) return
-    void revertSession({ sync, sdk, toast, sessionID: route.sessionID, messageID: message.id, files }).then(() =>
-      toBottom(),
-    )
+    void revertSession({ sync, sdk, toast, sessionID, messageID: message.id, files }).then(() => {
+      if (current()) toBottom()
+    })
     prompt?.set(messagePrompt(sync.data.part[message.id] ?? []), { holdEnter: true })
     dialog.clear()
   }

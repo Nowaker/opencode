@@ -1,3 +1,23 @@
+---
+ai_authors:
+  - session: ses_eeda1d251ffel81U5Y42j4kb33
+    model: [openai/gpt-6.1-sol, anthropic/claude-opus-5-5]
+    variant: [high, medium]
+    agent: Hephaestus - Deep Agent
+    machine: desktop
+    tool: opencode (Vibeterm)
+    role: "inventory, audit reviews and corrections"
+    date: 2026-10-06 to 2026-11-18
+  - session: ses_ea3ec7a53ffeXJgN8sQHkeA52H
+    model: [openai/gpt-6.1-sol, openai/gpt-6.2-sol, anthropic/claude-opus-5-5, anthropic/claude-opus-5-6]
+    variant: [medium, high]
+    agent: Hephaestus - Deep Agent
+    machine: "desktop, m4max"
+    tool: opencode (Vibeterm)
+    role: weekly audits
+    date: 2026-10-20 to 2026-12-30
+---
+
 # OpenCode fork inventory and regression audit
 
 ## Identity
@@ -14,6 +34,14 @@
 - Source baseline: `e6abfddbcc228ad755a699a6a359d20af1011013`
 - Upstream baseline: `907b3bc518`; fetched `github/dev`: `4ac0d9c3d1`
 - Forklog commit: this file's introducing commit
+
+## December 30 weekly audit
+
+- Run on m4max by [`ses_ea3ec7a53ffeXJgN8sQHkeA52H`](https://portal.vibeterm.m4max.ts.nowaker.net/session/ses_ea3ec7a53ffeXJgN8sQHkeA52H). The [anonymous census](https://gitlab.com/Nowaker/opencode-tools/-/blob/master/docs/opencode-patches/README.md#december-30-live-census) verified 101 PRs: 77 authors (3 open, 73 closed unmerged, 1 merged) and 24 references. No PR changed state since December 23. The [slot record](../pr-queue/00-open-slots.md) differs from GitHub on two points: its "3/3 green" covers only the triage checks, while four workflow suites on each of #73621, #73622 and #73623 wait for a maintainer's approval and have never run; and #73622 has an unanswered comment from December 23.
+- The frozen `dev-nowaker` range `9a2637208f..14e0bfb7b7` contains 630 commits; `v2-nowaker` is unchanged at `168e030634`. Both mirrors matched both tips. The range ends at `14e0bfb7b7`, and the next audit starts there. Of 366 source commits, 230 are cited in a record that says what they do, 25 fall in a commit range that a record cites, 60 are described without their landed SHA, and 51 have no record.
+- The [canonical audit](https://gitlab.com/Nowaker/opencode-tools/-/blob/master/docs/opencode-patches/README.md#december-30-fork-history) lists the 51 record gaps by owning session: 24 change behavior, 3 are docs and 24 are tests. The largest are the SQLite wait and Stop/pause fixes (12), the model list follow-ups (7, one of them a snapshot change) and the redo fixes (5, two of them tests). It also lists the 60 commits whose record should cite the landed SHA.
+- All 120 commits listed on December 23 now have their SHA in the forklog.
+- [Upstream source check](https://gitlab.com/Nowaker/opencode-tools/-/blob/master/docs/opencode-patches/README.md#december-30-upstream-source-comparison): `v1` unchanged; `dev` advanced 548 commits. #76317 adds a cache of decoded session history, the strongest overlap with carried work so far, but only for the model loop. #76246, #77079 and #72456 overlap smaller parts. None covers a carried v1 patch. No patch was removed, and nothing was built, installed or restarted.
 
 ## December 23 catch-up audit
 
