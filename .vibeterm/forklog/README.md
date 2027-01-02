@@ -81,6 +81,7 @@ carries every feature forward unchanged. That commit includes the full
 - [The notice of an unpause by a prompt says whether a person or a machine sent it](./features/2026-12-21-unpause-prompt-origin.md)
 - [A Meridian capture model never becomes the model a new session starts on](./features/2026-12-30-capture-model-not-recent.md)
 - [A failed compaction is tried again, then for the older part only](./features/2026-12-26-compaction-tries.md)
+- [Undo goes to the last prompt, not to a notice behind it](./features/2027-01-02-undo-skips-notices.md)
 - [Input nobody typed leaves an open undo open](./features/2026-12-31-undo-stays-open.md)
 - [A task interrupted from inside its own step runs its whole cleanup](./features/2026-12-31-interrupt-own-step.md)
 - [A request sent while the server starts gets its answer](./features/2026-12-31-first-request-answered.md)
