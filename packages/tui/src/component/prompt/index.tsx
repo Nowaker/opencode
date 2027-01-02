@@ -2501,8 +2501,9 @@ export function Prompt(props: PromptProps) {
   let submitting = false
   // What the prompt held when a person pressed Enter while a submit was under way: that is what they want sent.
   let enteredMeanwhile: ExpectedPrompt | undefined
-  // `key` is the key press this call handles. It stays out of the options, which a dialog's retry submits again.
-  async function submit(options: PromptSubmission = {}, key?: SubmitKey) {
+  // `key` is the key press this call handles, `shown` the agent and model on screen at that moment. They stay out of the
+  // options, which a dialog's retry submits again.
+  async function submit(options: PromptSubmission = {}, key?: SubmitKey, shown = local.capture()) {
     // Prevent overlapping invocations (e.g. a double-pressed Enter, or the
     // input's native onSubmit racing another dispatch). Without this guard,
     // a second call slips past the empty-input check before the first call
@@ -2518,7 +2519,7 @@ export function Prompt(props: PromptProps) {
     enteredMeanwhile = undefined
     const timeMs = Date.now()
     try {
-      return await submitInner(options, timeMs, key)
+      return await submitInner(options, timeMs, key, shown)
     } finally {
       submitting = false
     }
@@ -2537,7 +2538,7 @@ export function Prompt(props: PromptProps) {
     )
   }
 
-  async function submitInner(options: PromptSubmission, timeMs: number, key?: SubmitKey) {
+  async function submitInner(options: PromptSubmission, timeMs: number, key: SubmitKey | undefined, shown: ReturnType<typeof local.capture>) {
     const { expected, unarchive = false, initialSessionTitle, retry, startupGuard, decided } = options
     if (startupGuard && !startupGuard()) return false
     workspace.clearNotice()
@@ -2584,7 +2585,7 @@ export function Prompt(props: PromptProps) {
     }
     if (pausedWithParent()) return false
     // Copied once: everything below, before and after what it waits for, uses this pick.
-    const pick = local.capture()
+    const pick = shown ?? local.capture()
     if (!pick) {
       void promptModelWarning()
       return false
@@ -3951,13 +3952,15 @@ export function Prompt(props: PromptProps) {
               // hangul) is flushed to plainText before we read it for submission.
               // The Enter is for the draft it was pressed on: one before it may have run a command that put another here.
               const draftID = typing.draftID
+              // And for the agent and model shown: keys that waited with it, as Tab on a busy screen, are for the next prompt.
+              const shown = local.capture()
               void whilePending(async () => {
                 await Bun.sleep(0)
                 await Bun.sleep(0)
                 // Undo can fill an empty box during that wait.
                 if (enterHeld()) return
                 if (typing.draftID !== draftID) return
-                await submit({ typed: true }, key)
+                await submit({ typed: true }, key, shown)
               })
             }}
             onPaste={async (event: PasteEvent) => {
