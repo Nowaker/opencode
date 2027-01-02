@@ -10,7 +10,7 @@ import {
   profileLabel,
   type NextTurnSource,
   type NextTurnState,
-  ranAgent,
+  overrideInputStep,
 } from "../../src/component/prompt/next-turn"
 import { advancedRows } from "../../src/component/prompt/prompt-options"
 
@@ -177,14 +177,12 @@ describe("next-turn override", () => {
     expect(applied([part({ metadata: {} })])).toBeUndefined()
   })
 
-  test("the agent a used override ran on is that of the step that read its input, else the receipt's", () => {
-    const applied = { profile: { agent: "Hephaestus" }, inputID: "msg_input" }
-    const receipt = { agent: "Sisyphus" }
-    expect(ranAgent(applied, receipt, { parts: [] })).toBe("Sisyphus")
-    expect(ranAgent(applied, receipt, { step: { agent: "Hephaestus" }, parts: [] })).toBe("Hephaestus")
+  test("a used override only has an actual route when a step read its non-subtask input", () => {
+    const step = { agent: "Hephaestus" }
+    expect(overrideInputStep(undefined, [])).toBeUndefined()
+    expect(overrideInputStep(step, [])).toBe(step)
     const subtask = { id: "prt_1", sessionID: "ses_1", messageID: "msg_input", type: "subtask", prompt: "", description: "", agent: "explore" } as const
-    expect(ranAgent(applied, receipt, { step: { agent: "explore" }, parts: [subtask] })).toBe("Sisyphus")
-    expect(ranAgent({ profile: {} }, receipt, { step: { agent: "Hephaestus" }, parts: [] })).toBeUndefined()
+    expect(overrideInputStep({ agent: "explore" }, [subtask])).toBeUndefined()
   })
 
   test("names the agent, then the model and variant, and says it lasts until used", () => {

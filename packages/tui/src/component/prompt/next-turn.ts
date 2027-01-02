@@ -228,19 +228,9 @@ export function profileLabel(profile: NextTurnProfile, agentTitle: (name: string
   return [parts.agent, parts.model].filter(Boolean).join(" · ")
 }
 
-/**
- * The agent a used override ran on: that of the step that read its input, as in the prompt's footer. Until one has, it
- * is the receipt's own agent, picked when the prompt was stored; auto-switch or an unpause can still change it. A
- * subtask is answered by its subagent, which says nothing about the override.
- */
-export function ranAgent(
-  applied: AppliedNextTurn,
-  receipt: { readonly agent: string },
-  input: { readonly step?: { readonly agent: string }; readonly parts: readonly Part[] },
-) {
-  if (applied.inputID === undefined) return
-  if (input.parts.some((part) => part.type === "subtask")) return receipt.agent
-  return (input.step ?? receipt).agent
+/** A subtask is answered by its subagent, which says nothing about the override. */
+export function overrideInputStep<T>(step: T | undefined, parts: readonly Part[]) {
+  return parts.some((part) => part.type === "subtask") ? undefined : step
 }
 
 /** The modal row's value: `Session's choice`, or the override and that it lasts until a turn uses it. */

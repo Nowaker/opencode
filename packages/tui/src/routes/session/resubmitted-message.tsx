@@ -1,4 +1,4 @@
-import type { MouseEvent } from "@opentui/core"
+import type { MouseEvent, RGBA } from "@opentui/core"
 import { useRenderer } from "@opentui/solid"
 import type { UserMessage } from "@opencode-ai/sdk/v2"
 import { createSignal } from "solid-js"
@@ -6,6 +6,7 @@ import { useTheme } from "../../context/theme"
 import { onClick } from "../../ui/click"
 import { cellText, markOwnIds } from "../../ui/id-click"
 import { Locale, type DateTimeFormat } from "../../util/locale"
+import { FooterDetails, type FooterDetail } from "./message-footer"
 
 export function resubmissionDetails(message: UserMessage, format?: DateTimeFormat) {
   const route = `${message.model.providerID}/${message.model.modelID}`
@@ -18,9 +19,8 @@ const label = "resubmitted"
 export function ResubmittedMessage(props: {
   readonly message: UserMessage
   readonly first: boolean
-  readonly format?: DateTimeFormat
-  readonly machine?: string
-  readonly showID: boolean
+  readonly square?: RGBA
+  readonly details: readonly FooterDetail[]
   readonly onOriginal: (messageID: string) => void
 }) {
   const { theme } = useTheme()
@@ -47,12 +47,8 @@ export function ResubmittedMessage(props: {
         onMouseOut={() => setHover(false)}
         {...click}
       >
-        <span style={{ fg: theme.text }}>{Locale.titlecase(props.message.agent)}</span>
-        {" · "}
-        {resubmissionDetails(props.message, props.format).join(" · ")}
-        {props.machine ? ` · @${props.machine}` : ""}
-        {props.showID ? ` · ${props.message.id}` : ""}
-        {" · "}
+        <FooterDetails square={props.square} details={props.details} />
+        {props.details.length ? " · " : ""}
         <span style={{ fg: hover() ? theme.text : theme.primary }}>
           <u>{label}</u>
         </span>

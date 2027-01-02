@@ -43,7 +43,7 @@ import { activityShown, approvedPreviewLines, describeActivity, isReceipt } from
 import { useEvent } from "../../context/event"
 import { SplitBorder } from "../../ui/border"
 import { NextTurnNotice } from "./next-turn-notice"
-import { hasProfile, ranAgent, type AppliedNextTurn } from "../../component/prompt/next-turn"
+import { hasProfile, overrideInputStep, type AppliedNextTurn } from "../../component/prompt/next-turn"
 import { useTuiPaths, useTuiTerminalEnvironment } from "../../context/runtime"
 import { Spinner } from "../../component/spinner"
 import { createSyntaxStyleMemo, generateSubtleSyntax, selectedForeground, useTheme } from "../../context/theme"
@@ -219,7 +219,6 @@ import { COLLAPSE_HINT, markCollapsed, markPart, markTranscript } from "../../ui
 import {
   deliveryBadge,
   inboxWake,
-  overruledProfile,
   promptDeliveries,
   queueWait,
   transcriptOrder,
@@ -227,6 +226,16 @@ import {
   type PromptDelivery,
   type TurnWork,
 } from "./prompt-delivery"
+import {
+  createFooterLayout,
+  FooterDetails,
+  overruledDetail,
+  profileDetails,
+  promptDetails,
+  stepProfile,
+  unlessOff,
+  type PromptRead,
+} from "./message-footer"
 import { DialogTranscriptFilter } from "./dialog-transcript-filter"
 import { ChatVisibilitySaveControls } from "./chat-visibility-save"
 import { ChatVisibilityStrip } from "./chat-visibility-strip"
@@ -526,12 +535,10 @@ export function Session(props: {
       : [],
   )
 
-  const appliedAgent = (applied: AppliedNextTurn, receipt: { agent: string }) => {
-    const read = deliveries().get(applied.inputID ?? "")
-    return ranAgent(applied, receipt, {
-      step: read && "step" in read ? read.step : undefined,
-      parts: sync.data.part[applied.inputID ?? ""] ?? [],
-    })
+  const appliedStep = (applied: AppliedNextTurn) => {
+    if (!applied.inputID) return
+    const read = deliveries().get(applied.inputID)
+    return overrideInputStep(read && "step" in read ? read.step : undefined, sync.data.part[applied.inputID] ?? [])
   }
 
   // The messages as drawn: a prompt stays at the bottom until a step reads it, then sits just before that step. What a
@@ -723,7 +730,8 @@ export function Session(props: {
   const footer = (element: TuiConfig.FooterElement, type: TuiConfig.TimestampType, id: string, partID?: string) =>
     footerOverrides()[`${element}.${type}`] ??
     TuiConfig.footerShows(footerSelections()[element], type, () =>
-      isLandmark(landmarks() ?? new Set(), sync.data.part[id] ?? [], id, partID),
+      // A prompt still on its way is one before the transcript has it.
+      submitting().pending.has(id) || isLandmark(landmarks() ?? new Set(), sync.data.part[id] ?? [], id, partID),
     )
   const [sidebarRows, setSidebarRows] = createSignal<number>()
   const [bottomRows, setBottomRows] = createSignal(0)
@@ -2285,16 +2293,121 @@ export function Session(props: {
     ))
   }
 
-  const linkedFooter = (message: UserMessage, first: boolean) => (
-    <ResubmittedMessage
-      message={message}
-      first={first}
-      format={tuiConfig.datetime_format}
-      machine={footer("machine", "user", message.id) ? messageMachine(message) : undefined}
-      showID={footer("message_id", "user", message.id)}
-      onOriginal={jumpToOriginal}
-    />
-  )
+  // Both rows named their profile before `footer` applied to prompts, so an element tui.json leaves unset stays.
+  const linkedFooter = (message: UserMessage, first: boolean) => {
+    const selects = (element: TuiConfig.FooterElement) => footer(element, "user", message.id)
+    const shows = unlessOff(tuiConfig, selects)
+    const read = () => promptRead(message, deliveries().get(message.id))
+    const model = () => (TuiConfig.footerConfigured(tuiConfig, "model", "user") ? tuiConfig.model_label : "id")
+    // The route it asked for is what an unset footer always showed; one that is set also says when another one ran.
+    const overruled = () => {
+      const step = read()?.step
+      if (!step || !(["agent", "model", "variant"] as const).some(selects)) return
+      return overruledDetail(
+        message,
+        step,
+        shows,
+        { agent: (name) => local.agent.label(name, "notices"), providers: providers(), model: model() },
+        theme,
+      )
+    }
+    const profile = () => {
+      const variantOnlyStep = shows("variant") && !shows("agent") && !shows("model") ? read()?.step : undefined
+      const detail = variantOnlyStep ? undefined : overruled()
+      if (detail) return [detail]
+      return profileDetails(
+        variantOnlyStep ? stepProfile(variantOnlyStep) : message,
+        shows,
+        {
+          agent: (name) => local.agent.label(name, "footer"),
+          model: (item) => Model.label(providers(), item.providerID, item.modelID, model()),
+        },
+        theme,
+      )
+    }
+    return (
+      <ResubmittedMessage
+        message={message}
+        first={first}
+        square={
+          selects("agent") && local.agent.display("footer").square
+            ? local.agent.color((overruled() && read()?.step.agent) || message.agent)
+            : undefined
+        }
+        details={[
+          ...profile(),
+          ...promptDetails(
+            {
+              created: message.time.created,
+              time: Locale.todayTimeOrDateTime(message.time.created, tuiConfig.datetime_format),
+              read: selects("time") || selects("duration") ? read() : undefined,
+              machine: messageMachine(message),
+              id: message.id,
+              format: tuiConfig.datetime_format,
+            },
+            (element) => (element === "time" ? shows(element) : selects(element)),
+            theme,
+          ),
+        ]}
+        onOriginal={jumpToOriginal}
+      />
+    )
+  }
+  const usedNextTurn = (message: UserMessage, applied: AppliedNextTurn) => {
+    const selects = (element: TuiConfig.FooterElement) => footer(element, "user", message.id)
+    const configured = (element: TuiConfig.FooterElement) => TuiConfig.footerConfigured(tuiConfig, element, "user")
+    const step = createMemo(() => appliedStep(applied))
+    const messageFooter = createMemo(() => {
+      const machine = messageMachine(message)
+      if (!(["agent", "model", "variant"] as const).some(configured) && !selects("message_id") && !(machine && selects("machine"))) return
+      const actual = step()
+      const run = actual ? stepProfile(actual) : undefined
+      const profile = {
+        agent: run?.agent ?? applied.profile.agent,
+        model: run?.model ?? applied.profile.model,
+        variant: run ? run.variant : applied.profile.variant,
+        asked: actual ? { ...applied.profile, agent: applied.profile.agent ?? applied.requested } : undefined,
+      }
+      const detail = (element: "agent" | "model" | "variant") => configured(element)
+        ? profileDetails(
+            profile,
+            (key) => element === key && selects(key),
+            {
+              agent: (name) => local.agent.label(name, "footer"),
+              model: (item) => Model.label(providers(), item.providerID, item.modelID, tuiConfig.model_label),
+            },
+            theme,
+          )[0] ?? false
+        : undefined
+      return {
+        square: profile.agent && selects("agent") && local.agent.display("footer").square ? local.agent.color(profile.agent) : undefined,
+        agent: detail("agent"),
+        model: detail("model"),
+        variant: detail("variant"),
+        trailing: promptDetails(
+          { created: message.time.created, machine, id: message.id, format: tuiConfig.datetime_format },
+          selects,
+          theme,
+        ),
+      }
+    })
+    return (
+      <NextTurnNotice
+        kind="applied"
+        id={message.id}
+        profile={applied.profile}
+        requested={applied.requested}
+        ran={step()?.agent}
+        visible={filter().notices.shown}
+        time={
+          selects("time") && !messageFooter()
+            ? Locale.todayTimeOrDateFirst(message.time.created, tuiConfig.datetime_format)
+            : undefined
+        }
+        footer={messageFooter()}
+      />
+    )
+  }
 
   // snap to bottom when session changes
   createEffect(on(() => route.sessionID, toBottom))
@@ -2540,21 +2653,7 @@ export function Session(props: {
                             sdk.nextTurn.applied({ sessionID: route.sessionID, messageID: message.id, parts: sync.data.part[message.id] ?? [] })
                           }
                         >
-                          {(applied) => (
-                            <NextTurnNotice
-                              kind="applied"
-                              id={message.id}
-                              profile={applied().profile}
-                              requested={applied().requested}
-                              ran={appliedAgent(applied(), message)}
-                              visible={filter().notices.shown}
-                              time={
-                                footer("time", "user", message.id)
-                                  ? Locale.todayTimeOrDateFirst(message.time.created, tuiConfig.datetime_format)
-                                  : undefined
-                              }
-                            />
-                          )}
+                          {(applied) => usedNextTurn(message as UserMessage, applied())}
                         </Match>
                         <Match when={message.role === "user" && !submitting().pending.has(message.id)}>
                           <UserMessage
@@ -2600,13 +2699,14 @@ export function Session(props: {
                 {(view) => (
                   <scrollbox ref={(node) => { olderScroll = node; markTranscript(node) }} flexGrow={1} minHeight={0} stickyScroll={false}>
                     <text fg={theme.textMuted}>Older chat · Esc returns to recent chat</text>
-                    <For each={view().records}>{(record, index) =>
-                      record.info.role === "assistant"
-                        ? <AssistantMessage message={record.info} parts={[...record.parts]} busy={false} last={false} />
-                        : record.info.resubmittedFrom ? linkedFooter(record.info, index() === 0)
-                        : findReceipt(record.info, record.parts) ? undefined
-                        : <UserMessage message={record.info} parts={[...record.parts]} index={0} onMouseUp={textClick.onMouseUp} />
-                    }</For>
+                    <For each={view().records}>{(record, index) => {
+                      if (record.info.role === "assistant")
+                        return <AssistantMessage message={record.info} parts={[...record.parts]} busy={false} last={false} />
+                      if (record.info.resubmittedFrom) return linkedFooter(record.info, index() === 0)
+                      const applied = findReceipt(record.info, record.parts)
+                      if (applied) return usedNextTurn(record.info, applied)
+                      return <UserMessage message={record.info} parts={[...record.parts]} index={0} onMouseUp={textClick.onMouseUp} />
+                    }}</For>
                   </scrollbox>
                 )}
               </Show>
@@ -2782,9 +2882,19 @@ function ApprovedActionRow(props: { activity: ApprovedActionActivity }) {
 // and no click action, so navigation, message actions and exports never see it.
 type SubmittingEntry = ReturnType<ReturnType<typeof usePromptAdmission>["entries"]>[number]
 
+/** How message footers name a profile: `agent_display.footer` and `model_label`. */
+function footerNames(ctx: ReturnType<typeof use>, local: ReturnType<typeof useLocal>) {
+  return {
+    agent: (name: string) => local.agent.label(name, "footer"),
+    model: (model: { providerID: string; modelID: string }) =>
+      Model.label(ctx.providers(), model.providerID, model.modelID, ctx.tui.model_label),
+  }
+}
+
 function SubmittingPrompt(props: { entry: SubmittingEntry }) {
   const ctx = use()
   const local = useLocal()
+  const renderer = useRenderer()
   const { theme } = useTheme()
   const parts = () => props.entry.body.parts ?? []
   const text = createMemo(() =>
@@ -2794,6 +2904,26 @@ function SubmittingPrompt(props: { entry: SubmittingEntry }) {
   )
   const files = createMemo(() => parts().flatMap((part) => (part.type === "file" ? [part] : [])))
   const color = createMemo(() => local.agent.color(props.entry.body.agent ?? ""))
+  const badge = createMemo(() => {
+    if (props.entry.state === "readback-exhausted") return "ACCEPTED · TRANSCRIPT NOT LOADED"
+    if (props.entry.state === "confirmed") return "ACCEPTED"
+    if (props.entry.state === "unknown") return props.entry.stored ? "ALREADY STORED" : "UNCONFIRMED"
+    return "SUBMITTING"
+  })
+  const shows = (element: TuiConfig.FooterElement) => ctx.footer(element, "user", props.entry.messageID)
+  const details = createMemo(() => [
+    ...profileDetails(props.entry.body, shows, footerNames(ctx, local), theme),
+    ...promptDetails(
+      { created: props.entry.time.created, id: props.entry.messageID, format: ctx.tui.datetime_format },
+      shows,
+      theme,
+    ),
+  ])
+  const square = createMemo(() =>
+    props.entry.body.agent && shows("agent") && local.agent.display("footer").square ? color() : undefined,
+  )
+  const [footerWidth, setFooterWidth] = createSignal(0)
+  const wrapped = createFooterLayout(renderer, () => ({ badge: badge(), square: !!square(), details: details() }), footerWidth)
   return (
     <box
       visible={ctx.filter().prompts.shown}
@@ -2818,32 +2948,38 @@ function SubmittingPrompt(props: { entry: SubmittingEntry }) {
               </For>
             </box>
           </Show>
-          <text marginTop={1} fg={theme.textMuted}>
-            <span style={{ bg: color(), fg: selectedForeground(theme, color()), bold: true }}>
-              {" "}
-              {props.entry.state === "readback-exhausted"
-                ? "ACCEPTED · TRANSCRIPT NOT LOADED"
-                : props.entry.state === "confirmed"
-                  ? "ACCEPTED"
-                  : props.entry.state === "unknown"
-                    ? props.entry.stored
-                      ? "ALREADY STORED"
-                      : "UNCONFIRMED"
-                    : "SUBMITTING"}{" "}
-            </span>
-            <Show when={ctx.footer("time", "user", props.entry.messageID)}>
-              {" "}
-              {Locale.todayTimeOrDateFirst(props.entry.time.created, ctx.tui.datetime_format)}
-            </Show>
-          </text>
+          <box
+            marginTop={1}
+            onSizeChange={function () {
+              setFooterWidth(this.width)
+            }}
+          >
+            <text ref={markOwnIds} fg={theme.textMuted}>
+              <span style={{ bg: color(), fg: selectedForeground(theme, color()), bold: true }}>
+                {" "}
+                {badge()}{" "}
+              </span>
+              <Show when={details().length}>
+                {" "}
+                <FooterDetails square={square()} details={wrapped()?.details ?? []} />
+              </Show>
+            </text>
+          </box>
         </box>
       </box>
     </box>
   )
 }
 
-// A prompt read sooner than this did not wait: every turn takes a few seconds to start.
-const PROMPT_WAIT_MS = 10_000
+// The step that read a prompt, and what its footer says of that.
+function promptRead(message: UserMessage, delivery?: PromptDelivery): (PromptRead & { step: AssistantMessage }) | undefined {
+  if (!delivery || !("step" in delivery)) return
+  const at = delivery.step.time.created
+  return { step: delivery.step, midTurn: delivery.state === "mid-turn", at, waited: at - message.time.created }
+}
+
+// The longest usual "after 1m 35s", for the room a waiting prompt's footer keeps.
+const LONG_WAIT_MS = 3_599_000
 
 function UserMessage(props: {
   message: UserMessage
@@ -2855,6 +2991,7 @@ function UserMessage(props: {
 }) {
   const ctx = use()
   const local = useLocal()
+  const renderer = useRenderer()
   const files = createMemo(() => props.parts.flatMap((x) => (x.type === "file" ? [x] : [])))
   const { theme, automatic } = useTheme()
   // Which of the message's boxes the pointer is over; the whole message highlights while it is over any of them.
@@ -2866,55 +3003,54 @@ function UserMessage(props: {
   const badge = createMemo(
     () => prompt() && props.delivery && deliveryBadge(props.delivery, (at) => Locale.time(at, ctx.tui.datetime_format)),
   )
-  const read = createMemo(() => (prompt() && props.delivery && "step" in props.delivery ? props.delivery : undefined))
+  const read = createMemo(() => (prompt() ? promptRead(props.message, props.delivery) : undefined))
   // The continuation after an automatic compaction shows with it; everything else by who sent it.
   const filterKind = createMemo(() => TranscriptFilter.promptKind(props.parts, props.message))
   const color = createMemo(() => local.agent.color(read()?.step.agent ?? props.message.agent))
   const badgeFg = createMemo(() => selectedForeground(theme, color()))
+  const shows = (element: TuiConfig.FooterElement) => ctx.footer(element, "user", props.message.id)
   // A machine's stamp is seldom a choice, so only what a person sent says that it ran on something else.
   const overruled = createMemo(() => {
     const step = read()?.step
-    const profiles = step && filterKind() !== "machine_prompts" && overruledProfile(props.message, step)
-    if (!profiles) return
-    const both = (agent: (name: string) => string | undefined, model: typeof ctx.tui.model_label) => {
-      const name = (profile: typeof profiles.asked) =>
-        [agent(profile.agent), Model.label(ctx.providers(), profile.providerID, profile.modelID, model), profile.variant]
-          .filter(Boolean)
-          .join(" · ")
-      return { asked: name(profiles.asked), ran: name(profiles.ran) }
-    }
-    const label = (agent: string) => local.agent.label(agent, "notices")
-    const shown = both(label, ctx.tui.model_label)
-    if (shown.asked !== shown.ran) return shown
-    // Shortened or hidden agent names can leave no visible difference; the full ones are it. Or else it is the provider,
-    // which only a model's ID names.
-    const full = both(Locale.titlecase, ctx.tui.model_label)
-    return full.asked !== full.ran ? full : both(label, "id")
+    if (!step || filterKind() === "machine_prompts") return
+    return overruledDetail(
+      props.message,
+      step,
+      unlessOff(ctx.tui, shows),
+      { agent: (name) => local.agent.label(name, "notices"), providers: ctx.providers(), model: ctx.tui.model_label },
+      theme,
+    )
   })
-  const time = createMemo(() => ctx.footer("time", "user", props.message.id))
-  const messageID = createMemo(() => ctx.footer("message_id", "user", props.message.id))
-  const machine = createMemo(() =>
-    ctx.footer("machine", "user", props.message.id) ? messageMachine(props.message) : undefined,
+  // What the message ran on once a step answers for it, else what it was sent with. A notice never reaches a model.
+  const ran = createMemo(() => promptRead(props.message, props.delivery)?.step)
+  const profile = createMemo(() => {
+    if (kind() === "notices") return []
+    const detail = overruled()
+    if (detail) return [detail]
+    const step = ran()
+    return profileDetails(step ? stepProfile(step) : props.message, shows, footerNames(ctx, local), theme)
+  })
+  const footerDetails = (read?: PromptRead) => [
+    ...profile(),
+    ...promptDetails(
+      {
+        created: props.message.time.created,
+        read,
+        machine: messageMachine(props.message),
+        id: props.message.id,
+        format: ctx.tui.datetime_format,
+      },
+      shows,
+      theme,
+    ),
+  ]
+  const details = createMemo(() => footerDetails(read()))
+  const square = createMemo(() =>
+    kind() !== "notices" && details().length > 0 && shows("agent") && local.agent.display("footer").square
+      ? local.agent.color(ran()?.agent ?? props.message.agent)
+      : undefined,
   )
-  // When it arrived, then when a step read it and after how long. Without either, only a read inside a running turn is
-  // worth a word.
-  const details = createMemo(() => {
-    const { created } = props.message.time
-    const taken = read()
-    const waited = taken && ctx.footer("duration", "user", props.message.id) ? taken.step.time.created - created : 0
-    const reading = taken && [
-      taken.state === "mid-turn" ? "read mid-turn" : "turn started",
-      time() && Locale.timeAfter(taken.step.time.created, created, ctx.tui.datetime_format),
-      waited >= PROMPT_WAIT_MS && `after ${Locale.duration(waited)}`,
-    ].flatMap((word) => word || [])
-    return [
-      time() && Locale.todayTimeOrDateFirst(created, ctx.tui.datetime_format),
-      reading && (reading.length > 1 || taken?.state === "mid-turn") && reading.join(" "),
-      machine() && `@${machine()}`,
-      messageID() && props.message.id,
-    ].flatMap((detail) => (detail ? [detail] : []))
-  })
-  const footerText = createMemo(() => details().length > 0 || overruled() !== undefined)
+  const footerText = createMemo(() => details().length > 0)
   // Kept out of `footerText`, so its appearing beside the badge moves nothing.
   const waits = createMemo(() => {
     if (!prompt() || props.delivery?.state !== "queued" || !props.queuedBehind?.length) return
@@ -2924,11 +3060,39 @@ function UserMessage(props: {
       name: (call) => (call.tool === "task" ? `${taskAgent(local, call)} Task` : call.tool),
     })
   })
-  const metadataVisible = createMemo(() => badge() || footerText())
+  // A prompt that waits says more once it is read, which can take another row. It keeps the rows of the longer of the
+  // two from the start and, seen being read, afterwards, so the chat around it does not move. One already read when it
+  // is first drawn keeps no row it doesn't use.
+  const [footerWidth, setFooterWidth] = createSignal(0)
+  const waiting = createMemo<{ current: { badge: string; square: boolean; details: ReturnType<typeof footerDetails> }; read: ReturnType<typeof footerDetails> } | undefined>((kept) => {
+    const shown = badge()
+    if (!shown) return kept
+    return {
+      current: { badge: shown, square: !!square(), details: details() },
+      read: footerDetails({ midTurn: true, at: props.message.time.created, waited: LONG_WAIT_MS }),
+    }
+  })
+  const metadataVisible = createMemo(() => !!waiting() || footerText())
+  const queuedLayout = createFooterLayout(renderer, () => waiting()?.current, footerWidth)
+  const anticipatedLayout = createFooterLayout(renderer, () => {
+    const kept = waiting()
+    return kept && { details: kept.read, square: kept.current.square }
+  }, footerWidth)
+  const footerHeight = createMemo(() =>
+    waiting() ? Math.max(queuedLayout()?.rows ?? 1, anticipatedLayout()?.rows ?? 1) : undefined,
+  )
+  const readLayout = createFooterLayout(renderer, () => badge() ? undefined : { square: !!square(), details: details() }, footerWidth)
+  const wrapped = () => badge() ? queuedLayout() : readLayout()
   // The continuation belongs to the compaction it follows, which has no menu of its own.
   const actions = () => kind() !== "compaction" && TuiConfig.promptActionsButton(ctx.tui.message_actions)
 
   const compaction = createMemo(() => props.parts.find((x) => x.type === "compaction"))
+  const showsCompaction = (element: TuiConfig.FooterElement) => ctx.footer(element, "compaction", props.message.id)
+  const compactionSquare = createMemo(() =>
+    showsCompaction("agent") && local.agent.display("footer").square
+      ? local.agent.color(ran()?.agent ?? props.message.agent)
+      : undefined,
+  )
   const compact = () => !ctx.filter()[filterKind()].shown || (kind() === "notices" && !ctx.filter().notices.shown)
   const filterLabel = {
     prompts: "Prompt",
@@ -2940,6 +3104,30 @@ function UserMessage(props: {
   }
   const head = createMemo(() => vibetermHead(props.parts))
   const segments = createMemo(() => AutomaticInput.segments(props.parts, head()?.lead))
+  const body = () => segments().length > 0 || files().length > 0 || head() !== undefined
+  const [bodyVisible, setBodyVisible] = createSignal(false)
+  // On a line below the divider, whose title has the time: a title that doesn't fit is dropped whole. The divider
+  // names the compaction agent already, and an ID in the footer of a body above it is not repeated.
+  const compactionDetails = createMemo(() => {
+    if (!compaction()) return []
+    const step = ran()
+    const profile = step ? stepProfile(step) : props.message
+    return [
+      ...profileDetails(
+        { ...profile, agent: profile.agent === "compaction" ? undefined : profile.agent },
+        showsCompaction,
+        footerNames(ctx, local),
+        theme,
+      ),
+      ...promptDetails(
+        { created: props.message.time.created, machine: messageMachine(props.message), id: props.message.id },
+        (element) =>
+          element !== "time" && showsCompaction(element) &&
+          !(element === "message_id" && body() && bodyVisible() && shows("message_id")),
+        theme,
+      ),
+    ]
+  })
   const last = createMemo(() => segments().at(-1))
   // The agent's color carries what the user owns: typed text, attached files and the footer. A message ending in
   // automatic input with neither files nor a footer ends in the automatic color.
@@ -2963,26 +3151,29 @@ function UserMessage(props: {
       () => source() !== undefined,
     )
   }
-  // The continuation after an automatic compaction starts the next turn on the profile it names.
+  // The continuation after an automatic compaction starts the next turn on the profile it names, here as long as
+  // tui.json's `footer` does not say whether the footer below does.
   const label = (segment: AutomaticInput.Segment) =>
     [
       "automatic",
       ...segment.sources,
       ...(kind() === "compaction"
-        ? [
-            local.agent.label(props.message.agent, "notices"),
-            Model.label(ctx.providers(), props.message.model.providerID, props.message.model.modelID, ctx.tui.model_label),
-            ...(props.message.model.variant ? [props.message.model.variant] : []),
-          ]
+        ? profileDetails(
+            props.message,
+            (element) => !TuiConfig.footerConfigured(ctx.tui, element, "user"),
+            { ...footerNames(ctx, local), agent: (name) => local.agent.label(name, "notices") },
+            theme,
+          ).map((detail) => detail.text)
         : []),
-    ].filter(Boolean).join(" · ")
+    ].join(" · ")
   const leave = (key: string) => setHover((current) => (current === key ? undefined : current))
 
   return (
     <>
-      <Show when={segments().length || files().length || head()}>
+      <Show when={body()}>
         <TranscriptDisclosure
           compact={compact()}
+          onBodyVisible={setBodyVisible}
           label={filterKind() === "machine_prompts" && kind() === "notices" ? "Machine notice" : filterLabel[filterKind()]}
           id={props.message.id}
           findReveal={ctx.find.revealing(props.message.id)}
@@ -3082,31 +3273,33 @@ function UserMessage(props: {
                           userFooterGap(
                             last()?.text ?? "",
                             0,
-                            actions() || footerText(),
+                            actions() || (waiting()?.current.details.length ?? details().length) > 0,
                           ))
                           ? 1
                           : 0
                       }
                     >
-                      <box flexDirection="row" flexGrow={1} flexShrink={1}>
-                        <text ref={markOwnIds} flexGrow={waits() ? 0 : 1} flexShrink={1} fg={theme.textMuted}>
+                      <box
+                        flexDirection="row"
+                        flexGrow={1}
+                        flexShrink={1}
+                        minHeight={footerHeight()}
+                        onSizeChange={function () {
+                          setFooterWidth(this.width)
+                        }}
+                      >
+                        <text
+                          ref={markOwnIds}
+                          flexGrow={waits() ? 0 : 1}
+                          flexShrink={1}
+                          minWidth={(wrapped()?.rows ?? 1) > 1 ? "100%" : undefined}
+                          fg={theme.textMuted}
+                        >
                           <Show when={badge()}>
                             <span style={{ bg: color(), fg: badgeFg(), bold: true }}> {badge()} </span>
                           </Show>
-                          <Show when={overruled()}>
-                            {(profiles) => (
-                              <>
-                                <span style={{ fg: theme.textMuted, strikethrough: true }}>{profiles().asked}</span>
-                                {" → "}
-                                <span style={{ fg: theme.text }}>{profiles().ran}</span>
-                                {details().length ? " · " : ""}
-                              </>
-                            )}
-                          </Show>
-                          <span style={{ fg: theme.textMuted }}>
-                            {badge() && details().length ? " " : ""}
-                            {details().join(" · ")}
-                          </span>
+                          {badge() && details().length ? " " : ""}
+                          <FooterDetails square={square()} details={wrapped()?.details ?? []} />
                         </text>
                         {/* In what room is left on the badge's row, cut off rather than wrapped: it comes and goes, and changes
                             every second. */}
@@ -3142,6 +3335,11 @@ function UserMessage(props: {
             titleAlignment="center"
             borderColor={theme.borderActive}
           />
+          <Show when={compactionDetails().length}>
+            <text ref={markOwnIds} paddingLeft={3} fg={theme.textMuted}>
+              <FooterDetails square={compactionSquare()} details={compactionDetails()} />
+            </text>
+          </Show>
         </TranscriptDisclosure>
       </Show>
     </>
@@ -3218,15 +3416,17 @@ function AssistantMessage(props: { message: AssistantMessage; parts: Part[]; las
   )
   const details = createMemo(() => {
     const aborted = props.message.error?.name === "MessageAbortedError"
-    const agent = shows("agent") ? local.agent.label(props.message.mode, "footer") : undefined
     const end = props.message.time.completed
     return [
-      agent && { text: agent, fg: theme.text },
-      shows("model") && {
-        text: model() + Model.ranAs(ctx.providers(), props.message, ctx.tui.model_label),
-        fg: theme.textMuted,
-      },
-      shows("variant") && props.message.variant && { text: props.message.variant, fg: theme.textMuted },
+      ...profileDetails(
+        { ...stepProfile(props.message), agent: props.message.mode },
+        shows,
+        {
+          ...footerNames(ctx, local),
+          model: () => model() + Model.ranAs(ctx.providers(), props.message, ctx.tui.model_label),
+        },
+        theme,
+      ),
       shows("machine") && machine() && { text: `@${machine()}`, fg: theme.textMuted },
       shows("time") && end && { text: Locale.todayTimeOrDateFirst(end, ctx.tui.datetime_format), fg: theme.textMuted },
       shows("duration") &&
@@ -3239,6 +3439,11 @@ function AssistantMessage(props: { message: AssistantMessage; parts: Part[]; las
       aborted && { text: "interrupted", fg: theme.textMuted },
       shows("message_id") && { text: props.message.id, fg: theme.textMuted },
     ].flatMap((detail) => (detail ? [detail] : []))
+  })
+
+  const square = createMemo(() => {
+    if (!local.agent.display("footer").square) return
+    return props.message.error?.name === "MessageAbortedError" ? theme.textMuted : local.agent.color(props.message.agent)
   })
 
   // A click on the footer's model opens the model picker on the model this
@@ -3352,28 +3557,7 @@ function AssistantMessage(props: { message: AssistantMessage; parts: Part[]; las
             <box ref={(el: BoxRenderable) => alwaysSeparate.add(el)} paddingLeft={3}>
               <box flexDirection="row" gap={2} marginTop={1}>
                 <text ref={markOwnIds} flexGrow={1} flexShrink={1} {...onClick(openModel)}>
-                  <Show when={local.agent.display("footer").square}>
-                    <span
-                      style={{
-                        fg:
-                          props.message.error?.name === "MessageAbortedError"
-                            ? theme.textMuted
-                            : local.agent.color(props.message.agent),
-                      }}
-                    >
-                      ▣{" "}
-                    </span>{" "}
-                  </Show>
-                  <For each={details()}>
-                    {(detail, index) => (
-                      <>
-                        <Show when={index() > 0}>
-                          <span style={{ fg: theme.textMuted }}> · </span>
-                        </Show>
-                        <span style={{ fg: detail.fg }}>{detail.text}</span>
-                      </>
-                    )}
-                  </For>
+                  <FooterDetails square={square()} details={details()} />
                 </text>
                 {/* Reverting a summary alone would leave its request pending, so the next prompt would compact again. */}
                 <Show when={props.message.time.completed && !props.message.summary}>
@@ -3465,6 +3649,31 @@ function RefusedPrompt(props: { refusal: Refusal }) {
     error: props.refusal.error,
     newest: false,
   }))
+  const local = useLocal()
+  const { theme } = useTheme()
+  const shows = (element: TuiConfig.FooterElement) => ctx.footer(element, "error", props.refusal.messageID)
+  const footer = createMemo((): ErrorBoxItem[] => {
+    const details = [
+      ...profileDetails(
+        props.refusal.profile ?? {},
+        // Unset, the model is named in the box of a turn that failed, which ran on it.
+        (element) => TuiConfig.footerConfigured(ctx.tui, element, "error") && shows(element),
+        footerNames(ctx, local),
+        theme,
+      ),
+      ...promptDetails(
+        { created: props.refusal.time.created, id: props.refusal.messageID, format: ctx.tui.datetime_format },
+        shows,
+        theme,
+      ),
+    ]
+    const agent = props.refusal.profile?.agent
+    const square =
+      agent && TuiConfig.footerConfigured(ctx.tui, "agent", "error") && shows("agent") && local.agent.display("footer").square
+        ? local.agent.color(agent)
+        : undefined
+    return details.map((detail, index) => (index === 0 ? { ...detail, square } : detail))
+  })
   const title = () => `Not sent: ${props.refusal.deliberate ? errorMessage(props.refusal.error) : card().title}`
   return (
     <TranscriptDisclosure
@@ -3475,11 +3684,7 @@ function RefusedPrompt(props: { refusal: Refusal }) {
       <ErrorBox
         title={title()}
         next={RETURNED[props.refusal.returned]}
-        footer={
-          ctx.footer("time", "error", props.refusal.messageID)
-            ? [{ text: Locale.todayTimeOrDateFirst(props.refusal.time.refused, ctx.tui.datetime_format) }]
-            : []
-        }
+        footer={footer()}
         details={props.refusal.deliberate ? undefined : card().details}
         requestID={card().requestID}
       />
@@ -3487,7 +3692,7 @@ function RefusedPrompt(props: { refusal: Refusal }) {
   )
 }
 
-type ErrorBoxItem = { text: string; run?: () => void }
+type ErrorBoxItem = { text: string; fg?: RGBA; square?: RGBA; run?: () => void }
 
 // The one look of everything that went wrong in the chat: what, what now, and the complete error once opened.
 function ErrorBox(props: {
@@ -3568,6 +3773,7 @@ function ErrorBoxFooterItem(props: ErrorBoxItem) {
   const click = onClick(() => props.run?.())
   return (
     <text
+      ref={(el: TextRenderable) => !props.run && markOwnIds(el)}
       selectable={!props.run}
       fg={props.run && !hover() ? theme.primary : props.run ? theme.text : theme.textMuted}
       onMouseOver={() => setHover(true)}
@@ -3578,7 +3784,9 @@ function ErrorBoxFooterItem(props: ErrorBoxItem) {
         click.onMouseUp(event)
       }}
     >
-      {props.text}
+      <Show when={!props.run} fallback={props.text}>
+        <FooterDetails square={props.square} details={[{ text: props.text, fg: props.fg ?? theme.textMuted }]} />
+      </Show>
     </text>
   )
 }

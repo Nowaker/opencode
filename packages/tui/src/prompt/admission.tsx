@@ -80,11 +80,19 @@ export type ServerAnswer = {
   refused: boolean
 }
 
+export type SubmittedProfile = {
+  agent?: string
+  model?: { providerID: string; modelID: string; variant?: string }
+  variant?: string
+}
+
 /** Something a person sent that the server did not store, kept so the chat still says why after the draft went back. */
 export type Refusal = ServerAnswer & {
   messageID: string
   sessionID: string
   time: { created: number; refused: number }
+  /** The route sent with the submission, not the current composer selection. */
+  profile?: SubmittedProfile
   /** Where the draft went. */
   returned: "restored" | "merged" | "below" | "present"
 }
@@ -98,6 +106,7 @@ export type FailedRun = {
   sessionID: string
   created: number
   kind: "command" | "shell"
+  profile?: SubmittedProfile
   typed: boolean
   parts: readonly FilePartInput[]
   draft: PromptInfo

@@ -198,8 +198,8 @@ describe("footer elements", () => {
   // machine shows only on a message Vibeterm stamped, which an upstream server never does. A failed turn shows its time.
   test("defaults keep the upstream footer", () => {
     expect(types(footerSelections({}, {}))).toEqual({
-      agent: all,
-      model: all,
+      agent: ["assistant"],
+      model: ["assistant", "error"],
       variant: [],
       machine: ["assistant"],
       time: ["error"],
@@ -217,7 +217,7 @@ describe("footer elements", () => {
           { timestamps: false, turnTime: true },
         ),
       ),
-    ).toMatchObject({ variant: all, time: ["user", "tool"], duration: ["assistant", "reasoning", "tool"] })
+    ).toMatchObject({ variant: ["assistant"], time: ["user", "tool"], duration: ["assistant", "reasoning", "tool"] })
     expect(types(footerSelections({ turn_timing: { time: true } }, { timestamps: true }))).toMatchObject({
       time: ["user", "assistant", "error"],
     })

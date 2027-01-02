@@ -1,6 +1,7 @@
 import type { AssistantMessage, Message, Part, ToolPart, UserMessage } from "@opencode-ai/sdk/v2"
 import { splitVibetermHead } from "@opencode-ai/core/util/vibeterm-head"
 import { Locale } from "../../util/locale"
+import { recordedModelID } from "../../util/model"
 
 export type PromptDelivery =
   | { state: "queued" | "paused" | "inbox"; wakesAt?: number }
@@ -230,7 +231,7 @@ export function overruledProfile(
   const ran = {
     agent: step.agent,
     providerID: step.providerID,
-    modelID: step.modelID,
+    modelID: recordedModelID(step),
     variant: variant(step.variant),
   }
   if (

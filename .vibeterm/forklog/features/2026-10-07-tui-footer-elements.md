@@ -55,6 +55,10 @@ On 2026-10-11, looking at `Click to expand · 22:01:28 · 464ms`:
 > do these dates dynamically change to YYYY-MM-DD +time after midnight? if
 > so, it should be part of the feature.
 
+On 2026-12-31, about rows whose footer had less than an answer's:
+
+> need virtually all msgids to show provider, model, submitted time, basically all footer items. queued, inbox, whatever.
+
 ## Goals
 
 - One `footer` object in `tui.json`, one key per detail: `agent`, `model`,
@@ -82,6 +86,7 @@ On 2026-10-11, looking at `Click to expand · 22:01:28 · 464ms`:
 - A prompt's footer sits one blank line below its text.
 - Times already on screen switch to the date-and-time form at local midnight
   with nothing else re-rendering, from one shared timer.
+- Every row that stands for a message takes the same details from one formatter. Prompt rows have them in the order badge, agent, model and variant, time, wait, machine, ID; an answer keeps its own, with the machine before the time. A row shows only what is known about it, never a default in its place.
 
 ## Non-goals
 
@@ -117,6 +122,18 @@ On 2026-10-11, looking at `Click to expand · 22:01:28 · 464ms`:
 | `c6420431f8` | 2026-10-11 | Today decisions read a shared local-day signal and flip at midnight | `createDayClock`/`localDay` in `packages/tui/src/util/day.ts`; `isToday` in `util/locale.ts`; `test/util/day.test.tsx` |
 | `29d378f2ca` | 2026-12-19 | `footer.machine`: the Vibeterm machine that wrote a message, dim, as `@mini` after the variant. Default `assistant`; it can also be chosen for prompts. A message without Vibeterm's stamp shows nothing, and an unnamed machine shows the start of its ID. The stamp is not sent to the model | `messageMachine` in `packages/tui/src/util/message-machine.ts`; `machine` in `Footer` and `footerSelections` in `packages/tui/src/config/index.tsx`; `test/routes/session/machine-footer.test.tsx`; "the machine stamp the TUI footer shows never reaches the model" in `packages/opencode/test/session/message-v2.test.ts` |
 | `aa38d3f5bd` | 2026-12-28 | `footer.duration` on prompts: how long one waited until a step read it, from 10 seconds up. `footer.time` for prompts also covers a prompt on its way and the note of a used next-turn override | `details` and `PROMPT_WAIT_MS` of `UserMessage`, and `SubmittingPrompt`, in `routes/session/index.tsx`; `time` of `NextTurnNotice` |
+| this commit | 2026-12-31 | `agent`, `model`, `variant` on every prompt row, `message_id` and `machine` where they were missing. Unset, `agent` and `model` select what they showed before, so an unconfigured transcript keeps its look; `footer_variant` means assistant footers. See [Rows](#rows) | `profileDetails`, `promptDetails`, `overruledDetail`, `FooterDetails`, `wrapFooter` in `routes/session/message-footer.tsx`; `UserMessage`, `SubmittingPrompt`, `RefusedPrompt`, `linkedFooter`, `usedNextTurn` in `routes/session/index.tsx`; `footerSelections` in `config/index.tsx`; `Refusal.profile` in `prompt/admission.tsx`; `test/routes/session/message-footers.test.tsx` |
+
+### Rows
+
+- Queued, paused, inbox, started and read mid-turn prompts, whoever sent them: what they were sent with, and once a step read them, what that ran on. One a person sent that ran on something else shows both.
+- Submitting, unconfirmed and accepted prompts: what is being sent. No machine, since the server has not stored one.
+- A prompt that was not sent: what was sent with it, when it was submitted, and its ID, by the `error` type.
+- Resubmitted messages, the continuation after a compaction and a used next-turn override: as above; while the profile keys are unset they keep the profile they always named. An override note compares selected parts of the override to the step that read the receipt's input, using the model the provider recorded if available; without that step it shows the applied override alone.
+- A compaction: model, variant, machine and ID below the divider, by the `compaction` type. The ID is left out only while the message's body footer is shown with that ID.
+- Notices: no profile, since no model reads them.
+- Older chat: what a prompt was sent with. Which step read it is not known there.
+- A prompt that waits keeps its footer space after the badge clears, even if the badge was all it showed. A longer actual profile or a time that gains a date at midnight can still take more space. A time that word wrap would split starts a new row in prompt footers, sent or on their way; that is a real line break, so a selection across it copies one. Other rows still wrap as the terminal library does.
 
 ## Verification
 
@@ -194,6 +211,8 @@ On 2026-10-11, looking at `Click to expand · 22:01:28 · 464ms`:
   Evidence: `e64c11cd60`; branch `tui-footer-elements` `18bd0ca06f`.
 - 2026-12-19 [`ses_d6f3cb000ffeNoixBIG0Hi9LeH`](https://portal.vibeterm.mini.ts.nowaker.net/session/ses_d6f3cb000ffeNoixBIG0Hi9LeH) - `29d378f2ca`: `footer.machine`, from the stamp described in [machine provenance](./2026-10-10-machine-provenance.md).
 - 2026-12-28 [`ses_d447e4b30ffeFTfT1bGTN6ZwN7`](../sessions/2026-12-28-chat-entry-times.md) - `aa38d3f5bd`: how long a prompt waited, and two entries without a time.
+- 2026-12-31 [`ses_d331afceaffeLFpzNKebbs0Xlp`](https://portal.vibeterm.nas.ts.nowaker.net/session/ses_d331afceaffeLFpzNKebbs0Xlp), for coordinator [`ses_d63b75b4fffe55RYk6tGVpL6ds`](https://portal.vibeterm.nas.ts.nowaker.net/session/ses_d63b75b4fffe55RYk6tGVpL6ds) - every message row takes the same footer details.
+  Evidence: rendered tests per row and for keys that are off, a waiting prompt's height at 60 and 140 columns, and raw 60-column rows with every time whole, in `test/routes/session/message-footers.test.tsx`.
 
 ## Current maintenance notes
 
@@ -217,6 +236,7 @@ On 2026-10-11, looking at `Click to expand · 22:01:28 · 464ms`:
   `packages/tui`.
 - With every key `"all"`, a plugin tool call footers `<time> · <duration> ·
   msg_...`; with `{}` the transcript matches upstream.
+- Run `test/routes/session/message-footers.test.tsx`, and confirm a new row that stands for a message draws its footer through `message-footer.tsx`.
 - Link a new timeline row to the current session record.
 
 ## Supersession or removal

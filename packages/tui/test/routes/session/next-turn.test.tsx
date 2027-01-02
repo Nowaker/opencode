@@ -568,23 +568,28 @@ test.each([
   ["shortened", {}, "Sisyphus (session's agent: Hephaestus) · test/other max"],
   ["none", {}, "Another agent than the session's · test/other max"],
 ] as const)("a used override the engine ran on another agent says so, names %s, override %o", async (name, agent, notice) => {
-  const fake = owner({ ...agent, ...model }, { requested: HEPHAESTUS, admitted: SISYPHUS })
+  const fake = owner({ ...agent, ...model }, { requested: HEPHAESTUS, admitted: HEPHAESTUS, ran: SISYPHUS })
   await withApp({ width: 120, nextTurn: fake.source, config: { agent_display: { notices: { name } } } }, async (rig) => {
     await rig.ready("second answer")
     await rig.until("the waiting item", () => rig.frame().includes("waiting for the next turn"))
     fake.use(rig, "msg_0101")
+    fake.answer(rig)
     await rig.until("the used event", () => rig.frame().includes("Next turn override used") && rig.frame().includes(notice))
   })
 })
 
 test("a used override names the agent that answered, not the one picked when the prompt was stored", async () => {
-  const fake = owner({ agent: HEPHAESTUS, ...model }, { requested: HEPHAESTUS, admitted: SISYPHUS, ran: HEPHAESTUS })
+  const fake = owner({ agent: HEPHAESTUS, ...model }, { requested: HEPHAESTUS, admitted: SISYPHUS, ran: "plan" })
   await withApp({ width: 120, nextTurn: fake.source }, async (rig) => {
     await rig.ready("second answer")
     fake.use(rig, "msg_0101")
-    await rig.until("the stored agent", () => rig.frame().includes("Sisyphus - Ultraworker (asked for: Hephaestus - Deep Agent)"))
+    await rig.until("the applied override before a step answers", () => {
+      const shown = lastText(rig.frame())
+      const at = shown.findIndex((line) => line.includes("Next turn override used"))
+      return at >= 0 && shown[at + 1]?.includes("Hephaestus - Deep Agent · test/other max")
+    })
     fake.answer(rig)
-    await rig.until("the agent that answered", () => rig.frame().includes("Hephaestus - Deep Agent · test/other max"))
-    expect(rig.frame()).not.toContain("asked for")
+    await rig.until("the agent that answered", () => rig.frame().includes("Plan (asked for: Hephaestus - Deep Agent) · test/other max"))
+    expect(rig.frame()).not.toContain("Sisyphus - Ultraworker (asked for:")
   })
 })

@@ -28,6 +28,11 @@ export function name(
   return get(list, providerID, modelID)?.name ?? modelID
 }
 
+/** Only the provider's recorded route; do not infer a different route for a prompt from historical pricing. */
+export function recordedModelID(message: AssistantMessage) {
+  return messageAsItRan(message, null).effectiveModelID || message.modelID
+}
+
 /** What to add to a message's model when the provider ran another one than was asked for, else nothing. */
 export function ranAs(
   list: Provider[] | ReadonlyMap<string, Provider> | undefined,

@@ -695,7 +695,7 @@ No key is shared between the prompt and conversation scrolling, so each one does
 - `busy_indicator` - The animation left of `esc interrupt` while a turn runs, in the TUI and in `opencode run`. `"scanner"` (default) slides a bar left and right; `"spinner"` turns a single cell, like the other busy notices such as **Submitting prompt**. The scanner holds still for most of its cycle, so on a lagging host many of its frames look the same. Every spinner frame draws a different glyph, so you can still tell the turn is alive.
 - `copy_mode` - What copying selected text takes from collapsed parts of the transcript: `"shown"` (default) or `"expanded"`. See [Copying collapsed parts](#copying-collapsed-parts).
 - `footer` - Chooses which details message footers and other transcript entries show: agent, model, variant, time, duration, total and message ID. See [Footer](#footer).
-- `agent_display` - How agent names show in the prompt's row, assistant footers and notices: full, shortened (`Sisyphus - ultraworker` as `Sisyphus`) or hidden, with or without a square in the agent's colour. See [Agent names](#agent-names).
+- `agent_display` - How agent names show in the prompt's row, message footers and notices: full, shortened (`Sisyphus - ultraworker` as `Sisyphus`) or hidden, with or without a square in the agent's colour. See [Agent names](#agent-names).
 - `path_display.roots` - Directories that hold your projects, such as `["~/projects"]`. The row under the prompt, the sidebar and the home screen then show a directory inside one by its path below it: `~/projects/group/app` as `group/app`. The deepest root wins. Any other directory shows in full, with your home directory as `~`. A click still copies the whole path. None by default.
 - `path_display.open_branch` - A click on the branch after the directory, in the sidebar and on the home screen, opens the branch on GitLab, GitHub or wherever its remote is, instead of copying the directory (default: `false`). A message says so when there is no page to open: the remote does not have the branch yet, its host looks like a name from your SSH config, or the checkout is on another branch by now. A host without an ending such as `.com` counts as such a name; an SSH alias that has one is taken for the web host.
 - `datetime_format` - How times and dates are written. See [Date and time format](#date-and-time-format).
@@ -842,24 +842,24 @@ Wait for **Saved to …**: the TUI needs the bridge to confirm the save. If a sa
 
 | Key          | Shows                                                                                    | Applies to                                                                  | Default            |
 | ------------ | ---------------------------------------------------------------------------------------- | --------------------------------------------------------------------------- | ------------------ |
-| `agent`      | The agent that ran the turn                                                              | `assistant`                                                                 | `"all"`            |
-| `model`      | The model the turn ran on, named per `model_label`                                       | `assistant`, `error`                                                        | `"all"`            |
-| `variant`    | The variant the turn ran with, such as its reasoning effort (`high`), after the model    | `assistant`                                                                 | `"none"`           |
-| `machine`    | The Vibeterm machine that wrote the message, as `@mini`, after the variant               | `user`, `assistant`                                                         | `"assistant"`      |
+| `agent`      | The agent the message ran on, named per [`agent_display.footer`](#agent-names)           | `user`, `assistant`, `error`, `compaction`                                  | `"assistant"`      |
+| `model`      | The model the message ran on, named per `model_label`                                    | `user`, `assistant`, `error`, `compaction`                                  | `"assistant,error"` |
+| `variant`    | The variant it ran with, such as its reasoning effort (`high`), after the model          | `user`, `assistant`, `error`, `compaction`                                  | `"none"`           |
+| `machine`    | The Vibeterm machine that wrote the message, as `@mini`                                  | `user`, `assistant`, `compaction`                                           | `"assistant"`      |
 | `time`       | When the entry happened                                                                  | `user`, `assistant`, `text`, `reasoning`, `tool`, `error`, `compaction`     | see below          |
 | `duration`   | How long the entry took                                                                  | `user`, `assistant`, `reasoning`, `tool`                                    | `"reasoning"`      |
 | `total`      | Time from your prompt to the end of the turn                                             | `assistant`, final message of a turn only                                   | `"all"`            |
-| `message_id` | The message ID (`msg_...`), which you can click or select to copy                        | `user`, `assistant`, `tool`                                                 | `"none"`           |
+| `message_id` | The message ID (`msg_...`), which you can click or select to copy                        | `user`, `assistant`, `tool`, `error`, `compaction`                          | `"none"`           |
 
 | Type         | Where                                                         |
 | ------------ | ------------------------------------------------------------- |
-| `user`       | Below the prompt                                              |
+| `user`       | Below the prompt, sent or still on its way                    |
 | `assistant`  | In the turn footer                                            |
 | `text`       | Below an assistant text block, when it finished               |
 | `reasoning`  | In the thinking block header                                  |
 | `tool`       | Every tool call, plugin and MCP tools included                |
-| `error`      | In the box of a failed turn                                   |
-| `compaction` | In the compaction divider, when compaction started            |
+| `error`      | In the box of a failed turn or of a prompt that was not sent  |
+| `compaction` | In the compaction divider (`time`) and on the line below it   |
 
 A type a key does not apply to has no effect, so `"all"` and `"important"` select only the entries listed under _Applies to_. A turn's last message always has a footer; `time`, `duration` and `message_id` also give its earlier messages, such as tool-call steps, a footer once they finish. A time from today shows the time of day; an older one shows the date, then the time, written per [`datetime_format`](#date-and-time-format). On a tool call, `time`, `duration` and `message_id` follow the call on one line, `· 9:16 PM · 1.5s · msg_...`; a call drawn as a block, or one whose arguments span lines, puts them on its own last line so a long command or prompt cannot push them out of sight. A block that ends in a hint keeps them on that line: `Click to expand · 9:16 PM · 1.5s`.
 
@@ -869,7 +869,18 @@ Each message ID appears once. A tool call belongs to its assistant message, so t
 
 While a tool call runs, its footer shows when it started and a stopwatch that ticks every second in whole seconds: `16:25:29 · 37s`, `16:25:29 · 2m 5s`. Once it finishes, the footer shows when it finished and how long it ran, with tenths of a second up to 11 minutes: `4.8s`, `2m 5.3s`, then `11m 0s`. One clock drives every running call, and it stops when none is running.
 
-A prompt's `time` shows when it was sent and, once the model read it, when the step that read it began: `16:25:29 · turn started 16:25:31`, or `16:25:29 · read mid-turn 16:27:04` for one a running turn took in. With `duration` on `user` it also says how long the prompt waited until a turn or step took it, from 10 seconds up: `read mid-turn 16:27:04 after 1m 35s`. While it waits, the footer shows its badge and the time it was sent: `QUEUED 16:25:29`. A prompt still on its way to the server shows it too: `SUBMITTING 16:25:29`, and so does the note that a turn used the next-turn override. A prompt that ran on another agent, model or variant than it asked for shows both first, the one it asked for crossed out, and its left border takes the color of the agent that ran. The second time leaves out the date when it is the same day.
+Set `agent`, `model` and `variant` to `"all"` and every message names them the same way: `▣ Build · Opus 5.5 · high · 16:25:29 · @mini · msg_...`. What a row shows is only what is known about it:
+
+- A prompt shows what it was sent with, after its **QUEUED**, **PAUSED** or **INBOX** badge while it waits, and once a turn or step read it, what that ran on. A prompt still on its way (**SUBMITTING**, **UNCONFIRMED**) shows what is being sent, without a machine.
+- A notice never reaches a model, so it shows only its time, machine and ID.
+- A prompt that was not sent shows what it was sent with, when it was sent and the ID it would have had. A failed turn's box shows only the time and the model; the rest is in the turn's own footer.
+- A compaction shows the model that wrote the summary, or the session's until it starts.
+- The `resubmitted` line, the continuation after a compaction and the note that a turn used the next-turn override name their agent, model and variant also while those keys are unset. A key you set decides there too, so `"none"` hides it. The override note then ends in the same footer as other rows, `▣ Plan · Opus 5.5 · high · 16:25:29 · @mini · msg_...`, with only what its record holds: the parts of the override, and the agent asked for crossed out when another one ran.
+- **Older chat**, which Find opens, shows what a prompt was sent with: it does not work out which step read it.
+
+The `▣` stands before a prompt's details where `agent` selects the prompt and `agent_display.footer.square` is on. In a narrow terminal the details wrap, and a prompt that waits keeps the rows its footer will need once it is read.
+
+A prompt's `time` shows when it was sent and, once the model read it, when the step that read it began: `16:25:29 · turn started 16:25:31`, or `16:25:29 · read mid-turn 16:27:04` for one a running turn took in. With `duration` on `user` it also says how long the prompt waited until a turn or step took it, from 10 seconds up: `read mid-turn 16:27:04 after 1m 35s`. While it waits, the footer shows its badge and the time it was sent: `QUEUED 16:25:29`. A prompt still on its way to the server shows it too: `SUBMITTING 16:25:29`, and so does the note that a turn used the next-turn override. A prompt that ran on another agent, model or variant than it asked for shows both first, as far as `agent`, `model` and `variant` are not turned off for prompts: the one it asked for crossed out, and its left border takes the color of the agent that ran. The second time leaves out the date when it is the same day.
 
 A prompt's footer sits one blank line below the prompt's text, unless the text already ends with a blank line or file chips sit between them.
 
@@ -907,7 +918,7 @@ When the server certainly did not store a prompt or a slash command, the same ki
 
 When it isn't certain, there is no such box. A prompt whose answer was lost, or that a proxy gave up on, reads **UNCONFIRMED** (see [above](#when-a-prompt-fails-to-send)). When the message is found in the session, only not with the text you sent because a plugin replaced it, it reads **ALREADY STORED**: there is nothing to resend, and **Restore text** below the prompt brings your text back. A slash command or `!` command has no such check: its text comes back to the prompt with the note **It isn't known whether this was sent**, so look before you send it again.
 
-The TUI keeps the last 20 of these boxes until it exits; they are not stored with the session. The **Errors** choice of Chat visibility and `footer.time` apply to them.
+The TUI keeps the last 20 of these boxes until it exits; they are not stored with the session. The **Errors** choice of Chat visibility and [`footer`](#footer) apply to them: `time`, `message_id`, and `agent`, `model` and `variant` when you set them.
 
 ### Agent names
 
@@ -916,8 +927,8 @@ The TUI keeps the last 20 of these boxes until it exits; they are not stored wit
 | Key       | Where                                                                                                                                                  | `name` default | `square`                                                         |
 | --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------- | ---------------------------------------------------------------- |
 | `prompt`  | The row under the prompt with the agent, model and variant, on the instant startup screen too                                                         | `"full"`       | A `■` in the agent's colour before its name. Default `false`     |
-| `footer`  | Assistant message footers, and the turn summary line in `opencode --mini`. [`footer.agent`](#footer) still decides which footers name the agent                                                       | `"full"`       | The footer's `▣` in the agent's colour. Default `true`           |
-| `notices` | Subagent task cards and task permission prompts (`Explore Task — ...`), the subagent session footer, the next-turn override notice, the prompt's `Advanced: next turn ...` summary, the auto-switch route line, a prompt's footer when it ran on something else than it asked for, and the `automatic · after compaction` label; in `opencode --mini`, task cards, task permission prompts and the open subagent's header | `"full"`       | None                                                             |
+| `footer`  | Message footers, and the turn summary line in `opencode --mini`. [`footer.agent`](#footer) still decides which footers name the agent                                                       | `"full"`       | The footer's `▣` in the agent's colour. Default `true`           |
+| `notices` | Subagent task cards and task permission prompts (`Explore Task — ...`), the subagent session footer, the next-turn override notice while it waits or while `footer` is unset, the prompt's `Advanced: next turn ...` summary, the auto-switch route line, a prompt's footer when it ran on something else than it asked for, and the `automatic · after compaction` label; in `opencode --mini`, task cards, task permission prompts and the open subagent's header | `"full"`       | None                                                             |
 
 ```json title="tui.json"
 {
@@ -1490,7 +1501,7 @@ Prompts submitted with an OpenCode version older than this setting were not reco
 These keep working when the matching `footer` key is unset, and `footer` wins when both are set:
 
 - `turn_timing.time: true` is `footer.time: "assistant"`, and `turn_timing.duration: true` adds `assistant` to `footer.duration`. Set, they decide turns on every start and the `/turn-times` and `/turn-durations` toggles last until OpenCode exits.
-- `footer_variant: true` is `footer.variant: "all"`.
+- `footer_variant: true` is `footer.variant: "assistant"`.
 - `timestamps` takes the type list `footer.time` takes, without `"important"`, and overrides `turn_timing.time`. Its `tool` type also adds tool call durations, as `footer.duration: "tool"` does.
 
 ### Startup
