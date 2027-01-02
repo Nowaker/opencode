@@ -4,9 +4,9 @@
 
 - Status: active
 - Integration branch: `dev-nowaker`
-- Development branch(es): `startup-prompt-sent`
+- Development branch(es): `startup-prompt-sent`, `startup-prompt-rest`
 - First local commit: `8bbd660777`
-- Current local commit(s): `8bbd660777` to `ed794d2a3f`, nine commits on `9d54ab71f0`
+- Current local commit(s): `8bbd660777` to `ed794d2a3f`, nine commits on `9d54ab71f0`, `504f587694`, `1fd7ca5eff`
 - Upstream base when introduced: `v1.19.6`
 - Last checked against upstream: not checked
 - Upstream: none
@@ -53,6 +53,8 @@ None from a person. [`ses_d63d4bd4cffe1wuhnRs1HsBQAu`](https://portal.vibeterm.m
 | `7135052677`, `ed794d2a3f` | 2026-12-30 | the history keeps what was sent before it was read, and an empty read does not replace the file | `onMount` in `prompt/history.tsx` |
 | `460c119544` | 2026-12-30 | an Enter during a send counts for the text it was pressed on | `enteredMeanwhile` in `component/prompt/index.tsx` |
 | `8e18357204`, `14c5fe791d` | 2026-12-30 | not sent again after a crash or once its screen was left; text that cannot go out is kept | `context/startup-prompt.tsx`, `keepStartupPrompt` and `leaveStartupPrompt` in `routes/session/index.tsx` |
+| `504f587694` | 2026-12-30 | The text goes out with Windows line endings too, and with `--continue` and no session to continue also when the sessions load late | `offer` in `packages/tui/src/routes/home.tsx` |
+| `1fd7ca5eff` | 2027-01-01 | A text put back waits for another key before Enter sends it; the reason a session could not be opened stays readable; no empty session is left behind; the history file is replaced in one step | `heldEnter` and `created` in `packages/tui/src/component/prompt/index.tsx`, `sayStartupUnsent` in `packages/tui/src/routes/session/index.tsx`, `packages/tui/src/prompt/history.tsx` |
 
 ## Verification
 
@@ -61,14 +63,7 @@ See [the session record](../sessions/2026-12-30-start-prompt-goes-out.md).
 ## Timeline
 
 - 2026-12-30 [`ses_d68025cadffeGgP6I9MAZi391s`](../sessions/2026-12-30-start-prompt-goes-out.md) - introduced, with three rounds of an outside review.
-
-## Follow-ups
-
-- `startup-prompt-rest` (`e441ef7f4e`), not landed: Windows line endings, and `--continue` without a session under `OPENCODE_FAST_BOOT`.
-- Write the history to a temporary file and rename it; keep the order of a repeated prompt; no double entry when an append and the rewrite cross.
-- A send refused after its session was created leaves an empty session.
-- A double Enter can send a text that was just put back.
-- Say so when the text went to the home screen but that prompt holds other text.
+- 2027-01-01 [`ses_d68025cadffeGgP6I9MAZi391s`](../sessions/2027-01-01-start-prompt-leftovers.md) - branch `startup-prompt-rest`: what a review of the first version left open.
 
 ## Current maintenance notes
 

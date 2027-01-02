@@ -309,6 +309,7 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Session records
 
+- [2027-01-01 what `--prompt` leaves behind when it is not sent](./sessions/2027-01-01-start-prompt-leftovers.md) - `504f587694`, `1fd7ca5eff`: a text put back is not sent by a stray Enter, and no empty session is left. Not installed yet.
 - [2027-01-02 a tab opened in the background knows that nobody sees it, replayed](./sessions/2027-01-02-unseen-tab-focus.md) - `5b1f7f3f09`: any input or resize ends the assumed state too, and overtakes a late answer. Not installed yet.
 - [2027-01-01 a prompt goes out on the agent and model shown at Enter](./sessions/2027-01-01-enter-keeps-pick.md) - `0e8e987eea`, `377c236d72`: a Tab right behind Enter no longer moves the prompt to the other agent, and a model chosen there is for the next prompt. Not installed yet.
 - [2026-12-31 a tab opened in the background knows that nobody sees it](./sessions/2026-12-31-unseen-tab-focus.md) - the first version and its measurement: 2.0 s of 18.3 s CPU less for a one-minute turn. Not merged.
