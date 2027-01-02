@@ -1,4 +1,5 @@
 import type { TuiPromptOptions, TuiSessionModelDefaultRow, TuiSessionOptionRow, TuiSessionOptions } from "@opencode-ai/plugin/tui"
+import { isRecord } from "../../util/record"
 import { readySubtaskModels, SubtaskModelKey, subtaskModelsChange, subtaskSummary } from "./subtask-models"
 
 // One prompt's own priority, auto-switch and auto-return, in the prompt's advanced options modal. The
@@ -244,4 +245,19 @@ export function advancedRows(input: {
           : { kind: "session", row, title: row.label, footer: row.summary, changed: row.changed }
       }),
   ]
+}
+
+// Vibeterm's own records on the session's row, which change while a turn runs and are no option. A key it adds later
+// counts as one until it is named here: that costs a read too many, never a stale option.
+const NoOption = new Set([
+  "lastExecution", "continuationAuthority", "continuationApplied", "continuationOrder", "continuationCarry",
+  "todoListVersion", "autoSwitchEpisode", "messageAliases", "worktrees",
+  // Its choices come with the auto-switch status. The record itself also changes when a turn moves to another route.
+  "autoSwitch",
+])
+
+/** What a session's row says about its options, to compare: anything else on it may change without a reread. */
+export function savedOptionValues(metadata: Record<string, unknown> | undefined) {
+  const vibeterm = isRecord(metadata?.vibeterm) ? metadata.vibeterm : {}
+  return JSON.stringify(Object.keys(vibeterm).filter((key) => !NoOption.has(key)).toSorted().map((key) => [key, vibeterm[key]]))
 }

@@ -112,6 +112,7 @@ import {
   changedSessionOptions,
   promptOptionsRequest,
   readPromptOptions,
+  savedOptionValues,
   showsOptionsSummary,
   withEngineSessionRows,
 } from "./prompt-options"
@@ -568,12 +569,31 @@ export function Prompt(props: PromptProps) {
   let optionsEpoch = 0
   let optionsReadSource: OptionsTarget["source"]
   let optionsTimer: ReturnType<typeof setTimeout> | undefined
+  // This prompt's own saves under way, by session. A read meanwhile could show what held before the save and drop its answer.
+  const optionSaves = new Map<string, { running: number; held: boolean }>()
   onCleanup(() => {
     optionsEpoch++
     clearTimeout(optionsTimer)
+    optionSaves.clear()
   })
+  /** Holds the session's reads back until the returned function is called; one read then follows for all that waited. */
+  function holdOptionReads(sessionID: string) {
+    const saves = optionSaves.get(sessionID) ?? { running: 0, held: false }
+    saves.running++
+    optionSaves.set(sessionID, saves)
+    return () => {
+      if (--saves.running > 0 || optionSaves.get(sessionID) !== saves) return
+      optionSaves.delete(sessionID)
+      if (saves.held && props.sessionID === sessionID) readSessionOptions()
+    }
+  }
   function readSessionOptions() {
     const target = optionsTarget()
+    const saves = target.scope.sessionID ? optionSaves.get(target.scope.sessionID) : undefined
+    if (saves) {
+      saves.held = true
+      return
+    }
     const epoch = ++optionsEpoch
     if (!target.source) return setOptionsResult(undefined)
     const current = () => target === optionsTarget() && epoch === optionsEpoch
@@ -606,7 +626,36 @@ export function Prompt(props: PromptProps) {
       optionsTimer = setTimeout(readSessionOptions, OPTIONS_READ_DELAY_MS)
     }),
   )
-  createEffect(on(() => autoSwitch.state.status?.revision, () => props.sessionID && readSessionOptions(), { defer: true }))
+  // An open session's options follow what is saved on its row and its auto-switch. Both arrive anew with every model
+  // step, mostly unchanged, and each read starts a worker (0.3 CPU-s, 2026-12-31): so their values are compared.
+  const rowValues = createMemo(() => {
+    const session = props.sessionID ? sync.session.get(props.sessionID) : undefined
+    // A settings rule can match the title and the directory.
+    return session && JSON.stringify([session.title, session.directory, savedOptionValues(session.metadata)])
+  })
+  const switchValues = createMemo<{ sessionID: string; values: string } | undefined>((last) => {
+    const status = autoSwitch.state.status
+    // No answer this time: the last one of this session still holds.
+    if (!status) return last?.sessionID === props.sessionID ? last : undefined
+    // Not the revision: it also rises when a turn moves to another route and back, which changes no choice.
+    const values = [status.ownerEpoch, status.preference, status.enabled, status.returnPreference, status.returnEnabled]
+    return { sessionID: status.sessionID, values: JSON.stringify(values) }
+  })
+  createEffect(
+    on(
+      () => ({ sessionID: props.sessionID, row: rowValues(), auto: switchValues()?.values, busy: status().type !== "idle" }),
+      (now, before) => {
+        // Another session is read for its own sake, above.
+        if (!now.sessionID || now.sessionID !== before?.sessionID) return
+        // One that was not known yet may be newer than the options read without it.
+        const changed = (["row", "auto"] as const).some((key) => now[key] !== undefined && now[key] !== before[key])
+        // Nothing tells of a changed setting, so the end of a turn reads what the comparison cannot see. It is only a
+        // net: with a queued prompt that starts at once it comes a turn later, and one more after an error does no harm.
+        if (changed || (before.busy && !now.busy)) readSessionOptions()
+      },
+    ),
+  )
+  onCleanup(event.on("server.connected", () => props.sessionID && readSessionOptions()))
   const subtaskModels = createSubtaskModels({
     target: optionsTarget,
     // The other catalog says whether anything is picked, and now differs too.
@@ -647,6 +696,7 @@ export function Prompt(props: PromptProps) {
     const write = target.source?.writeModelDefault
     if (!write || target !== optionsTarget()) return false
     const current = () => target === optionsTarget()
+    const release = holdOptionReads(input.sessionID)
     ++modelDefaultsEpoch
     setModelDefaultsReading(false)
     try {
@@ -671,6 +721,8 @@ export function Prompt(props: PromptProps) {
         toast.show({ message: errorMessage(error), variant: "error", duration: 5000 })
       }
       return false
+    } finally {
+      release()
     }
   }
   // The modal's session rows: the host's, completed with this engine's own auto-switch state.
@@ -746,6 +798,7 @@ export function Prompt(props: PromptProps) {
     if (!write) return
     const epoch = ++optionsEpoch
     const current = () => target === optionsTarget() && epoch === optionsEpoch
+    const release = holdOptionReads(sessionID)
     void write({ sessionID, key: row.key, value }).then(
       (catalog) => {
         if (current() && catalog?.sessionID === sessionID) setOptionsResult({ target, catalog })
@@ -753,7 +806,7 @@ export function Prompt(props: PromptProps) {
         if (sessionID === props.sessionID) autoSwitch.refresh()
       },
       (error) => toast.show({ message: refusal(sessionID, error), variant: "error", duration: 5000 }),
-    )
+    ).finally(release)
   }
   function openAdvancedOptions() {
     const target = optionsTarget()
@@ -779,7 +832,7 @@ export function Prompt(props: PromptProps) {
           : undefined}
         modelDefaultsReading={modelDefaultsReading}
         writeSubtaskModels={sessionID && target.source?.writeSubtaskModels
-          ? (choice) => subtaskModels.write(target, sessionID, choice)
+          ? (choice) => subtaskModels.write(target, sessionID, choice).finally(holdOptionReads(sessionID))
           : undefined}
         subtaskModelsReading={subtaskModels.reading}
         nextTurn={
