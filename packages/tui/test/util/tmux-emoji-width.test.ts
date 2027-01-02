@@ -2,7 +2,10 @@ import { afterEach, expect, test } from "bun:test"
 import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
-import { tmuxWidthKeys } from "../../src/util/tmux-emoji-width"
+import * as EmojiWidth from "../../src/util/tmux-emoji-width"
+
+// A loaded machine can take longer to start the script than the TUI waits for tmux.
+const tmuxWidthKeys = (env: NodeJS.ProcessEnv) => EmojiWidth.tmuxWidthKeys(env, 20_000)
 
 const dirs: string[] = []
 afterEach(async () => {
@@ -35,7 +38,7 @@ unix("asks tmux once whether it draws these emoji two columns wide", async () =>
 unix("leaves everything as it is when tmux refuses, is missing or does not answer", async () => {
   expect(await tmuxWidthKeys((await inTmux("echo on; exit 1")).env)).toBeUndefined()
   expect(await tmuxWidthKeys({ ...(await inTmux("echo on")).env, PATH: "/nonexistent" })).toBeUndefined()
-  expect(await tmuxWidthKeys((await inTmux("trap '' TERM; exec sleep 600")).env)).toBeUndefined()
+  expect(await EmojiWidth.tmuxWidthKeys((await inTmux("trap '' TERM; exec sleep 600")).env)).toBeUndefined()
 })
 
 unix("asks the tmux Vibeterm runs on before the first one in PATH", async () => {
