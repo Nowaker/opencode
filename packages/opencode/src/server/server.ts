@@ -5,7 +5,8 @@ import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
 import { ConfigProvider, Context, Effect, Exit, Layer, Scope } from "effect"
 import { HttpRouter, HttpServer } from "effect/unstable/http"
 import { OpenApi } from "effect/unstable/httpapi"
-import { createServer } from "node:http"
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http"
+import type { Duplex } from "node:stream"
 import { MDNS } from "./mdns"
 import { HttpApiApp } from "./routes/instance/httpapi/server"
 import { disposeMiddleware } from "./routes/instance/httpapi/lifecycle"
@@ -229,18 +230,21 @@ function serverLayer(opts: { port: number; hostname: string }) {
 
 /**
  * NodeHttpServer opens the port before the routes are built, and Node never answers a request nobody listens for. Keeps
- * what comes in between for the handler. One whose caller has gone away by then ends by itself.
+ * what comes in between for the handler, unless its caller hangs up: the handler would not hear of that any more.
  */
 function holdEarly(server: ReturnType<typeof createServer>) {
   for (const event of ["request", "upgrade"]) {
-    const early: unknown[][] = []
-    const hold = (...args: unknown[]) => void early.push(args)
+    const early = new Map<ServerResponse | Duplex, unknown[]>()
+    const hold = (request: IncomingMessage, answer: ServerResponse | Duplex, ...rest: unknown[]) => {
+      early.set(answer, [request, answer, ...rest])
+      answer.once("close", () => early.delete(answer))
+    }
     const release = (name: string | symbol) => {
       if (name !== event) return
       server.off("newListener", release)
       server.off(event, hold)
       // Told before the handler is added.
-      queueMicrotask(() => early.forEach((args) => server.emit(event, ...args)))
+      queueMicrotask(() => early.forEach((args, answer) => answer.destroyed || server.emit(event, ...args)))
     }
     server.on(event, hold)
     server.on("newListener", release)
