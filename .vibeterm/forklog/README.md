@@ -306,6 +306,7 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Session records
 
+- [2027-01-01 a prompt goes out on the agent and model shown at Enter](./sessions/2027-01-01-enter-keeps-pick.md) - `0e8e987eea`, `377c236d72`: a Tab right behind Enter no longer moves the prompt to the other agent, and a model chosen there is for the next prompt. Not installed yet.
 - [2026-12-30 a thought without a time](./sessions/2026-12-30-reasoning-without-time.md) - `434ecb9d80`: a null `time` no longer crashes the TUI, a null `end` is no date in 1970. Not installed yet.
 - [2026-12-30 the text given with --prompt goes out once, where it was meant to](./sessions/2026-12-30-start-prompt-goes-out.md) - `8bbd660777` to `ed794d2a3f`: sent as soon as OpenCode takes it and never by itself again, and into the session the TUI was started on. Not installed yet.
 - [2026-12-30 Stop, ESC and compaction joined with the background set, stop by name and the undo](./sessions/2026-12-30-joined-build-merge.md) - `783336cc8b`, `c36b60a823`: one way to cancel for Stop and for a stop by name, and what else the two sides decide together. Not installed yet.
