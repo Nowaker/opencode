@@ -309,6 +309,8 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Session records
 
+- [2027-01-01 what loads late or was sent before is not taken for a pick by hand](./sessions/2027-01-01-first-pick-loaded.md) - `d741ab64ca`: also, a prompt the server refuses gives back that its model was chosen by hand. Not installed yet.
+- [2027-01-01 pop-ups of plugins follow `agent_display`](./sessions/2027-01-01-agent-names-in-pop-ups.md) - `aba2b1165b` to `b6e5fdc8f3`: a toast can say where it names an agent, and two places in `--mini` follow the setting. Not installed yet.
 - [2027-01-02 a tab opened in the background knows that nobody sees it, replayed](./sessions/2027-01-02-unseen-tab-focus.md) - `5b1f7f3f09`: any input or resize ends the assumed state too, and overtakes a late answer. Not installed yet.
 - [2027-01-01 a prompt goes out on the agent and model shown at Enter](./sessions/2027-01-01-enter-keeps-pick.md) - `0e8e987eea`, `377c236d72`: a Tab right behind Enter no longer moves the prompt to the other agent, and a model chosen there is for the next prompt. Not installed yet.
 - [2026-12-31 a tab opened in the background knows that nobody sees it](./sessions/2026-12-31-unseen-tab-focus.md) - the first version and its measurement: 2.0 s of 18.3 s CPU less for a one-minute turn. Not merged.

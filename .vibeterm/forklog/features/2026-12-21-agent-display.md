@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `agent-display`, `agent-display-followups`
 - First local commit: `ddbb8a4924`
-- Current local commit(s): `ddbb8a4924`, `35a08b1968`, `07df639a15`, `3fb211c10e`, `9223dfc107`, `d9702fb0c7`, `6aad10fa59`, `1ca386a953`, `485486aa8e`
+- Current local commit(s): `ddbb8a4924`, `35a08b1968`, `07df639a15`, `3fb211c10e`, `9223dfc107`, `d9702fb0c7`, `6aad10fa59`, `1ca386a953`, `485486aa8e`, `aba2b1165b`, `c1d929d13a`, `b6e5fdc8f3`
 - Upstream base when introduced: `f5019b302d` (upstream `v1`)
 - Last checked against upstream: `f5019b302d`
 - Upstream: none. v1 TUI only.
@@ -49,6 +49,8 @@ Damian, relayed by coordinator [`ses_d696c6f99ffegsLItLaj4RfyVS`](https://portal
 | `6aad10fa59` | 2026-12-22 | Test: the instant-screen config test no longer depends on the user's own tui.json | `test/instant/config.test.ts` |
 | `1ca386a953` | 2026-12-22 | The `Advanced: next turn` summary and the auto-switch route line follow `notices` | `changedNextTurn` call in `component/prompt/index.tsx`; `routeLabel`, `departure` in `auto-switch.ts` |
 | `485486aa8e` | 2026-12-22 | Agents are matched by exact name; `--mini` task cards, permission titles and the open subagent's header follow `notices` | `shortenAgentName`; `createAgentLabel` in `cli/cmd/run/agent-label.ts`, `ToolFrame.agentLabel` |
+| `aba2b1165b` | 2026-12-22 | A plugin can send a toast's message in pieces (`parts`) that say where it names an agent, and `notices` applies to them. `message` stays complete | `ToastPart` in `packages/schema/src/tui-event.ts`, `AgentDisplay.text`, the `tui.toast.show` handler in `packages/tui/src/app.tsx` |
+| `c1d929d13a`, `b6e5fdc8f3` | 2027-01-01 | `--mini`: a subagent known only by its permission or question is shown without `(@agent subagent)`, and shortened names are full until the agents have loaded | `ensureBlockerTab` in `cli/cmd/run/subagent-data.ts`, `createAgentLabel` |
 
 ## Verification
 
@@ -68,6 +70,7 @@ Damian, relayed by coordinator [`ses_d696c6f99ffegsLItLaj4RfyVS`](https://portal
 - 2026-12-22 [`ses_d63d4bd4cffe1wuhnRs1HsBQAu`](https://portal.vibeterm.mini.ts.nowaker.net/session/ses_d63d4bd4cffe1wuhnRs1HsBQAu) - landed on `645182ea77`: typecheck clean in `tui`, `opencode` and `plugin`; the seven test files it touches 71 pass, automatic-input-view with message-actions 17 pass, 0 fail.
 - 2026-12-22 [`ses_d68025cadffeGgP6I9MAZi391s`](../sessions/2026-12-22-agent-display-followups.md) - follow-ups from the landing review.
 - 2026-12-22 [`ses_d63d4bd4cffe1wuhnRs1HsBQAu`](https://portal.vibeterm.mini.ts.nowaker.net/session/ses_d63d4bd4cffe1wuhnRs1HsBQAu) - `53187a123e`, docs only: `tui.mdx` and a code comment no longer promise that two agents never look alike. Names that differ only in letter case still draw the same.
+- 2027-01-01 [`ses_d68025cadffeGgP6I9MAZi391s`](../sessions/2027-01-01-agent-names-in-pop-ups.md) - pop-ups of plugins, and two places in `--mini`.
 
 ## Current maintenance notes
 
