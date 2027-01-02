@@ -208,8 +208,9 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       }
       yield* requireSession(ctx.params.sessionID)
       if (ctx.query.limit === undefined || ctx.query.limit === 0) {
-        return (yield* SessionError.mapStorageNotFound(session.messages({ sessionID: ctx.params.sessionID })))
-          .map(projectHistory)
+        return (yield* SessionError.mapStorageNotFound(
+          session.messages({ sessionID: ctx.params.sessionID, parts: ctx.query.parts }),
+        )).map(projectHistory)
       }
 
       const page = yield* SessionError.mapStorageNotFound(
@@ -219,6 +220,7 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
           before: ctx.query.before,
           after: ctx.query.after,
           order: ctx.query.order,
+          parts: ctx.query.parts,
         }),
       )
       const total = yield* MessageV2.total(ctx.params.sessionID)

@@ -472,6 +472,7 @@ function hydrate(
   includeDiffBodies = false,
   cost?: ReadCost,
   admission: Admission = "evict",
+  parts = true,
 ) {
   const partByMessage = new Map<string, Part[]>()
   return Effect.gen(function* () {
@@ -505,7 +506,7 @@ function hydrate(
       for (const row of keys) if ("data" in row) (cost.read++, (cost.readBytes += row.dataBytes ?? 0))
       for (const row of fetched) (cost.read++, (cost.readBytes += row.dataBytes))
     }
-    if (ids.length > 0) {
+    if (parts && ids.length > 0) {
       const partKeys = yield* db
         .select(partKeyColumns)
         .from(PartTable)
@@ -1045,6 +1046,7 @@ export const page = Effect.fn("MessageV2.page")(function* (input: {
   after?: string
   order?: "asc" | "desc"
   includeDiffBodies?: boolean
+  parts?: boolean
 }) {
   const { db } = yield* Database.Service
   const ascending = input.after !== undefined || input.order === "asc"
@@ -1076,7 +1078,7 @@ export const page = Effect.fn("MessageV2.page")(function* (input: {
   const more = rows.length > input.limit
   const slice = more ? rows.slice(0, input.limit) : rows
   const cost = readCost()
-  const items = yield* hydrate(db, slice, input.includeDiffBodies, cost, anchor ? "fill" : "evict")
+  const items = yield* hydrate(db, slice, input.includeDiffBodies, cost, anchor ? "fill" : "evict", input.parts)
   Busy.describe(yield* Busy.Current, describeRead(cost))
   if (!ascending) items.reverse()
   const tail = slice.at(-1)

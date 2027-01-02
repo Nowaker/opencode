@@ -128,6 +128,36 @@ describe("session messages endpoint", () => {
   )
 
   it.instance(
+    "omits parts without changing message info or dropping the switch from the next link",
+    withoutWatcher(
+      Effect.gen(function* () {
+        const session = yield* sessionScoped
+        const ids = yield* fill(session.id, 5)
+        const path = `/session/${session.id}/message`
+        const ordinary = yield* json<SessionV1.WithParts[]>(yield* request(path))
+        const expected = ordinary.map(({ info }) => ({ info, parts: [] }))
+
+        const all = yield* request(`${path}?parts=false`)
+        expect(all.status).toBe(200)
+        expect(yield* json<SessionV1.WithParts[]>(all)).toEqual(expected)
+
+        const first = yield* request(`${path}?limit=2&parts=false`)
+        expect(first.status).toBe(200)
+        expect(first.headers["x-total-count"]).toBe(String(ids.length))
+        expect(yield* json<SessionV1.WithParts[]>(first)).toEqual(expected.slice(-2))
+        const next = first.headers["link"]?.match(/<([^>]+)>/)?.[1]
+        if (!next) throw new Error("expected a next page link")
+        const url = new URL(next)
+        expect(url.searchParams.get("parts")).toBe("false")
+        const second = yield* request(`${url.pathname}${url.search}`)
+        expect(second.status).toBe(200)
+        expect(yield* json<SessionV1.WithParts[]>(second)).toEqual(expected.slice(-4, -2))
+      }),
+    ),
+    { git: true },
+  )
+
+  it.instance(
     "pages forward from the oldest message and reports the total",
     withoutWatcher(
       Effect.gen(function* () {

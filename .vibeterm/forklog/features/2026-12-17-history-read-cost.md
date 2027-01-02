@@ -51,12 +51,14 @@ Damian, relayed verbatim by coordinator [`ses_d797831efffeXjbIxgnRvQ39Nn`](https
 | `3cf06f1f4a` | 2026-12-22 | An older page evicts parts nobody has read for five minutes, so a cache full of idle sessions' parts no longer refuses every other session's older pages; a hit also needs the stored size to match; removed parts are forgotten after the removal commits | `evictIdle`, `hit`, `forgetWhere` and the `now` parameter in `createPartCache`; `forgetMessageParts`/`forgetSessionParts` in `message-v2.ts`; `removeSessions`, `removeMessage`, `removePart` in `session.ts` |
 | `9216332ed5` | 2026-12-24 | A part invalidated while a read is in progress is not cached from that read | `Reading`, `begin`/`end`, `forgetSessions` (was `forgetWhere`) in `createPartCache`; `readParts` in `message-v2.ts` |
 | branch `part-cache-carried` | 2026-12-30 | The commits from `98bc9325be` on, carried onto `9d54ab71f0`. `getUserText`, which came with `68ab7d90ce`, takes part too | `getUserText` in `message-v2.ts` |
+| branch `history-without-parts` | 2027-01-02 | `GET /session/:id/message?parts=false` returns the usual message info and page cursors with empty parts arrays, without querying the part table. The default remains unchanged. | `MessagesQuery`, `SessionHttpApi.messages`, `MessageV2.page`, `hydrate` |
 
 ## Verification
 
 - `bun test test/session/history-read-bound.test.ts` - unchanged `packages/opencode/src`: 0 pass, 4 fail (revert cleanup `Received: 60` page statements; the summary filter hit `malformed JSON` in earlier rows); with the fix: 4 pass.
 - Real copy of `ses_db3847fb5ffejnoEK26vSvBe4c` (rows copied read-only from the mini's `opencode.db` into a scratch database): see the [session record](../sessions/2026-12-17-history-read-cost.md#measurements).
 - `bun typecheck` in `packages/opencode` and `packages/core` - clean.
+- Jan 2: the history-read and HTTP tests passed (14 tests). On an indexed, read-only copy of one 2,263-message session, traversing the same 19 HTTP pages returned 43,970,523 vs. 1,947,857 bytes (parts vs. no parts). First-process traversal: 688 vs. 224 ms; repeat: 434 vs. 54 ms. The metadata-only path issued zero part-table statements. The largest raw info field was `summary.diffs` (41,756,324 bytes in the copy); the existing projection strips those diff bodies from the HTTP response.
 
 ## Timeline
 
