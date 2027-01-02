@@ -190,6 +190,7 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
   const global = yield* Global.Service
   const exit = { epilogue: undefined as string | undefined, reason: undefined as unknown }
   let promptsStored: Promise<void> | undefined
+  const pluginHost = endedOncePerStart(input.pluginHost)
   const result = yield* Effect.scoped(
     Effect.gen(function* () {
       const rendererStarted = input.startupProgress?.start("Initialize terminal renderer")
@@ -284,7 +285,7 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
       yield* Effect.addFinalizer(() =>
         Effect.promise(async () => {
           try {
-            await input.pluginHost.dispose()
+            await pluginHost.dispose()
           } catch (error) {
             console.error("Failed to dispose TUI plugins", error)
           }
@@ -391,7 +392,7 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
                                                                           <App
                                                                             instant={instant}
                                                                             onSnapshot={input.onSnapshot}
-                                                                            pluginHost={input.pluginHost}
+                                                                            pluginHost={pluginHost}
                                                                           />
                                                                         </UpdateNotificationProvider>
                                                                       </LocationProvider>
@@ -445,6 +446,19 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
     }
   })
 })
+
+// The plugins end with the screens they were started on, when those crash or when the TUI exits, whichever is first.
+function endedOncePerStart(host: TuiPluginHost): TuiPluginHost {
+  let ended: Promise<void> | undefined
+  return {
+    start(input) {
+      ended = undefined
+      return host.start(input)
+    },
+    // Also for a host that never started: a start that failed leaves it to end.
+    dispose: () => (ended ??= host.dispose()),
+  }
+}
 
 // A tab that was closed has no terminal left for its last words. Without a listener Bun reports the failed write as an
 // unhandled rejection, one for every closed tab.
@@ -562,6 +576,10 @@ function App(props: { instant: Accessor<boolean>; onSnapshot?: () => Promise<str
       progress.close()
     })
   }
+  // Restart on the crash screen mounts a new App: its plugins start on the new screens' API, never on the one that is gone.
+  onCleanup(() => {
+    props.pluginHost.dispose().catch((error) => console.error("Failed to dispose TUI plugins", error))
+  })
   const pluginsStarted = progress?.start("Initialize terminal plugins")
   props.pluginHost
     .start({

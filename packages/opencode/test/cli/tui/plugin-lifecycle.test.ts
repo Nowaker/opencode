@@ -400,3 +400,110 @@ test("a questions source is removed when its plugin is disposed", async () => {
     restore()
   }
 })
+
+test.each([
+  {
+    name: "is removed although a cleanup of the plugin hangs",
+    tui: `api.questions.register({ watch: () => () => {} })
+    api.lifecycle.onDispose(() => new Promise(() => {}))`,
+  },
+  {
+    name: "is removed although it was registered only after the plugin had ended",
+    tui: `api.lifecycle.signal.addEventListener("abort", () => setTimeout(() => {
+      api.questions.register({ watch: () => () => {} })
+      ended.resolve()
+    }))`,
+  },
+])("what a plugin registered $name", async ({ tui }) => {
+  const ended = Promise.withResolvers<void>()
+  const key = `lifecycle_${crypto.randomUUID()}`
+  Reflect.set(globalThis, key, ended)
+  await using tmp = await tmpdir({
+    init: async (dir) => {
+      const file = path.join(dir, "plugin.ts")
+      await Bun.write(
+        file,
+        `const ended = globalThis[${JSON.stringify(key)}]
+export default {
+  id: "demo.leftovers",
+  tui: async (api) => {
+    ${tui}
+  },
+}
+`,
+      )
+      return { spec: pathToFileURL(file).href }
+    },
+  })
+  const { config, restore } = mockTuiRuntime(tmp.path, [tmp.extra.spec])
+  const count = { registered: 0, removed: 0 }
+  const api = {
+    ...createTuiPluginApi(),
+    questions: {
+      register: () => {
+        count.registered++
+        return () => void count.removed++
+      },
+    },
+  }
+  try {
+    await TuiPluginRuntime.init({ api, config, disposeTimeoutMs: 25 })
+    await TuiPluginRuntime.dispose()
+    if (tui.includes("ended")) await ended.promise
+    expect(count).toEqual({ registered: 1, removed: 1 })
+  } finally {
+    Reflect.deleteProperty(globalThis, key)
+    await TuiPluginRuntime.dispose()
+    restore()
+  }
+})
+
+test("a sound pack registered only after the plugin had ended does not replace the one of a new start", async () => {
+  const ended = Promise.withResolvers<void>()
+  const key = `lifecycle_${crypto.randomUUID()}`
+  Reflect.set(globalThis, key, ended)
+  await using tmp = await tmpdir({
+    init: async (dir) => {
+      const file = path.join(dir, "plugin.ts")
+      await Bun.write(
+        file,
+        `const ended = globalThis[${JSON.stringify(key)}]
+export default {
+  id: "demo.sounds",
+  tui: async (api) => {
+    const register = (name) => api.attention.soundboard.registerPack({ id: "demo.pack", name, sounds: {} })
+    register("while it ran")
+    api.lifecycle.signal.addEventListener("abort", () => setTimeout(() => {
+      register("after its end")
+      ended.resolve()
+    }))
+  },
+}
+`,
+      )
+      return { spec: pathToFileURL(file).href }
+    },
+  })
+  const { config, restore } = mockTuiRuntime(tmp.path, [tmp.extra.spec])
+  const registered: (string | undefined)[] = []
+  const api = createTuiPluginApi({
+    attention: {
+      soundboard: {
+        registerPack: (pack) => {
+          registered.push(pack.name)
+          return () => {}
+        },
+      },
+    },
+  })
+  try {
+    await TuiPluginRuntime.init({ api, config })
+    await TuiPluginRuntime.dispose()
+    await ended.promise
+    expect(registered).toEqual(["while it ran"])
+  } finally {
+    Reflect.deleteProperty(globalThis, key)
+    await TuiPluginRuntime.dispose()
+    restore()
+  }
+})

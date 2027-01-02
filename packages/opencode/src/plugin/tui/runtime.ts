@@ -170,6 +170,8 @@ function createScopedAttention(
     },
     soundboard: {
       registerPack(pack) {
+        // It would replace the pack of the same id that a new start of the plugin has registered by now.
+        if (scope.lifecycle.signal.aborted) return () => {}
         return scope.track(
           attention.soundboard.registerPack({
             ...pack,
@@ -387,13 +389,14 @@ async function syncPluginThemes(plugin: PluginEntry) {
 
 function createPluginScope(load: PluginLoad, id: string, disposeTimeoutMs: number) {
   const ctrl = new AbortController()
-  let list: { key: symbol; fn: TuiDispose }[] = []
+  // `host`: takes back what the plugin registered with OpenCode, at once and without the plugin's help.
+  let list: { key: symbol; fn: TuiDispose; host?: true }[] = []
   let done = false
 
-  const onDispose = (fn: TuiDispose) => {
+  const add = (fn: TuiDispose, host?: true) => {
     if (done) return () => {}
     const key = Symbol()
-    list.push({ key, fn })
+    list.push({ key, fn, host })
     let drop = false
     return () => {
       if (drop) return
@@ -404,6 +407,11 @@ function createPluginScope(load: PluginLoad, id: string, disposeTimeoutMs: numbe
 
   const track = (fn: (() => void) | undefined) => {
     if (!fn) return () => {}
+    // Registered by something that went on after the plugin had ended: nothing would ever remove it.
+    if (done) {
+      fn()
+      return () => {}
+    }
     let drop = false
     let off = () => {}
     const wrapped = () => {
@@ -412,14 +420,14 @@ function createPluginScope(load: PluginLoad, id: string, disposeTimeoutMs: numbe
       off()
       fn()
     }
-    off = onDispose(wrapped)
+    off = add(wrapped, true)
     return wrapped
   }
 
   const lifecycle: TuiPluginApi["lifecycle"] = {
     retire: () => ({ status: "stale" }),
     signal: ctrl.signal,
-    onDispose,
+    onDispose: (fn) => add(fn),
   }
 
   const dispose = async () => {
@@ -429,26 +437,17 @@ function createPluginScope(load: PluginLoad, id: string, disposeTimeoutMs: numbe
     const queue = [...list].reverse()
     list = []
     const until = Date.now() + disposeTimeoutMs
+    let late = false
     for (const item of queue) {
-      const left = until - Date.now()
-      if (left <= 0) {
-        fail("timed out cleaning up tui plugin", {
-          path: load.spec,
-          id,
-          timeout: disposeTimeoutMs,
-        })
-        break
-      }
-
-      const out = await runCleanup(item.fn, left)
+      // Out of time, the plugin's own cleanups are left out. What it registered still goes, or a plugin started again
+      // on new screens would find its own old names taken.
+      if (late && !item.host) continue
+      const out = await runCleanup(item.fn, late ? disposeTimeoutMs : Math.max(0, until - Date.now()))
       if (out.type === "ok") continue
       if (out.type === "timeout") {
-        fail("timed out cleaning up tui plugin", {
-          path: load.spec,
-          id,
-          timeout: disposeTimeoutMs,
-        })
-        break
+        if (!late) fail("timed out cleaning up tui plugin", { path: load.spec, id, timeout: disposeTimeoutMs })
+        late = true
+        continue
       }
 
       if (out.type === "error") {
@@ -1054,7 +1053,9 @@ export async function init(input: {
   }
 
   dir = cwd
-  loaded = load({ ...input, runtime: input.runtime ?? createPluginRuntime() })
+  const next = { ...input, runtime: input.runtime ?? createPluginRuntime() }
+  // Started again on new screens after a crash: the plugins of the old ones end first.
+  loaded = ending ? ending.then(() => load(next)) : load(next)
   return loaded
 }
 
@@ -1079,11 +1080,23 @@ export async function installPlugin(spec: string, options?: { global?: boolean }
   return installPluginBySpec(runtime, spec, options?.global)
 }
 
-export async function dispose() {
-  const task = loaded
+// Ended with the screens a crash took, or when the TUI exits. A start from then on waits for it, and so does another end.
+let ending: Promise<void> | undefined
+
+export function dispose() {
+  const started = loaded
+  if (!started) return ending ?? Promise.resolve()
   loaded = undefined
   dir = ""
-  if (task) await task.catch((error) => fail("failed to finish loading tui plugins during disposal", { error }))
+  const task = (ending ?? Promise.resolve()).then(() => end(started)).finally(() => {
+    if (ending === task) ending = undefined
+  })
+  ending = task
+  return task
+}
+
+async function end(started: Promise<void>) {
+  await started.catch((error) => fail("failed to finish loading tui plugins during disposal", { error }))
   const state = runtime
   runtime = undefined
   if (!state) return
