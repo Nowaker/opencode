@@ -8,7 +8,6 @@ type History = {
   checking: boolean
   // A sweep was asked for while a status check ran: sweep once more when it ends.
   again: boolean
-  widened: boolean
   revision: number
   moved: number
   // Where this session's last event came from: the route for a session the store does not list yet.
@@ -43,7 +42,7 @@ export function createHistoryResidency(input: {
   function entry(id: string): History {
     const existing = histories.get(id)
     if (existing) return existing
-    const next: History = { buckets: new Set(), holds: 0, queued: false, checking: false, again: false, widened: false, revision: 0, moved: 0, seen: undefined }
+    const next: History = { buckets: new Set(), holds: 0, queued: false, checking: false, again: false, revision: 0, moved: 0, seen: undefined }
     histories.set(id, next)
     return next
   }
@@ -111,7 +110,6 @@ export function createHistoryResidency(input: {
 
   return {
     entry,
-    widened: (id: string) => histories.get(id)?.widened === true,
     current: (id: string, history: History) => histories.get(id) === history,
     held: () => [...histories].filter(([, history]) => history.holds > 0).map(([id]) => id),
     hold(id: string) {

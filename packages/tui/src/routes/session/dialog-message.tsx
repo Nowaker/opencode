@@ -13,6 +13,8 @@ import { shownOpenQuestions } from "../../util/open-questions"
 import { errorMessage } from "../../util/error"
 import type { DialogContext } from "../../ui/dialog"
 import { messagePrompt, revertChoices, revertSession } from "./revert"
+import { queueRevert } from "./revert-queue"
+import type { RevertComposer } from "./revert-composer"
 import { compactSides, requireMessageCut } from "./compact-cut"
 import {
   messageProvenance,
@@ -29,7 +31,7 @@ export function DialogMessage(props: {
   sessionID: string
   queued?: boolean
   sendable?: boolean
-  setPrompt?: (prompt: PromptInfo) => void
+  revertComposer: RevertComposer
   restorePrompt?: (prompt: PromptInfo) => void
 }) {
   const sync = useSync()
@@ -49,25 +51,26 @@ export function DialogMessage(props: {
     onSelect: (dialog: DialogContext) => {
       const msg = message()
       if (!msg) return
-      if (msg.role === "assistant") {
-        void revertSession({
+      const sessionID = props.sessionID
+      const press = msg.role === "user" ? props.revertComposer.press() : undefined
+      void queueRevert({ sync, toast, sessionID }, async (lifetime) => {
+        const current = sync.data.message[sessionID]?.find((item) => item.id === msg.id)
+        if (!current) {
+          toast.show({ variant: "warning", message: "Cannot revert: the message is missing." })
+          return false
+        }
+        return revertSession({
           sync,
           sdk,
           toast,
-          sessionID: props.sessionID,
+          sessionID,
+          lifetime,
           messageID: msg.id,
           files: choice.files,
-          exact: true,
+          exact: current.role === "assistant",
+          confirmed: () => { if (current.role === "user") press?.undone(current) },
         })
-        dialog.clear()
-        return
-      }
-      const draft = messagePrompt(sync.data.part[msg.id] ?? [])
-      const busy = (sync.data.session_status?.[props.sessionID]?.type ?? "idle") !== "idle"
-      const done = revertSession({ sync, sdk, toast, sessionID: props.sessionID, messageID: msg.id, files: choice.files })
-      // A running turn makes the server refuse the revert, so the prompt only comes back once it went through.
-      if (busy) void done.then((reverted) => reverted && props.setPrompt?.(draft))
-      if (!busy) props.setPrompt?.(draft)
+      }).finally(() => press?.release())
       dialog.clear()
     },
   }))

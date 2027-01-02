@@ -8,12 +8,12 @@ import { freePlaceholder, placePart, stripPromptPartIDs } from "../../prompt/par
 import { errorMessage } from "../../util/error"
 import { requireMessageCut } from "./compact-cut"
 import { AutomaticInput } from "./automatic-input"
+import type { RevertLifetime } from "./revert-queue"
 import { produce, unwrap } from "solid-js/store"
 
 type Sync = ReturnType<typeof useSync>
 type SDK = ReturnType<typeof useSDK>
 type Toast = ReturnType<typeof useToast>
-const pendingReverts = new WeakMap<Sync, Map<string, Promise<boolean>>>()
 
 /** The two revert actions, the configured default first. */
 export function revertChoices(filesByDefault: boolean) {
@@ -84,6 +84,8 @@ export function holdsPrompt(parts: readonly Part[]) {
 /**
  * Reverts a session to `messageID`. The transcript shows the revert at once, without waiting for the server,
  * whose `session.updated` then replaces it with the stored state; a failed request puts the old state back.
+ * The result says whether the request went through. `confirmed` is called only when the session the server answered with
+ * has the message reverted, as it can also answer with one it changed nothing in.
  */
 export function revertSession(input: {
   sync: Sync
@@ -93,62 +95,96 @@ export function revertSession(input: {
   messageID: string
   files: boolean
   exact?: boolean
+  confirmed?: () => void
+  lifetime?: RevertLifetime
 }) {
-  const rollback = showRevert(input.sync, input.sessionID, { messageID: input.messageID })
-  const request = () =>
-    input.sdk.client.session.revert({
+  const kept = input.sync.data.session.find((session) => session.id === input.sessionID)?.revert?.kept
+  const wasKept = kept?.includes(input.messageID)
+  const reverted = (revert: Session["revert"]) =>
+    revert?.messageID === input.messageID || (wasKept && revert && !revert.kept?.includes(input.messageID))
+  const update = showRevert(input.sync, input.sessionID, { messageID: input.messageID })
+  const request = async () => {
+    if (input.exact) {
+      const check = requireMessageCut(input.sdk.client)
+      await (input.lifetime?.wait(check) ?? check)
+    }
+    const pending = input.sdk.client.session.revert({
       sessionID: input.sessionID,
       messageID: input.messageID,
       files: input.files,
       ...(input.exact ? { exact: true } : {}),
     })
-  return trackRevert(
-    input.sync,
-    input.sessionID,
-    settle(
-      input.exact ? requireMessageCut(input.sdk.client).then(request) : request(),
-      rollback,
-      input.toast,
-      "Failed to revert",
-    ),
+    const result = await (input.lifetime?.wait(pending) ?? pending)
+    if (result.data?.id && result.data.id !== input.sessionID) return { error: "The undo response named another session." }
+    if (result.data && !result.error && update(result.data) && reverted(result.data.revert)) {
+      input.confirmed?.()
+    }
+    return result
+  }
+  return settle(
+    request(),
+    update,
+    input.toast,
+    "Failed to revert",
+    input.lifetime,
   )
 }
 
-/** Restores every reverted message, showing it at once like `revertSession`. */
-export function unrevertSession(input: { sync: Sync; sdk: SDK; toast: Toast; sessionID: string }) {
-  const rollback = showRevert(input.sync, input.sessionID, undefined)
-  return trackRevert(
-    input.sync,
-    input.sessionID,
-    settle(input.sdk.client.session.unrevert({ sessionID: input.sessionID }), rollback, input.toast, "Failed to redo"),
-  )
+/**
+ * Restores every reverted message, showing it at once like `revertSession`. `confirmed` is not called when the server
+ * answers with a session that is still reverted, as it does when it could not put the files back.
+ */
+export function unrevertSession(input: {
+  sync: Sync
+  sdk: SDK
+  toast: Toast
+  sessionID: string
+  confirmed?: () => void
+  lifetime?: RevertLifetime
+}) {
+  const update = showRevert(input.sync, input.sessionID, undefined)
+  const request = async () => {
+    const pending = input.sdk.client.session.unrevert({ sessionID: input.sessionID })
+    const result = await (input.lifetime?.wait(pending) ?? pending)
+    if (result.data?.id && result.data.id !== input.sessionID) return { error: "The redo response named another session." }
+    if (result.data && !result.error && update(result.data) && !result.data.revert) {
+      input.confirmed?.()
+    }
+    return result
+  }
+  return settle(request(), update, input.toast, "Failed to redo", input.lifetime)
 }
 
-export async function applyRevertSession(input: { sync: Sync; sdk: SDK; toast: Toast; sessionID: string }) {
-  const staged = pendingReverts.get(input.sync)?.get(input.sessionID)
-  if (staged && !(await staged)) return false
+/**
+ * Makes the pending revert permanent. The transcript follows only the server's events. `confirmed` is called before the
+ * result is known, and only when the server answered that nothing in this session is reverted any more.
+ */
+export async function applyRevertSession(input: {
+  sync: Sync
+  sdk: SDK
+  toast: Toast
+  sessionID: string
+  confirmed: () => void
+  lifetime?: RevertLifetime
+}) {
   if (!input.sync.data.session.find((session) => session.id === input.sessionID)?.revert) return false
   if ((input.sync.data.session_status[input.sessionID]?.type ?? "idle") !== "idle") {
     input.toast.show({ variant: "error", message: "Cannot apply revert while the session is busy" })
     return false
   }
+  const request = async () => {
+    const pending = input.sdk.client.session.applyRevert({ sessionID: input.sessionID })
+    const result = await (input.lifetime?.wait(pending) ?? pending)
+    if (result.data?.id === input.sessionID && !result.data.revert) input.confirmed()
+    return result
+  }
   return settle(
-    input.sdk.client.session.applyRevert({ sessionID: input.sessionID }),
+    request(),
     () => {},
     input.toast,
     "Failed to apply revert",
+    input.lifetime,
   )
-}
-
-function trackRevert(sync: Sync, sessionID: string, request: Promise<boolean>) {
-  const requests = pendingReverts.get(sync) ?? new Map<string, Promise<boolean>>()
-  pendingReverts.set(sync, requests)
-  const result = request.finally(() => {
-    if (requests.get(sessionID) === result) requests.delete(sessionID)
-    if (requests.size === 0) pendingReverts.delete(sync)
-  })
-  requests.set(sessionID, result)
-  return result
 }
 
 function showRevert(sync: Sync, sessionID: string, revert: Session["revert"]) {
@@ -164,7 +200,7 @@ function showRevert(sync: Sync, sessionID: string, revert: Session["revert"]) {
     previous && at >= 0
       ? { ...previous, kept: previous.kept?.slice(0, at) }
       : revert && { ...revert, kept: previous?.kept }
-  const shown = next?.messageID
+  const updated = sync.data.session[index].time.updated
   const assign = (at: number, value: Session["revert"]) =>
     sync.set(
       "session",
@@ -174,10 +210,21 @@ function showRevert(sync: Sync, sessionID: string, revert: Session["revert"]) {
       }),
     )
   assign(index, next)
-  return () => {
+  const shown = sync.data.session[index].revert
+  const shownState = JSON.stringify(shown)
+  return (confirmed?: Session) => {
+    if (confirmed && confirmed.id !== sessionID) return false
     const at = find()
-    if (at === -1 || sync.data.session[at].revert?.messageID !== shown) return
-    assign(at, previous)
+    if (at === -1) return false
+    const current = sync.data.session[at]
+    if (current.revert !== shown || current.time.updated !== updated || JSON.stringify(current.revert) !== shownState) {
+      const live = unwrap(current.revert)
+      if (!confirmed) return false
+      if (Bun.deepEquals(live, confirmed.revert)) return true
+      if (confirmed.time.updated <= current.time.updated || !Bun.deepEquals(live, previous)) return false
+    }
+    assign(at, confirmed ? confirmed.revert : previous)
+    return true
   }
 }
 
@@ -186,10 +233,14 @@ async function settle(
   rollback: () => void,
   toast: Toast,
   fallback: string,
+  lifetime?: RevertLifetime,
 ) {
   const failure = await request.then(
     (result) => result.error,
-    (error: unknown) => error ?? fallback,
+    (error: unknown) => {
+      if (lifetime && !lifetime.active()) throw error
+      return error ?? fallback
+    },
   )
   if (failure === undefined) return true
   rollback()
@@ -198,6 +249,7 @@ async function settle(
 }
 
 function failureMessage(failure: unknown, fallback: string) {
+  if (typeof failure === "string") return failure
   if (failure && typeof failure === "object" && "message" in failure && typeof failure.message === "string")
     return failure.message
   if (failure instanceof Error) return errorMessage(failure)

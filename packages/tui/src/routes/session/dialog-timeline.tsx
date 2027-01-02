@@ -6,14 +6,14 @@ import { Locale } from "../../util/locale"
 import { useTuiConfig } from "../../config"
 import { DialogMessage } from "./dialog-message"
 import { useDialog } from "../../ui/dialog"
-import type { PromptInfo } from "../../component/prompt/history"
+import type { RevertComposer } from "./revert-composer"
 import { resubmissionDetails } from "./resubmitted-message"
 
 export function DialogTimeline(props: {
   sessionID: string
   onMove: (messageID: string) => void
   onOriginal: (messageID: string) => void
-  setPrompt?: (prompt: PromptInfo) => void
+  revertComposer: RevertComposer
 }) {
   const sync = useSync()
   createComputed(on(() => props.sessionID, (id) => onCleanup(sync.session.hold(id))))
@@ -52,7 +52,7 @@ export function DialogTimeline(props: {
         footer: Locale.time(message.time.created, tuiConfig.datetime_format),
         onSelect: (dialog) => {
           dialog.replace(() => (
-            <DialogMessage messageID={message.id} sessionID={props.sessionID} setPrompt={props.setPrompt} />
+            <DialogMessage messageID={message.id} sessionID={props.sessionID} revertComposer={props.revertComposer} />
           ))
         },
       })

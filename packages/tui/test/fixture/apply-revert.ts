@@ -250,7 +250,14 @@ export async function withApp(
       run({
         url: "http://test",
         directory,
-        config: createTuiResolvedConfig({ plugin_enabled: {}, ...options.config }),
+        config: createTuiResolvedConfig({
+          plugin_enabled: {},
+          ...options.config,
+          transcript: {
+            bound_offscreen_history: process.env.OPENCODE_TEST_BOUND_OFFSCREEN_HISTORY === "1",
+            ...options.config?.transcript,
+          },
+        }),
         fetch,
         events: events.source,
         approvedAction: options.approvedAction,
@@ -432,10 +439,10 @@ function createRig(input: {
       const snapshot = input.api.prompt.snapshot()
       return { sha256: snapshot.sha256, partsSha256: snapshot.partsSha256, input: input.api.prompt.read().input }
     },
-    setDraft(text: string) {
+    setDraft(text: string, promptParts?: ReturnType<TuiPluginApi["prompt"]["read"]>["parts"]) {
       const snapshot = input.api.prompt.snapshot()
       const guard = { generation: snapshot.generation, sha256: snapshot.sha256, partsSha256: snapshot.partsSha256 }
-      expect(input.api.prompt.replace({ ...guard, correlationId: "apply-revert", text }).status).toBe("accepted")
+      expect(input.api.prompt.replace({ ...guard, correlationId: crypto.randomUUID(), text, promptParts }).status).toBe("accepted")
     },
     // Assistant text renders after the rest, moving what is below it, so the layout is final only once it shows.
     ready: (text: string) =>

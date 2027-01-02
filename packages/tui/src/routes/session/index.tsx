@@ -89,7 +89,10 @@ import { useDialog } from "../../ui/dialog"
 import { DialogAlert } from "../../ui/dialog-alert"
 import { TodoItem, todoMark } from "../../component/todo-item"
 import { DialogMessage } from "./dialog-message"
-import { applyRevertSession, messagePrompt, revertSession, unrevertSession } from "./revert"
+import { applyRevertSession, revertSession, unrevertSession } from "./revert"
+import { queueRevert, revertQueued, revertRecovering } from "./revert-queue"
+import { pressedTurn } from "./revert-turn"
+import { createRevertComposer } from "./revert-composer"
 import { AutomaticInput } from "./automatic-input"
 import { mergeFailedPrompt } from "../../prompt/merge"
 import type { PromptInfo } from "../../component/prompt/history"
@@ -860,50 +863,80 @@ export function Session(props: {
     return entry?.status === "failed" && entry.messageID === session()?.revert?.messageID
   }
   const sessionIdle = () => (sync.data.session_status?.[route.sessionID]?.type ?? "idle") === "idle"
-  const canApplyRevert = () => !!session()?.revert?.messageID && sessionIdle() && !applyingRevert()
+  const canApplyRevert = () => revertRecovering(sync, route.sessionID) ||
+    (!!session()?.revert?.messageID && sessionIdle() && !applyingRevert())
   // Makes the pending revert permanent. It never touches the composer draft and starts no turn.
   const applyRevert = () => {
-    const messageID = session()?.revert?.messageID
-    if (!messageID || !canApplyRevert()) return
     const sessionID = route.sessionID
+    if (revertRecovering(sync, sessionID)) {
+      void queueRevert({ sync, toast, sessionID }, async () => false)
+      return
+    }
+    const cut = session()?.revert
+    if (!cut || !canApplyRevert()) return
+    const { messageID, partID } = cut
     setRevertApply(sessionID, { status: "applying", messageID })
-    void applyRevertSession({ sync, sdk, toast, sessionID }).then(
-      (applied) => setRevertApply(sessionID, applied ? undefined : { status: "failed", messageID }),
-      () => setRevertApply(sessionID, { status: "failed", messageID }),
-    )
+    void queueRevert({ sync, toast, sessionID }, async (lifetime) => {
+      const current = sync.session.get(sessionID)?.revert
+      if (current?.messageID !== messageID || current.partID !== partID) {
+        toast.show({ variant: "warning", message: "The undo changed. Review it before applying it." })
+        return false
+      }
+      return applyRevertSession({ sync, sdk, toast, sessionID, lifetime, confirmed: revertComposer.applied })
+    }).then((applied) => setRevertApply(sessionID, applied ? undefined : { status: "failed", messageID }))
   }
 
-  let undoViewOpen = true
-  onCleanup(() => { undoViewOpen = false })
-  const undo = async (files: boolean) => {
+  let revertViewOpen = true
+  onCleanup(() => { revertViewOpen = false })
+  const revertComposer = createRevertComposer({ sync, sessionID: route.sessionID, prompt: () => prompt })
+  const undo = (files: boolean) => {
     const sessionID = route.sessionID
-    const current = () => undoViewOpen && route.sessionID === sessionID
-    const select = () => {
-      if (!requirePromptHistory(sync, toast, sessionID)) return
-      const target = promptTarget(
-        sync.data.message[sessionID] ?? [],
-        { cut: sync.session.get(sessionID)?.revert?.messageID, gap: sync.session.hidden(sessionID) },
-        (item) => item.role === "user",
-      )
-      if (typeof target !== "string") return target
-      toast.show({ variant: "warning", message: target === "hidden"
-        ? "Load all hidden messages before undoing another message."
-        : "The reverted message is missing." })
-    }
-    const beforeAbort = select()
-    if (!beforeAbort) return
-    const status = sync.data.session_status?.[sessionID]
-    const stopping = status?.type !== "idle"
-    if (stopping)
-      await sdk.client.session.abort({ sessionID, requester: "tui-revert" }).catch(() => {})
-    if (!current()) return
-    const message = stopping ? select() : beforeAbort
-    if (!message) return
-    void revertSession({ sync, sdk, toast, sessionID, messageID: message.id, files }).then(() => {
-      if (current()) toBottom()
-    })
-    prompt?.set(messagePrompt(sync.data.part[message.id] ?? []), { holdEnter: true })
+    const current = () => revertViewOpen && route.sessionID === sessionID
+    const press = revertComposer.press()
+    const turn = pressedTurn({ sync, event, sessionID })
     dialog.clear()
+    void queueRevert({ sync, toast, sessionID }, async (lifetime) => {
+      const select = () => {
+        if (!requirePromptHistory(sync, toast, sessionID)) return
+        const target = promptTarget(
+          sync.data.message[sessionID] ?? [],
+          { cut: sync.session.get(sessionID)?.revert?.messageID, gap: sync.session.hidden(sessionID) },
+          (item) => item.role === "user",
+        )
+        if (typeof target !== "string") return target
+        toast.show({ variant: "warning", message: target === "hidden"
+          ? "Load all hidden messages before undoing another message."
+          : "The reverted message is missing." })
+      }
+      const beforeAbort = select()
+      if (!beforeAbort) return false
+      const stopping = turn.state() === "pressed"
+      if (stopping) {
+        const answer = await lifetime.wait(
+          sdk.client.session.abort({ sessionID, requester: "tui-revert" }).catch((error: unknown) => ({ error })),
+        )
+        if (!answer.error) turn.stopped()
+        if (!current()) return false
+      }
+      if (turn.state() === "another") {
+        toast.show({ variant: "warning", message: "Not undone: another turn is running now. Press again to stop it and undo." })
+        return false
+      }
+      const message = stopping ? select() : beforeAbort
+      if (!message) return false
+      const result = await revertSession({
+        sync,
+        sdk,
+        toast,
+        sessionID,
+        lifetime,
+        messageID: message.id,
+        files,
+        confirmed: () => press.undone(message),
+      })
+      if (current()) toBottom()
+      return result
+    }).finally(press.release)
   }
 
   // An unqueued prompt goes back to the composer above anything typed there since, as a prompt that failed to
@@ -920,6 +953,8 @@ export function Session(props: {
     prompt = r
     setComposer(r)
     promptRef.set(r)
+    // The text it held before is put back in it after this.
+    if (r) queueMicrotask(revertComposer.mounted)
     if (seeded || !r) return
     seeded = true
     if (route.prompt) return r.set(route.prompt)
@@ -1213,7 +1248,7 @@ export function Session(props: {
             onMove={moveToMessage}
             onOriginal={jumpToOriginal}
             sessionID={boundHistory ? sessionID : route.sessionID}
-            setPrompt={(promptInfo) => prompt?.set(promptInfo, { holdEnter: true })}
+            revertComposer={revertComposer}
           />
         ))
       },
@@ -1293,7 +1328,6 @@ export function Session(props: {
       title: "Undo previous message",
       value: "session.undo",
       category: "Session",
-      enabled: !applyingRevert(),
       slash: {
         name: "undo",
       },
@@ -1303,7 +1337,6 @@ export function Session(props: {
       title: "Undo previous message, keep file changes",
       value: "session.undo.messages",
       category: "Session",
-      enabled: !applyingRevert(),
       slash: {
         name: "undo-messages",
       },
@@ -1313,7 +1346,6 @@ export function Session(props: {
       title: "Undo previous message and its file changes",
       value: "session.undo.files",
       category: "Session",
-      enabled: !applyingRevert(),
       slash: {
         name: "undo-files",
       },
@@ -1333,31 +1365,37 @@ export function Session(props: {
       title: "Redo",
       value: "session.redo",
       category: "Session",
-      enabled: !!session()?.revert?.messageID && !applyingRevert(),
+      enabled: !!session()?.revert || revertQueued(sync, route.sessionID),
       slash: {
         name: "redo",
       },
       run: () => {
         dialog.clear()
-        const revert = session()?.revert
-        if (!revert) return
-        const message = messages().find(
-          (x) => x.role === "user" && x.id > revert.messageID && !revert.kept?.includes(x.id),
-        )
-        if (!message) {
-          void unrevertSession({ sync, sdk, toast, sessionID: route.sessionID })
-          // Only a reverted prompt was put in the composer; after a step revert, what is there is the user's own.
-          if (messages().find((x) => x.id === revert.messageID)?.role === "user") prompt?.set({ input: "", parts: [] })
-          return
-        }
-        void revertSession({
-          sync,
-          sdk,
-          toast,
-          sessionID: route.sessionID,
-          messageID: message.id,
-          files: !!revert.snapshot,
-        })
+        const sessionID = route.sessionID
+        const press = revertComposer.press()
+        void queueRevert({ sync, toast, sessionID }, async (lifetime) => {
+          await sync.session.sync(sessionID, { wait: lifetime.wait })
+          if (!requirePromptHistory(sync, toast, sessionID)) return false
+          const revert = sync.session.get(sessionID)?.revert
+          if (!revert) return false
+          const history = sync.data.message[sessionID] ?? []
+          const at = history.findIndex((item) => item.id === revert.messageID)
+          const gap = sync.session.hidden(sessionID)
+          if (gap && gap.count > 0 && (at < 0 || at < gap.head)) {
+            toast.show({ variant: "warning", message: "Load the hidden messages before redoing this undo." })
+            return false
+          }
+          if (at < 0) {
+            toast.show({ variant: "warning", message: "Cannot redo: the reverted message is missing." })
+            return false
+          }
+          const message = history.slice(at + 1).find(
+            (item): item is UserMessage => item.role === "user" && !revert.kept?.includes(item.id),
+          )
+          const confirmed = () => press.redone(message)
+          if (!message) return unrevertSession({ sync, sdk, toast, sessionID, lifetime, confirmed })
+          return revertSession({ sync, sdk, toast, sessionID, lifetime, messageID: message.id, files: !!revert.snapshot, confirmed })
+        }).finally(press.release)
       },
     },
     {
@@ -2287,7 +2325,7 @@ export function Session(props: {
           messages().findLastIndex(readsPrompts) < messages().findIndex((x) => x.id === messageID) &&
           humanPrompt()
         }
-        setPrompt={(promptInfo) => prompt?.set(promptInfo, { holdEnter: true })}
+        revertComposer={revertComposer}
         restorePrompt={restorePrompt}
       />
     ))
