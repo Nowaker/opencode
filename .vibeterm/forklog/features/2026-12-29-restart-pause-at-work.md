@@ -58,7 +58,7 @@ From the Meridian coordinator `ses_fe8a27c6effe6KEx3TRNvOLgUo`, 2026-12-29:
 - "a takeover cut off before it reached the subagents" now gives its subagent a waiting prompt, as a restart no longer pauses an idle one.
 - `bun typecheck` in `packages/opencode`: clean.
 - Crash rounds with a real OpenCode, killed with SIGKILL (`ses_d4371ff31ffeUYbgpGh31bpmkB`): before the last commit the subagent's prompt was lost in 4 of 4 kills after both records were written, and in none of 2 between the two writes. The test for the killed engine in `pause.test.ts` failed on that code.
-- Not tried: a real Meridian restart with an installed build.
+- A real Meridian restart on mini with an installed build (2026-12-31 07:20Z): 3 finished subagents were still written under sessions on the new build, against 742 on 2026-12-29.
 
 ## Timeline
 
