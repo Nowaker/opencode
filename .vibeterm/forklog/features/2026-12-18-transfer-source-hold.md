@@ -17,5 +17,6 @@
 
 ## Verification and timeline
 
+- If the target cannot be reached, the same 409 also points to `vt-transfer-session session=<root> keep_here=true` on the machine holding the session. Vibeterm owns that operation; OpenCode never clears the hold itself.
 - 2026-12-18: initial behavior and isolated HTTP proof recorded by [the original session](https://portal.vibeterm.hania-arch.ts.nowaker.net/session/ses_d789c9231ffeLgP68TWSu4B2CY), source `8aae728713`, record `7bb7773eb9` on the old branch.
 - 2027-01-02: rebuild, check row ownership, serialize destructive writes, and verify pause/receipt behavior; see [the rebuild record](../sessions/2027-01-02-transfer-source-hold.md).
