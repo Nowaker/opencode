@@ -6555,6 +6555,8 @@ for (const lift of ["prompt", "unpause"] as const) {
       const stored = yield* ctx.sessions.messages({ sessionID })
       expect(assistants(stored).map(({ info }) => info.role === "assistant" && [info.finish, info.ended])).toEqual([
         ["tool-calls", "cancel"],
+        // The prompt that lifted the pause was stopped before its first step.
+        ...(lift === "prompt" ? [[undefined, "cancel"]] : []),
       ])
       const due = stored.find((msg) => msg.parts.some((part) => part.type === "compaction"))
       expect(due?.parts.some((part) => part.type === "text" && part.metadata?.compaction_canceled !== undefined)).toBe(true)
@@ -6839,7 +6841,8 @@ it.instance("a Stop stores its marks before the background subagents have ended"
       const answer = yield* awaitWithTimeout(
         ctx.prompt.prompt(text(sessionID, "do this instead")), "the next prompt waited for the subagent", "15 seconds")
       expect(answerTexts([answer])).toEqual(["the next answer"])
-      expect((yield* cancelMarks(ctx, sessionID)).ended).toEqual(["cancel", undefined])
+      // The cut step, and the prompt that lifted the pause and was stopped before its first step.
+      expect((yield* cancelMarks(ctx, sessionID)).ended).toEqual(["cancel", "cancel", undefined])
       expect(yield* ctx.llm.calls).toBe(calls + 1)
       expect(stop.pollUnsafe()).toBeUndefined()
     }).pipe(Effect.ensuring(Effect.all([Deferred.succeed(go, undefined), Deferred.succeed(end, undefined)])))
@@ -6891,7 +6894,8 @@ it.instance("an abort that does not end the turn leaves a person's Stop to store
       yield* Deferred.succeed(read, undefined)
       yield* awaitWithTimeout(Fiber.join(stop), "Stop never returned", "15 seconds")
       yield* awaitWithTimeout(Fiber.join(next), "the next prompt never returned", "15 seconds")
-      expect((yield* cancelMarks(ctx, sessionID)).ended).toEqual(["cancel", undefined])
+      // The cut step, and the prompt that lifted the pause and was stopped before its first step.
+      expect((yield* cancelMarks(ctx, sessionID)).ended).toEqual(["cancel", "cancel", undefined])
     }).pipe(Effect.ensuring(Effect.all([Deferred.succeed(go, undefined), Deferred.succeed(read, undefined)])))
   }),
   { git: true },
@@ -7109,7 +7113,8 @@ it.instance("a Stop stores the marks of the step and of the compaction together 
     expect(yield* cancelMarks(ctx, sessionID)).toEqual({ ended: [undefined], compaction: false })
     yield* db.run(sql.raw("DROP TRIGGER refuse_mark"))
     yield* ctx.prompt.cancel(sessionID, { requester: "tui", endsTurn: true })
-    expect(yield* cancelMarks(ctx, sessionID)).toEqual({ ended: ["cancel"], compaction: true })
+    // The cut step, and the prompt that lifted the pause and was stopped before its first step.
+    expect(yield* cancelMarks(ctx, sessionID)).toEqual({ ended: ["cancel", "cancel"], compaction: true })
     yield* Deferred.succeed(go, undefined)
     yield* awaitWithTimeout(Fiber.join(lifting), "the stopped prompt never returned", "15 seconds")
   }),
@@ -7184,6 +7189,48 @@ it.instance("a Stop while an unpause releases a park that dropped its step keeps
   { git: true },
   60_000,
 )
+
+for (const { when, endsTurn } of [
+  { when: "before its run begins", endsTurn: true },
+  { when: "before its first step", endsTurn: true },
+  { when: "before its first step", endsTurn: false },
+]) {
+  it.instance(`a prompt ${endsTurn ? "a person stopped" : "an abort cut off"} ${when} ${endsTurn ? "says so, and the next one is answered on its own" : "stays open"}`, () =>
+    Effect.gen(function* () {
+      const ctx = yield* setup()
+      const sessionID = ctx.chat.id
+      const reached = yield* Deferred.make<void>()
+      const runs = yield* SessionRunState.Service
+      const hold = Deferred.succeed(reached, undefined).pipe(Effect.andThen(Effect.never))
+      const stopped = text(sessionID, "stop this")
+      const asked = yield* ctx.prompt.prompt(stopped).pipe(
+        when === "before its run begins"
+          ? Effect.provideService(BeforeRun, hold)
+          : Effect.provideService(BeforeGet, Effect.flatMap(runs.exactTarget(sessionID), (target) => (target ? hold : Effect.void))),
+        Effect.forkScoped,
+      )
+      yield* awaitWithTimeout(Deferred.await(reached), "the prompt never came that far", "15 seconds")
+      yield* ctx.prompt.cancel(sessionID, { requester: "tui", endsTurn })
+      if (when === "before its run begins") yield* Fiber.interrupt(asked)
+      else yield* awaitWithTimeout(Fiber.await(asked), "the stopped prompt never returned", "15 seconds")
+      expect(yield* ctx.llm.calls).toBe(0)
+      const answers = Effect.map((yield* Session.Service).messages({ sessionID }), (history) =>
+        history.flatMap(({ info, parts }) => (info.role === "assistant" ? [{ info, parts }] : [])))
+      const own = yield* answers
+      expect(own.map(({ info }) => info)).toMatchObject(endsTurn
+        ? [{ parentID: stopped.messageID, ended: "cancel", error: { name: "MessageAbortedError", data: { cause: "cancel", endsTurn: true } } }] : [])
+
+      yield* ctx.llm.text("the next answer")
+      const next = text(sessionID, "do this instead")
+      const answer = yield* awaitWithTimeout(ctx.prompt.prompt(next), "the next prompt never returned", "15 seconds")
+      expect(answer.info).toMatchObject({ role: "assistant", parentID: next.messageID })
+      expect(yield* ctx.llm.calls).toBe(1)
+      expect((yield* answers).length).toBe(own.length + 1)
+    }),
+    { git: true },
+    60_000,
+  )
+}
 
 for (const stop of ["a Stop that still waits for its snapshots", "an exact abort", "an exact abort that still waits for its snapshots"] as const) {
   it.instance(`the next prompt is answered alone when ${stop} ended an unpaused run before its first model call`, () =>

@@ -649,6 +649,8 @@ function newestStep(msgs: SessionV1.WithParts[]) {
   )
 }
 
+const NONE_LINKED: ReadonlySet<string> = new Set()
+
 // A prompt that asked for a run of its own: not a note, the loop's own request, or one of the session's linked inputs.
 function asksForRun(msg: SessionV1.WithParts, linked: ReadonlySet<string>) {
   return msg.info.role === "user" && msg.info.noReply !== true && !linked.has(msg.info.id) && !MessageV2.isNotice(msg) &&
@@ -1283,7 +1285,7 @@ const layer = Layer.effect(
         // One that was still waiting to be recorded has tried. With a stuck writer, a second try is another minute.
         if (entry.tried) return
         // Its writes share a minute, as the closing writes of a run do. It has logged what it could not store.
-        yield* storeCanceled(sessionID, entry, undefined).pipe(
+        yield* storeCanceled(sessionID, entry, undefined, !entry.run).pipe(
           Effect.provideService(DatabaseTransaction.Deadline, SessionRunState.runDeadline(() => true)),
           Effect.catchCause(() => Effect.void),
         )
@@ -2543,6 +2545,8 @@ const layer = Layer.effect(
       readonly arrivals: Map<MessageID, ToolBackground.Arrival>
       arrived: Deferred.Deferred<void>
       resume?: PendingResume
+      /** It has a step of its own, a command's or a compaction's included, which then says how the run ended. */
+      stepped?: boolean
       drained?: boolean
       pauseRead?: boolean
       /** Its work is over and any marks of a cancel are stored; only its snapshots are left. `closed` tells when. */
@@ -2585,12 +2589,34 @@ const layer = Layer.effect(
     const coveredBy = (sessionID: SessionID, canceled: NonNullable<SessionAbort.State["canceled"]>) => (entry: Marking) =>
       entry.sessionID === sessionID && entry.at <= canceled.at && (canceled.endsTurn || !entry.endsTurn)
 
+    // The answer of a prompt that was stopped before its first step, as that step would have stored it. It is dated like the
+    // prompt: one that came in since the Stop is not answered by it.
+    const storeStopped = Effect.fnUntraced(function* (user: SessionV1.User) {
+      const ctx = yield* InstanceState.context
+      const { created } = user.time
+      yield* sessions.createMessage({
+        id: MessageID.ascending(), role: "assistant", parentID: user.id, sessionID: user.sessionID,
+        mode: user.agent, agent: user.agent, variant: user.model.variant,
+        modelID: user.model.modelID, providerID: user.model.providerID,
+        path: { cwd: ctx.directory, root: ctx.worktree }, cost: 0,
+        tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+        time: { created, completed: Math.max(Date.now(), created) },
+        error: MessageV2.fromError(new DOMException("Aborted", "AbortError"), {
+          providerID: user.model.providerID, aborted: true,
+          abort: (yield* SessionAbort.metadata) ?? { cause: "cancel", endsTurn: true },
+        }),
+        ended: "cancel",
+      } satisfies SessionV1.Assistant)
+    })
+
     // Marks the work a cancel ended, so that input which comes in later does not bring it back.
     const storeCanceled = Effect.fnUntraced(function* (
       sessionID: SessionID,
       canceled: NonNullable<SessionAbort.State["canceled"]>,
       /** What the run had stored to go on with and no step has read yet. */
       continuation: SessionV1.TextPart | undefined,
+      /** No run of these prompts has stored a step, so nothing says yet that they were stopped. */
+      unstepped: boolean,
     ) {
       for (const entry of marking) if (coveredBy(sessionID, canceled)(entry)) entry.tried = true
       const stored = yield* MessageV2.filterCompactedEffect(sessionID).pipe(Effect.provideService(Database.Service, database))
@@ -2619,7 +2645,10 @@ const layer = Layer.effect(
         const msg = debt.waits ? history.find(({ info }) => info.id === debt.info.id) : undefined
         return msg && continuationPart(msg)
       })].filter((part) => part !== undefined))
-      if (!cut && !due.length && !deferred.length && !debts.length && !waiting.size) return
+      // Without an answer a prompt reads as one that no engine ever took up, and whoever watches the session sends it again.
+      const unanswered = unstepped && canceled.endsTurn
+        ? history.findLast((msg) => asksForRun(msg, NONE_LINKED) && (!last || compareMessageTime(msg.info, last) > 0)) : undefined
+      if (!cut && !due.length && !deferred.length && !debts.length && !waiting.size && !unanswered) return
       yield* live.guard(sessionID, DatabaseTransaction.boundedBatch(db, Effect.gen(function* () {
         // Moved to another machine while this waited for the writer: the marks would only change the copy left here.
         if (Option.isNone(yield* sessions.requireExecutionHome(sessionID).pipe(Effect.option))) return
@@ -2646,6 +2675,10 @@ const layer = Layer.effect(
           const current = yield* sessions.getPart({ sessionID, messageID, partID })
           if (current?.type === "text") yield* sessions.updatePart(waitForPrompt(current, canceled.endsTurn))
         }
+        // A subagent's caller hears of the Stop itself, and a pause holds its prompts for the unpause.
+        if (unanswered?.info.role === "user" && !withdrawn(sessionID).has(unanswered.info.id) &&
+          !(yield* pauses.get(sessionID)) && !(yield* sessions.get(sessionID).pipe(Effect.orDie)).parentID)
+          yield* storeStopped(unanswered.info)
       }))).pipe(Effect.catchTag("SqlError", Effect.die))
     }, (work, sessionID, canceled) => work.pipe(
       Effect.tapCause((cause) =>
@@ -2691,7 +2724,7 @@ const layer = Layer.effect(
           Effect.onInterrupt(() => Effect.gen(function* () {
             const canceled = (yield* SessionAbort.Current)?.canceled
             if (!canceled || run.elsewhere) return
-            yield* storeCanceled(sessionID, canceled, run.continuation)
+            yield* storeCanceled(sessionID, canceled, run.continuation, !run.stepped)
           })),
           Effect.ensuring(Effect.suspend(() => {
             run.closing = true
@@ -6001,6 +6034,7 @@ const layer = Layer.effect(
           Busy.describe(stepSpan, `${step} · ${model.providerID}/${model.id}`)
 
           if (task?.type === "subtask") {
+            run.stepped = true
             yield* handleSubtask({ task, model, lastUser, sessionID, session, msgs, created: nextTime() })
             continue
           }
@@ -6110,6 +6144,7 @@ const layer = Layer.effect(
             const refused = latestWork(msgs).assistant
             const rejected = !!compacted && task.auto && !!refused && !refused.finish && !refused.error
             const readBefore = new Set(run.seen)
+            run.stepped = true
             const result = yield* compaction.process({
               messages: withoutForeignReasoning(rule.turnEnd || visible ? history : msgs, model),
               settled: marked.filter((msg) => !filtered.includes(msg)),
@@ -6411,6 +6446,7 @@ const layer = Layer.effect(
               sessionID,
             }
             yield* sessions.createMessage(msg)
+            run.stepped = true
             run.continuation = undefined
 
             const finalizeInterruptedAssistant = Effect.gen(function* () {
@@ -7285,7 +7321,7 @@ const layer = Layer.effect(
         },
         // Stopped while it still waits to be recorded, which can take minutes: `tracked` has not begun by then.
         Effect.flatMap(SessionAbort.Current, (abort) =>
-          abort?.canceled ? storeCanceled(sessionID, abort.canceled, undefined) : Effect.void),
+          abort?.canceled ? storeCanceled(sessionID, abort.canceled, undefined, true) : Effect.void),
       )
     })
 

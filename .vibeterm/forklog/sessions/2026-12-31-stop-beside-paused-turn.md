@@ -46,6 +46,8 @@ The review by `ses_d36cf4bc2ffeyQ3IYYbdXr2n1K` cleared none of the parts. Done o
 
 Done on 2027-01-02: both `/compact` calls of the TUI (the command and the message menu) go through `sdk.requests.send`, and `session-actions.test.ts` sends the names and reads `X-Opencode-Paused-Turn` through the HTTP routes.
 
+Also on 2027-01-02: a prompt stopped before its first step says so, with three new cases in `pause.test.ts`. Four older cases there stop a prompt that lifts a pause, which now gets that answer too; their expected lists have it, and so has one in `prompt.test.ts`. Before the last of these lists was changed, `pause` 330, `prompt` 697 of 698, `parked-child-resubmission` 256, `compaction` 113, `processor-effect` 20, `run-state` 6, `httpapi-exact-abort` 7 and `session-actions` 5 passed. Not tried: whether Vibeterm really sent such a prompt again before.
+
 Left, in this order:
 
 1. opencode-tools, `feat/stop-keeps-paused-turn`: say that the session is paused only when that header came.

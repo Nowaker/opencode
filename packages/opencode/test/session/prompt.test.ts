@@ -11164,7 +11164,9 @@ for (const [name, mode, unread = false, byName = false] of [
 
       const steps = (yield* sessions.messages({ sessionID })).flatMap(({ info }) => (info.role === "assistant" ? [info] : []))
       expect(steps.map((step) => [step.finish, step.ended])).toEqual([
-        unread ? ["stop", undefined] : ["tool-calls", "cancel"], ["tool-calls", undefined], ["stop", undefined],
+        // A run that had read nothing stored no step for the canceled prompt, which then gets a stopped answer.
+        ...(unread ? [["stop", undefined], [undefined, "cancel"]] : [["tool-calls", "cancel"]]),
+        ["tool-calls", undefined], ["stop", undefined],
       ])
       // Released before the test ends: the cancel waits for this, and the end of the test waits for the cancel.
     }).pipe(Effect.ensuring(Deferred.succeed(read, undefined).pipe(Effect.andThen(Deferred.succeed(gate, undefined)))))

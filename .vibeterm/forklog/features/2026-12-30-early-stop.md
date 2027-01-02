@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `early-stop-counts`, on `de8c800ac8`
 - First local commit: the commit titled "fix(tui): an ESC right after an unpause or a ! command stops its turn"
-- Current local commit(s): that one, and "fix(session): an early Stop ends the requests it was meant for" and "fix(tui): an early ESC stops a /compact too" on `stop-keeps-resting-turn`
+- Current local commit(s): that one, and "fix(session): an early Stop ends the requests it was meant for", "fix(tui): an early ESC stops a /compact too" and "fix(session): a prompt stopped before its first step says so" on `stop-keeps-resting-turn`
 - Upstream base when introduced: `v1.19.6`
 - Last checked against upstream: not checked
 - Upstream: none
@@ -15,6 +15,7 @@
 
 - Two <kbd>esc</kbd> right after `/unpause`, a `!` command or a `/` command stop its turn. Before, they were lost while the prompt still showed an idle session, and the turn ran on. The line below the prompt says "aborting…" from the second press on.
 - An <kbd>esc</kbd> no longer takes back a later one: each started 5 seconds after which the count went to 0, also when a newer first press had come by then.
+- A prompt stopped after it was stored and before its first step gets a stopped answer. Before, nothing said that a person had stopped it, and it read as one that no engine ever took up.
 
 ## Original request
 
@@ -44,6 +45,7 @@
 - An answered unpause stays open until its turn shows, or for 3 seconds.
 - A Stop in a paused session says that it is not meant for the paused turn: see [a Stop beside a paused turn](./2026-12-31-stop-beside-paused-turn.md). Until then a `!` command there kept none, because the command can be over when the Stop arrives.
 - "aborting…" stays while the session runs or a request is open, and for 15 seconds at most.
+- The stopped answer (`storeStopped`) is the row the first step would have stored: aborted, `ended: "cancel"`, dated like its prompt, so that it never answers one that came in since. It is stored in the same write as the other marks of the Stop, only for a Stop that ends the turn, and only when no run has stored a step for the prompt (`Run.stepped`). A subagent's prompt gets none, because its caller hears of the Stop itself, nor does one a pause holds.
 - The `!` parts of a command's template still run when it was stopped before it came. Only its turn does not start.
 
 ## Changes
@@ -51,6 +53,7 @@
 | Commit | Workday | Change | Stable seam |
 |---|---|---|---|
 | the commit that adds this file | 2026-12-30 | see the release note | `createOpenRequests` in `packages/tui/src/component/prompt/open-requests.ts`, as `sdk.requests`; `createPressWindow` in `early-stop.ts`; their uses in `abort`, `pauseAction`, `sendRun` and `session.interrupt` in `component/prompt/index.tsx`; `session/request-stop.ts`, `cancelRequests` and `endTakenUp` in `packages/opencode` |
+| "fix(session): a prompt stopped before its first step says so" | 2027-01-02 | the stopped answer | `storeStopped`, `unstepped` in `storeCanceled` and `Run.stepped` in `session/prompt.ts` |
 
 ## Verification
 
