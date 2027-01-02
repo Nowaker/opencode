@@ -1107,3 +1107,65 @@ test("a model chosen by hand marks the text of the next prompt only, also the mo
     expect(await send("another model")).toEqual({ modelID: "other", marks: [mark] })
   })
 })
+
+/** Holds typed prompts between their Enter and their sending, as a slow disk does. */
+function slowSend(rig: Rig) {
+  const entered = Promise.withResolvers<void>()
+  const saved = Promise.withResolvers<void>()
+  rig.api.prompt.observeTyping?.({
+    event() {},
+    beforeSubmit() {
+      entered.resolve()
+      return saved.promise
+    },
+  })
+  return { entered: entered.promise, save: () => saved.resolve() }
+}
+
+test("a model chosen behind an Enter is for the next prompt, and marks only that one", async () => {
+  await withApp({ width: 120, turns: true, choices: true, favorites: [on("model"), on("other")] }, async (rig) => {
+    await rig.ready("second answer")
+    const slow = slowSend(rig)
+    const reached = async (count: number) => {
+      await rig.until("the prompt to reach the server", () => rig.posts(promptPath) === count)
+      const body = rig.bodies(promptPath).at(-1)
+      return { model: body.model.modelID, marks: body.parts.map((part: { metadata?: unknown }) => part.metadata) }
+    }
+    const first = rig.gate(promptPath)
+    rig.setDraft("first")
+    await rig.press(ENTER)
+    await slow.entered
+    rig.api.keymap.dispatchCommand("model.cycle_favorite")
+    await rig.until("the other model", () => rig.api.prompt.profile?.().model?.modelID === "other")
+    slow.save()
+    expect(await reached(1)).toEqual({ model: "model", marks: [undefined] })
+    first.resolve(json({ info: { id: rig.bodies(promptPath).at(-1).messageID }, parts: [] }))
+    await rig.until("an empty prompt", () => rig.api.prompt.snapshot().ready && rig.api.prompt.read().input === "")
+
+    const second = rig.gate(promptPath)
+    await rig.press("second")
+    await rig.press(ENTER)
+    expect(await reached(2)).toEqual({ model: "other", marks: [{ vibetermModelPicked: true }] })
+    second.resolve(json({ info: { id: rig.bodies(promptPath).at(-1).messageID }, parts: [] }))
+  })
+})
+
+test("a model bump between an Enter and its sending does not count as a pick made by hand", async () => {
+  await withApp({ width: 120, turns: true, choices: true }, async (rig) => {
+    await rig.ready("second answer")
+    const model = () => rig.api.prompt.profile?.().model?.modelID
+    const slow = slowSend(rig)
+    const sent = rig.gate(promptPath)
+    rig.setDraft("on its way")
+    await rig.press(ENTER)
+    await slow.entered
+    bump(rig, "other", "max")
+    await rig.until("the bump", () => model() === "other")
+    slow.save()
+    await rig.until("the prompt to reach the server", () => rig.posts(promptPath) === 1)
+    expect(rig.bodies(promptPath).at(-1).model.modelID).toBe("model")
+    sent.resolve(json({ info: { id: rig.bodies(promptPath).at(-1).messageID }, parts: [] }))
+    bump(rig, "model")
+    await rig.until("the next bump", () => model() === "model")
+  })
+})
