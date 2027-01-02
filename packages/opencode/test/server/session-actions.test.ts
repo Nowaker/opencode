@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, mock } from "bun:test"
+import path from "node:path"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { Effect, Layer } from "effect"
 import { Session as SessionNs } from "@/session/session"
@@ -100,6 +101,57 @@ describe("session action routes", () => {
 
         expect(res.status).toBe(200)
         expect(yield* res.json).toBe(true)
+      }),
+    { git: true },
+  )
+
+  it.instance(
+    "an abort that names requests ends the ones that come after it, and no other",
+    () =>
+      Effect.gen(function* () {
+        const test = yield* TestInstance
+        const session = yield* Effect.acquireRelease(SessionNs.use.create({}), (created) =>
+          SessionNs.use.remove(created.id).pipe(Effect.ignore),
+        )
+        const post = (route: string, body: unknown, request?: string) =>
+          requestInDirectory(`/session/${session.id}/${route}`, test.directory, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", ...(request && { "x-opencode-request-id": request }) },
+            body: JSON.stringify(body),
+          })
+        const shell = (name: string) =>
+          post("shell", { agent: "build", model: { providerID: "test", modelID: "model" }, command: `touch ${name}` }, name)
+
+        const stopped = yield* post("abort?endsTurn=true&onlyRequests=true&requests=first,compact", {})
+        expect(yield* stopped.json).toBe(true)
+        expect((yield* shell("first")).status).toBe(200)
+        expect((yield* shell("second")).status).toBe(200)
+        expect((yield* post("summarize", { providerID: "test", modelID: "model" }, "compact")).status).toBe(200)
+
+        const ran = ["first", "second"].map((name) => Bun.file(path.join(test.directory, name)).exists())
+        expect(yield* Effect.promise(() => Promise.all(ran))).toEqual([false, true])
+        const stored = yield* SessionNs.use.messages({ sessionID: session.id })
+        expect(stored.flatMap(({ parts }) => parts).filter((part) => part.type === "compaction")).toEqual([])
+      }),
+    { git: true },
+  )
+
+  it.instance(
+    "an abort says when it kept what rests in a pause",
+    () =>
+      Effect.gen(function* () {
+        const test = yield* TestInstance
+        const session = yield* Effect.acquireRelease(SessionNs.use.create({}), (created) =>
+          SessionNs.use.remove(created.id).pipe(Effect.ignore),
+        )
+        const kept = (query: string) =>
+          requestInDirectory(`/session/${session.id}/abort?endsTurn=true${query}`, test.directory, { method: "POST" }).pipe(
+            Effect.map((response) => response.headers["x-opencode-paused-turn"]),
+          )
+        expect(yield* kept("&keepsPausedTurn=true")).toBeUndefined()
+        yield* requestInDirectory(`/session/${session.id}/pause`, test.directory, { method: "POST" })
+        expect(yield* kept("&keepsPausedTurn=true")).toBe("kept")
+        expect(yield* kept("")).toBeUndefined()
       }),
     { git: true },
   )
