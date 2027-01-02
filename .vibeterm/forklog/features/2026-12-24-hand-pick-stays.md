@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `hand-pick-stays`
 - First local commit: `e2846c9061` (reviewed as `28a8862258`)
-- Current local commit(s): `e2846c9061`, `8d1d163940`
+- Current local commit(s): `e2846c9061`, `8d1d163940`, `0e8e987eea`, `377c236d72`
 - Upstream base when introduced: `f5019b302d`
 - Last checked against upstream: not checked
 
@@ -30,6 +30,8 @@
 |---|---|---|---|
 | `e2846c9061` | 2026-12-23 | The hold, released by a send | `adopted` in `packages/tui/src/context/local.tsx`; its readers in `packages/tui/src/component/prompt/index.tsx` |
 | `8d1d163940` | 2026-12-23 | The pick as set, both orders of `plan_exit`, changes that were kept out, refused sends | the same, and `plan_exit`/`plan_enter` in `packages/tui/src/routes/session/index.tsx` |
+| `0e8e987eea` | 2027-01-01 | A prompt goes out on the agent and model shown at Enter; a pick made right behind it is for the next one | `submit` and `onSubmit` in `packages/tui/src/component/prompt/index.tsx` |
+| `377c236d72` | 2027-01-01 | A model chosen behind an Enter marks the next prompt, not the one before; a change from elsewhere followed in between stays | `mark`, `capture` and `sending` in `packages/tui/src/context/local.tsx` |
 
 ## Verification
 
@@ -39,6 +41,7 @@
 
 - 2026-12-24 [Next version put together](../sessions/2026-12-24-pauses-picks-status-row.md) - [`ses_d68025cadffeGgP6I9MAZi391s`](https://portal.vibeterm.mini.ts.nowaker.net/session/ses_d68025cadffeGgP6I9MAZi391s) wrote both commits.
 - 2026-12-25 [`ses_d68025cadffeGgP6I9MAZi391s`](../sessions/2026-12-25-enter-means-the-command.md) - branch `open-keeps-bump`, which fixed what the first note below used to describe; landed as `d207422aa0` to `a4557800b1`. `gone-agent-follows-bump` builds on it; tested, not landed.
+- 2027-01-01 [`ses_d68025cadffeGgP6I9MAZi391s`](../sessions/2027-01-01-enter-keeps-pick.md) - branch `enter-keeps-pick`.
 
 ## Current maintenance notes
 
