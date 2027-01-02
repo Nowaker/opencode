@@ -1,5 +1,6 @@
 import WebSocket from "ws"
 import { ProviderError } from "@/provider/error"
+import { codexFetch, ownedFetch } from "@/provider/wire-dispatch"
 import { isRecord } from "@/util/record"
 import { OpenAIWebSocket } from "./ws"
 
@@ -29,7 +30,7 @@ const DEFAULT_MAX_CONNECTION_AGE = 55 * 60 * 1000
 const CONNECTION_LIMIT_REACHED_CODE = "websocket_connection_limit_reached"
 
 export function createWebSocketFetch(options?: CreateWebSocketFetchOptions) {
-  const httpFetch = options?.httpFetch ?? globalThis.fetch
+  const httpFetch = codexFetch(options?.httpFetch ?? globalThis.fetch)
   const pool = new Map<string, PoolEntry>()
   const connectTimeout = options?.connectTimeout ?? DEFAULT_CONNECT_TIMEOUT
   const idleTimeout = options?.idleTimeout ?? DEFAULT_IDLE_TIMEOUT
@@ -58,14 +59,15 @@ export function createWebSocketFetch(options?: CreateWebSocketFetchOptions) {
         return undefined
       }
     })()
-    if (!body?.stream) return httpFetch(input, httpInit)
+    const fallback = () => httpFetch(input, httpInit, typeof init?.body === "string" ? { value: body } : undefined)
+    if (!body?.stream) return fallback()
     if (internalHeaders[TITLE_HEADER] === "true") {
-      return httpFetch(input, httpInit)
+      return fallback()
     }
 
     const sessionID = internalHeaders["x-session-affinity"] ?? internalHeaders["session-id"]
     if (!sessionID) {
-      return httpFetch(input, httpInit)
+      return fallback()
     }
     const key = `${sessionID}:conversation`
 
@@ -73,10 +75,10 @@ export function createWebSocketFetch(options?: CreateWebSocketFetchOptions) {
     pool.set(key, entry)
 
     if (entry.fallback) {
-      return httpFetch(input, httpInit)
+      return fallback()
     }
     if (entry.busy) {
-      return httpFetch(input, httpInit)
+      return fallback()
     }
 
     entry.busy = true
@@ -140,7 +142,7 @@ export function createWebSocketFetch(options?: CreateWebSocketFetchOptions) {
         })
       }
       if (!entry.fallback) return response
-      return httpFetch(input, httpInit)
+      return fallback()
     } catch (error) {
       entry.busy = false
       entry.lastUsedAt = Date.now()
@@ -152,7 +154,7 @@ export function createWebSocketFetch(options?: CreateWebSocketFetchOptions) {
 
       recordStreamFailure(entry)
       invalidate(entry)
-      if (entry.fallback) return httpFetch(input, httpInit)
+      if (entry.fallback) return fallback()
       return failedResponse(
         new ProviderError.ResponseStreamError(error instanceof Error ? error.message : String(error), {
           cause: error,
@@ -192,7 +194,7 @@ export function createWebSocketFetch(options?: CreateWebSocketFetchOptions) {
     pool.delete(key)
   }
 
-  return Object.assign(websocketFetch, { close, remove })
+  return ownedFetch(Object.assign(websocketFetch, { close, remove }))
 }
 
 function connectionLimitError(event: Record<string, unknown>) {

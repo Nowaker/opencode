@@ -21,7 +21,8 @@ Found while fixing [the history of errored steps](./2026-12-23-errored-step-tool
 ## Rationale and constraints
 
 - The retried request used to be the one of the broken step, without the calls that had finished meanwhile. In a probe one `bash` command ran twice, and its first result reached no request.
-- The rule applies once a tool's `execute` was called in the step. A step with only text, reasoning or half a call repeats its request as before, and so does one with only tools the provider runs.
+- The rule applies once a tool's `execute` was called in the step. A step with only text, reasoning or half a call repeats its request as before.
+- If only the provider ran a tool, preserve its result and end the failed step. Do not automatically resend, park for refusal, call the failed-step hook or compact to continue when the error is typed context overflow. This depends on provider execution actually seen in the response, not on what the request declared possible.
 - The broken step is stored with `finish: "tool-calls"`, no `error` and a `retry` part (attempt, error). No error event is published. An error would end the turn for held prompts, pauses, waiting parents and other programs.
 - Calls that still run are aborted with the stream and settled first; the next step sees them as interrupted.
 - The wait is in the loop, behind the stored step. An interrupt there finds the turn between two steps (`ended: "cancel"`). A pause stops the turn after the wait, and a prompt sent meanwhile is read by the next step. A killed engine leaves a step whose results the next run sends.

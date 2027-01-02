@@ -4,6 +4,7 @@
 import WebSocket from "ws"
 import { APICallError } from "ai"
 import { ProviderError } from "@/provider/error"
+import { codexFrame } from "@/provider/wire-dispatch"
 import { errorMessage } from "@/util/error"
 import { ProxyEnv } from "@/util/proxy-env"
 import { isRecord } from "@/util/record"
@@ -310,7 +311,9 @@ export function streamResponsesWebSocket(options: StreamResponsesWebSocketOption
     }
     const { stream: _stream, background: _background, ...payload } = options.body
     resetIdleTimeout("idle timeout sending websocket request")
-    socket.send(JSON.stringify({ type: "response.create", ...payload }), (error) => {
+    const frame = { type: "response.create", ...payload }
+    codexFrame(socket.url, frame)
+    socket.send(JSON.stringify(frame), (error) => {
       if (completed) return
       resetIdleTimeout("idle timeout waiting for websocket")
       if (error) invalidate(new ProviderError.ResponseStreamError(error.message, { cause: error }))

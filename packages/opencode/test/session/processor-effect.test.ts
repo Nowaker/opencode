@@ -3,12 +3,16 @@ import { Database } from "@opencode-ai/core/database/database"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { expect } from "bun:test"
-import { tool } from "ai"
-import { Cause, Effect, Exit, Fiber, Layer, Stream } from "effect"
+import { jsonSchema, tool } from "ai"
+import { Cause, Clock, Effect, Exit, Fiber, Layer, Stream } from "effect"
+import { TestClock } from "effect/testing"
+import { FetchHttpClient } from "effect/unstable/http"
 import path from "path"
 import z from "zod"
 import type { Agent } from "../../src/agent/agent"
 import { Provider } from "@/provider/provider"
+import { MeridianRouting } from "@/provider/meridian-routing"
+import { codexFetch, ownedFetch } from "@/provider/wire-dispatch"
 
 import { Session } from "@/session/session"
 import { LLM } from "../../src/session/llm"
@@ -19,7 +23,7 @@ import { SessionStatus } from "../../src/session/status"
 import { SessionSummary } from "../../src/session/summary"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { provideTmpdirInstance, provideTmpdirServer } from "../fixture/fixture"
-import { testEffect } from "../lib/effect"
+import { awaitWithTimeout, pollWithTimeout, testEffect } from "../lib/effect"
 import { raw, reply, TestLLMServer } from "../lib/llm-server"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { ProviderV2 } from "@opencode-ai/core/provider"
@@ -187,6 +191,10 @@ const env = LayerNode.compile(
 )
 
 const it = testEffect(env)
+const itNative = testEffect(LayerNode.compile(root, [
+  [SessionSummary.node, summary],
+  [RuntimeFlags.node, RuntimeFlags.layer({ experimentalEventSystem: true, experimentalNativeLlm: true })],
+]))
 
 const providerErrorLLM = Layer.succeed(
   LLM.Service,
@@ -271,6 +279,179 @@ const boot = Effect.fn("test.boot")(function* () {
   const provider = yield* Provider.Service
   return { processors, session, provider }
 })
+
+for (const native of [false, true]) (native ? itNative : it).live(
+  native
+    ? "Responses watchdog cuts silence when the native adapter sends only a function"
+    : "Responses watchdog permits an unannounced hosted search after 301 silent seconds",
+  () =>
+  Effect.gen(function* () {
+    const release = Promise.withResolvers<void>()
+    const requests: { pathname: string; body: unknown }[] = []
+    const search = (output_index: number) => {
+      const item = {
+        type: "web_search_call",
+        id: `search_${output_index}`,
+        action: { type: "search", query: "weather" },
+      }
+      return [
+        { type: "response.output_item.added", output_index, item: { ...item, status: "in_progress" } },
+        { type: "response.output_item.done", output_index, item: { ...item, status: "completed" } },
+      ]
+    }
+    const sse = (...events: object[]) =>
+      new TextEncoder().encode(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""))
+    const server = yield* Effect.acquireRelease(
+      Effect.sync(() =>
+        Bun.serve({
+          hostname: "127.0.0.1",
+          port: 0,
+          async fetch(request) {
+            const pathname = new URL(request.url).pathname
+            if (pathname === "/v1/models") return Response.json({ object: "list", data: [] })
+            requests.push({ pathname, body: await request.json() })
+            return new Response(
+              new ReadableStream({
+                async start(controller) {
+                  controller.enqueue(
+                    sse(
+                      {
+                        type: "response.created",
+                        response: { id: "response_search", model: "gpt-5.2", created_at: 0 },
+                      },
+                      ...search(0),
+                      ...(native ? [search(1)[0]] : []),
+                      { type: "response.output_item.added", output_index: 2, item: { type: "reasoning", id: "marker" } },
+                      { type: "response.reasoning_summary_text.delta", item_id: "marker", summary_index: 0, delta: "Searching" },
+                      { type: "response.output_item.done", output_index: 2, item: { type: "reasoning", id: "marker" } },
+                    ),
+                  )
+                   // The native parser hides the second call's start. On the SDK path the server sends it only after the silence.
+                  await release.promise
+                  controller.enqueue(
+                     sse(...(native ? search(1).slice(1) : search(1)), {
+                      type: "response.completed",
+                      response: { usage: { input_tokens: 5, output_tokens: 1 } },
+                    }),
+                  )
+                  controller.close()
+                },
+              }),
+              { headers: { "content-type": "text/event-stream" } },
+            )
+          },
+        }),
+      ),
+      (server) =>
+        Effect.sync(() => {
+          release.resolve()
+          void server.stop(true)
+        }),
+    )
+
+    yield* provideTmpdirInstance(
+      (dir) =>
+        Effect.gen(function* () {
+          const { processors, session, provider } = yield* boot()
+          const chat = yield* session.create({ title: "Hosted search" })
+          const parent = yield* user(chat.id, "Search twice")
+          const model = yield* provider.getModel(ProviderV2.ID.openai, ModelV2.ID.make("gpt-5.2"))
+          const msg = {
+            ...(yield* assistant(chat.id, parent.id, dir)),
+            providerID: model.providerID,
+            modelID: model.id,
+          }
+          const clock = yield* TestClock.make()
+          yield* clock.setTime(Date.now())
+          const handle = yield* processors
+            .create({ assistantMessage: msg, sessionID: chat.id, model })
+            .pipe(Effect.provideService(Clock.Clock, clock))
+          const run = yield* handle
+            .process({
+              user: { ...parent, model: { providerID: model.providerID, modelID: model.id } },
+              sessionID: chat.id,
+              model,
+              agent: agent(),
+              system: [],
+              messages: [{ role: "user", content: "Search twice" }],
+              tools: {
+                web_search: {
+                  type: "provider",
+                  id: "openai.web_search",
+                  args: {},
+                  inputSchema: jsonSchema({ type: "object", properties: {} }),
+                },
+              },
+            })
+            .pipe(Effect.provideService(Clock.Clock, clock), Effect.forkScoped)
+
+          const completed = (callID: string) =>
+            MessageV2.parts(msg.id).pipe(
+              Effect.map((parts) =>
+                parts.find(
+                  (part) => part.type === "tool" && part.callID === callID && part.state.status === "completed",
+                ),
+              ),
+            )
+           yield* pollWithTimeout(
+             completed("search_0"),
+            "the real Responses parser did not complete the first search",
+            "10 seconds",
+           )
+           yield* pollWithTimeout(
+             MessageV2.parts(msg.id).pipe(Effect.map((parts) =>
+               parts.some((part) => part.type === "reasoning" && part.text === "Searching" && part.time.end !== undefined)
+                 ? true : undefined,
+             )),
+             "the Responses parser never reached the marker before the pause",
+             "10 seconds",
+           )
+           yield* clock.adjust("301 seconds")
+           if (!native) release.resolve()
+          yield* awaitWithTimeout(Fiber.join(run), "the Responses step did not finish", "10 seconds")
+
+          expect(requests).toEqual([
+            {
+              pathname: "/v1/responses",
+              body: expect.objectContaining({
+                 tools: [expect.objectContaining(native ? { type: "function", name: "web_search" } : { type: "web_search" })],
+              }),
+            },
+           ])
+           if (native) {
+             expect(handle.message.error).toMatchObject({ data: { message: expect.stringContaining("silent for 5m") } })
+             expect(yield* completed("search_1")).toBeUndefined()
+             return
+           }
+          expect(handle.message.error).toBeUndefined()
+          expect(yield* completed("search_1")).toMatchObject({
+            tool: "web_search",
+            state: { output: expect.stringContaining("weather") },
+          })
+        }),
+      {
+        config: {
+          enabled_providers: ["openai"],
+          provider: {
+            openai: {
+              npm: "@ai-sdk/openai",
+              models: { "gpt-5.2": { name: "GPT 5.2", limit: { context: 100_000, output: 10_000 } } },
+               options: { baseURL: native ? "https://api.openai.com/v1" : `${server.url.origin}/v1`, apiKey: "test-key" },
+            },
+          },
+        },
+      },
+    ).pipe(
+      Effect.provideService(MeridianRouting.Trust, native ? {} : { chatgptBaseURL: server.url.origin }),
+      Effect.provideService(FetchHttpClient.Fetch, native
+        ? ownedFetch(codexFetch(Object.assign((input: RequestInfo | URL, init?: RequestInit) => {
+            expect(String(input)).toBe("https://api.openai.com/v1/responses")
+            return fetch(new URL("/v1/responses", server.url), init)
+          }, fetch)))
+        : fetch),
+    )
+  }),
+)
 
 // ---------------------------------------------------------------------------
 // Tests
