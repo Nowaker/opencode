@@ -11801,6 +11801,7 @@ export type SessionMessagesData = {
   query?: {
     directory?: string
     workspace?: string
+    parts?: "true" | "false"
     limit?: number
     before?: string
     after?: string

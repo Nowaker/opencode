@@ -72,6 +72,9 @@ export const DiffQuery = Schema.Struct({
 })
 export const MessagesQuery = Schema.Struct({
   ...WorkspaceRoutingQueryFields,
+  parts: Schema.optional(QueryBoolean).annotate({
+    description: "Set false to return message info with empty parts arrays without loading message parts (default true).",
+  }),
   limit: Schema.optional(Schema.NumberFromString.check(Schema.isInt(), Schema.isGreaterThanOrEqualTo(0))),
   before: Schema.optional(Schema.String).annotate({
     description: "Return messages older than this cursor (X-Next-Cursor of a previous page) or message ID",

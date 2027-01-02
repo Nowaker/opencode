@@ -135,6 +135,22 @@ it.instance("a history page reads each message's JSON once and then answers from
   }),
 )
 
+it.instance("message info pages preserve pagination without querying the part table", () =>
+  Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const session = yield* sessions.create({})
+    yield* longHistory(session.id, 5, 100)
+
+    const input = { sessionID: session.id, limit: 4 }
+    const metadata = yield* statements(MessageV2.page({ ...input, parts: false }))
+    const ordinary = yield* MessageV2.page(input)
+
+    expect(ordinary.items.every(({ parts }) => parts.length > 0)).toBe(true)
+    expect(metadata.result).toEqual({ ...ordinary, items: ordinary.items.map(({ info }) => ({ info, parts: [] })) })
+    expect(labels(metadata.seen)).not.toContain("select part")
+  }),
+)
+
 it.instance("a turn's history scan reads no message JSON once the messages are cached", () =>
   Effect.gen(function* () {
     const sessions = yield* Session.Service

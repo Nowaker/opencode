@@ -4590,6 +4590,7 @@ export class Session2 extends HeyApiClient {
       sessionID: string
       directory?: string
       workspace?: string
+      parts?: "true" | "false"
       limit?: number
       before?: string
       after?: string
@@ -4605,6 +4606,7 @@ export class Session2 extends HeyApiClient {
             { in: "path", key: "sessionID" },
             { in: "query", key: "directory" },
             { in: "query", key: "workspace" },
+            { in: "query", key: "parts" },
             { in: "query", key: "limit" },
             { in: "query", key: "before" },
             { in: "query", key: "after" },
