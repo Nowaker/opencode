@@ -247,7 +247,8 @@ export const {
     const agent = createAgent()
 
     function createModel() {
-      let picked = false
+      // Who sends a prompt on it takes this very one: a model chosen since has a mark of its own.
+      let mark: { taken: boolean } | undefined
       const [modelStore, setModelStore] = createStore<{
         ready: boolean
         model: Record<
@@ -451,7 +452,7 @@ export const {
           if (!val) return
           const a = agent.current()
           if (!a) return
-          picked = true
+          mark = { taken: false }
           setModel(a.name, val)
         },
         cycleFavorite(direction: 1 | -1) {
@@ -480,16 +481,14 @@ export const {
           if (!next) return
           const a = agent.current()
           if (!a) return
-          picked = true
+          mark = { taken: false }
           setModel(a.name, next)
           setModelStore("recent", recentsWith(next))
           save()
         },
-        /** Whether a person chose the model since the last prompt, also the one it already was; asking clears it. */
-        takePicked() {
-          const taken = picked
-          picked = false
-          return taken
+        /** Says that a person chose the model since the last prompt, also the one it already was. */
+        get mark() {
+          return mark
         },
         set(model: { providerID: string; modelID: string }, options?: { recent?: boolean; picked?: boolean }) {
           batch(() => {
@@ -504,7 +503,7 @@ export const {
             const a = agent.current()
             if (!a) return
             setModel(a.name, model)
-            if (options?.picked) picked = true
+            if (options?.picked) mark = { taken: false }
             if (options?.recent) {
               setModelStore("recent", recentsWith(model))
               save()
@@ -834,12 +833,14 @@ export const {
       const name = agent.current()?.name
       const current = model.current()
       if (name === undefined || !current) return
-      return { agent: name, model: plain(current), variant: model.variant.submitted(), chosen: chosen(), screen: written() }
+      return { agent: name, model: plain(current), variant: model.variant.submitted(), chosen: chosen(), screen: written(), mark: model.mark, followed: adopted().pick }
     }
 
-    /** A prompt goes out on the pick, which is the session's choice from then on. */
-    function sending(sessionID: string, as: string, draftID: string) {
+    /** A prompt goes out on the pick, which is the session's choice from then on, unless a newer one was followed since. */
+    function sending(sessionID: string, sent: NonNullable<ReturnType<typeof capture>>, draftID: string) {
       const item = adopted(sessionID)
+      const as = sent.chosen
+      if (item.pick !== sent.followed && !item.sent?.some((other) => other.as === item.pick)) return
       item.sent = [...(item.sent ?? []).slice(1 - MAX_SENT), { draftID, as, pick: item.pick, missed: item.missed }]
       item.pick = as
       item.missed = undefined
