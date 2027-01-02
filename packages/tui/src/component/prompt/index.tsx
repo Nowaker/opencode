@@ -2800,6 +2800,8 @@ export function Prompt(props: PromptProps) {
       // parts get one: the server gives the rest IDs later, which keeps the parts in the order they were sent.
       const leading = editorParts.map((part) => ({ ...part, id: Identifier.ascending("part") }))
       const textPartID = Identifier.ascending("part")
+      const picked = pick.mark?.taken === false
+      if (pick.mark) pick.mark.taken = true
       admission.submit({
         messageID,
         sessionID,
@@ -2815,7 +2817,7 @@ export function Prompt(props: PromptProps) {
           parts: [
             ...leading,
             // Choosing the model a session already has shows nowhere else, and a host may treat it as a choice.
-            { id: textPartID, type: "text", text: inputText, ...(local.model.takePicked() && { metadata: { vibetermModelPicked: true } }) },
+            { id: textPartID, type: "text", text: inputText, ...(picked && { metadata: { vibetermModelPicked: true } }) },
             ...nonTextParts,
           ],
           // A person typing to a paused session means to go on: the deferred calls run first, then this.
@@ -2832,7 +2834,7 @@ export function Prompt(props: PromptProps) {
     // prompt with an agent, model or variant for its own turn leave the session's choice as it was.
     if (!props.sessionID) local.start(sessionID, pick, typing.draftID)
     else if (currentMode !== "shell" && !hasProfile(startupTurnOptions()) && !hasProfile(nextTurnState()?.pending)) {
-      local.sending(sessionID, pick.chosen, typing.draftID)
+      local.sending(sessionID, pick, typing.draftID)
     }
     setUnsent(undefined)
     history.append(
