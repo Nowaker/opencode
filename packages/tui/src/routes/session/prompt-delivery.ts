@@ -19,7 +19,7 @@ export const DeliveryLabel = { queued: "QUEUED", paused: "PAUSED", inbox: "INBOX
 export const LATER_WAKE_DELAY_MS = 30 * 60_000
 
 // opencode-tools `_lib/session-message` QUEUED_NOTE_DELIVERY, the `delivery:` of a note that starts no turn.
-const QUEUED_NOTE_DELIVERY = "queued without starting a turn"
+export const QUEUED_NOTE_DELIVERY = "queued without starting a turn"
 
 type Read = { step: AssistantMessage; midTurn: boolean }
 
@@ -182,15 +182,21 @@ export function queueWait(
 // one session-profile ticket (opencode-tools `_lib/vibeterm-orchestration/profile-override.ts`, withSessionProfile).
 const QUEUED_PROMPT_FIELDS =
   /^(?:profile_override: [a-f0-9-]{36}\n)?call: vibeterm_api_queue_prompt\ndelivery_id: \S+(?:\nvibeterm: .+)?$/
-const QUEUED_PROMPT_SEPARATOR = "\n\n---\n\n"
+
+const DELIVERY_SEPARATOR = "\n\n---\n\n"
+
+// What a delivery sent, byte for byte, or undefined when the text has no block or not the fixed separator below it.
+export function deliveredBody(text: string, split = splitVibetermHead(text)) {
+  if (!split || !text.startsWith(DELIVERY_SEPARATOR, split.head.length)) return
+  return text.slice(split.head.length + DELIVERY_SEPARATOR.length)
+}
 
 // The person's text of a prompt queued through vibeterm-api, byte for byte, or undefined when the text does not
 // start with its exact envelope. The text follows the fixed separator, so blank lines or a `---` it starts with stay.
 export function queuedPromptBody(text: string, split = splitVibetermHead(text)) {
   if (!split || !QUEUED_PROMPT_FIELDS.test(split.fields)) return
   if (split.head !== `[vibeterm_metadata]\n${split.fields}\n[/vibeterm_metadata]`) return
-  if (!text.startsWith(QUEUED_PROMPT_SEPARATOR, split.head.length)) return
-  return text.slice(split.head.length + QUEUED_PROMPT_SEPARATOR.length)
+  return deliveredBody(text, split)
 }
 
 // The wake a Vibeterm delivery asked for, from the `[vibeterm_metadata]` block its text starts with: `wake: later` or

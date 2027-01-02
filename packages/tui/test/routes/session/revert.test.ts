@@ -170,8 +170,16 @@ describe("messagePrompt with deliveries", () => {
     expect(input(delivered({ call: "vibeterm_api_prompt" }, "typed in Portal"))).toBe("typed in Portal")
   })
 
-  test("keeps deliveries joined in one message apart", () => {
+  test("keeps the empty lines and the rule that the sent text starts with", () => {
+    expect(input(delivered(fromSession, "\n\n  indented"))).toBe("\n\n  indented")
+    expect(input(delivered(fromSession, "---\n\nbelow a rule"))).toBe("---\n\nbelow a rule")
+  })
+
+  test("keeps a delivery apart from the texts beside it", () => {
     expect(input(delivered(fromSession, "first"), delivered(fromSession, "second"))).toBe("first\n\nsecond")
+    expect(input(delivered(fromSession, "first"), { text: "typed" })).toBe("first\n\ntyped")
+    expect(input({ text: "typed" }, delivered(fromSession, "second"))).toBe("typed\n\nsecond")
+    expect(input({ text: "typed " }, { text: "on" })).toBe("typed on")
   })
 
   test("leaves a block that a person pasted, and one on a text that was changed since", () => {

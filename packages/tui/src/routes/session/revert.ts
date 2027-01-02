@@ -9,6 +9,7 @@ import { freePlaceholder, placePart, stripPromptPartIDs } from "../../prompt/par
 import { errorMessage } from "../../util/error"
 import { requireMessageCut } from "./compact-cut"
 import { readPartProvenance } from "../../util/vibeterm-provenance"
+import { deliveredBody } from "./prompt-delivery"
 import type { RevertLifetime } from "./revert-queue"
 import { produce, unwrap } from "solid-js/store"
 
@@ -67,12 +68,15 @@ export function messagePrompt(parts: readonly Part[]) {
 }
 
 function sentText(parts: readonly Part[]) {
-  return parts.reduce((text, part) => {
-    if (part.type !== "text" || part.synthetic) return text
+  const texts = parts.flatMap((part) => {
+    if (part.type !== "text" || part.synthetic) return []
     // Without a record that fits it, a block is a text someone pasted.
-    const body = readPartProvenance(part) && splitVibetermHead(part.text)?.body
-    if (body === undefined) return text + part.text
-    return text ? `${text}\n\n${body}` : body
+    const split = readPartProvenance(part) && splitVibetermHead(part.text)
+    return [{ delivered: !!split, text: split ? (deliveredBody(part.text, split) ?? split.body) : part.text }]
+  })
+  return texts.reduce((all, item, index) => {
+    const apart = index > 0 && (item.delivered || texts[index - 1].delivered)
+    return all + (apart ? "\n\n" : "") + item.text
   }, "")
 }
 
