@@ -46,6 +46,7 @@ import type { Provider } from "@/provider/provider"
 import { Effect, Option, Schema } from "effect"
 import { SqlErrorMessage } from "./sql-error"
 import { SessionAbort } from "./abort"
+import { hostedToolSearchOutputIds } from "./llm/hosted-tool-search"
 import { createPartCache, type Admission, type Reading } from "./message-part-cache"
 
 /** Error shape thrown by Bun's fetch() when gzip/br decompression fails mid-stream */
@@ -639,6 +640,7 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
 ) {
   const result: UIMessage[] = []
   const toolNames = new Set<string>()
+  const hostedResults = new Map<string, { id: string; text: string } | null>()
   const cutNotes = new Map<MessageID, string>()
   // Track media from tool results that need to be injected as user messages
   // for providers that don't support that media type in tool results.
@@ -790,6 +792,22 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
 
       const parts = replayable(msg)
       if (parts.length === 0) continue
+      const confirmedSearches = new Set<string>()
+      if (model.api.npm === "@ai-sdk/openai" && !differentModel && !msg.info.summary &&
+        msg.info.time.completed !== undefined && !msg.info.error && !msg.info.ended &&
+        (msg.info.finish === "stop" || msg.info.finish === "tool-calls") &&
+        !msg.parts.some((part) => part.type === "retry")) {
+        let searches: string[] | undefined
+        for (const part of parts) {
+          if (part.type === "step-start") searches = []
+          if (part.type === "tool" && part.tool === "tool_search" && part.metadata?.providerExecuted === true) searches?.push(part.id)
+          if (part.type !== "step-finish") continue
+          if (part.reason === "stop" || part.reason === "tool-calls") {
+            for (const id of searches ?? []) confirmedSearches.add(id)
+          }
+          searches = undefined
+        }
+      }
       const assistantMessage: UIMessage = {
         id: msg.info.id,
         role: "assistant",
@@ -863,6 +881,15 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
                     attachments: finalAttachments,
                   }
                 : outputText
+            if (model.api.npm === "@ai-sdk/openai" && part.tool === "tool_search" && part.metadata?.providerExecuted === true) {
+              const id = part.state.metadata.hostedToolSearchOutputId
+              hostedResults.set(part.callID,
+                !hostedResults.has(part.callID) && confirmedSearches.has(part.id) && typeof id === "string" &&
+                  !part.state.time.compacted && output === part.state.output
+                  ? { id, text: output }
+                  : null,
+              )
+            }
 
             assistantMessage.parts.push({
               type: ("tool-" + part.tool) as `tool-${string}`,
@@ -958,7 +985,7 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
 
   const tools = Object.fromEntries(Array.from(toolNames).map((toolName) => [toolName, { toModelOutput }]))
 
-  return boundImages(
+  const messages = boundImages(
     yield* Effect.promise(() =>
       convertToModelMessages(
         result.filter((msg) => msg.parts.some((part) => part.type !== "step-start")),
@@ -969,6 +996,17 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
       ),
     ),
   )
+  if (hostedResults.size) {
+    for (const message of messages) {
+      if (message.role !== "assistant" || !Array.isArray(message.content)) continue
+      for (const part of message.content) {
+        if (part.type !== "tool-result" || part.toolName !== "tool_search" || part.output.type !== "text") continue
+        const result = hostedResults.get(part.toolCallId)
+        if (result?.text === part.output.value) hostedToolSearchOutputIds.set(part, result)
+      }
+    }
+  }
+  return messages
 })
 
 export function toModelMessages(
