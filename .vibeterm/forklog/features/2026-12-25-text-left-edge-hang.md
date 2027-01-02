@@ -5,8 +5,8 @@
 - Status: active until OpenTUI 0.5.3 or later
 - Integration branch: `dev-nowaker`
 - Development branch(es): `text-left-edge-hang`
-- First local commit: the commit that added this file
-- Current local commit(s): the same
+- First local commit: `07ba037105`
+- Current local commit(s): `07ba037105`
 - Upstream base when introduced: `e351c93275` (`dev-nowaker`, vt-1398)
 - Last checked against upstream: `e351c93275`
 - Upstream: fixed natively in anomalyco/opentui#1361 (`2530d19a`, 2026-08-13), first released in v0.5.3.
@@ -30,7 +30,7 @@ None from Damian. Found while testing the prompt's line in narrow terminals; the
 
 | Commit | Workday | Change | Stable seam |
 |---|---|---|---|
-| the commit that added this file | 2026-12-25 | clip buffered text drawn at a negative column | `patches/@opentui%2Fcore@0.4.5.patch` (`OptimizedBuffer.drawTextBuffer`, `drawEditorView`, `clipLeftEdge`) |
+| `07ba037105` | 2026-12-25 | clip buffered text drawn at a negative column | `patches/@opentui%2Fcore@0.4.5.patch` (`OptimizedBuffer.drawTextBuffer`, `drawEditorView`, `clipLeftEdge`) |
 
 ## Verification
 

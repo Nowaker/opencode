@@ -44,6 +44,7 @@ TBD - Damian asked ses_ddeca7ebdffebtG0ntJtlfcDLv (opencode-tools) to run alread
 
 - hania-arch, MemoryMax 6G: owner refusal red 0/7 -> green; 98 tests (19 owner/receipt, 56 history/pause/session, 22 renderer/prompt delivery, 1 real PTY with 17 assertions); plugin/engine/TUI typechecks 0; Linux compile smoke. Reviewed by ses_ef8235798ffejGr4sa22eXmVNv.
 - Combined real owner plus Vibeterm guard QA: TBD with ses_ddeca7ebdffebtG0ntJtlfcDLv.
+- `dd32a6a9b9` (2026-12-23), test only: the case without a session owner in `test/cli/tui/approved-action.test.ts` starts plugins with `debug skill`. Since `e0233b4d8f` `debug config` starts none, so the process ended before the probe loaded.
 
 ## Timeline
 

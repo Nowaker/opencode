@@ -70,6 +70,7 @@ Relayed by coordinator `ses_ef8235798ffejGr4sa22eXmVNv`, quoting the user:
 ## Verification
 
 - `test/prompt/paste-options.test.ts` 14 pass; `test/component/prompt-paste-dialog.test.tsx` 8 pass; full `packages/tui` 758 pass, 0 fail; PR branch 275 pass, 0 fail.
+- `5e0838976d` (2026-12-28), docs and test: `tui.mdx` says that another option's key, or going to the editor, ends a run of backticks, and the test of a held key looks after every repeat.
 - Real PTY, installed vt-322, private Xvfb clipboard: see the session record.
 
 ## Timeline

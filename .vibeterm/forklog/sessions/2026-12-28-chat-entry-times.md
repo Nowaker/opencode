@@ -9,7 +9,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `feat/chat-entry-times`, on `6b432bee62`
 - Upstream base: `f5019b302d`
-- Source result commit(s): `aa38d3f5bd`
+- Source result commit(s): `aa38d3f5bd`, `64b91f1540`
 - Forklog commit: this file's introducing commit
 
 ## User requests
@@ -38,6 +38,7 @@ Damian, 2026-12-15 (`msg_2776b53ee001vL81Y3l3YRyXVG`), relayed by the forks coor
 
 - The old commit had five switches of its own under `entry_details`. The existing `footer` keys cover all of it, so there is no new one. Damian's `footer` is `"all"` throughout, so all of it shows for him.
 - Ten seconds, because a turn takes a few seconds to start and every ordinary prompt would carry a wait otherwise.
+- `64b91f1540` (docs, 2026-12-28): `tui.mdx` and the setting's description say that the wait ends when a turn or step takes the prompt, not when the model read it.
 - Limit: the wait is the difference between two stored times. Where two machines wrote them and their clocks differ by more than 10 seconds, a prompt can show a wait it did not have. Accepted by the coordinator, since ours are synchronized.
 
 ## Features touched

@@ -4,9 +4,9 @@
 
 - Status: active
 - Integration branch: `dev-nowaker`
-- Development branch(es): `fix/cleanup-lock-timeout`, `cleanup-lock-retry`
+- Development branch(es): `fix/cleanup-lock-timeout`, `cleanup-lock-retry`, `database-lock-wait`
 - First local commit: `b42535e446` (on `fix/cleanup-lock-timeout`, not landed)
-- Current local commit(s): `0d8f9994b4`
+- Current local commit(s): `0d8f9994b4`, `4780a99be1`
 - Upstream base when introduced: `006d837c50` (v1.19.5)
 - Last checked against upstream: `c618499abc` (upstream `v1`, v1.19.6)
 
@@ -19,12 +19,13 @@ Damian, 2026-12-15 07:00Z, about m2pro session `ses_d881405d1ffeiEwngB0jj1D0c8`:
 ## Goals
 
 - A step's terminal `time.completed` write survives another process holding SQLite's writer past the transaction's 60 s acquire budget, and never ends the run when it cannot be made, so the prompts waiting on that run are not failed with it.
+- Text, reasoning and tool calls that are still open when a step ends are closed in the same write as its completion, so no step is left half closed.
 - Stop ends a run whose completion write is waiting for another process's writer without waiting for that writer.
 
 ## Non-goals
 
 - Naming the process that holds the writer from the waiting side. SQLite exposes no lock owner across processes; the holder already reports itself through the `sqlite write lock held` warning (`WriteHold`, pid, operation and session ID, from 5 s on), which is the record to correlate with.
-- Retrying any write other than the step's completion write, or any failure other than an acquire-phase lock timeout.
+- Retrying any write other than the one that closes a step (its completion and, since `4780a99be1`, its open parts), or any failure other than an acquire-phase lock timeout.
 - Running a run again after it dies with unread joined input (`7961f56ff8` on `fix/cleanup-lock-timeout`). Not landed: it replays the whole run, and a slash-command subtask that already ran but whose finish write died is dispatched a second time (`handleSubtask` launches the task before writing `finish`, and `MessageV2.latest` re-selects a subtask after the last finished assistant). A safe version needs an idempotent subtask dispatch plus settling the orphaned running task part, which is more than one guard.
 
 ## Rationale and constraints
@@ -33,12 +34,14 @@ Damian, 2026-12-15 07:00Z, about m2pro session `ses_d881405d1ffeiEwngB0jj1D0c8`:
 - `e3dd449ef6` (busy `BEGIN` retried in Effect instead of on the thread) does not cover this: the 60 s acquire budget and the bare completion write remain. The branch's own test failed both cases on `bc6dbc5b78` without this change.
 - Only an acquire-phase timeout is retried: the transaction never entered, so nothing was written and a retry cannot duplicate the event. Retries stop after about ten more minutes.
 - The retries are not wrapped in `Effect.uninterruptible`. `DatabaseTransaction.immediateWith` already protects an admitted transaction with `uninterruptibleMask` and restores interruptibility for its own acquire backoff; an outer uninterruptible made that restore a no-op, so a Stop during a retry waited up to the full 60 s acquire budget. The first attempt still runs under cleanup's finalizer mask, as every finalizer write does.
+- Cleanup wrote each open part on its own, and only the completion was retried. A part write that gave up ended the run before the completion, so the step kept neither a completion time nor an error, its tool call stayed `running`, and nothing resumed it (`ses_d8ec4b69affeRXxZAR1GbiFfrY`, mini, 2026-12-22).
 
 ## Changes
 
 | Commit | Workday | Change | Stable seam |
 |---|---|---|---|
 | `0d8f9994b4` | 2026-12-19 | Retry the completion write on an acquire-phase lock timeout, interruptible, then log `step completion not recorded` (rebased from `b42535e446`, uninterruptible attempt removed) | `recordCompletion`, `COMPLETION_RETRY` in `packages/opencode/src/session/processor.ts`; `test/session/cleanup-lock-timeout.test.ts` |
+| `4780a99be1` | 2026-12-22 | The open parts of a step are collected and written with its completion in one transaction, under the retry the completion already had. A foreground command's result that arrives during cleanup goes the same way | `closing`, `close` and the span `SessionProcessor.closeStep` in `packages/opencode/src/session/processor.ts`; "text, reasoning and a tool call left open are closed with the step once the writer is released" in `cleanup-lock-timeout.test.ts` |
 
 ## Verification
 
@@ -50,6 +53,7 @@ Damian, 2026-12-15 07:00Z, about m2pro session `ses_d881405d1ffeiEwngB0jj1D0c8`:
 
 - 2026-12-14 [`ses_d86e9f743ffeKcPD2z63QkKhxP`](../sessions/2026-12-14-cleanup-lock-timeout.md) - initial build on `fix/cleanup-lock-timeout`. Evidence: `b42535e446`, `7961f56ff8`.
 - 2026-12-19 [`ses_d83391c98ffe48nZzeev6fqAQP`](../sessions/2026-12-19-cleanup-lock-retry-landing.md) - review, interruptible retry, landing without the runner rerun. Evidence: `0d8f9994b4`.
+- 2026-12-22 [`ses_d6360f8c4ffeX1UrLr16ngUAVF`](https://portal.vibeterm.desktop.ts.nowaker.net/session/ses_d6360f8c4ffeX1UrLr16ngUAVF) - closes a step in one write. Evidence: `4780a99be1`; the commit states no test result. The next day `e629f53e31` repaired its test, which had gone on before any write was refused ([record](./2026-12-22-turn-waits-for-writer.md)).
 
 ## Current maintenance notes
 

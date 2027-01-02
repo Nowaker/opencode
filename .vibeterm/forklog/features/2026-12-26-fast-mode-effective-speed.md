@@ -5,8 +5,8 @@
 - Status: active
 - Integration branch: `dev-nowaker`
 - Development branch(es): `feat/fast-mode-effective-speed`
-- First local commit: resolve with `git log --format=%H -- .vibeterm/forklog/features/2026-12-26-fast-mode-effective-speed.md`
-- Current local commit(s): same
+- First local commit: `3998d7335f`
+- Current local commit(s): `3998d7335f`, `977e2b4dab`, `e3b605c511`
 - Upstream base when introduced: `dev-nowaker` `e351c93275`
 - Last checked against upstream: `e351c93275`
 
@@ -49,8 +49,9 @@ Relayed by `ses_fe8a27c6effe6KEx3TRNvOLgUo`:
 
 | Commit | Workday | Change | Stable seam |
 |---|---|---|---|
-| this file's first commit | 2026-12-26 | `standard` (regular model id and price) on Claude fast mode models; optional `effectiveModelID` on the assistant message and `step-finish`; both prices chosen in `getUsage`; footer and transcript text | `Provider.Model.standard`, `pairFastModels` and `fromModelsDevProvider` in `provider/provider.ts`; the `experimentalNativeLlm` condition in `session/llm.ts`; `getUsage` in `session/session.ts`; `step-finish` in `session/processor.ts`; `buildAssistantInfo` and `buildPart` in `session/message-v2.ts`; `StepFinishPart` and `Assistant` in `packages/schema/src/v1/session.ts`; `ranAs` in `packages/tui/src/util/model.ts`; SDK v2 `types.gen.ts` and `packages/sdk/openapi.json` |
-| `feat/fast-mode-past-messages` | 2026-12-27 | past fast messages shown at the speed they ran at | `packages/core/src/session/past-fast.ts`; `ranAs` in `packages/tui/src/util/model.ts`; `packages/opencode/src/cli/cmd/stats.ts` |
+| `3998d7335f` | 2026-12-26 | `standard` (regular model id and price) on Claude fast mode models; optional `effectiveModelID` on the assistant message and `step-finish`; both prices chosen in `getUsage`; footer and transcript text | `Provider.Model.standard`, `pairFastModels` and `fromModelsDevProvider` in `provider/provider.ts`; the `experimentalNativeLlm` condition in `session/llm.ts`; `getUsage` in `session/session.ts`; `step-finish` in `session/processor.ts`; `buildAssistantInfo` and `buildPart` in `session/message-v2.ts`; `StepFinishPart` and `Assistant` in `packages/schema/src/v1/session.ts`; `ranAs` in `packages/tui/src/util/model.ts`; SDK v2 `types.gen.ts` and `packages/sdk/openapi.json` |
+| `977e2b4dab` (branch `feat/fast-mode-past-messages`) | 2026-12-27 | past fast messages shown at the speed they ran at | `packages/core/src/session/past-fast.ts`; `ranAs` in `packages/tui/src/util/model.ts`; `packages/opencode/src/cli/cmd/stats.ts` |
+| `e3b605c511` | 2026-12-28 | a past fast message whose stored cost was corrected to the regular price is still shown as run by the regular model | `packages/core/src/session/past-fast.ts` |
 
 ## Verification
 

@@ -59,6 +59,12 @@ Damian, 2026-12-27, relayed verbatim by coordinator [`ses_d63d4bd4cffe1wuhnRs1Hs
 
 See the [session record](../sessions/2026-12-27-copy-modes-tool-box.md).
 
+Later changes to `tool-box.test.tsx`, test only, each for a row that moves a frame late:
+
+- `bed5660409` (2026-12-28): the test that the output does not move waits for the hint that the command is cut before it reads the screen.
+- `b2ffb0d281` (2026-12-28): the **Send to background** test waits for that hint too. It pushes the button down two rows, and the test pressed where the button had been.
+- `a1b0960d36` (2026-12-28): the file preview test clicks once the rows below the folded preview have settled; a press and its release could land on two rows.
+
 ## Timeline
 
 - 2026-12-27 [`ses_d463a755effeU7X1RHV7y8gnde`](../sessions/2026-12-27-copy-modes-tool-box.md) - introduced. Evidence: the commits above; `test/routes/session/tool-box.test.tsx`.

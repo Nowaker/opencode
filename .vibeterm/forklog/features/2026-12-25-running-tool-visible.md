@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `running-tool-visible`
 - First local commit: `fdef87999a`
-- Current local commit(s): `fdef87999a`
+- Current local commit(s): `fdef87999a`, `b7fc5c777e`, `82f8957866`
 - Upstream base when introduced: `f5019b302d` (upstream `v1`)
 - Last checked against upstream: `f5019b302d`
 
@@ -39,8 +39,8 @@ Damian, passed on by the forks coordinator at 2026-12-26T00:40Z:
 | Commit | Workday | Change | Stable seam |
 |---|---|---|---|
 | `fdef87999a` | 2026-12-25 | spinner on running generic calls; the queued footer names the running work; `tui.mdx` | `turnWork`, `queueWait` (`packages/tui/src/routes/session/prompt-delivery.ts`); `GenericTool`, `InlineToolRow`'s `spinner="icon"`, `BlockTool`'s `spinner` and `UserMessage`'s `waits` (`index.tsx`) |
-| the commit that added this row | 2026-12-29 | after an outside review: no spinner on a call that waits for permission | `useAsksPermission` (`index.tsx`) |
-| the commit that added this row | 2026-12-29 | the review's follow-ups: no spinner on a call left over from a killed process, one text for a block's title, `waits for` never adds a row | `liveStep` and `live` of the session context, `toolFooter`, the title of `BlockTool`, the footer of `UserMessage` (`index.tsx`) |
+| `b7fc5c777e` | 2026-12-29 | after an outside review: no spinner on a call that waits for permission | `useAsksPermission` (`index.tsx`) |
+| `82f8957866` | 2026-12-29 | the review's follow-ups: no spinner on a call left over from a killed process, one text for a block's title, `waits for` never adds a row | `liveStep` and `live` of the session context, `toolFooter`, the title of `BlockTool`, the footer of `UserMessage` (`index.tsx`) |
 
 ## Verification
 

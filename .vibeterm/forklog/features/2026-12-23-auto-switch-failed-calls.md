@@ -37,6 +37,7 @@ Review of [the retry in a new step](./2026-12-23-retry-after-tool-ran.md): a str
 ## Verification
 
 - `auto-switch-transcript.test.ts`: failed, interrupted, interrupted with output, and lost input, for both providers. `auto-switch-v1-matrix.test.ts`: a `read` fails, GPT is refused, and Claude goes on with the failed call. A failed step with a tool, without one, and an aborted one. All failed before, except that a running call in a failed step still blocks.
+- `f11305894a`, test only: a call that failed several steps back does not block a later prompt of a switched session.
 - On m4max: these two suites 58 pass, `auto-switch-budget` and `recovery-pointer-auto-switch` 14, `pause` and `message-v2` 159; `bun typecheck` clean. Not tried against a real provider.
 
 ## Timeline

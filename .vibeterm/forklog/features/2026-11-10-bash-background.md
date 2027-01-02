@@ -47,6 +47,7 @@ Coordinator [`ses_ef8235798ffejGr4sa22eXmVNv`](https://portal.vibeterm.desktop.t
 | `590273f5aa` | 2026-11-10 | Fork merge, no conflicts | - |
 | `6aafa9890d` | 2026-12-28 | The line in the call's box, its Stop button and the end; no text for the model shown as output | `BackgroundCommandLine`, `backgroundCommand` in `packages/tui/src/routes/session/bash-background-action.tsx`; `backgroundEnds` in `background-ends.ts`; `ToolBoxEnd`, `ToolBoxSent`, `Shell` in `routes/session/index.tsx`; `metadata.output` in `tool/shell.ts` |
 | `bde3f82010` | 2026-12-28 | An end counts only from a notice that still matches its record (proof that the text is unchanged since it arrived, not of who sent it) or the agent's own stop; a person's stop is limited to the asking session (`requestedBySessionID`, 409 for another session's job); no reading without a background command | `exitOf`, `stoppedBy`, `createBackgroundEnds` in `background-ends.ts`; `backgroundCancel` in `handlers/experimental.ts`; `CancelReport.source` optional in `packages/core/src/background-job.ts` |
+| `06cd2d06e2` | 2026-12-28 | Comments, a test name and this record say what a notice proves: that its text is unchanged since it arrived, not who sent it. One pasted with its `[vibeterm_metadata]` head counts too | the comment above `exitOf` in `background-ends.ts`; `background-ends.test.ts` |
 
 opencode-tools: the spawn plugin's `config` hook sets `bash_background.timeout` to `7200000` unless the user set it.
 

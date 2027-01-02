@@ -93,6 +93,7 @@ Relayed by coordinator `ses_ef8235798ffejGr4sa22eXmVNv` as item 34:
   120x50, 80x20 and 80x12, each position, hidden logo and tips, the kv toggle,
   `min_height` and percentages, and compares logo row, prompt row and text
   rows with `InstantFrame.layout`/`sessionLayout` for the same input.
+- `a544892bf4` (2026-12-28), test only: the test of a drag from the chat into the prompt (`235f0d8816`) no longer copies to the machine's clipboard. Without a display `xclip` quits at once, and writing to it failed the test now and then with EPIPE.
 - Real PTY on a throwaway tmux socket with isolated `XDG_*` dirs: 100x30 with
   `max_height: 999` and 40 lines stops at the footer with one row above the
   logo; resize to 60x14 drops the logo and keeps the status row above the

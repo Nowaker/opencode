@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `feat/auto-switch-early-move` (on `e351c93275`)
 - First local commit: `132e193c0d`
-- Current local commit(s): `132e193c0d`, `2ea49fc60c`, `3150d701ab`, `d306de38fe`, `7bce2f139b`, and the commit after it
+- Current local commit(s): `132e193c0d`, `2ea49fc60c`, `3150d701ab`, `d306de38fe`, `7bce2f139b`, `eb0deb4976`
 - Upstream base when introduced: fork only, the automatic switch is ours
 
 ## Original request
@@ -38,7 +38,7 @@
 | `3150d701ab` | 2026-12-27 | Every way home, the second question, proof of a cold cache, one switch each way, the picker's mark | `goHome`, `earlyFacts` in `prompt.ts`; `returned` in `auto-switch.ts`; `takePicked` in `packages/tui/src/context/local.tsx` |
 | `d306de38fe` | 2026-12-27 | The move is recorded at its first request, one count per run, a provider that is down sends the session home, no question without the strategy | `leaving` in `prompt.ts`; `elsewhere` and `unavailable` in `processor.ts`; `when` in `auto-switch.ts` |
 | `7bce2f139b` | 2026-12-27 | No way back to the side a run came home from, by side instead of by route | `earlySide`, `wasThereEarly`, `backThere` in `prompt.ts` |
-| this commit | 2026-12-27 | Nor to one that could not take an early move | `withdrawn`, `goHome` in `prompt.ts` |
+| `eb0deb4976` | 2026-12-27 | Nor to one that could not take an early move | `withdrawn`, `goHome` in `prompt.ts` |
 
 ## Verification
 
@@ -46,6 +46,7 @@
 - The second round, each case for both providers: a run stopped before its first request there, an answer that ran out while the next one was given, no question without the strategy, a provider that stays down (and one that broke off mid-answer, which ends the turn as before), a session refused on both sides in one run and switched again in a later one. All ten fail on `3150d701ab` (https://github.com/Nowaker/opencode/actions/runs/52126896016, https://github.com/Nowaker/opencode/actions/runs/52127708812). The seven auto-switch files, 162 pass and 0 fail, and the types of `opencode` and `tui`: https://github.com/Nowaker/opencode/actions/runs/52126887370; the matrix file and types again after its last test changed: https://github.com/Nowaker/opencode/actions/runs/52127700012
 - The third round, both providers: a run away early that is refused there and then at home too waits, although the policy offers a second model there; one that goes home before anything was sent there, because that model or agent is gone, does not go back there either. All six fail on `d306de38fe` (https://github.com/Nowaker/opencode/actions/runs/52149109826). The seven auto-switch files, 162 pass and 0 fail, and the types of `opencode` and `tui`: https://github.com/Nowaker/opencode/actions/runs/52149102987
 - The last rest, both providers: a session whose early target cannot take its history waits when home refuses too, although a second model there could take it (fails on `7bce2f139b`); one whose departure was withdrawn may still be switched (passes there as well, and fails once withdrawn departures count too): https://github.com/Nowaker/opencode/actions/runs/52150852440. The seven auto-switch files, 166 pass and 0 fail, and the types of `opencode` and `tui`: https://github.com/Nowaker/opencode/actions/runs/52150844900
+- `caf7d34ce1` (2026-12-28), test only: the two summary cases look for the answer under the prompt's new ID, since a summary stores the prompts that wait behind it anew.
 - Not tried against a real provider.
 
 ## Timeline

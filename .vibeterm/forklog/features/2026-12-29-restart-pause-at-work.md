@@ -5,8 +5,8 @@
 - Status: active
 - Integration branch: `dev-nowaker`
 - Development branch(es): `pause-busy-only` (reviewed first), `restart-pause-joined` (with `timed-session-pause`)
-- First local commit: the last commit of `restart-pause-joined`
-- Current local commit(s): the same
+- First local commit: `814047db30`
+- Current local commit(s): `814047db30`, `9aa85aa270`, `da2ba34d49`
 - Upstream base when introduced: `f5019b302d`
 - Last checked against upstream: not applicable, [the session pause](./2026-11-14-session-pause.md) is local
 
@@ -47,9 +47,9 @@ From the Meridian coordinator `ses_fe8a27c6effe6KEx3TRNvOLgUo`, 2026-12-29:
 
 | Commit | Workday | Change | Stable seam |
 |---|---|---|---|
-| `e6f2e0ce61` | 2026-12-29 | One write per pause, and `touch: false` | `setPauseMetadata` in `packages/opencode/src/session/session.ts` |
-| `fix(session): a Meridian restart pauses only what is at work` | 2026-12-29 | Which subagents get the record, how others find it, what leaves no trace | `atWork`, `coveringHere`, `letGoOn`, `inheritPause`, `finishRelease` in `packages/opencode/src/session/prompt.ts`; `onlyAtWork`, `stoppedNothing`, `covering` in `packages/opencode/src/session/pause.ts` |
-| `fix(session): a prompt held in a subagent whose engine was killed is answered` | 2026-12-29 | A pending pause names the engine that runs the step | `runner` in `packages/schema/src/session-pause-event.ts`; `thisEngine`, `livesElsewhere`, `handOver`, `finishRelease` in `prompt.ts` |
+| `814047db30` | 2026-12-29 | One write per pause, and `touch: false` | `setPauseMetadata` in `packages/opencode/src/session/session.ts` |
+| `9aa85aa270` | 2026-12-29 | Which subagents get the record, how others find it, what leaves no trace | `atWork`, `coveringHere`, `letGoOn`, `inheritPause`, `finishRelease` in `packages/opencode/src/session/prompt.ts`; `onlyAtWork`, `stoppedNothing`, `covering` in `packages/opencode/src/session/pause.ts` |
+| `da2ba34d49` | 2026-12-29 | A pending pause names the engine that runs the step | `runner` in `packages/schema/src/session-pause-event.ts`; `thisEngine`, `livesElsewhere`, `handOver`, `finishRelease` in `prompt.ts` |
 
 ## Verification
 

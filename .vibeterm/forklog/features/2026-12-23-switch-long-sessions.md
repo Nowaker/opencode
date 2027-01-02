@@ -43,6 +43,7 @@ The size check before a switch counted every byte as a token, so a session with 
 
 - `auto-switch-budget.test.ts`: the limit for each provider, images.
 - `auto-switch-v1-matrix.test.ts`: 300 KB of history switched each way; too large on the way home; too large away after a tool call, then the next prompt; the first request away too large; a return that failed, then a turn that paused.
+- `a960969d44` (2026-12-25), test only: that file follows `8aa53cf520`. A session parked at home answers the prompt it was parked with first, so the test gives two replies, and the history went from 330 to 300 KB, because 330 no longer fits at 1.5 bytes per token.
 - Taking out a rule makes a test for it fail.
 - On m4max on 2026-12-23, first two commits only: `auto-switch-v1-matrix` and `pause` 163 pass, `prompt` and `compaction` 367, `message-v2` and `processor-effect` 88, `processor-meridian` and `auto-switch-transcript` 82, `auto-switch-inheritance` and `llm` 41; `bun typecheck` clean. Fake providers only.
 

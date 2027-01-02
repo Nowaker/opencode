@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `question-marks`
 - First local commit: `59607255d6` (`d5202f08dd` before the rebase onto `3220680687`)
-- Current local commit(s): `59607255d6`
+- Current local commit(s): `59607255d6`, `88a8d8715e`
 - Upstream base when introduced: `f5019b302d` (upstream `v1`)
 - Last checked against upstream: `f5019b302d`
 - Upstream: none. The states come from Vibeterm.
@@ -58,7 +58,7 @@ Known gaps, both because the plugin runs no timer in a hidden tab or when every 
 
 - 2026-12-25 [`ses_d54834531ffe9d0wGLrckjGqYw`](https://portal.vibeterm.mini.ts.nowaker.net/session/ses_d54834531ffe9d0wGLrckjGqYw) - initial build.
 - 2026-12-29 the same session - rebased onto `3220680687` and the slash command fix.
-- 2026-12-29 the same session - marks keep their emoji selector, on top of the emoji fix.
+- 2026-12-29 the same session - marks keep their emoji selector, on top of the emoji fix (`88a8d8715e`).
 
 ## Current maintenance notes
 

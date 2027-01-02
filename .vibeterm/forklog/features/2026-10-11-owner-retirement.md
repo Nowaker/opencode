@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch: `owner-quiescence`
 - First local commit: `bd2840ad04`
-- Current source commits: `bd2840ad04`, `6deb4c2570`, `0cc042bb1c`, `2ef919ec85`
+- Current source commits: `bd2840ad04`, `6deb4c2570`, `0cc042bb1c`, `2ef919ec85`, `1f95584c73`, `b8dea9bc0d`
 - Upstream base and last checked: `dfb56f76c7637d5d34167bba405fe23f916f37e9`
 
 ## Original request
@@ -29,6 +29,8 @@
 | `0cc042bb1c` | Read-only composer busy evidence for foreground parking without suppressing input | `api.prompt.snapshot().busy`, `packages/tui/src/plugin/prompt-control.ts` |
 | `1fd7d0c7bd` | Seal over an open dialog without closing it; `replace()` restores a draft's mode; `syncing` reported before `dialog`/`shell` | `api.prompt.sealsOverDialog`, `api.prompt.replacesMode`, `packages/tui/src/plugin/prompt-control.ts` |
 | `2ef919ec85` | Count a subagent waiting for unpause as `parked` rather than `active`; ordinary seal is allowed with parked work and no active work | `OwnerQuiescence.Subject`, `park`, `status`, `acquire`; `/global/quiescence` |
+| `1f95584c73` | A file plugin that its `package.json` names counts as "not OMO", and a refused idle proof says why | `idleIdentity` in `packages/opencode/src/plugin/index.ts`; `packages/opencode/src/owner/omo-idle.ts` |
+| `b8dea9bc0d` | The reason of a busy owner calls what OMO holds "1 OMO operation" instead of "1 OMO start in progress". OMO holds one for deliveries and recoveries too, and for a monitor as long as it runs | `names.reservations` in `packages/opencode/src/owner/omo-idle.ts` |
 
 The engine seal counts reservations, not unique sessions. Promise admissions
 remain owned until underlying settlement even after fiber interruption. A
@@ -68,6 +70,8 @@ An accepted retirement response is not proof of OS process death.
 - 2026-12-01 [Retire through an open dialog and shell mode](../sessions/2026-12-01-retire-through-dialog.md): seal over an open dialog, restore shell-mode drafts, report `syncing` first; vt-743 on both hosts.
 - 2026-12-01 [Paused background subagents survive engine replacement](../sessions/2026-12-01-parked-subagent-resume.md): seal with `active=0` even when `parked>0`; a replacement resumes the durable child work on unpause.
 - 2026-12-12 [Strict OMO owner idle proof](../sessions/2026-12-12-omo-owner-idle-proof.md): require complete OMO admission coverage under the same native lease for opt-in automatic retirement.
+- 2026-12-26 [File plugins named by their package](../sessions/2026-12-26-omo-idle-named-plugins.md): `1f95584c73`.
+- 2026-12-29 [`ses_d5e55efceffef1l36Z15xNi4ay`](https://portal.vibeterm.nas.ts.nowaker.net/session/ses_d5e55efceffef1l36Z15xNi4ay): `b8dea9bc0d`. The fixture `owner-omo-idle.ts` expects the new wording; the commit states no result.
 
 ## Maintenance
 

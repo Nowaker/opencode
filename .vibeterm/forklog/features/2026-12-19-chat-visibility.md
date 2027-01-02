@@ -106,4 +106,4 @@ The tests are in `packages/tui/test/routes/session/`: `transcript-visibility`, `
 - The other half of saving is opencode-tools `_lib/chat-visibility` (`ffebb2574`, `39b63a917`, `489b0b2f9`). Its README is the contract; change the fields and scopes on both sides together.
 - A new kind of entry needs a row in `Kinds`, a branch in `count` and `anyShown`, a `TranscriptDisclosure` in the renderer, and its field in `booleanFields` here and in opencode-tools `_lib/chat-visibility/wire.ts`.
 - [Find](./2026-12-19-chat-find.md) takes the place of the quick controls while it is open, and opens a compact entry through `findReveal`.
-- `tui.mdx` and the `tool_output` setting's description said until 2026-12-23 that **Show generic tool output** is remembered across restarts. Since `115f768f23` it is not.
+- `956379a36e` (docs, 2026-12-23) made this record out of the draft in `specs/` and corrected `tui.mdx` and the `tool_output` setting's description. Both said until then that **Show generic tool output** is remembered across restarts. Since `115f768f23` it is not.

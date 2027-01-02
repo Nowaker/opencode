@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `fix/auto-switch-last-account-moves` (on `3220680687`; holds `feat/auto-switch-early-move` and `switch-own-steps`)
 - First local commit: `ae627b1a14`
-- Current local commit(s): `ae627b1a14`, `0f19453e0a`, `de8f935de6`, `f6ec388322`; on `fix/task-while-switched`: a session away starts subtasks, the size check counts the system text once, and this commit
+- Current local commit(s): `ae627b1a14`, `0f19453e0a`, `de8f935de6`, `f6ec388322`; on `fix/task-while-switched`: a session away starts subtasks, the size check counts the system text once, and a subtask on its caller's model (`f21fffa605`); `4af24d9e0d`
 - Upstream base when introduced: fork only, the automatic switch is ours
 
 ## Original request
@@ -48,7 +48,7 @@ A live test of the automatic switch on 2026-12-29 parked the session that had us
 | `c87864463b`, `d6fefddd05`, `f21fffa605` | 2026-12-29 | Subtasks away; the system text counted once; subtasks on a model of their caller's choice | `exposed` in `packages/opencode/src/session/tools.ts`; `checkBudget`; `authorizeAgent` in `auto-switch.ts` |
 | `b71f9fb399` | 2026-12-29 | ChatGPT's pool can be kept out by its routing too, as Claude's | `reason` in `packages/opencode/src/provider/meridian-refusal.ts` |
 | `3f796fec69` | 2026-12-29 | What the outside review found: no answer twice, pins, the ceiling for the same agent | `away` in `processor.ts`; `homePinned` and `sourcePermission` in `prompt.ts` |
-| `fix/auto-switch-any-effort` | 2026-12-29 | Any effort of the registered model may move | `authorizeAgent` in `auto-switch.ts` |
+| `4af24d9e0d` (branch `fix/auto-switch-any-effort`) | 2026-12-29 | Any effort of the registered model may move | `authorizeAgent` in `auto-switch.ts` |
 
 ## Verification
 
