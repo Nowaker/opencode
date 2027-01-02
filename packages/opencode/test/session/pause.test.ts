@@ -6396,6 +6396,64 @@ for (const lift of ["prompt", "unpause"] as const) {
   )
 }
 
+fileBacked.instance(
+  "a late Stop retires a replacement engine's lift of the same cut pause without releasing held prompts",
+  () => Effect.gen(function* () {
+    const ctx = yield* refusedAfterTool(() => Effect.void)
+    const { sessionID } = ctx
+    const held = yield* ctx.prompt.prompt(text(sessionID, "held through Stop"))
+    const pause = yield* ctx.pauses.get(sessionID)
+    if (!pause?.cutTurn || SessionPause.waitsOutFailure(pause)) throw new Error("expected an ordinary cut pause")
+    expect(pause.held?.map((item) => item.messageID)).toEqual([held.info.id])
+    const calls = yield* ctx.llm.calls
+
+    const first = yield* Effect.acquireRelease(
+      Effect.sync(() => Bun.spawn(["sleep", "60"])),
+      (child) => Effect.promise(async () => { child.kill(); await child.exited }),
+    )
+    const boot = Engine.bootOf(first.pid)
+    const firstEngine = { owner: "first-lifter", pid: first.pid, host: os.hostname(), startedAt: Date.now(), ...(boot && { boot }) }
+    yield* Effect.acquireUseRelease(
+      Effect.sync(() => spyOn(Engine, "self").mockImplementationOnce(() => firstEngine)),
+      () => ctx.pauses.lift(sessionID, pause),
+      (spy) => Effect.sync(() => spy.mockRestore()),
+    )
+    expect(yield* ctx.pauses.getLifted(sessionID)).toMatchObject({ at: pause.at, source: pause.source })
+
+    const reached = yield* Deferred.make<void>()
+    const proceed = yield* Deferred.make<void>()
+    const runs = yield* SessionRunState.Service
+    const cancel = runs.cancel
+    yield* Effect.acquireRelease(
+      Effect.sync(() => spyOn(runs, "cancel").mockImplementationOnce((...args) =>
+        Deferred.succeed(reached, undefined).pipe(Effect.andThen(Deferred.await(proceed)), Effect.andThen(cancel(...args))))),
+      (spy) => Effect.sync(() => spy.mockRestore()),
+    )
+    const stopping = yield* ctx.prompt.cancel(sessionID, { requester: "tui", endsTurn: true }).pipe(Effect.forkScoped)
+    yield* Effect.gen(function* () {
+      yield* awaitWithTimeout(Deferred.await(reached), "Stop never took its snapshot of the first lift", "15 seconds")
+      first.kill("SIGKILL")
+      yield* Effect.promise(() => first.exited)
+      const recovered = yield* ctx.pauses.get(sessionID)
+      if (!recovered) throw new Error("the dead engine's pause was not recoverable")
+      expect(recovered).toMatchObject({ at: pause.at, source: pause.source })
+      yield* ctx.pauses.lift(sessionID, recovered)
+      expect(yield* ctx.pauses.getLifted(sessionID)).toMatchObject({ at: pause.at, source: pause.source })
+    }).pipe(Effect.ensuring(Deferred.succeed(proceed, undefined)))
+    yield* awaitWithTimeout(Fiber.join(stopping), "Stop never finished its write", "15 seconds")
+
+    expect(yield* ctx.pauses.getLifted(sessionID)).toBeUndefined()
+    expect((yield* ctx.pauses.get(sessionID))?.held?.map((item) => item.messageID)).toEqual([held.info.id])
+    expect(assistants(yield* ctx.sessions.messages({ sessionID })).map(({ info }) =>
+      info.role === "assistant" && [info.finish, info.ended],
+    )).toEqual([["tool-calls", "cancel"]])
+    yield* idle(sessionID)
+    expect(yield* ctx.llm.calls).toBe(calls)
+  }),
+  { git: true },
+  60_000,
+)
+
 // A Stop around a stored subtask command, while a pause is lifted. The next prompt is answered once, and what the Stop ended
 // does not go on.
 const subtaskCommand = (sessionID: SessionID) => ({

@@ -302,6 +302,10 @@ type ProcessInput = {
   /** Earlier compactions left out of `messages` because they failed; the note of a chosen cut counts them. */
   readonly settled?: readonly SessionV1.WithParts[]
   readonly claimQueued?: (messages: SessionV1.WithParts[], commit: boolean) => SessionV1.WithParts[]
+  /** Wraps creation of the summary row when the run must track its first durable message. */
+  readonly storeFirst?: (
+    store: Effect.Effect<SessionV1.Assistant, MachineProvenance.ExecutionError>,
+  ) => Effect.Effect<SessionV1.Assistant, MachineProvenance.ExecutionError>
   readonly onContinuation?: (part: SessionV1.TextPart) => void
   readonly onMoved?: (moves: ReadonlyMap<string, MessageID>) => void
   readonly onReplayed?: (from: MessageID, to: MessageID) => void
@@ -967,7 +971,8 @@ const layer = Layer.effect(
         for (const { part } of marks) if (!living.some((mark) => mark.part === part))
           yield* session.updatePart(closedPart(part))
         current.known.add(msg.id)
-        yield* session.createMessage(msg)
+        const store = session.createMessage(msg)
+        yield* (input.storeFirst ? input.storeFirst(store) : store)
       }
       // Made for the first request, whose end closes it. A try that is over before it sends one leaves nothing open.
       const summarizer = yield* Effect.cached(processors.create({
