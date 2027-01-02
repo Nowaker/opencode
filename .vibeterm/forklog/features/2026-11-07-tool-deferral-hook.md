@@ -68,5 +68,6 @@
 
 ## Timeline
 
+- 2027-01-02 [Hosted search replay review](../sessions/2027-01-02-hosted-tool-search-replay.md) - stateless GPT requests add original outputs only when the whole step finished and every search still matches the current deferred tools. Otherwise the request stays byte-for-byte as before.
 - 2026-11-16 [Essential tool exposure delivery](../sessions/2026-11-16-essential-tool-exposure.md), [session](https://portal.vibeterm.m4max.ts.nowaker.net/session/ses_e1cd56b7dffe2F5QL8T66T8wbd) - publish the v1 initial catalog to both mirrors, install it independently on desktop and m4max, activate the shared essential-tool policy and verify direct calls in a fresh session and the restarted delivering tab.
 - 2026-11-15 [W1 delivery](../sessions/2026-11-15-native-tool-deferral.md), [full source session](https://portal.vibeterm.desktop.ts.nowaker.net/session/ses_e3832b1b0ffe6q98OeUzhgqhjQ) - native v2 port `99ff4b4cc4` is reviewed, normally published on both primary mirrors and independently installed on desktop and m4max. The earlier interrupted checkpoint remains on its original feature refs; no historical v1 verification is relabeled as v2 evidence.

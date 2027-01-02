@@ -125,6 +125,7 @@ export interface Handle {
       metadata: Record<string, any>
       output: string
       attachments?: SessionV1.FilePart[]
+      hostedToolSearchOutputId?: string
     },
   ) => Effect.Effect<void>
   readonly foregroundResult?: (dispatch: {
@@ -810,6 +811,9 @@ const layer = Layer.effect(
           : undefined)
         if (!execution) return
         const engine = state.metadata?.engine
+        const hostedToolSearchOutputId = match.part.tool === "tool_search" && match.part.metadata?.providerExecuted === true
+          ? output.hostedToolSearchOutputId
+          : undefined
         yield* storeCall({
           ...match.part,
           tool: publication ? ShellID.ToolID : match.part.tool,
@@ -817,7 +821,11 @@ const layer = Layer.effect(
             status: "completed",
             input: execution.input,
             output: output.output,
-            metadata: engine === undefined ? output.metadata : { ...output.metadata, engine },
+            metadata: {
+              ...output.metadata,
+              ...(engine === undefined ? {} : { engine }),
+              ...(hostedToolSearchOutputId === undefined ? {} : { hostedToolSearchOutputId }),
+            },
             title: output.title,
             time: { start: execution.startedAt, end: Date.now() },
             attachments: output.attachments,
@@ -1125,8 +1133,10 @@ const layer = Layer.effect(
         )
         const omitted = normalized.filter(Exit.isFailure).length
         const attachments = normalized.filter(Exit.isSuccess).map((item) => item.value)
+        const itemId = value.name === "tool_search" ? value.providerMetadata?.openai?.itemId : undefined
         const output = {
           ...rawOutput,
+          hostedToolSearchOutputId: typeof itemId === "string" && itemId !== value.id ? itemId : undefined,
           output:
             omitted === 0
               ? rawOutput.output
