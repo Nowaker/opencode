@@ -160,6 +160,8 @@ test("turn summary names the agent as tui.json agent_display.footer says", async
   expect(await row({ name: "shortened", square: false }, [...agents, "sisyphus - other"])).toBe(
     "Sisyphus - Ultraworker · Little Frank · 2.2s",
   )
+  // Before the list of agents has loaded, nobody knows whether the short name is another agent's too.
+  expect(await row({ name: "shortened", square: false }, [])).toBe("Sisyphus - Ultraworker · Little Frank · 2.2s")
   // Names that differ only in case are two agents.
   expect(await row({ name: "shortened", square: false }, ["Foo - A", "foo - a"], "foo - a")).toBe(
     "Foo - A · Little Frank · 2.2s",

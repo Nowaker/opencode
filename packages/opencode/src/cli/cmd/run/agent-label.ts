@@ -6,11 +6,9 @@ export type AgentLabel = (agent: string) => string | undefined
 
 export function createAgentLabel(mode: AgentDisplay.Name, agents: () => readonly { name: string }[]): AgentLabel {
   return (agent) => {
-    const shown = AgentDisplay.name(
-      agent,
-      mode,
-      agents().map((item) => item.name),
-    )
+    const names = agents().map((item) => item.name)
+    // Until the list has loaded, a short name could be that of two agents.
+    const shown = AgentDisplay.name(agent, mode === "shortened" && names.length === 0 ? "full" : mode, names)
     return shown === undefined ? undefined : Locale.titlecase(shown)
   }
 }

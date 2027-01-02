@@ -436,9 +436,11 @@ function appendCommits(detail: DetailState, commits: StreamCommit[]) {
 function ensureBlockerTab(
   data: SubagentData,
   sessionID: string,
-  title: string | undefined,
+  sessionTitle: string | undefined,
   kind: "permission" | "question",
 ) {
+  // The task tool titles a child `<description> (@<agent> subagent)`. Agents are named as tui.json agent_display says.
+  const title = text(sessionTitle?.replace(/ ?\(@.+ subagent\)$/, ""))
   const current = data.tabs.get(sessionID)
   if (current) {
     ensureDetail(data, sessionID)
@@ -465,7 +467,7 @@ function ensureBlockerTab(
     sessionID,
     partID: `bootstrap:${sessionID}`,
     callID: `bootstrap:${sessionID}`,
-    label: text(title) ?? Locale.titlecase(kind),
+    label: title ?? Locale.titlecase(kind),
     description: kind === "permission" ? "Pending permission" : "Pending question",
     status: "running",
     lastUpdatedAt: Date.now(),

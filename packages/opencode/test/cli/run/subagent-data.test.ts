@@ -263,6 +263,22 @@ describe("run subagent data", () => {
     expect(snapshot.questions.map((item) => item.id)).toEqual(["question-1"])
   })
 
+  test("a child known only by what it asks is named by its title, without the agent the task tool adds", () => {
+    const data = createSubagentData()
+    bootstrapSubagentData({
+      data,
+      messages: [],
+      children: [
+        { id: "child-1", title: "Scan paths (@Sisyphus - ultraworker subagent)" },
+        { id: "child-2", title: " (@explore subagent)" },
+        { id: "child-3", title: "Renamed (by hand)" },
+      ],
+      permissions: [],
+      questions: ["child-1", "child-2", "child-3"].map((id) => question(`question-${id}`, id)),
+    })
+    expect(snapshotSubagentData(data).tabs.map((tab) => tab.label).toSorted()).toEqual(["Question", "Renamed (by hand)", "Scan paths"])
+  })
+
   test("marks interrupted task tabs as cancelled during bootstrap", () => {
     const data = createSubagentData()
 
