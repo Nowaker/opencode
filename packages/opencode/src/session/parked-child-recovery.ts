@@ -209,6 +209,7 @@ const attempted = (db: Database.Interface["db"], sessionID: SessionID, pause: Se
 /** Reopens the receipt an unpause of this pause sends, for this engine, inside the unpause's transaction. Answers its waiter ID. */
 export const reopen = Effect.fnUntraced(function* (db: Database.Interface["db"], sessions: Session.Interface,
   session: Session.Info, pause: SessionPause.Info) {
+  if (MessageHistoryState.sourceHold(session)) return undefined
   const journal = ParkedChildResubmission.receipts(session)
   const unsent = refusedUnsent(session, pause)
   const receipt = unsent ?? journal?.find((entry) => entry.messageID === pause.error?.retryMessageID && entry.state === "settled" &&
@@ -243,6 +244,7 @@ export const retireUnsendable = Effect.fnUntraced(function* (sessionID: SessionI
     return receipt.state === "claimed" && (yield* attempted(db, sessionID, pause, receipt)) ? receipt : undefined
   })
   const observed = Option.getOrUndefined(yield* deps.sessions.get(sessionID).pipe(Effect.option))
+  if (observed && MessageHistoryState.sourceHold(observed)) return "held" as const
   const paused = observed && SessionPause.read(observed.metadata)
   if (!observed || !paused || !reopensReceipt(observed, paused)) return false
   // The unpause that may follow names this engine in the receipt it reopens.
@@ -250,6 +252,7 @@ export const retireUnsendable = Effect.fnUntraced(function* (sessionID: SessionI
   if (!(yield* unsendable(observed, paused))) return false
   return yield* deps.pauses.mutate({ sessionID }, (pause) => Effect.gen(function* () {
     const session = yield* deps.sessions.get(sessionID).pipe(Effect.orDie)
+    if (MessageHistoryState.sourceHold(session)) return "held" as const
     const journal = ParkedChildResubmission.receipts(session)
     const receipt = yield* unsendable(session, pause)
     if (!journal || !receipt) return false
@@ -266,12 +269,16 @@ export const mayArm = Effect.fnUntraced(function* (
 ) {
   const { db } = yield* Database.Service
   const result = yield* writeExactOwner(db, request.sessionID, request.fence, () =>
-    pauses.get(request.sessionID).pipe(Effect.map((pause) => {
+    Effect.gen(function* () {
+      const row = yield* db.select({ metadata: SessionTable.metadata }).from(SessionTable)
+        .where(eq(SessionTable.id, request.sessionID)).get()
+      if (MessageHistoryState.sourceHold({ id: request.sessionID, metadata: row?.metadata ?? undefined })) return false
+      const pause = yield* pauses.get(request.sessionID)
       const evidence = pause?.error?.resubmissionEvidence
       return isRecovery(pause) && pause?.at === request.expectedPauseAt && request.expectedPauseSource.client === client &&
         evidence?.retryUserID === request.retryUserID && evidence.refusedAssistantID === request.refusedAssistantID &&
         (!pause.waiter || ownerGone(pause.waiter))
-    })),
+    }),
   )
   return result.kind === "claimed" && result.value
 })
@@ -293,21 +300,25 @@ export const reconcile = Effect.fnUntraced(function* (input: {
   readonly changedSource?: ParkedChildResubmission.Receipt
   readonly refused?: Refused
 }, deps: Deps) {
-  type Outcome = "reconciled" | "none" | "busy" | "owner-alive" | "wrong-home" | "expired"
+  type Outcome = "reconciled" | "none" | "busy" | "owner-alive" | "wrong-home" | "expired" | "held"
   const database = yield* Database.Service
   const { db } = database
   for (let attempt = 0; attempt < 3; attempt++) {
-    if (!input.current()) return "busy" as Outcome
     // Every slow read (the `ps` liveness probe, history, source text) runs here, outside the writer lock. The
     // sequence moves on any session, message or part write, so an unchanged one inside the lock proves them current.
     const sequence = yield* EventV2.latestSequence(db, input.sessionID)
     const before = Option.getOrUndefined(yield* deps.sessions.get(input.sessionID).pipe(Effect.option))
     if (!before) return "none" as Outcome
+    if (MessageHistoryState.sourceHold(before)) return "held" as Outcome
+    if (!input.current()) return "busy" as Outcome
     const candidate = ParkedChildResubmission.receipts(before)?.find(({ state }) => state !== "settled")
-    if (!candidate) return (yield* retireUnsendable(input.sessionID, deps)) ? "reconciled" as Outcome : "none" as Outcome
+    if (!candidate) {
+      const retired = yield* retireUnsendable(input.sessionID, deps)
+      return (retired === "held" ? retired : retired ? "reconciled" : "none") as Outcome
+    }
     if (input.awaitsRun?.(candidate)) return "busy" as Outcome
     const fence = input.fence ?? (yield* currentFence(db, input.sessionID, Date.now() + 10_000).pipe(Effect.orDie))
-    if (!fence) return "wrong-home" as Outcome
+    if (!fence) return yield* heldOrWrongHome(input.sessionID, deps.sessions)
     // The receipt's own fence no longer holds after a takeover: the old home may have claimed and sent it unseen here.
     const moved = !sameAuthority(candidate.fence, fence)
     const eligible = input.changedSource
@@ -322,10 +333,16 @@ export const reconcile = Effect.fnUntraced(function* (input: {
     const source = yield* resolveResubmittedText({ sessionID: input.sessionID, messageID: candidate.sourceID }).pipe(Effect.option)
     const result = yield* writeExactOwner(db, input.sessionID, fence, (deadline) => settle({ ...input, sequence, candidate,
       moved, history, source: Option.getOrUndefined(source), deadline }, deps)).pipe(Effect.provideService(Database.Service, database))
+    if (result.kind === "wrong-home") return yield* heldOrWrongHome(input.sessionID, deps.sessions)
     if (result.kind !== "claimed") return result.kind
     if (result.value !== "changed") return result.value
   }
   return "busy" as Outcome
+})
+
+const heldOrWrongHome = Effect.fnUntraced(function* (sessionID: SessionID, sessions: Session.Interface) {
+  const session = Option.getOrUndefined(yield* sessions.get(sessionID).pipe(Effect.option))
+  return session && MessageHistoryState.sourceHold(session) ? "held" as const : "wrong-home" as const
 })
 
 const settle = Effect.fnUntraced(function* (input: {
@@ -340,11 +357,12 @@ const settle = Effect.fnUntraced(function* (input: {
   readonly source: readonly ResubmittedText[] | undefined
   readonly deadline: () => boolean
 }, deps: Deps) {
-  type Outcome = "reconciled" | "none" | "busy" | "expired" | "changed"
+  type Outcome = "reconciled" | "none" | "busy" | "expired" | "changed" | "held"
   const { db } = yield* Database.Service
   const { candidate, moved, history, deadline } = input
   if (input.sequence !== (yield* EventV2.latestSequence(db, input.sessionID))) return "changed" as Outcome
   const session = yield* deps.sessions.requireExecutionHome(input.sessionID)
+  if (MessageHistoryState.sourceHold(session)) return "held" as Outcome
   const journal = ParkedChildResubmission.receipts(session)
   const open = journal?.filter(({ state }) => state !== "settled")
   const receipt = open?.length === 1 ? open[0] : undefined

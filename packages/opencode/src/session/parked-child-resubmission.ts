@@ -157,6 +157,7 @@ export const admit = Effect.fnUntraced(function* (input: ParkedChildResubmission
       if (!journal) return refused("unverified")
       const prior = journal.find((entry) => entry.operationID === input.operationID)
       if (prior) return prior.fingerprint === bound ? accepted(prior) : refused("conflict")
+      if (MessageHistoryState.sourceHold(session)) return refused("unverified")
       if (!agent) return refused("unsupported-route")
       if (!session.parentID || session.revert || Option.isNone(yield* MessageHistoryState.assertWritable(session).pipe(Effect.option)))
         return refused("unsafe")
@@ -274,6 +275,10 @@ export const admit = Effect.fnUntraced(function* (input: ParkedChildResubmission
   for (let attempt = 1; ; attempt++) {
     const sequence = yield* EventV2.latestSequence(db, input.sessionID)
     const result = yield* claim(attempt < 3 ? { sequence, history: Option.getOrUndefined(yield* messages.pipe(Effect.option)) } : undefined)
+    if (result.kind === "wrong-home") {
+      const session = Option.getOrUndefined(yield* deps.sessions.get(input.sessionID).pipe(Effect.option))
+      if (session && MessageHistoryState.sourceHold(session)) return refused("unverified")
+    }
     if (result.kind !== "claimed") return refused(result.kind)
     if (result.value !== "changed") return result.value
   }
@@ -304,6 +309,7 @@ export const settle = Effect.fnUntraced(function* (input: {
     const current = journal?.find((entry) => entry.waiterID === input.receipt.waiterID && entry.messageID === input.receipt.messageID)
     if (!journal || current?.fingerprint !== input.receipt.fingerprint) return false
     if (current.state === "settled") return true
+    if (MessageHistoryState.sourceHold(session)) return false
     if (current.state !== "claimed" || !input.current()) return false
     yield* write(input.sessions, session, journal.map((entry) => entry === current ? { ...entry, state: "settled" as const } : entry))
     return true

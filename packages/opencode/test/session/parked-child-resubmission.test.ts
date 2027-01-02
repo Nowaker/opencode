@@ -1,4 +1,5 @@
 import { afterAll, beforeEach, expect, spyOn, test } from "bun:test"
+import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { Database } from "@opencode-ai/core/database/database"
 import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
@@ -40,7 +41,7 @@ import { MessageID, PartID } from "@/session/schema"
 import { Session } from "@/session/session"
 import { SessionStatus } from "@/session/status"
 import { TestConfig } from "../fixture/config"
-import { TestInstance, tmpdir } from "../fixture/fixture"
+import { TestInstance, tmpdir, tmpdirScoped } from "../fixture/fixture"
 import { otherEngine } from "../fixture/other-engine"
 import { createProviderFixture } from "../fixture/phase2-provider-fixture"
 import { awaitWithTimeout, pollWithTimeout, testEffect } from "../lib/effect"
@@ -64,15 +65,20 @@ const heldRun = LayerNode.make({
   ).pipe(Layer.provide(SessionRunState.node.implementation as Layer.Layer<SessionRunState.Service>)),
   deps: [BackgroundJob.node, ShellAdoption.node, SessionStatus.node, Session.node, Database.node],
 })
-const it = testEffect(AppNodeBuilder.build(
-  LayerNode.group([SessionPrompt.node, SessionPause.node, Permission.node, SessionCompaction.node, Session.node, SessionProjector.node, Ripgrep.node, EventV2Bridge.node, Database.node,
-    SessionStatus.node]),
-  [
-    [Config.node, TestConfig.layer({ get: () => Effect.flatMap(OnConfig, (onConfig) => onConfig).pipe(Effect.andThen(FixtureConfig)) })],
-    [RuntimeFlags.node, RuntimeFlags.layer({ pure: true, disableDefaultPlugins: true, experimentalEventSystem: true })],
-    [SessionRunState.node, heldRun],
-  ],
-))
+const root = LayerNode.group([SessionPrompt.node, SessionPause.node, Permission.node, SessionCompaction.node, Session.node, SessionProjector.node, Ripgrep.node, EventV2Bridge.node, Database.node,
+  SessionStatus.node])
+const overrides = [
+  [Config.node, TestConfig.layer({ get: () => Effect.flatMap(OnConfig, (onConfig) => onConfig).pipe(Effect.andThen(FixtureConfig)) })],
+  [RuntimeFlags.node, RuntimeFlags.layer({ pure: true, disableDefaultPlugins: true, experimentalEventSystem: true })],
+  [SessionRunState.node, heldRun],
+] as const
+const it = testEffect(AppNodeBuilder.build(root, overrides))
+const fileBacked = testEffect(AppNodeBuilder.build(root, [
+  ...overrides,
+  [Database.node, Layer.unwrap(tmpdirScoped().pipe(Effect.map((dir) => Database.layerFromPath(path.join(dir, "parked-child.sqlite"))))).pipe(
+    Layer.provide(LayerNode.compile(CrossSpawnSpawner.node)), Layer.orDie,
+  )],
+]))
 const source = { providerID: ProviderV2.ID.make("openai"), modelID: ModelV2.ID.make("gpt-6.2-sol"), variant: "xhigh" } as const
 const target = { providerID: ProviderV2.ID.make("anthropic"), modelID: ModelV2.ID.make("claude-opus-5-5"), variant: "high" } as const
 // The model of `source` in a loaner tier, whose refusal is another one: the tier has no eligible profile.
@@ -282,6 +288,101 @@ for (const state of ["pending", "claimed"] as const) {
     })),
   )
 }
+
+it.instance("explicit recovery leaves an open parked-child receipt alone until its transfer source hold clears", () =>
+  withFixture((fixture) => Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const prompts = yield* SessionPrompt.Service
+    const pauses = yield* SessionPause.Service
+    const { db } = yield* Database.Service
+    const { child, handoff } = yield* lostBeforeDispatch(fixture, "transfer-source-hold")
+    const session = yield* sessions.get(child.id)
+    if (!session.parentID) return yield* Effect.die(new Error("missing parent"))
+    const crashed = { owner: "crashed-owner", pid: Bun.spawnSync(["true"]).pid, host: hostname(), machineId, startedAt: Date.now() - 60_000 }
+    yield* ParkedChildResubmission.write(sessions, session, (ParkedChildResubmission.receipts(session) ?? []).map((entry) =>
+      entry.messageID === handoff.messageID ? { ...entry, waiterOwner: crashed } : entry))
+    const receipt = sessions.get(child.id).pipe(Effect.map((current) =>
+      ParkedChildResubmission.receipts(current)?.find(({ messageID }) => messageID === handoff.messageID)))
+    const before = yield* receipt
+    expect(before?.state).toBe("pending")
+    expect(yield* pauses.get(child.id)).toBeUndefined()
+
+    const hold = { sessionId: child.id, root: session.parentID, jobId: "transfer-fixture", machineId, target: "mini", targetMachineId: "target-fixture" }
+    const recover = { sessionID: child.id, fence: { ...handoff.fence, deadlineMs: Date.now() + 10_000 } }
+    yield* Effect.scoped(Effect.gen(function* () {
+      yield* Effect.acquireRelease(db.update(SessionTable).set({
+        metadata: sql`json_set(${SessionTable.metadata}, '$.vibeterm.transferSourceHold', json(${JSON.stringify(hold)}))`,
+      }).where(eq(SessionTable.id, child.id)).run(), () => db.update(SessionTable).set({
+        metadata: sql`json_remove(${SessionTable.metadata}, '$.vibeterm.transferSourceHold')`,
+      }).where(eq(SessionTable.id, child.id)).run().pipe(Effect.orDie))
+
+      expect(yield* prompts.recoverParkedChild(recover)).toEqual({ kind: "refused", code: "unverified" })
+      expect(yield* receipt).toEqual(before)
+      expect(yield* pauses.get(child.id)).toBeUndefined()
+    }))
+
+    expect(yield* prompts.recoverParkedChild(recover)).toMatchObject({ kind: "paused", recovery: "never-dispatched", resendable: true })
+    expect(yield* receipt).toMatchObject({ state: "settled", recovery: "never-dispatched" })
+    expect(fixture.captured.filter(({ method }) => method === "POST").map(({ wire }) => wire)).toEqual(["openai"])
+  })),
+)
+
+fileBacked.instance("parked-child admission defers a source hold committed while waiting for the writer", () =>
+  withFixture((fixture) => Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const prompts = yield* SessionPrompt.Service
+    const pauses = yield* SessionPause.Service
+    const { db } = yield* Database.Service
+    const parent = yield* sessions.create({ title: "Parent" })
+    const child = yield* sessions.create({ parentID: parent.id, title: "Parked child" })
+    const originalID = MessageID.ascending()
+    fixture.enqueue("openai", { refusal: "quota_exhausted" })
+    fixture.enqueue("anthropic", "Answer after the hold clears")
+    const waiter = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source,
+      variant: source.variant, agent: "general", parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkScoped)
+    const input = yield* request(child.id, originalID, { model: target, operationID: "hold-before-admission", waiter })
+    const pause = yield* pauses.get(child.id)
+    const history = yield* sessions.messages({ sessionID: child.id })
+    const journal = (yield* sessions.get(child.id)).metadata?.parkedChildResubmissions
+    const filename = (yield* db.all<{ name: string; file: string }>(sql`PRAGMA database_list`)).find((entry) => entry.name === "main")?.file
+    if (!filename) throw new Error("expected a file-backed fixture")
+    const sqlite = yield* Effect.promise(() => import("bun:sqlite"))
+    const writer = yield* Effect.acquireRelease(Effect.sync(() => new sqlite.Database(filename, { create: false })),
+      (connection) => Effect.sync(() => connection.close()))
+    const waiting = yield* Deferred.make<void>()
+    const deadline = { until: (started: number) => started + 15_000 }
+    const off = DatabaseTransaction.observeWait((context) => {
+      if (Context.get(context, DatabaseTransaction.Deadline) === deadline)
+        Effect.runSync(Deferred.succeed(waiting, undefined))
+      return () => {}
+    })
+    yield* Effect.addFinalizer(() => Effect.sync(off))
+
+    yield* Effect.gen(function* () {
+      writer.run("BEGIN IMMEDIATE")
+      const opening = yield* prompts.resubmitParkedChild(input).pipe(
+        Effect.provideService(DatabaseTransaction.Deadline, deadline), Effect.forkScoped)
+      yield* awaitWithTimeout(Deferred.await(waiting), "admission did not reach BEGIN IMMEDIATE")
+      const hold = { sessionId: child.id, root: parent.id, jobId: "transfer-fixture", machineId,
+        target: "fixture-target", targetMachineId: "fixture-target-id" }
+      writer.run("UPDATE session SET metadata = json_set(metadata, '$.vibeterm.transferSourceHold', json(?)) WHERE id = ?",
+        [JSON.stringify(hold), child.id])
+      writer.run("COMMIT")
+
+      expect(yield* Fiber.join(opening)).toEqual({ kind: "refused", code: "unverified" })
+      expect((yield* sessions.get(child.id)).metadata?.parkedChildResubmissions).toEqual(journal)
+      expect(yield* sessions.messages({ sessionID: child.id })).toEqual(history)
+      expect(yield* pauses.get(child.id)).toEqual(pause)
+    }).pipe(Effect.ensuring(Effect.sync(() => {
+      if (writer.inTransaction) writer.run("ROLLBACK")
+      writer.run("UPDATE session SET metadata = json_remove(metadata, '$.vibeterm.transferSourceHold') WHERE id = ?", [child.id])
+    })))
+
+    expect(yield* prompts.resubmitParkedChild(input)).toMatchObject({ kind: "accepted", dispatch: "pending", messageID: input.messageID })
+    yield* awaitWithTimeout(Fiber.join(waiter), "the resumed child did not finish")
+    expect((yield* sessions.messages({ sessionID: child.id })).some(({ info }) => info.id === input.messageID)).toBe(true)
+  })),
+)
 
 it.instance("cancelling a parked child while its owner is sealed ends the run without a defect", () =>
   withFixture((fixture) => Effect.gen(function* () {

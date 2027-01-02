@@ -14,6 +14,7 @@ import { CybersecPreservationEvent } from "@opencode-ai/schema/cybersec-preserva
 import { Provider } from "@/provider/provider"
 import { SessionCompaction } from "@/session/compaction"
 import { MessageHistoryState } from "@/session/message-history-state"
+import { LiveEvents } from "@/session/live-events"
 import { MessageV2 } from "@/session/message-v2"
 import { SqlErrorMessage } from "@/session/sql-error"
 import { SessionPrompt } from "@/session/prompt"
@@ -29,6 +30,8 @@ import { SessionRuntime } from "@/session/runtime"
 import { Busy } from "@/busy"
 import { MessageID, SessionID } from "@/session/schema"
 import { NamedError } from "@opencode-ai/core/util/error"
+import { Database } from "@opencode-ai/core/database/database"
+import { DatabaseTransaction } from "@opencode-ai/core/database/transaction"
 import { Cause, Deferred, Effect, Exit, Option, Schema, Scope } from "effect"
 import * as Stream from "effect/Stream"
 import { InstanceState } from "@/effect/instance-state"
@@ -104,6 +107,8 @@ function projectHistory(message: SessionV1.WithParts): SessionV1.WithParts {
 export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", (handlers) =>
   Effect.gen(function* () {
     const session = yield* Session.Service
+    const database = yield* Database.Service
+    const live = yield* LiveEvents.Service
     const shareSvc = yield* SessionShare.Service
     const promptSvc = yield* SessionPrompt.Service
     const revertSvc = yield* SessionRevert.Service
@@ -722,9 +727,14 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
 
     const deleteMessage = Effect.fn("SessionHttpApi.deleteMessage")(
       function* (ctx: { params: { sessionID: SessionID; messageID: MessageID } }) {
-        yield* MessageHistoryState.assertWritable(yield* requireSession(ctx.params.sessionID))
-        yield* SessionError.mapBusy(runState.assertNotBusy(ctx.params.sessionID))
-        yield* session.removeMessage(ctx.params)
+        yield* live.guard(
+          ctx.params.sessionID,
+          DatabaseTransaction.batch(database.db, Effect.gen(function* () {
+            yield* MessageHistoryState.assertWritable(yield* requireSession(ctx.params.sessionID))
+            yield* SessionError.mapBusy(runState.assertNotBusy(ctx.params.sessionID))
+            yield* session.removeMessage(ctx.params)
+          })).pipe(Effect.catchTag("SqlError", Effect.die)),
+        )
         return true
       },
       OwnerQuiescence.activity,

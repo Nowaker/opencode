@@ -89,23 +89,23 @@ const layer = Layer.effect(
     const jobs = yield* BackgroundJob.Service
     const live = yield* LiveEvents.Service
 
+    const assertWritableHistory = Effect.fnUntraced(function* (sessionID: SessionID) {
+      const row = yield* database.db
+        .select({ metadata: SessionTable.metadata })
+        .from(SessionTable)
+        .where(eq(SessionTable.id, sessionID))
+        .get()
+        .pipe(Effect.orDie)
+      yield* MessageHistoryState.assertWritable({ id: sessionID, metadata: row?.metadata ?? undefined })
+    })
+
     const withWritableHistory = <A, E, R>(sessionID: SessionID, work: Effect.Effect<A, E, R>) =>
-      OwnerQuiescence.activity(Effect.gen(function* () {
-        // Cleanup may have been given a stale Session.Info. Leave its native revert semantics intact.
-        const row = yield* database.db
-          .select({ metadata: SessionTable.metadata })
-          .from(SessionTable)
-          .where(eq(SessionTable.id, sessionID))
-          .get()
-          .pipe(Effect.orDie)
-        yield* MessageHistoryState.assertWritable({ id: sessionID, metadata: row?.metadata ?? undefined })
-        return yield* work
-      }))
+      OwnerQuiescence.activity(assertWritableHistory(sessionID).pipe(Effect.andThen(work)))
 
     // The publication lease comes before the write lock, as in SessionPause.mutate: taken inside the transaction it would
     // wait for a live view being attached, which waits for that transaction to read the session.
-    const inTransaction = <A, E, R>(sessionID: SessionID, work: Effect.Effect<A, E, R>) =>
-      live.guard(sessionID, DatabaseTransaction.batch(database.db, work)).pipe(Effect.orDie)
+    const inTransaction = <A, R>(sessionID: SessionID, work: Effect.Effect<A, MessageHistoryState.Error, R>) =>
+      live.guard(sessionID, DatabaseTransaction.batch(database.db, work)).pipe(Effect.catchTag("SqlError", Effect.die))
 
     // Every message stored beside an open revert is added to its `kept`, so that is read and written in one transaction.
     const updateRevert = (
@@ -490,10 +490,12 @@ const layer = Layer.effect(
       yield* FileWork.hold(sessionID)
       yield* inTransaction(
         sessionID,
-        sessions.get(sessionID).pipe(
-          Effect.orDie,
-          Effect.flatMap((session) => (unless?.() ? Effect.void : cleanup(session))),
-        ),
+        Effect.gen(function* () {
+          // The transfer hold can land while FileWork or SQLite's writer is busy.
+          yield* assertWritableHistory(sessionID)
+          const session = yield* sessions.get(sessionID).pipe(Effect.orDie)
+          if (!unless?.()) yield* cleanup(session)
+        }),
       )
     }, Effect.scoped)
 

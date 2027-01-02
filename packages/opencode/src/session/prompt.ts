@@ -3001,8 +3001,8 @@ const layer = Layer.effect(
 
     const resubmitParkedChild: Interface["resubmitParkedChild"] = Effect.fn("SessionPrompt.resubmitParkedChild")(
       function* (input) {
-        yield* reconcileChild(input.sessionID, input.fence)
-        if (!runs.has(input.sessionID) && ParkedChildRecovery.isRecovery(yield* pauses.get(input.sessionID)) &&
+        const outcome = yield* reconcileChild(input.sessionID, input.fence)
+        if (outcome !== "held" && !runs.has(input.sessionID) && ParkedChildRecovery.isRecovery(yield* pauses.get(input.sessionID)) &&
             (yield* ParkedChildRecovery.mayArm(input, pauses).pipe(
           Effect.provideService(Database.Service, database), Effect.orDie,
         ))) {
@@ -3040,8 +3040,14 @@ const layer = Layer.effect(
 
     const recoverParkedChild: Interface["recoverParkedChild"] = Effect.fn("SessionPrompt.recoverParkedChild")(function* (input) {
       const owned = yield* writeExactOwner(db, input.sessionID, input.fence, () => Effect.void).pipe(Effect.orDie)
-      if (owned.kind !== "claimed") return { kind: "refused", code: owned.kind } as const
+      if (owned.kind === "wrong-home") {
+        const session = Option.getOrUndefined(yield* sessions.get(input.sessionID).pipe(Effect.option))
+        return { kind: "refused", code: session && MessageHistoryState.sourceHold(session)
+          ? "unverified" : owned.kind } as const
+      }
+      if (owned.kind === "expired") return { kind: "refused", code: owned.kind } as const
       const outcome = yield* reconcileChild(input.sessionID, input.fence)
+      if (outcome === "held") return { kind: "refused", code: "unverified" } as const
       if (outcome === "busy") return { kind: "running" } as const
       if (outcome === "owner-alive" || outcome === "wrong-home" || outcome === "expired") return { kind: "refused", code: outcome } as const
       return ParkedChildRecovery.recovered(yield* pauses.get(input.sessionID))
@@ -7282,6 +7288,8 @@ const layer = Layer.effect(
               if (!session) return { result: ApprovedActionReceiptPart.refuse("session-not-found"), wake: undefined }
               if (session.time.archived !== undefined)
                 return { result: ApprovedActionReceiptPart.refuse("archived"), wake: undefined }
+              if (MessageHistoryState.sourceHold(session))
+                return { result: ApprovedActionReceiptPart.refuse("paused"), wake: undefined }
               const writable = yield* MessageHistoryState.assertWritable(session).pipe(Effect.option)
               if (session.revert || Option.isNone(writable))
                 return { result: ApprovedActionReceiptPart.refuse("armed-revert"), wake: undefined }

@@ -1,11 +1,14 @@
 import { describe, expect } from "bun:test"
+import { Database } from "@opencode-ai/core/database/database"
+import { DatabaseTransaction } from "@opencode-ai/core/database/transaction"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
 import fs from "fs/promises"
 import path from "path"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
-import { Effect, Option, Schema } from "effect"
+import { sql } from "drizzle-orm"
+import { Context, Deferred, Effect, Fiber, Layer, Option, Schema } from "effect"
 import { Session } from "@/session/session"
 import { SessionSummary } from "@/session/summary"
 
@@ -20,23 +23,31 @@ import { MessageV2 } from "../../src/session/message-v2"
 import { Snapshot } from "../../src/snapshot"
 import { listRemoved, recoverRemoved, type Undo } from "../../src/snapshot/removed"
 import { MessageID, PartID, SessionID } from "../../src/session/schema"
-import { provideInstance, provideTmpdirInstance } from "../fixture/fixture"
-import { testEffect } from "../lib/effect"
+import { provideInstance, provideTmpdirInstance, tmpdirScoped } from "../fixture/fixture"
+import { awaitWithTimeout, testEffect } from "../lib/effect"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
 
-const it = testEffect(
-  LayerNode.compile(
-    LayerNode.group([
-      Session.node,
-      SessionRevert.node,
-      SessionSummary.node,
-      Snapshot.node,
-      SessionProjector.node,
-      CrossSpawnSpawner.node,
-      EventV2Bridge.node,
-    ]),
-  ),
+const root = LayerNode.group([
+  Session.node,
+  SessionRevert.node,
+  SessionSummary.node,
+  Snapshot.node,
+  SessionProjector.node,
+  CrossSpawnSpawner.node,
+  EventV2Bridge.node,
+])
+const it = testEffect(LayerNode.compile(root))
+const fileBacked = testEffect(
+  LayerNode.compile(LayerNode.group([root, Database.node]), [
+    [
+      Database.node,
+      Layer.unwrap(tmpdirScoped().pipe(Effect.map((dir) => Database.layerFromPath(path.join(dir, "revert.sqlite"))))).pipe(
+        Layer.provide(LayerNode.compile(CrossSpawnSpawner.node)),
+        Layer.orDie,
+      ),
+    ],
+  ]),
 )
 
 const user = Effect.fn("test.user")(function* (sessionID: SessionID, agent = "default") {
@@ -117,6 +128,71 @@ it.instance("applying a source revert removes a linked input and its replies eve
 
     expect((yield* sessions.messages({ sessionID: session.id })).map(({ info }) => info.id)).toEqual([keep.id])
     expect(ParkedChildResubmission.receipts(yield* sessions.get(session.id))).toEqual([])
+  }),
+)
+
+fileBacked.instance("applying a revert refuses a transfer hold committed while waiting for the writer", () =>
+  Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const revert = yield* SessionRevert.Service
+    const database = yield* Database.Service
+    const session = yield* sessions.create({})
+    const head = yield* userAt(session.id, "msg_aaa", 1)
+    const tail = yield* userAt(session.id, "msg_bbb", 2)
+    const armed = yield* revert.revert({ sessionID: session.id, messageID: tail.id, files: false })
+    const paths = yield* database.db.all<{ name: string; file: string }>(sql`PRAGMA database_list`)
+    const filename = paths.find((entry) => entry.name === "main")?.file
+    if (!filename) throw new Error("expected a file-backed fixture")
+
+    const sqlite = yield* Effect.promise(() => import("bun:sqlite"))
+    const writer = yield* Effect.acquireRelease(
+      Effect.sync(() => new sqlite.Database(filename, { create: false })),
+      (writer) => Effect.sync(() => writer.close()),
+    )
+    const waiting = yield* Deferred.make<void>()
+    const deadline = { until: (started: number) => started + 15_000 }
+    const off = DatabaseTransaction.observeWait((context) => {
+      if (Context.get(context, DatabaseTransaction.Deadline) === deadline)
+        Effect.runSync(Deferred.succeed(waiting, undefined))
+      return () => {}
+    })
+    yield* Effect.addFinalizer(() => Effect.sync(off))
+    writer.run("BEGIN IMMEDIATE")
+    yield* Effect.gen(function* () {
+      const applying = yield* revert.apply({ sessionID: session.id }).pipe(
+        Effect.flip,
+        Effect.provideService(DatabaseTransaction.Deadline, deadline),
+        Effect.forkScoped,
+      )
+      yield* awaitWithTimeout(Deferred.await(waiting), "apply did not reach BEGIN IMMEDIATE")
+      writer.run("UPDATE session SET metadata = json_patch(coalesce(metadata, '{}'), ?) WHERE id = ?", [
+        JSON.stringify({
+          vibeterm: {
+            transferSourceHold: {
+              sessionId: session.id,
+              root: session.id,
+              jobId: "revert-transfer-fixture",
+              machineId: process.env.VIBETERM_MACHINE_ID || "fixture-source",
+              target: "fixture-target",
+              targetMachineId: "fixture-target-id",
+            },
+          },
+        }),
+        session.id,
+      ])
+      writer.run("COMMIT")
+
+      expect(yield* Fiber.join(applying)).toMatchObject({
+        _tag: "ProtectedMessageHistoryError",
+        message: expect.stringContaining("being moved to fixture-target"),
+      })
+      expect((yield* sessions.messages({ sessionID: session.id })).map(({ info }) => info.id)).toEqual([head.id, tail.id])
+      expect((yield* sessions.get(session.id)).revert).toEqual(armed.revert)
+    }).pipe(
+      Effect.ensuring(Effect.sync(() => {
+        if (writer.inTransaction) writer.run("ROLLBACK")
+      })),
+    )
   }),
 )
 

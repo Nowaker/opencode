@@ -14,8 +14,8 @@ import { Session } from "@/session/session"
 import { ApprovedCallbackClaim } from "@/session/approved-callback-claim"
 import { SessionRunState } from "@/session/run-state"
 import { MessageV2 } from "@/session/message-v2"
-import { MessageID, SessionID } from "@/session/schema"
-import { testEffect } from "../lib/effect"
+import { MessageID, PartID, SessionID } from "@/session/schema"
+import { awaitWithTimeout, testEffect } from "../lib/effect"
 
 const it = testEffect(LayerNode.compile(LayerNode.group([Session.node, MessageV2.node, SessionProjector.node, SessionRunState.node, EventV2.node, Database.node])))
 const model = { providerID: ProviderV2.ID.make("test"), modelID: ModelV2.ID.make("test") }
@@ -60,6 +60,115 @@ it.instance("preserves external metadata when a stale engine event projects", ()
   // Vibeterm owns only the vibeterm key; every other key follows the event.
   expect(stored.metadata).toMatchObject({ external: { retained: false }, vibeterm: { creator, notes: [added, tombstone], sibling: "external", other: true } })
 })))
+
+for (const retained of [true, false]) {
+  it.instance(`a stale session update ${retained ? "keeps the current source hold" : "does not restore a cleared source hold"}`, () => identity(Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const events = yield* EventV2.Service
+    const database = yield* Database.Service
+    const session = yield* sessions.create({})
+    const hold = sourceHold(session.id)
+    const current = { ...hold, jobId: "current-job" }
+    const write = (vibeterm: Record<string, unknown>) => database.db.update(SessionTable)
+      .set({ metadata: { vibeterm } }).where(eq(SessionTable.id, session.id)).run()
+    yield* write({ transferSourceHold: hold })
+    const stale = { ...session, metadata: { vibeterm: { transferSourceHold: hold } } }
+    yield* write(retained ? { transferSourceHold: current } : {})
+
+    yield* events.publish(SessionV1.Event.Updated, {
+      sessionID: session.id,
+      info: { ...stale, title: "late engine update" },
+    })
+
+    const row = yield* database.db.select({
+      title: SessionTable.title,
+      hold: sql<string | null>`json_type(${SessionTable.metadata}, '$.vibeterm.transferSourceHold')`,
+      metadata: SessionTable.metadata,
+    })
+      .from(SessionTable).where(eq(SessionTable.id, session.id)).get()
+    expect(row?.title).toBe("late engine update")
+    if (retained) expect(row?.metadata).toMatchObject({ vibeterm: { transferSourceHold: current } })
+    else expect(row?.hold).toBeNull()
+  })))
+}
+
+it.instance("a runner admitted before the source hold can finish writing its message and part", () => identity(Effect.gen(function* () {
+  const sessions = yield* Session.Service
+  const runners = yield* SessionRunState.Service
+  const database = yield* Database.Service
+  const session = yield* sessions.create({})
+  const user = yield* sessions.createMessage({ id: MessageID.ascending(), sessionID: session.id, role: "user", time: { created: 1 }, agent: "build", model })
+  const assistant: SessionV1.Assistant = yield* sessions.createMessage({
+    id: MessageID.ascending(), sessionID: session.id, role: "assistant", time: { created: 2 }, agent: "build",
+    parentID: user.id, modelID: model.modelID, providerID: model.providerID, mode: "build",
+    path: { cwd: "/fixture", root: "/fixture" }, cost: 0,
+    tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+  })
+  const part = {
+    id: PartID.ascending(), sessionID: session.id, messageID: assistant.id, type: "text", text: "partial",
+  } as const
+  yield* sessions.updatePart(part)
+  const started = yield* Deferred.make<void>()
+  const release = yield* Deferred.make<void>()
+  const work = Effect.gen(function* () {
+    yield* Deferred.succeed(started, undefined)
+    yield* Deferred.await(release)
+    const info = yield* sessions.updateMessage({ ...assistant, time: { created: 2, completed: 3 } })
+    const finalPart = { ...part, text: "complete" }
+    yield* sessions.updatePart(finalPart)
+    return { info, parts: [finalPart] }
+  })
+  const run = yield* runners.ensureRunning(session.id, Effect.succeed({ info: assistant, parts: [part] }), work)
+    .pipe(Effect.forkChild)
+  yield* awaitWithTimeout(Deferred.await(started), "runner did not start before the source hold")
+  const hold = sourceHold(session.id)
+  const metadata = (yield* sessions.get(session.id)).metadata
+  yield* database.db.update(SessionTable).set({ metadata: {
+    ...metadata, vibeterm: { ...metadata?.vibeterm, transferSourceHold: hold },
+  } }).where(eq(SessionTable.id, session.id)).run()
+
+  yield* Deferred.succeed(release, undefined)
+  yield* Fiber.join(run)
+
+  expect((yield* sessions.get(session.id)).metadata).toMatchObject({ vibeterm: { transferSourceHold: hold } })
+  const stored = yield* MessageV2.get({ sessionID: session.id, messageID: assistant.id })
+  expect(stored.info.time).toMatchObject({ completed: 3 })
+  expect(stored.parts).toMatchObject([{ id: part.id, type: "text", text: "complete" }])
+})))
+
+function sourceHold(sessionId: SessionID) {
+  return { sessionId, root: sessionId, jobId: "fixture-job", machineId: "machine-A", target: "B", targetMachineId: "machine-B" }
+}
+
+for (const scenario of ["plant", "replace", "revive"] as const) {
+  it.instance(`generic metadata cannot ${scenario} a transfer source hold`, () => identity(Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const database = yield* Database.Service
+    const session = yield* sessions.create({})
+    const hold = sourceHold(session.id)
+    if (scenario !== "plant") {
+      yield* database.db.update(SessionTable).set({ metadata: { vibeterm: { transferSourceHold: hold } } })
+        .where(eq(SessionTable.id, session.id)).run()
+    }
+    const incoming = scenario === "revive" ? hold : { ...hold, jobId: "caller-job" }
+    if (scenario === "revive") {
+      yield* database.db.update(SessionTable).set({
+        metadata: sql`json_remove(${SessionTable.metadata}, '$.vibeterm.transferSourceHold')`,
+      }).where(eq(SessionTable.id, session.id)).run()
+    }
+
+    yield* sessions.setMetadata({
+      sessionID: session.id,
+      metadata: { trace: "ordinary write", vibeterm: { transferSourceHold: incoming } },
+    })
+
+    const row = yield* database.db.select({ metadata: SessionTable.metadata }).from(SessionTable)
+      .where(eq(SessionTable.id, session.id)).get()
+    expect(row?.metadata).toMatchObject({ trace: "ordinary write" })
+    if (scenario === "replace") expect(row?.metadata).toMatchObject({ vibeterm: { transferSourceHold: hold } })
+    else expect(row?.metadata?.vibeterm ?? {}).not.toHaveProperty("transferSourceHold")
+  })))
+}
 
 it.instance("preserves persisted creator when a streamed update omits provenance", () => identity(Effect.gen(function* () {
   const sessions = yield* Session.Service

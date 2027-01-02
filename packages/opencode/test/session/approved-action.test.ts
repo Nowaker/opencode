@@ -2,10 +2,11 @@ import { expect } from "bun:test"
 import { strict } from "node:assert"
 import { Database } from "@opencode-ai/core/database/database"
 import { SessionTable } from "@opencode-ai/core/session/sql"
-import { eq } from "drizzle-orm"
+import { eq, sql } from "drizzle-orm"
 import type { ApprovedActionReceipt } from "@opencode-ai/plugin"
 import { Cause, Deferred, Effect, Exit, Fiber } from "effect"
 import { EventV2Bridge } from "@/event-v2-bridge"
+import { ApprovedCallbackClaim } from "@/session/approved-callback-claim"
 import { LiveEvents } from "@/session/live-events"
 import { MessageHistory } from "@/session/message-history"
 import { SessionPause } from "@/session/pause"
@@ -130,6 +131,71 @@ for (const mode of ["held", "moved"] as const) {
     })),
   )
 }
+
+const writeSourceHold = Effect.fnUntraced(function* (sessionId: SessionID) {
+  const database = yield* Database.Service
+  const sessions = yield* Session.Service
+  const session = yield* sessions.get(sessionId)
+  const transferSourceHold = {
+    sessionId,
+    root: sessionId,
+    jobId: "approved-action-transfer-fixture",
+    machineId: process.env.VIBETERM_MACHINE_ID || "local-test-owner",
+    target: "remote-test-owner",
+    targetMachineId: "remote-test-machine-id",
+  }
+  yield* database.db.update(SessionTable).set({
+    metadata: { ...session.metadata, vibeterm: { ...session.metadata?.vibeterm, transferSourceHold } },
+  }).where(eq(SessionTable.id, sessionId)).run()
+
+  return database.db.update(SessionTable).set({
+    metadata: sql`json_remove(${SessionTable.metadata}, '$.vibeterm.transferSourceHold')`,
+  }).where(eq(SessionTable.id, sessionId)).run()
+})
+
+it.live("refuses a direct claim as paused during a source hold without leaving a claim behind", () =>
+  withSession(({ sessionID }) => Effect.gen(function* () {
+    const database = yield* Database.Service
+    const clearHold = yield* writeSourceHold(sessionID)
+
+    expect(yield* ApprovedCallbackClaim.acquire(database.db, sessionID)).toEqual({ kind: "refused", reason: "paused" })
+    const row = yield* database.db.select({
+      claimType: sql<string | null>`json_type(${SessionTable.metadata}, '$.vibeterm.approvedCallbackClaim')`,
+    }).from(SessionTable).where(eq(SessionTable.id, sessionID)).get()
+    expect(row?.claimType).toBeNull()
+
+    yield* clearHold
+    const claim = yield* ApprovedCallbackClaim.acquire(database.db, sessionID)
+    strict.equal(claim.kind, "claimed", JSON.stringify(claim))
+    expect(claim.sessionID).toBe(sessionID)
+    yield* ApprovedCallbackClaim.release(database.db, claim)
+  })),
+)
+
+it.live("refuses a completed receipt as paused during a source hold and stores the exact retry once", () =>
+  withSession(({ llm, sessionID }) => Effect.gen(function* () {
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const input = receipt(sessionID)
+    yield* llm.text("receipt answer after source hold")
+    const clearHold = yield* writeSourceHold(sessionID)
+
+    expect(yield* prompt.settleApprovedAction(input)).toEqual({ kind: "refused", reason: "paused" })
+    expect(yield* prompt.receiptApprovedAction(input)).toEqual({ kind: "missing" })
+
+    yield* clearHold
+    const stored = yield* prompt.settleApprovedAction(input)
+    expect(stored).toMatchObject({ kind: "stored", messageID: input.messageID })
+    expect(yield* prompt.settleApprovedAction(input)).toEqual(stored)
+    expect(yield* prompt.receiptApprovedAction(input)).toEqual(stored)
+    yield* awaitWithTimeout(llm.wait(1), "receipt retry did not wake the session", signalTimeout)
+    yield* ownerIdle
+    const messages = yield* sessions.messages({ sessionID })
+    expect(messages.filter((msg) => msg.info.role === "user").map((msg) => msg.info.id)).toEqual([input.messageID])
+    expect((yield* llm.inputs).map((body) => observedOrder(body, [stdout]))).toEqual([[stdout]])
+  })),
+  30_000,
+)
 
 it.live("an ordinary prompt cannot forge an approved action receipt", () =>
   withSession(({ sessionID }) => Effect.gen(function* () {

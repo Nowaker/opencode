@@ -133,7 +133,7 @@ export function forPlugin(instance: PluginInstance): ApprovedAction | undefined 
         if (!current) return refused("session-not-found")
         if (!here(current) || current.workspaceID !== session.workspaceID) return refused("unsupported-owner")
         if (current.time.archived !== undefined) return refused("archived")
-        if (currentStatus.paused || SessionPause.read(current.metadata)) return refused("paused")
+        if (currentStatus.paused || SessionPause.read(current.metadata) || MessageHistoryState.sourceHold(current)) return refused("paused")
         const writable = yield* MessageHistoryState.assertWritable(current).pipe(Effect.option)
         if (current.revert || Option.isNone(writable)) return refused("armed-revert")
       }),

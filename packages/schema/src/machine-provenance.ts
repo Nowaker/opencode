@@ -45,6 +45,21 @@ export function transferPendingFor(sessionId: string, metadata: unknown) {
   return pending._tag === "Some" && pending.value.sessionId === sessionId ? pending.value : undefined
 }
 
+const decodeTransferSourceHold = Schema.decodeUnknownOption(Schema.Struct({
+  sessionId: Schema.NonEmptyString,
+  root: Schema.NonEmptyString,
+  jobId: Schema.NonEmptyString,
+  machineId: Schema.NonEmptyString,
+  target: Schema.NonEmptyString,
+  targetMachineId: Schema.NonEmptyString,
+}))
+
+export function transferSourceHoldFor(sessionId: string, metadata: unknown, machineId: string | undefined) {
+  const hold = decodeTransferSourceHold(record(record(metadata).vibeterm).transferSourceHold)
+  if (hold._tag !== "Some" || hold.value.sessionId !== sessionId) return undefined
+  return machineId === undefined || hold.value.machineId === machineId ? hold.value : undefined
+}
+
 export function latest(sessionId: string, ...values: readonly unknown[]) {
   const decode = Schema.decodeUnknownOption(LastExecution)
   return values
@@ -83,8 +98,8 @@ export function mergeMetadata(
   incoming: Record<string, unknown> | undefined,
   current?: Record<string, unknown>,
 ) {
-  // Only the current SQLite row owns the claim. Payloads and read projections never do.
-  const { approvedCallbackClaim: ignoredClaim, ...next } = record(incoming?.vibeterm)
+  // Only the current SQLite row owns the claim and the source hold, never event payloads.
+  const { approvedCallbackClaim: ignoredClaim, transferSourceHold: ignoredHold, ...next } = record(incoming?.vibeterm)
   const previous = record(current?.vibeterm)
   const lastExecution = latest(sessionId, next.lastExecution, previous.lastExecution)
   const notes = new Map<string, Record<string, unknown> & typeof Note.Type>()

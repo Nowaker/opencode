@@ -1,4 +1,5 @@
 import { Effect, Option, Schema } from "effect"
+import { transferSourceHoldFor } from "@opencode-ai/schema/machine-provenance"
 import { isRecord } from "@/util/record"
 
 const identity = {
@@ -46,7 +47,18 @@ export class Error extends Schema.TaggedErrorClass<Error>()("ProtectedMessageHis
   message: Schema.String,
 }) {}
 
+export function sourceHold(session: SessionMetadata) {
+  return transferSourceHoldFor(session.id, session.metadata, process.env.VIBETERM_MACHINE_ID || undefined)
+}
+
 export function assertWritable(session: SessionMetadata): Effect.Effect<void, Error> {
+  const hold = sourceHold(session)
+  if (hold) return Effect.fail(new Error({
+    sessionID: session.id,
+    code: "protected-message-history",
+    message: `This session is being moved to ${hold.target} (transfer ${hold.jobId}); it cannot change here unless that move ` +
+      `rolls back. To finish or roll back the move, run on ${hold.target}: vt-transfer-session session=${hold.root}`,
+  }))
   const stored = read(session)
   if (!stored || (stored !== "unknown" && stored.boundaryMessageID === null && !stored.conflict)) return Effect.void
   return Effect.fail(new Error({

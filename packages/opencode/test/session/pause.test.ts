@@ -2566,6 +2566,44 @@ it.instance(
   240_000,
 )
 
+for (const state of ["idle", "running"] as const) {
+  it.instance(
+    `pause writes its notice and the child's inherited pause before replying (${state} root)`,
+    () =>
+      Effect.gen(function* () {
+        const ctx = yield* setup()
+        const sessionID = ctx.chat.id
+        const child = yield* ctx.sessions.create({ parentID: sessionID, title: "Child" })
+        const source = { kind: "api", client: "portal" } as const
+        const gate = yield* Deferred.make<void>()
+        yield* Effect.addFinalizer(() => Deferred.succeed(gate, undefined))
+        const turn = yield* Effect.gen(function* () {
+          if (state === "idle") return
+          yield* ctx.llm.push(reply().wait(Effect.runPromise(Deferred.await(gate))).text("finished"))
+          const turn = yield* ctx.prompt.prompt(text(sessionID, "start a turn")).pipe(Effect.forkScoped)
+          yield* awaitWithTimeout(ctx.llm.wait(1), "the root never reached the model", "30 seconds")
+          return turn
+        })
+
+        const result = yield* awaitWithTimeout(ctx.prompt.pause({ sessionID, source }), "pause did not reply", "30 seconds")
+
+        // A pending reply still acknowledges the writes; it does not wait for the running step to finish.
+        expect(result).toMatchObject({ changed: true, pause: { state: state === "idle" ? "paused" : "pending" } })
+        expect(yield* ctx.pauses.get(child.id)).toMatchObject({ root: sessionID, state: "paused", source, at: result.pause.at })
+        const parts = (yield* ctx.sessions.messages({ sessionID })).flatMap((message) => message.parts)
+        expect(parts.filter((part) => part.type === "text" && part.ignored && part.metadata?.pause?.action === "pause"))
+          .toMatchObject([{ metadata: { pause: { action: "pause", source, at: result.pause.at } } }])
+
+        if (turn) {
+          yield* Deferred.succeed(gate, undefined)
+          yield* awaitWithTimeout(Fiber.join(turn), "the root did not finish its step", "30 seconds")
+        }
+      }),
+    { git: true },
+    120_000,
+  )
+}
+
 it.instance("a pause covers the session's subagent sessions until the same unpause", () =>
   Effect.gen(function* () {
     const ctx = yield* setup()

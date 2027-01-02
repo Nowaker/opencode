@@ -76,6 +76,8 @@ type SessionRow = typeof SessionTable.$inferSelect
 const sessionColumns = getColumns(SessionTable)
 
 export function fromRow(row: SessionRow): Info {
+  const vibeterm = row.metadata?.vibeterm
+  const transferSourceHold = isRecord(vibeterm) ? vibeterm.transferSourceHold : undefined
   const summary =
     row.summary_additions !== null || row.summary_deletions !== null || row.summary_files !== null
       ? {
@@ -125,7 +127,8 @@ export function fromRow(row: SessionRow): Info {
       },
     },
     share,
-    metadata: mergeMetadata(row.id, row.metadata ?? undefined),
+    metadata: mergeMetadata(row.id, row.metadata ?? undefined,
+      transferSourceHold === undefined ? undefined : { vibeterm: { transferSourceHold } }),
     revert,
     permission: row.permission ? [...row.permission] : undefined,
     time: {
@@ -224,10 +227,10 @@ export function withoutRoutingJournals(metadata: Info["metadata"]) {
   const incoming: unknown = rest.vibeterm
   if (!isRecord(incoming)) return rest
   if (!("autoSwitch" in incoming || "autoSwitchEpisode" in incoming || "cybersecPreservation" in incoming ||
-    "nextTurn" in incoming || hasApprovedCallbackClaim(metadata))) {
+    "nextTurn" in incoming || "transferSourceHold" in incoming || hasApprovedCallbackClaim(metadata))) {
     return rest
   }
-  const { autoSwitch, autoSwitchEpisode, cybersecPreservation, nextTurn, approvedCallbackClaim, ...vibeterm } = incoming
+  const { autoSwitch, autoSwitchEpisode, cybersecPreservation, nextTurn, approvedCallbackClaim, transferSourceHold, ...vibeterm } = incoming
   return { ...rest, vibeterm }
 }
 
@@ -254,6 +257,7 @@ function forkMetadata(metadata: Info["metadata"], sessionId: SessionID, forkedFr
   delete result.vibeterm.transferHome
   delete result.vibeterm.transferPending
   delete result.vibeterm.transferReplica
+  delete result.vibeterm.transferSourceHold
   // A pause belongs to the session that was paused, never to its copy.
   delete result.pause
   delete result.parkedChildResubmissions
@@ -721,7 +725,7 @@ const layer: Layer.Layer<
     const live = yield* LiveEvents.Service
     const flags = yield* RuntimeFlags.Service
 
-    const createNext = Effect.fn("Session.createNext")(function* (input: {
+    const createNext = Effect.fn("Session.createNext")(function* <E extends NotFound | MessageHistoryState.Error>(input: {
       id?: SessionID
       title?: string
       agent?: string
@@ -734,7 +738,7 @@ const layer: Layer.Layer<
       forkedFrom?: SessionID
       forkAsked?: ForkAsked
       permission?: PermissionV1.Ruleset
-    }) {
+    }, beforePersist: Effect.Effect<void, E>) {
       const ctx = yield* InstanceState.context
       const id = SessionID.descending(input.id)
       const { messageHistory, ...incoming } = input.metadata ?? {}
@@ -762,11 +766,15 @@ const layer: Layer.Layer<
       }
       const persist = Effect.fnUntraced(function* (info: Info) {
         yield* Effect.logInfo("created", info)
+        yield* beforePersist
         yield* events.publish(SessionV1.Event.Created, { sessionID: info.id, info })
         return info
       })
       const parentID = input.parentID
-      if (!parentID) return yield* persist(result)
+      if (!parentID) {
+        if (!input.forkedFrom) return yield* persist(result)
+        return yield* live.guard(id, DatabaseTransaction.batch(db, persist(result))).pipe(Effect.catchTag("SqlError", Effect.die))
+      }
 
       return yield* live.guard(
         id,
@@ -1046,7 +1054,7 @@ const layer: Layer.Layer<
           input?.titleModel && !input.title ? SessionTitle.withChosenModel(input.metadata, input.titleModel) : input?.metadata,
         permission: input?.permission,
         workspaceID: input?.workspaceID ?? workspace,
-      })
+      }, Effect.void)
     })
 
     const fork = Effect.fn("Session.fork")(function* (input: ForkInput) {
@@ -1094,7 +1102,7 @@ const layer: Layer.Layer<
         metadata: original.metadata,
         forkedFrom: input.sessionID,
         forkAsked: input.route ? { route: input.route, ...(input.messageID && target >= 0 && { messageId: input.messageID }) } : undefined,
-      })
+      }, get(input.sessionID).pipe(Effect.flatMap(MessageHistoryState.assertWritable)))
       const idMap = new Map<string, MessageID>()
       const settledAt = Date.now()
 
@@ -1255,7 +1263,7 @@ const layer: Layer.Layer<
           const current = yield* get(input.sessionID)
           const { messageHistory: ignoredHistory, movedPromptAliases: ignoredAliases, answeredMovedPrompts: ignoredAnswered, ...incoming } = input.metadata
           const previous = current.metadata?.vibeterm
-          const { autoSwitch, autoSwitchEpisode, cybersecPreservation, nextTurn, lastExecution, transferHome, transferPending, transferReplica } = previous ?? {}
+          const { autoSwitch, autoSwitchEpisode, cybersecPreservation, nextTurn, lastExecution, transferHome, transferPending, transferReplica, transferSourceHold } = previous ?? {}
           const {
             autoSwitch: ignoredPreference,
             autoSwitchEpisode: ignoredEpisode,
@@ -1265,6 +1273,7 @@ const layer: Layer.Layer<
             transferHome: ignoredHome,
             transferPending: ignoredPending,
             transferReplica: ignoredReplica,
+            transferSourceHold: ignoredSourceHold,
             approvedCallbackClaim: ignoredClaim,
             ...vibeterm
           } = incoming.vibeterm ?? previous ?? {}
@@ -1290,6 +1299,7 @@ const layer: Layer.Layer<
                 ...(transferHome !== undefined && { transferHome }),
                 ...(transferPending !== undefined && { transferPending }),
                 ...(transferReplica !== undefined && { transferReplica }),
+                ...(transferSourceHold !== undefined && { transferSourceHold }),
               },
             }),
           }

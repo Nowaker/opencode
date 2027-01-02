@@ -8,6 +8,7 @@ import { and, eq, sql } from "drizzle-orm"
 import { Effect, Option } from "effect"
 import { isRecord } from "@/util/record"
 import { MachineProvenance } from "./machine-provenance"
+import { MessageHistoryState } from "./message-history-state"
 import type { SessionID } from "./schema"
 
 type DB = Database.Interface["db"]
@@ -22,6 +23,7 @@ export const acquire = Effect.fnUntraced(function* (db: DB, sessionID: SessionID
         .where(eq(SessionTable.id, sessionID)).get()
       if (!row) return refuse("session-not-found")
       const metadata = row.metadata ?? undefined
+      if (MessageHistoryState.sourceHold({ id: sessionID, metadata })) return refuse("paused")
       const home = yield* MachineProvenance.assertExecutionHome(sessionID, row).pipe(Effect.option)
       if (Option.isNone(home)) return refuse("stale-owner")
       if (hasApprovedCallbackClaim(metadata)) return refuse("busy")

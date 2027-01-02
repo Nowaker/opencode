@@ -52,6 +52,7 @@ export async function snapshotFiles(root: string) {
 
 export async function withHistoryServer(
   exercise: (server: HistoryServer) => Promise<void>,
+  options: { readonly env?: Readonly<Record<string, string>> } = {},
 ) {
   await using home = await tmpdir()
   await using project = await tmpdir({ git: true })
@@ -143,6 +144,7 @@ export async function withHistoryServer(
         OPENCODE_DISABLE_AUTOUPDATE: "1",
         OPENCODE_TEST_HOME: home.path,
         OPENCODE_TEST_MANAGED_CONFIG_DIR: path.join(home.path, "managed"),
+        ...options.env,
       },
       stdin: "ignore",
       stdout: "pipe",
