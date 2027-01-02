@@ -61,6 +61,7 @@ carries every feature forward unchanged. That commit includes the full
 - [The TUI loads lists when somebody needs them, not at every start](./features/2026-12-30-lists-on-demand.md)
 - [A click on a row that was just rebuilt is no longer lost](./features/2026-12-30-click-rebuilt-row.md)
 - [The text given with --prompt goes out once, where it was meant to](./features/2026-12-30-start-prompt-goes-out.md)
+- [A tab opened in the background knows that nobody sees it](./features/2026-12-31-unseen-tab-focus.md)
 - [The wheel over a tool call always scrolls the chat](./features/2026-12-29-wheel-scrolls-chat.md)
 - [Parallel calls that end after a stop no longer throw](./features/2026-12-29-parallel-calls-after-stop.md)
 - [The saved context of a summary is one line until it is clicked](./features/2026-12-28-saved-context-folded.md)
@@ -307,6 +308,8 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Session records
 
+- [2027-01-02 a tab opened in the background knows that nobody sees it, replayed](./sessions/2027-01-02-unseen-tab-focus.md) - `5b1f7f3f09`: any input or resize ends the assumed state too, and overtakes a late answer. Not installed yet.
+- [2026-12-31 a tab opened in the background knows that nobody sees it](./sessions/2026-12-31-unseen-tab-focus.md) - the first version and its measurement: 2.0 s of 18.3 s CPU less for a one-minute turn. Not merged.
 - [2026-12-30 a thought without a time](./sessions/2026-12-30-reasoning-without-time.md) - `434ecb9d80`: a null `time` no longer crashes the TUI, a null `end` is no date in 1970. Not installed yet.
 - [2026-12-30 the text given with --prompt goes out once, where it was meant to](./sessions/2026-12-30-start-prompt-goes-out.md) - `8bbd660777` to `ed794d2a3f`: sent as soon as OpenCode takes it and never by itself again, and into the session the TUI was started on. Not installed yet.
 - [2026-12-30 Stop, ESC and compaction joined with the background set, stop by name and the undo](./sessions/2026-12-30-joined-build-merge.md) - `783336cc8b`, `c36b60a823`: one way to cancel for Stop and for a stop by name, and what else the two sides decide together. Not installed yet.

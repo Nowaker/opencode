@@ -108,6 +108,7 @@ import * as TuiAudio from "./audio"
 import { win32DisableProcessedInput, win32FlushInputBuffer } from "./terminal-win32"
 import { destroyRenderer } from "./util/renderer"
 import { createTuiRenderer, tmuxWidthKeys } from "./util/tmux-emoji-width"
+import { reportUnseenTab } from "./util/tmux-unseen"
 import { cliErrorMessage, errorFormat } from "./util/error"
 import { startViewerTimeZoneReceiver } from "./util/viewer-time-zone-receiver"
 
@@ -480,6 +481,8 @@ function App(props: { instant: Accessor<boolean>; onSnapshot?: () => Promise<str
   const promptRef = usePromptRef()
   const pluginRuntime = usePluginRuntime()
   const attention = createTuiAttention({ renderer, config: tuiConfig, kv })
+  // After attention, which listens for the change.
+  void reportUnseenTab(renderer)
   const clipboard = useClipboard()
   const update = useUpdateNotification()
   const ids = createIdClick()
