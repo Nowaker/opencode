@@ -643,6 +643,7 @@ export interface Interface {
     sessionID: SessionID
     limit?: number
     includeDiffBodies?: boolean
+    parts?: boolean
   }) => Effect.Effect<SessionV1.WithParts[], NotFound>
   readonly children: (parentID: SessionID) => Effect.Effect<Info[]>
   readonly remove: (sessionID: SessionID) => Effect.Effect<void, NotFound | RemovalError>
