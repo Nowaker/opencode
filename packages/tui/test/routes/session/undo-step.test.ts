@@ -62,6 +62,19 @@ test("a prompt from another session that started no turn is no undo step", () =>
   expect(step(queued, false)).toBe(true)
 })
 
+test("an old note between sessions is a step when it started a turn, not when it was queued", () => {
+  const note = (delivery: string) => step([delivered({ call: "vibeterm_notify_session", session_id: "ses_other", delivery }, "look at this")])
+  expect(note("delivered, and a turn was started so you would read it now")).toBe(true)
+  expect(note("your turn was STOPPED deliberately so you would read this before it acted")).toBe(true)
+  expect(note("queued without starting a turn - you read it at the next tool step of a running turn, or on your next turn")).toBe(false)
+  expect(note("queued without starting a turn - you are reading it on your next turn")).toBe(false)
+})
+
+test("a command a person ran is a step, also when its output is hidden from the model", () => {
+  expect(step([{ text: "ran", metadata: { tool_command: true } }], true)).toBe(true)
+  expect(step([{ text: "ran", ignored: true, metadata: { tool_command: true } }], true)).toBe(true)
+})
+
 test("an AI's answer to a question is a step only when it started a turn", () => {
   const answer = [delivered({ call: "vibeterm_async_question", answered_by: "ai" }, "yes")]
   expect(step(answer, false)).toBe(true)

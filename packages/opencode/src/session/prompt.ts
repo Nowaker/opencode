@@ -8214,6 +8214,8 @@ const layer = Layer.effect(
               type: "text" as const,
               text: Command.formatToolCommandResult({ tool: toolID, args, output }),
               ...(parsed.ok && parsed.hidden ? { ignored: true } : {}),
+              // A hidden one looks like a notice otherwise: the TUI's undo stops at what a person ran.
+              metadata: { tool_command: true },
             },
           ],
           variant,

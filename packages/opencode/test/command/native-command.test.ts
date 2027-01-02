@@ -118,7 +118,9 @@ it.instance("hidden tool output is excluded from subsequent model history", () =
     const file = path.join(f.instance.directory, "hidden.txt")
     yield* Effect.promise(() => Bun.write(file, "private-fixture-content"))
     // When the hidden command is followed by an ordinary user prompt.
-    yield* f.prompt.command({ sessionID: f.chat.id, command: "tool-read", arguments: `--hide ${file}` })
+    const hidden = yield* f.prompt.command({ sessionID: f.chat.id, command: "tool-read", arguments: `--hide ${file}` })
+    // Undo goes by this mark: nothing else tells the message from a notice.
+    expect(hidden.parts).toMatchObject([{ type: "text", ignored: true, metadata: { tool_command: true } }])
     yield* f.prompt.prompt({ sessionID: f.chat.id, parts: [{ type: "text", text: "continue" }] })
     // Then the provider receives the ordinary prompt, but not the hidden output.
     const inputs = yield* f.llm.inputs
