@@ -234,17 +234,25 @@ function serverLayer(opts: { port: number; hostname: string }) {
  */
 function holdEarly(server: ReturnType<typeof createServer>) {
   for (const event of ["request", "upgrade"]) {
-    const early = new Map<ServerResponse | Duplex, unknown[]>()
+    const early = new Map<ServerResponse | Duplex, { args: unknown[]; drop: () => void }>()
     const hold = (request: IncomingMessage, answer: ServerResponse | Duplex, ...rest: unknown[]) => {
-      early.set(answer, [request, answer, ...rest])
-      answer.once("close", () => early.delete(answer))
+      const drop = () => { early.delete(answer) }
+      early.set(answer, { args: [request, answer, ...rest], drop })
+      answer.once("close", drop)
     }
     const release = (name: string | symbol) => {
       if (name !== event) return
       server.off("newListener", release)
       server.off(event, hold)
       // Told before the handler is added.
-      queueMicrotask(() => early.forEach((args, answer) => answer.destroyed || server.emit(event, ...args)))
+      queueMicrotask(() => {
+        const pending = [...early]
+        early.clear()
+        for (const [answer, { args, drop }] of pending) {
+          answer.off("close", drop)
+          if (!answer.destroyed) server.emit(event, ...args)
+        }
+      })
     }
     server.on(event, hold)
     server.on("newListener", release)
