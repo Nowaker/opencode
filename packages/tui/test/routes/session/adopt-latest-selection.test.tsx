@@ -994,6 +994,20 @@ test("a pick made by hand before the history loads stays, also when the row's ag
   })
 })
 
+test("a variant read from model.json after the session has opened does not count as picked by hand", async () => {
+  const read = Promise.withResolvers<void>()
+  const lateModels = { value: { variant: { "test/model": "high" } }, after: read.promise }
+  await withApp({ width: 100, turns: true, choices: true, history: () => json([]), lateModels }, async (rig) => {
+    await rig.until("the session's prompt", () => rig.api.prompt.snapshot().sessionID === sessionID && rig.frame().includes("Build"))
+    expect(rig.api.prompt.snapshot().ready).toBe(false)
+    read.resolve()
+    await rig.until("the prompt to be ready", () => rig.api.prompt.snapshot().ready)
+    arrive(rig, "msg_0010", 10, "plan", "other", "max")
+    await rig.until("the prompt to follow", () => rig.api.prompt.profile?.().model?.modelID === "other")
+    expect(await picked(rig, 1)).toEqual({ agent: "plan", model: { providerID: "test", modelID: "other" }, variant: "max" })
+  }).finally(read.resolve)
+})
+
 test("opening a session whose model is gone leaves the model that stays on its own variant", async () => {
   await withApp({ width: 100, turns: true, choices: true }, async (rig) => {
     await rig.ready("second answer")
@@ -1167,5 +1181,53 @@ test("a model bump between an Enter and its sending does not count as a pick mad
     sent.resolve(json({ info: { id: rig.bodies(promptPath).at(-1).messageID }, parts: [] }))
     bump(rig, "model")
     await rig.until("the next bump", () => model() === "model")
+  })
+})
+
+test("a change back to a model that was sent on before, between an Enter and its sending, stays what the session chose", async () => {
+  await withApp({ width: 120, turns: true, choices: true }, async (rig) => {
+    await rig.ready("second answer")
+    const profile = () => rig.api.prompt.profile?.().model
+    const send = async (text: string, count: number) => {
+      const sent = rig.gate(promptPath)
+      await rig.press(text)
+      await rig.press(ENTER)
+      return async () => {
+        await rig.until("the prompt to reach the server", () => rig.posts(promptPath) === count)
+        sent.resolve(json({ info: { id: rig.bodies(promptPath).at(-1).messageID }, parts: [] }))
+        await rig.until("an empty prompt", () => rig.api.prompt.snapshot().ready && rig.api.prompt.read().input === "")
+      }
+    }
+    await (await send("on the first model", 1))()
+    bump(rig, "other")
+    await rig.until("the other model", () => profile()?.modelID === "other")
+    const slow = slowSend(rig)
+    const arrived = await send("on the other model", 2)
+    await slow.entered
+    bump(rig, "model")
+    await rig.until("the first model again", () => profile()?.modelID === "model")
+    slow.save()
+    await arrived()
+    expect(rig.bodies(promptPath).at(-1).model.modelID).toBe("other")
+    bump(rig, "other", "max")
+    await rig.until("the next change", () => profile()?.modelID === "other")
+  })
+})
+
+test("a prompt the server refuses gives back that its model was chosen by hand", async () => {
+  await withApp({ width: 120, turns: true, choices: true, favorites: [on("model"), on("other")] }, async (rig) => {
+    await rig.ready("second answer")
+    const marks = () => rig.bodies(promptPath).at(-1).parts.map((part: { metadata?: unknown }) => part.metadata)
+    rig.api.keymap.dispatchCommand("model.cycle_favorite")
+    await rig.until("the other model", () => rig.api.prompt.profile?.().model?.modelID === "other")
+    for (const count of [1, 2]) {
+      const refused = rig.gate(promptPath)
+      if (count === 1) await rig.press("refused")
+      await rig.press(ENTER)
+      await rig.until("the prompt to leave for the server", () => rig.posts(promptPath) === count && rig.api.prompt.read().input === "")
+      expect(marks()).toEqual([{ vibetermModelPicked: true }])
+      refused.resolve(json({ name: "PromptAdmissionError", data: { message: "no", possiblyAccepted: false } }, { status: 400 }))
+      await rig.until("the draft to come back", () => rig.api.prompt.read().input === "refused")
+    }
   })
 })

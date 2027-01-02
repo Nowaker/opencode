@@ -1,6 +1,6 @@
 import { createStore, unwrap } from "solid-js/store"
 import { createSimpleContext } from "./helper"
-import { batch, createEffect, createMemo, createSignal } from "solid-js"
+import { batch, createEffect, createMemo, createSignal, untrack } from "solid-js"
 import { useSync } from "./sync"
 import { useEvent } from "./event"
 import path from "path"
@@ -79,8 +79,8 @@ type ModelPick = { model: ModelRef; variant?: string | null }
 /** What is picked on one screen, a session or home: the agent, and for each agent a model was set for there, that. */
 type ScreenPick = { agent?: string; on: Record<string, ModelPick | undefined> }
 
-/** A prompt sent on the pick `as`, and the `pick` and `missed` the session had before it. */
-type Sent = { draftID: string; as: string; pick?: string; missed?: SessionPick }
+/** A prompt sent on the pick `as`, and the `pick`, `missed` and `follows` the session had before it. */
+type Sent = { draftID: string; as: string; pick?: string; missed?: SessionPick; follows?: number }
 
 /** The session choice a prompt last followed. */
 type Adopted = {
@@ -96,13 +96,15 @@ type Adopted = {
   choice?: string
   /** `chosen()` as it was last followed or sent on; a different one now was made by hand. */
   pick?: string
+  /** How often `pick` was set by following a choice; a prompt sent on a pick does not count. */
+  follows?: number
   /** The newest change a pick made by hand kept out. It is followed once the person goes back to `pick`. */
   missed?: SessionPick
   /** The last prompts sent, and what each let go of: the server can still refuse one and give the draft back. */
   sent?: readonly Sent[]
   /** The pick a screen started with, or was last sent on, where no choice of a session was followed: home, an empty fork. */
   opened?: string
-  /** `chosen()` as a session's screen started; it stands for `pick` until a choice of the session is followed or sent on. */
+  /** `chosen()` as a session's screen started, once what it depends on had loaded; it stands for `pick` until a choice of the session is followed or sent on. */
   first?: string
   /** Whether the screen was left with a pick made by hand that no prompt was sent on. */
   unsent?: boolean
@@ -247,8 +249,8 @@ export const {
     const agent = createAgent()
 
     function createModel() {
-      // Who sends a prompt on it takes this very one: a model chosen since has a mark of its own.
-      let mark: { taken: boolean } | undefined
+      // Says that a person chose the model, until `taken` by the draft sent on it. A model chosen since has a mark of its own.
+      let mark: { taken?: string } | undefined
       const [modelStore, setModelStore] = createStore<{
         ready: boolean
         model: Record<
@@ -452,7 +454,7 @@ export const {
           if (!val) return
           const a = agent.current()
           if (!a) return
-          mark = { taken: false }
+          mark = {}
           setModel(a.name, val)
         },
         cycleFavorite(direction: 1 | -1) {
@@ -481,14 +483,23 @@ export const {
           if (!next) return
           const a = agent.current()
           if (!a) return
-          mark = { taken: false }
+          mark = {}
           setModel(a.name, next)
           setModelStore("recent", recentsWith(next))
           save()
         },
-        /** Says that a person chose the model since the last prompt, also the one it already was. */
         get mark() {
           return mark
+        },
+        /** Whether a person had chosen the model this draft was entered on since the prompt before, also the one it already was. */
+        takeMark(entered: typeof mark, draftID: string) {
+          if (!entered || entered.taken !== undefined) return false
+          entered.taken = draftID
+          return true
+        },
+        /** The draft was not sent after all, and the next prompt takes its mark, unless a model was chosen since. */
+        returnMark(draftID: string | undefined) {
+          if (mark && mark.taken === draftID) mark = {}
         },
         set(model: { providerID: string; modelID: string }, options?: { recent?: boolean; picked?: boolean }) {
           batch(() => {
@@ -503,7 +514,7 @@ export const {
             const a = agent.current()
             if (!a) return
             setModel(a.name, model)
-            if (options?.picked) mark = { taken: false }
+            if (options?.picked) mark = {}
             if (options?.recent) {
               setModelStore("recent", recentsWith(model))
               save()
@@ -750,12 +761,12 @@ export const {
 
     // Kept here because a permission or question takes the prompt away for a while, and because each session keeps its
     // pick while another one is open.
-    const followed = new Map<string, Adopted>()
+    const known = new Map<string, Adopted>()
     function adopted(sessionID: string = picks.screen): Adopted {
-      const found = followed.get(sessionID)
+      const found = known.get(sessionID)
       if (found) return found
       const created: Adopted = {}
-      followed.set(sessionID, created)
+      known.set(sessionID, created)
       return created
     }
 
@@ -769,13 +780,26 @@ export const {
 
     const written = () => JSON.stringify(unwrap(screen()))
     /** Whether the screen's pick was made there by hand and not sent yet. */
+    /** Whether agents, models and what model.json remembers are there; `sync.ready` says so early with OPENCODE_FAST_BOOT. */
+    const loaded = () => sync.status !== "loading" && model.ready
     const unsent = (item: Adopted) => (item.pick === undefined ? written() !== item.opened : chosen() !== item.pick)
     /** Whether the pick of a session on screen is another one than it was last followed, sent on or opened with. */
-    const byHand = (item: Adopted) => chosen() !== (item.pick ?? item.first)
+    const byHand = (item: Adopted) => {
+      const before = item.pick ?? item.first
+      return before === undefined ? written() !== item.opened : chosen() !== before
+    }
     adopted(HOME).opened = written()
+    // What loads after a screen has opened can change the agent, model and variant shown there. Nobody picked those.
+    createEffect(() => {
+      if (!loaded()) return
+      untrack(() => {
+        const item = adopted()
+        if (item.first === undefined && written() === item.opened) item.first = chosen()
+      })
+    })
 
     function forget(id: string) {
-      followed.delete(id)
+      known.delete(id)
       setPicks("of", id, undefined)
     }
 
@@ -813,12 +837,12 @@ export const {
       const item = adopted(next)
       if (fresh) {
         item.opened = written()
-        item.first = chosen()
+        if (loaded()) item.first = chosen()
       }
       // The one opened last stands last, so the ones not opened for longest are dropped first.
-      followed.delete(next)
-      followed.set(next, item)
-      const idle = [...followed].filter(([id, other]) => id !== next && id !== HOME && !other.unsent)
+      known.delete(next)
+      known.set(next, item)
+      const idle = [...known].filter(([id, other]) => id !== next && id !== HOME && !other.unsent)
       for (const [id] of idle.slice(0, Math.max(0, idle.length - MAX_IDLE_PICKS))) forget(id)
     }
 
@@ -833,15 +857,21 @@ export const {
       const name = agent.current()?.name
       const current = model.current()
       if (name === undefined || !current) return
-      return { agent: name, model: plain(current), variant: model.variant.submitted(), chosen: chosen(), screen: written(), mark: model.mark, followed: adopted().pick }
+      return { agent: name, model: plain(current), variant: model.variant.submitted(), chosen: chosen(), screen: written(), mark: model.mark, follows: adopted().follows }
     }
 
-    /** A prompt goes out on the pick, which is the session's choice from then on, unless a newer one was followed since. */
+    /** The pick on screen is what the session chose, and a pick made by hand is told from that. */
+    function followed(item: Adopted) {
+      item.pick = chosen()
+      item.follows = (item.follows ?? 0) + 1
+    }
+
+    /** A prompt goes out on the pick, which is the session's choice from then on, unless one was followed since its Enter. */
     function sending(sessionID: string, sent: NonNullable<ReturnType<typeof capture>>, draftID: string) {
       const item = adopted(sessionID)
       const as = sent.chosen
-      if (item.pick !== sent.followed && !item.sent?.some((other) => other.as === item.pick)) return
-      item.sent = [...(item.sent ?? []).slice(1 - MAX_SENT), { draftID, as, pick: item.pick, missed: item.missed }]
+      if (item.follows !== sent.follows) return
+      item.sent = [...(item.sent ?? []).slice(1 - MAX_SENT), { draftID, as, pick: item.pick, missed: item.missed, follows: item.follows }]
       item.pick = as
       item.missed = undefined
     }
@@ -853,14 +883,15 @@ export const {
         agent: sent.agent,
         on: { [sent.agent]: { model: plain(sent.model), variant: sent.variant ?? null } },
       })
-      followed.set(sessionID, { known: true, loaded: true, pick: as, sent: [{ draftID, as }] })
+      known.set(sessionID, { known: true, loaded: true, pick: as, sent: [{ draftID, as }] })
       // Sent, home's pick is not kept for the next visit, unless it was changed since.
       adopted(HOME).opened = sent.screen
     }
 
     /** A prompt that was not sent after all: a pick made by hand holds again, unless a change was followed since. */
     function unsend(draftID: string | undefined) {
-      for (const item of followed.values()) {
+      model.returnMark(draftID)
+      for (const item of known.values()) {
         const index = item.sent?.findIndex((sent) => sent.draftID === draftID) ?? -1
         const sent = item.sent?.[index]
         if (!sent) continue
@@ -869,7 +900,7 @@ export const {
         item.sent = item.sent?.flatMap((other) =>
           other === sent ? [] : other === next && next.pick === sent.as ? [{ ...next, pick: sent.pick, missed: next.missed ?? sent.missed }] : [other],
         )
-        if (next || sent.as !== item.pick) continue
+        if (next || sent.follows !== item.follows) continue
         Object.assign(item, { pick: sent.pick, missed: item.missed ?? sent.missed, unsent: sent.pick !== sent.as })
       }
     }
@@ -878,6 +909,8 @@ export const {
       model,
       agent,
       adopted,
+      followed,
+      loaded,
       chosen,
       byHand,
       sending,

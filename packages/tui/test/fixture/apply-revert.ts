@@ -1,4 +1,5 @@
 import { expect, mock } from "bun:test"
+import { writeFile } from "node:fs/promises"
 import type { TuiPluginApi } from "@opencode-ai/plugin/tui"
 import type { GlobalEvent, Session } from "@opencode-ai/sdk/v2"
 import { InputRenderable, TextAttributes } from "@opentui/core"
@@ -94,6 +95,8 @@ export async function withApp(
     favorites?: readonly { providerID: string; modelID: string }[]
     /** Agents and models, by name or ID, the server no longer lists; read on every request, so a test can add to it. */
     gone?: string[]
+    /** What model.json holds; a pipe, so that reading it takes until `after`. */
+    lateModels?: { value: unknown; after: Promise<void> }
     /** The session behind `forkID` is a subagent of this one, whose screen has no prompt. */
     subagent?: boolean
     /** Answers `GET /session/{id}/auto-switch`; without it the engine is an older one that does not advertise it. */
@@ -126,6 +129,11 @@ export async function withApp(
   await using tmp = await tmpdir()
   await Bun.write(`${tmp.path}/kv.json`, JSON.stringify(options.mode ? { theme_mode_lock: options.mode } : {}))
   if (options.favorites) await Bun.write(`${tmp.path}/model.json`, JSON.stringify({ favorite: options.favorites }))
+  if (options.lateModels) {
+    const { value, after } = options.lateModels
+    await Bun.$`mkfifo ${tmp.path}/model.json`
+    void after.then(() => writeFile(`${tmp.path}/model.json`, JSON.stringify(value)))
+  }
   const setup = await createTestRenderer({ width: options.width, height: options.height ?? 40, useThread: false, autoFocus: false })
   const core = await import("@opentui/core")
   mock.module("@opentui/core", () => ({

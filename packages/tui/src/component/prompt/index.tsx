@@ -1213,7 +1213,7 @@ export function Prompt(props: PromptProps) {
     const message = messagePick()
     untrack(() => local.enter(sessionID))
     // A session that names no choice yet, such as an empty fork, has nothing to follow.
-    if (!sessionID || (!row && !message) || !sync.ready || !local.model.ready) return
+    if (!sessionID || (!row && !message) || !local.loaded()) return
     const adopted = local.adopted(sessionID)
     const identity = (pick?: SessionPick) =>
       pick && [pick.agent, pick.model?.providerID, pick.model?.modelID, pick.model?.variant].join("\0")
@@ -1270,7 +1270,7 @@ export function Prompt(props: PromptProps) {
       // Changes nothing, but says that the model is missing.
       if (stored && !local.model.valid(stored)) local.model.set({ providerID: stored.providerID, modelID: stored.modelID })
       follow(next)
-      adopted.pick = local.chosen()
+      local.followed(adopted)
       adopted.missed = undefined
     })
   })
@@ -2869,8 +2869,7 @@ export function Prompt(props: PromptProps) {
       // parts get one: the server gives the rest IDs later, which keeps the parts in the order they were sent.
       const leading = editorParts.map((part) => ({ ...part, id: Identifier.ascending("part") }))
       const textPartID = Identifier.ascending("part")
-      const picked = pick.mark?.taken === false
-      if (pick.mark) pick.mark.taken = true
+      const picked = local.model.takeMark(pick.mark, typing.draftID)
       admission.submit({
         messageID,
         sessionID,

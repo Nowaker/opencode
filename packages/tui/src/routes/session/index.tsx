@@ -843,7 +843,7 @@ export function Session(props: {
     batch(() => {
       const before = local.chosen()
       local.agent.set(name)
-      if (local.chosen() !== before) local.adopted().pick = local.chosen()
+      if (local.chosen() !== before) local.followed(local.adopted())
     })
   })
 
