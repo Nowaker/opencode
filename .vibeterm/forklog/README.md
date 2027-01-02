@@ -54,6 +54,7 @@ carries every feature forward unchanged. That commit includes the full
 - [What has the highest zIndex is drawn on top, also beside an empty `<Show>`](./features/2026-12-30-drawing-order.md)
 - [The TUI loads lists when somebody needs them, not at every start](./features/2026-12-30-lists-on-demand.md)
 - [A click on a row that was just rebuilt is no longer lost](./features/2026-12-30-click-rebuilt-row.md)
+- [Plugins work again after Restart on the crash screen](./features/2026-12-30-plugins-after-restart.md)
 - [The text given with --prompt goes out once, where it was meant to](./features/2026-12-30-start-prompt-goes-out.md)
 - [The wheel over a tool call always scrolls the chat](./features/2026-12-29-wheel-scrolls-chat.md)
 - [Parallel calls that end after a stop no longer throw](./features/2026-12-29-parallel-calls-after-stop.md)
@@ -298,6 +299,7 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Session records
 
+- [2026-12-30 plugins start again after Restart on the crash screen](./sessions/2026-12-30-plugins-after-restart.md) - `576e60aa7b` to `00769c08d2`: plugins are ended with the crashed screens and started once on the new ones. Not installed yet.
 - [2026-12-30 a hand pick survives the first prompt, notices name the agent that ran, and every send is recorded](./sessions/2026-12-30-first-prompt-picks-and-records.md) - `75d9f1c4c5` to `0d3fb20e78`: a plugin also hears of a shell command and of a resend after an unarchive before they go out. Not installed yet.
 - [2026-12-30 a thought without a time](./sessions/2026-12-30-reasoning-without-time.md) - `434ecb9d80`: a null `time` no longer crashes the TUI, a null `end` is no date in 1970. Not installed yet.
 - [2026-12-30 the text given with --prompt goes out once, where it was meant to](./sessions/2026-12-30-start-prompt-goes-out.md) - `8bbd660777` to `ed794d2a3f`: sent as soon as OpenCode takes it and never by itself again, and into the session the TUI was started on. Not installed yet.
