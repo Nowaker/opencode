@@ -102,6 +102,7 @@ import { ResubmittedMessage } from "./resubmitted-message"
 import { DialogForkFromTimeline } from "./dialog-fork-from-timeline"
 import { useBackgroundFork } from "./fork-background"
 import { promptTarget, requirePromptHistory } from "./prompt-target"
+import { isUndoStep } from "./undo-step"
 import { takeDraft } from "../../component/prompt/draft-stash"
 import { DialogSessionRename } from "../../component/dialog-session-rename"
 import {
@@ -901,8 +902,12 @@ export function Session(props: {
         const target = promptTarget(
           sync.data.message[sessionID] ?? [],
           { cut: sync.session.get(sessionID)?.revert?.messageID, gap: sync.session.hidden(sessionID) },
-          (item) => item.role === "user",
+          (item): item is UserMessage => isUndoStep(item, sync.data.part[item.id] ?? []),
         )
+        if (!target) toast.show({
+          variant: "warning",
+          message: "No prompt to undo here. Notices are only undone with the prompt before them.",
+        })
         if (typeof target !== "string") return target
         toast.show({ variant: "warning", message: target === "hidden"
           ? "Load all hidden messages before undoing another message."
@@ -1390,7 +1395,8 @@ export function Session(props: {
             return false
           }
           const message = history.slice(at + 1).find(
-            (item): item is UserMessage => item.role === "user" && !revert.kept?.includes(item.id),
+            (item): item is UserMessage =>
+              !revert.kept?.includes(item.id) && isUndoStep(item, sync.data.part[item.id] ?? []),
           )
           const confirmed = () => press.redone(message)
           if (!message) return unrevertSession({ sync, sdk, toast, sessionID, lifetime, confirmed })

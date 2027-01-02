@@ -1,7 +1,7 @@
-import type { Message, Part, ToolPart, UserMessage } from "@opencode-ai/sdk/v2"
+import type { Message, Part, TextPart, ToolPart, UserMessage } from "@opencode-ai/sdk/v2"
 import { humanDeliveryKind, isAutomatedVtCall } from "../../util/content-class/deliveries"
 import { AutomaticInput } from "./automatic-input"
-import { readPartProvenance } from "../../util/vibeterm-provenance"
+import { readPartProvenance, type MetadataEntry } from "../../util/vibeterm-provenance"
 
 // A user message is a notice when every text it shows is marked for the reader only, as Vibeterm's user_message is; it
 // belongs with the compaction when only the automatic continuation after one wrote it; otherwise it is a prompt,
@@ -20,11 +20,7 @@ export function promptKind(parts: readonly Part[], message?: Pick<UserMessage, "
   if (AutomaticInput.automaticOnly(parts)) return "machine_prompts"
   const notice = user === "notices"
   const first = parts.find((part) => part.type === "text" && !part.synthetic && (notice || !part.ignored))
-  const entries = first?.type === "text" ? readPartProvenance(first)?.entries : undefined
-  const origin = entries?.find((entry) => entry.key === "call" && entry.value.kind === "scalar") ??
-    entries?.find((entry) => entry.key === "source" && entry.value.kind === "scalar")
-  const call = origin?.value.kind === "scalar" ? origin.value.value : undefined
-  const delivery = entries && call ? { entries, call } : undefined
+  const delivery = first?.type === "text" ? deliveryOf(first) : undefined
   if (notice) return delivery?.call === "vibeterm_user_message" ? "machine_prompts" : "notices"
   const human = delivery && humanDeliveryKind(delivery.call)
   if (!delivery || !human) {
@@ -32,17 +28,36 @@ export function promptKind(parts: readonly Part[], message?: Pick<UserMessage, "
       ? "machine_prompts"
       : "prompts"
   }
-  if (human === "answer") {
-    const scalar = delivery.entries.find((entry) => entry.key === "answered_by")?.value
-    const objects = delivery.entries.find((entry) => entry.key === "objects")?.value
-    const answeredWhollyByAi = scalar?.kind === "scalar"
-      ? scalar.value === "ai"
-      : objects?.kind === "records" && objects.records.length > 0 &&
-        objects.records.every((record) => record.some((pair) => pair.key === "answered_by" && pair.value === "ai"))
-    return answeredWhollyByAi ? "machine_prompts" : "question_answers"
-  }
+  if (human === "answer") return answeredByAI(delivery) ? "machine_prompts" : "question_answers"
   if (human === "paste" || (human === "typed" && delivery.call !== "voice")) return "forwarded_prompts"
   return "prompts"
+}
+
+export type Delivery = { readonly entries: readonly MetadataEntry[]; readonly call: string }
+
+// What Vibeterm recorded about a text it delivered, while the record still describes that text.
+export function deliveryOf(part: TextPart): Delivery | undefined {
+  const entries = readPartProvenance(part)?.entries
+  const call = entries && (scalar(entries, "call") ?? scalar(entries, "source"))
+  return entries && call ? { entries, call } : undefined
+}
+
+export function deliveryField(delivery: Delivery, key: string) {
+  return scalar(delivery.entries, key)
+}
+
+function scalar(entries: readonly MetadataEntry[], key: string) {
+  const value = entries.find((entry) => entry.key === key && entry.value.kind === "scalar")?.value
+  return value?.kind === "scalar" ? value.value : undefined
+}
+
+// Whether an AI session answered every question an answer settles, so none of it is the person's.
+export function answeredByAI(delivery: Delivery) {
+  const answered = delivery.entries.find((entry) => entry.key === "answered_by")?.value
+  if (answered?.kind === "scalar") return answered.value === "ai"
+  const objects = delivery.entries.find((entry) => entry.key === "objects")?.value
+  return objects?.kind === "records" && objects.records.length > 0 &&
+    objects.records.every((record) => record.some((pair) => pair.key === "answered_by" && pair.value === "ai"))
 }
 
 export function proseKind(message: Message, parts: readonly Part[], part?: Extract<Part, { type: "text" }>): "answers" | "notes" | undefined {
