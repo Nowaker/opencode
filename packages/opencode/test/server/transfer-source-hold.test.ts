@@ -59,7 +59,8 @@ test.each([
       expect(await response.json(), label).toEqual({ name: "ProtectedMessageHistoryError", data: {
         code: "protected-message-history",
         message: "This session is being moved to mini (transfer job_fixture); it cannot change here unless that move rolls back. " +
-          `To finish or roll back the move, run on mini: vt-transfer-session session=${id}`,
+          `To finish or roll back the move, run on mini: vt-transfer-session session=${id}; ` +
+          `if mini cannot be reached, here: vt-transfer-session session=${id} keep_here=true (the session stays here)`,
       } })
       expect(snapshot(), label).toEqual(before)
     }

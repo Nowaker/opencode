@@ -8,6 +8,7 @@ import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { Snapshot } from "@/snapshot"
 import { Session } from "./session"
+import { MessageHistoryState } from "./message-history-state"
 import { LiveEvents } from "./live-events"
 import { MessageV2 } from "./message-v2"
 import { SessionID, MessageID } from "./schema"
@@ -187,7 +188,12 @@ const layer = Layer.effect(
       sessionID: SessionID
       messageID: MessageID
     }) {
-      const resetSessionDiff = Effect.gen(function* () {
+      const sourceHeld = sessions.get(input.sessionID).pipe(
+        Effect.option,
+        Effect.map((session) => Option.isNone(session) || !!MessageHistoryState.sourceHold(session.value)),
+      )
+      const resetSessionDiff = live.guard(input.sessionID, DatabaseTransaction.batch(database.db, Effect.gen(function* () {
+        if (yield* sourceHeld) return
         yield* sessions.setSummary({
           sessionID: input.sessionID,
           summary: {
@@ -197,7 +203,7 @@ const layer = Layer.effect(
           },
         })
         yield* events.publish(Session.Event.Diff, { sessionID: input.sessionID, diff: [] })
-      })
+      }))).pipe(Effect.orDie)
       if ((yield* config.get()).snapshot === false) return yield* resetSessionDiff
       const target = yield* readUserDiffs(input)
       if (!target) return yield* resetSessionDiff
@@ -238,6 +244,7 @@ const layer = Layer.effect(
         DatabaseTransaction.batch(
           database.db,
           Effect.gen(function* () {
+            if (yield* sourceHeld) return
             // Computing a diff can outlast an unpause that changes the same user row.
             const current = yield* MessageV2.get(input).pipe(
               Effect.provideService(Database.Service, database),

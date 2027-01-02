@@ -10,6 +10,7 @@ import { InstanceState } from "@/effect/instance-state"
 import { isRecord } from "@/util/record"
 import { MessageID, SessionID } from "./schema"
 import { Session } from "./session"
+import { MessageHistoryState } from "./message-history-state"
 import { SessionStatus } from "./status"
 import { LiveEvents } from "./live-events"
 
@@ -368,7 +369,7 @@ export interface Interface {
   readonly mutate: <A, E, R>(
     input: Expected & { readonly sessionID: SessionID },
     f: (current: Info | undefined) => Effect.Effect<A, E, R>,
-  ) => Effect.Effect<A, E | ChangedError, R>
+  ) => Effect.Effect<A, E | ChangedError | MessageHistoryState.Error, R>
   /** Every paused session of this project, read from the database. */
   readonly list: () => Effect.Effect<Map<SessionID, Info>>
   /**
@@ -420,7 +421,10 @@ const layer = Layer.effect(
       live.guard(input.sessionID, DatabaseTransaction.boundedBatch(
         db,
         Effect.gen(function* () {
-          const current = yield* get(input.sessionID)
+          const session = yield* sessions.get(input.sessionID).pipe(Effect.option)
+          if (Option.isSome(session) && MessageHistoryState.sourceHold(session.value))
+            yield* MessageHistoryState.assertWritable(session.value)
+          const current = Option.isSome(session) ? read(session.value.metadata) : undefined
           if (input.expectedPauseAt !== undefined && current?.at !== input.expectedPauseAt)
             return yield* new ChangedError({ sessionID: input.sessionID })
           if (input.expectedPauseSource !== undefined && !(current && sameSource(current.source, input.expectedPauseSource)))

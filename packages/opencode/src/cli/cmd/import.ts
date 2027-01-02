@@ -1,14 +1,16 @@
 import type { Session as SDKSession, Message, Part } from "@opencode-ai/sdk/v2"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { Session } from "@/session/session"
-import { MessageV2 } from "../../session/message-v2"
+import { MessageHistoryState } from "@/session/message-history-state"
 import { CliError, effectCmd, fail } from "../effect-cmd"
 import { Database } from "@opencode-ai/core/database/database"
+import { DatabaseTransaction } from "@opencode-ai/core/database/transaction"
 import { SessionTable, MessageTable, PartTable } from "@opencode-ai/core/session/sql"
 import { InstanceRef } from "@/effect/instance-ref"
 import { EOL } from "os"
 import path from "path"
 import { FSUtil } from "@opencode-ai/core/fs-util"
+import { and, eq, ne } from "drizzle-orm"
 import { Effect, Schema } from "effect"
 import type { InstanceContext } from "@/project/instance-context"
 
@@ -68,47 +70,64 @@ const runImport = Effect.fn("Cli.import.body")(function* (file: string, ctx: Ins
     path: path.relative(path.resolve(ctx.worktree), ctx.directory).replaceAll("\\", "/"),
   }) as Session.Info
   const row = Session.toRow({ ...info, metadata: Session.withoutRoutingJournals(info.metadata) })
-  yield* db
-    .insert(SessionTable)
-    .values(row)
-    .onConflictDoUpdate({
+  const messages = exportData.messages.map((msg) => ({
+    info: decodeMessageInfo(msg.info),
+    parts: msg.parts.map((part) => decodePart(part)),
+  }))
+
+  yield* DatabaseTransaction.immediate(db, () => Effect.gen(function* () {
+    const assertImportWritable = (owner: Pick<typeof SessionTable.$inferSelect, "id" | "metadata">) => {
+      const current = { id: owner.id, metadata: owner.metadata ?? undefined }
+      if (!MessageHistoryState.sourceHold(current)) return Effect.void
+      return MessageHistoryState.assertWritable(current).pipe(
+        Effect.mapError((error) => new CliError({ message: `Cannot import session ${row.id}: ${error.message}` })),
+      )
+    }
+    const existing = yield* db.select({ id: SessionTable.id, metadata: SessionTable.metadata })
+      .from(SessionTable).where(eq(SessionTable.id, row.id)).get()
+    if (existing) yield* assertImportWritable(existing)
+
+    yield* db.insert(SessionTable).values(row).onConflictDoUpdate({
       target: SessionTable.id,
       set: { project_id: row.project_id, directory: row.directory, path: row.path },
-    })
-    .run()
-    .pipe(Effect.orDie)
+    }).run()
 
-  for (const msg of exportData.messages) {
-    const msgInfo = decodeMessageInfo(msg.info) as SessionV1.Info
-    const { id, sessionID: _, ...msgData } = msgInfo
-    yield* db
-      .insert(MessageTable)
-      .values({
-        id,
-        session_id: row.id,
-        time_created: msgInfo.time?.created ?? Date.now(),
-        data: msgData as never,
-      })
-      .onConflictDoNothing()
-      .run()
-      .pipe(Effect.orDie)
-
-    for (const part of msg.parts) {
-      const partInfo = decodePart(part) as SessionV1.Part
-      const { id: partId, sessionID: _s, messageID, ...partData } = partInfo
+    for (const msg of messages) {
+      const { id, sessionID: _, ...msgData } = msg.info
       yield* db
-        .insert(PartTable)
+        .insert(MessageTable)
         .values({
-          id: partId,
-          message_id: messageID,
+          id,
           session_id: row.id,
-          data: partData,
+          time_created: msg.info.time?.created ?? Date.now(),
+          data: msgData as never,
         })
         .onConflictDoNothing()
         .run()
-        .pipe(Effect.orDie)
+
+      for (const part of msg.parts) {
+        const { id: partId, sessionID: _s, messageID, ...partData } = part
+        const inserted = yield* db
+          .insert(PartTable)
+          .values({ id: partId, message_id: messageID, session_id: row.id, data: partData })
+          .onConflictDoNothing()
+          .returning({ id: PartTable.id })
+          .get()
+        if (!inserted) continue
+
+        // A new part can attach to another session's message even if the message insert was a no-op.
+        const owner = yield* db.select({ id: SessionTable.id, metadata: SessionTable.metadata })
+          .from(MessageTable)
+          .innerJoin(SessionTable, eq(SessionTable.id, MessageTable.session_id))
+          .where(and(eq(MessageTable.id, messageID), ne(MessageTable.session_id, row.id)))
+          .get()
+        if (owner) yield* assertImportWritable(owner)
+      }
     }
-  }
+  })).pipe(
+    Effect.catchTag("SqlError", Effect.die),
+    Effect.catchTag("EffectDrizzleQueryError", Effect.die),
+  )
 
   process.stdout.write(`Imported session: ${exportData.info.id}`)
   process.stdout.write(EOL)

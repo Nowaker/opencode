@@ -899,6 +899,9 @@ export class AdmissionRejected extends Schema.TaggedErrorClass<AdmissionRejected
 class SupersededPauseNotice extends AdmissionRejected {}
 /** The session changed each time between the read of its history and the write lock (`withObservedHistory`). */
 export class HistoryMoved extends SessionPause.ChangedError {}
+
+class BackgroundRecoveryChanged extends Schema.TaggedErrorClass<BackgroundRecoveryChanged>()("BackgroundRecoveryChanged", {}) {}
+type BackgroundRecoveryFence = { readonly pause: SessionPause.Info; readonly stamp: string }
 const HISTORY_OBSERVATIONS = 5
 const REJECTED_STEP = "another tool call of its step was rejected"
 // One wait for the write lock takes up to a minute. The subagents of one unpause share these: how long it goes on
@@ -2323,9 +2326,18 @@ const layer = Layer.effect(
       // Before the admission below, whose refusal rolls back: a prompt must not lift a pause whose input an old home may
       // have sent, and meets the relaunch pause instead.
       if (input.noReply !== true) yield* retireUnsendable(input.sessionID)
-      return yield* live.guard(
+      const reported = BackgroundTask.resultMessageID(input.parts)
+      const admitOnce = (recovery: BackgroundRecoveryFence | false | undefined) => live.guard(
         input.sessionID,
         Effect.gen(function* () {
+          const delivered = reported && (yield* BackgroundTask.delivered(db, input.sessionID, reported))
+          if (delivered) {
+            const duplicate = yield* MessageV2.get({ sessionID: input.sessionID, messageID: delivered }).pipe(
+              Effect.provideService(Database.Service, database),
+              Effect.orDie,
+            )
+            return { duplicate } as const
+          }
           // A move can commit while parts are being prepared; recheck in the admission transaction.
           const moved = retryID && (yield* movedPromptID(input.sessionID, retryID))
           if (moved && !(yield* sessions.requireExecutionHome(input.sessionID)).revert) return { moved } as const
@@ -2378,7 +2390,9 @@ const layer = Layer.effect(
           }
           // Not before: a retry of a note that is stored under another ID stores nothing under this one.
           if (beside) yield* revert.keep(current, admittedInfo.id)
-          const cleared = input.noReply === true || waits ? undefined : yield* clearPromptPause(input, current, admittedInfo)
+          const heldResult = reported !== undefined && expectedPause !== undefined
+          if (heldResult) yield* refuseFinal(yield* pauses.get(input.sessionID))
+          const cleared = input.noReply === true || waits || heldResult ? undefined : yield* clearPromptPause(input, current, admittedInfo, recovery)
           const pauseNotice =
             input.noReply === true &&
             MessageV2.isNotice(message) &&
@@ -2434,7 +2448,7 @@ const layer = Layer.effect(
             yield* sessions.updatePart(receipt.part)
           }
           // A pause gets it from the redo: an unpause that ran it now would end the undo.
-          const held = input.noReply !== true && !waits && heldWhilePaused(input) && (yield* hold(input.sessionID, message))
+          const held = input.noReply !== true && !waits && heldWhilePaused(input) && (yield* hold(input.sessionID, message, heldResult))
           // Written here rather than after the commit, where a wait for the writer left an accepted prompt with no run
           // to show or stop. A new profile, a pause action or a held prompt has already updated the session's time.
           const permission = Object.entries(input.tools ?? {}).map(
@@ -2456,6 +2470,9 @@ const layer = Layer.effect(
             : DatabaseTransaction.boundedBatch(db, write).pipe(Effect.catchTag("SqlError", Effect.die)),
         ),
       )
+      return yield* Effect.gen(function* () {
+        return yield* admitOnce(reported ? false : yield* preparePromptRecovery(input, admittedInfo))
+      }).pipe(retryPromptRecovery)
     }, Effect.scoped)
 
     /*
@@ -2569,8 +2586,9 @@ const layer = Layer.effect(
       })].filter((part) => part !== undefined))
       if (!cut && !due.length && !deferred.length && !debts.length && !waiting.size) return
       yield* live.guard(sessionID, DatabaseTransaction.boundedBatch(db, Effect.gen(function* () {
-        // Moved to another machine while this waited for the writer: the marks would only change the copy left here.
-        if (Option.isNone(yield* sessions.requireExecutionHome(sessionID).pipe(Effect.option))) return
+        // A move or source hold may have arrived while Stop waited for the writer. Leave the stored history alone.
+        const session = yield* sessions.requireExecutionHome(sessionID).pipe(Effect.option)
+        if (Option.isNone(session) || MessageHistoryState.sourceHold(session.value)) return
         // Read again: a run stopped before this one may have ended the step since, or a revert removed it.
         const step = cut && Option.getOrUndefined(yield* MessageV2.get({ sessionID, messageID: cut.id }).pipe(
           Effect.provideService(Database.Service, database),
@@ -2619,7 +2637,7 @@ const layer = Layer.effect(
 
     const tracked = (
       sessionID: SessionID,
-      work: (run: Run) => Effect.Effect<SessionV1.WithParts, MachineProvenance.ExecutionError>,
+      work: (run: Run) => Effect.Effect<SessionV1.WithParts, FencedRunError>,
     ) =>
       Effect.flatMap(SessionAbort.Current, (abort) => {
         const run: Run = {
@@ -3318,7 +3336,10 @@ const layer = Layer.effect(
           const { held: _held, stoppedAt: _stoppedAt, cutTurn: _cutTurn, waiter: _waiter, runner: _runner, replaced: _replaced, ...shared } = still
           yield* pauses.write(session.id, { ...shared, ...pauseState(session.id) })
         }),
-      ).pipe(Effect.catchTag("PauseChangedError", Effect.die))
+      ).pipe(
+        Effect.catchTag("ProtectedMessageHistoryError", () => Effect.void),
+        Effect.catchTag("PauseChangedError", Effect.die),
+      )
     })
 
     // A run marks a pending pause as paused when it stops; one past its last look at the pause no longer does.
@@ -3453,7 +3474,10 @@ const layer = Layer.effect(
             SessionPause.noticeText({ action: "pause", source, at, reason: input.reason, parked: error !== undefined, preserved }),
           { action: "pause", source, at },
         )
-      }).pipe(Effect.catchTag("PauseChangedError", () => Effect.void))
+      }).pipe(Effect.catchTags({
+        PauseChangedError: () => Effect.void,
+        ProtectedMessageHistoryError: () => Effect.void,
+      }))
     })
 
     const applyResumeSelection = Effect.fnUntraced(function* (
@@ -3556,12 +3580,15 @@ const layer = Layer.effect(
             readonly observed: Effect.Success<ReturnType<typeof observeHistory>>
           }
         | { readonly kind: "escape"; readonly messageID: MessageID },
+      recovery?: BackgroundRecoveryFence | false,
     ) {
       return yield* pauses.mutate(input, (stored) =>
         Effect.gen(function* () {
           const session = yield* sessions.requireExecutionHome(input.sessionID)
           if (!stored) return undefined
-          if (claimedRetry(session, stored) || !(yield* reopenRecovered(session, stored)))
+          if (claimedRetry(session, stored)) return yield* new SessionPause.ChangedError({ sessionID: input.sessionID })
+          yield* checkRecoveryFence(input.sessionID, stored, recovery)
+          if (!(yield* reopenRecovered(session, stored)))
             return yield* new SessionPause.ChangedError({ sessionID: input.sessionID })
           const current = withoutWithdrawn(input.sessionID, stored)
           // A reopened recovery sends its input on the receipt's own route; the TUI's current choice must not retarget it.
@@ -3629,7 +3656,9 @@ const layer = Layer.effect(
       ? Effect.fail(new AdmissionRejected({ message: pause.reason ?? "Relaunch the subagent." }))
       : Effect.void
 
-    const clearPromptPause = Effect.fnUntraced(function* (input: PromptInput, session: Session.Info, message: SessionV1.User) {
+    const clearPromptPause = Effect.fnUntraced(function* (
+      input: PromptInput, session: Session.Info, message: SessionV1.User, recovery: BackgroundRecoveryFence | false | undefined,
+    ) {
       const pause = yield* pauses.get(input.sessionID)
       if (!pause) return undefined
       yield* refuseFinal(pause)
@@ -3638,6 +3667,7 @@ const layer = Layer.effect(
       return yield* clearPause(
         { sessionID: input.sessionID, source: { kind: "api", client: "prompt" } },
         escape ? { kind: "escape", messageID: message.id } : undefined,
+        recovery,
       ).pipe(Effect.catchTag("PauseChangedError", () => Effect.fail(new AdmissionRejected({
         message: (ParkedChildRecovery.isRecovery(pause) && pause.reason) || "This session's pause cannot be lifted by a prompt",
       }))))
@@ -3695,7 +3725,15 @@ const layer = Layer.effect(
       // Answers whether the subagent is dealt with. One that cannot get the write lock, or cannot even be read, must not
       // keep the rest paused.
       const attempt = Effect.fnUntraced(function* (id: SessionID) {
-        const gone = yield* runnerJudge(id, yield* pauses.get(id))
+        const observed = yield* pauses.get(id)
+        const gone = yield* runnerJudge(id, observed)
+        let recovery: BackgroundRecoveryFence | undefined
+        if (observed?.root === sessionID &&
+          (SessionPause.samePause(observed, own) || (own.replaced && SessionPause.samePause(observed, own.replaced))) &&
+          (yield* canInheritPauseChange(id, guarded))) {
+          const again = yield* pauses.get(sessionID)
+          if (!again || ParkedChildRecovery.isRecovery(again)) recovery = yield* recoverFinished(id, observed)
+        }
         const release = pauses.mutate({ sessionID: id }, (stored) =>
           Effect.gen(function* () {
             if (stored?.root !== sessionID) return undefined
@@ -3711,11 +3749,12 @@ const layer = Layer.effect(
               yield* pauses.write(id, SessionPause.handOver(stored, { ...again, root: again.root ?? sessionID }))
               return undefined
             }
+            const child = yield* sessions.get(id).pipe(Effect.orDie)
+            if (claimedRetry(child, current)) return undefined
+            yield* checkRecoveryFence(id, current, recovery)
             if (guarded && (current.state === "pending" || needsResume(current, 0)) &&
               !(yield* sessions.recordExecution(id, (row) => Effect.succeed(row.time.archived === undefined))))
               return undefined
-            const child = yield* sessions.get(id).pipe(Effect.orDie)
-            if (claimedRetry(child, current)) return undefined
             if (!(yield* reopenRecovered(child, current))) {
               // The child can never send its input from here (taken over, or a step of it is stored after all): with the
               // root's pause gone, only a pause that says so tells the parent to relaunch it.
@@ -3737,11 +3776,13 @@ const layer = Layer.effect(
             // A step that a killed engine ran is over as well, though its pause still says "pending". One whose engine
             // lives, or is not known, is not: that engine reads what the pause held.
             const over = pause.state === "paused" || (pause.runner !== undefined && gone(pause.runner))
-            released.push({ sessionID: id, pause, over, ...(start && { start }) })
-            return true
-          }),
+             released.push({ sessionID: id, pause, over, ...(start && { start }) })
+             return true
+           }),
+          Effect.catchTag("ProtectedMessageHistoryError", () => Effect.succeed(false)),
         )
       }, (work, id) => work.pipe(
+        retryBackgroundRecovery,
         Effect.catchCause((cause) =>
           Effect.logWarning("subagent not released", { "session.id": id, root: sessionID, cause: Cause.pretty(cause) }).pipe(
             Effect.as(false),
@@ -3842,9 +3883,9 @@ const layer = Layer.effect(
       return { orphans, orphaned: alone, changed: cleared.length > 0, ...(skipped && { skipped }) }
     })
 
-    const release = Effect.fnUntraced(function* (input: UnpauseInput) {
+    const release = Effect.fnUntraced(function* (input: UnpauseInput, recovery: BackgroundRecoveryFence | undefined) {
       yield* sessions.requireExecutionHome(input.sessionID)
-      if (!input.selection) return yield* clearPause(input)
+      if (!input.selection) return yield* clearPause(input, undefined, recovery)
       const selection = { ...input.selection, agent: yield* effectivePrimaryAgent(input.selection) }
       const rule = queueRule(yield* config.get())
       return yield* withObservedHistory(input.sessionID, (observed) =>
@@ -3852,7 +3893,7 @@ const layer = Layer.effect(
           const committed = yield* Deferred.make<boolean>()
           return yield* live.guard(
             input.sessionID,
-            DatabaseTransaction.boundedBatch(db, clearPause({ ...input, selection }, { kind: "selection", committed, rule, observed })).pipe(
+            DatabaseTransaction.boundedBatch(db, clearPause({ ...input, selection }, { kind: "selection", committed, rule, observed }, recovery)).pipe(
               Effect.catchTag("SqlError", Effect.die),
               Effect.onExit((exit) => Deferred.succeed(committed, Exit.isSuccess(exit))),
             ),
@@ -3947,35 +3988,90 @@ const layer = Layer.effect(
       const parentID = SessionID.make(record.parentSessionID)
       if (outcome.messageID && (yield* BackgroundTask.delivered(db, parentID, outcome.messageID))) return
       const parent = yield* sessions.get(parentID).pipe(Effect.orDie)
-      const description = record.description ?? sessionID
       // Asked again: the choice can change until now.
       const item = (yield* listedBackgroundItem(parentID, sessionID)) ?? listed
       const queued = item?.wake === "queue" && !(outcome.state === "error" && item.failureStartsTurn)
       // The parent can have been stopped since the subagent answered.
       if (start.withParent) return
-      yield* prompt({
-        sessionID: parentID,
-        ...(queued && { noReply: true }),
-        ...(parent.agent && { agent: parent.agent }),
-        parts: [
-          {
-            type: "text",
-            synthetic: true,
-            ...(outcome.messageID && {
-              metadata: { [BackgroundTask.RESULT_KEY]: { sessionID, messageID: outcome.messageID } },
-            }),
-            text: BackgroundTask.renderOutput({
-              sessionID,
-              state: outcome.state,
-              summary:
-                outcome.state === "completed"
-                  ? `Background task completed: ${description}`
-                  : `Background task failed: ${description}`,
-              text: outcome.text,
-            }),
-          },
-        ],
-      }).pipe(Effect.ignore, (work) => OwnerQuiescence.fork(work, scope, true, true), OwnerQuiescence.subject(parentID))
+      yield* BackgroundTask.sendResult(prompt, {
+        ...outcome, parentID, sessionID, queued, agent: parent.agent, description: record.description ?? sessionID,
+      }).pipe((work) => OwnerQuiescence.fork(work, scope, true, true), OwnerQuiescence.subject(parentID))
+    })
+
+    const canRecoverFinished = (session: Session.Info, pause: SessionPause.Info) =>
+      !claimedRetry(session, pause) && !ParkedChildRecovery.isFinal(pause) && session.time.archived === undefined
+
+    const retryBackgroundRecovery = <A, E, R>(work: Effect.Effect<A, E, R>) => work.pipe(
+      Effect.tapError((error) => error instanceof BackgroundRecoveryChanged ? Effect.sleep("100 millis") : Effect.void),
+      Effect.retry({ while: (error) => error instanceof BackgroundRecoveryChanged, times: 2 }),
+    )
+
+    const retryPromptRecovery = <A, E, R>(work: Effect.Effect<A, E, R>) => work.pipe(
+      retryBackgroundRecovery,
+      Effect.catchIf((error) => error instanceof BackgroundRecoveryChanged, () => new AdmissionRejected({
+        message: "A background result changed or could not be delivered; the session is still paused. Try again.",
+      })),
+    )
+
+    const checkRecoveryFence = Effect.fnUntraced(function* (
+      sessionID: SessionID, pause: SessionPause.Info, recovery: BackgroundRecoveryFence | false | undefined,
+    ) {
+      if (recovery === false) return
+      if (!recovery || !SessionPause.samePause(pause, recovery.pause) || pause.replaced?.at !== recovery.pause.replaced?.at ||
+        recovery.stamp !== (yield* BackgroundTask.recoveryStamp(db, sessionID)))
+        return yield* new BackgroundRecoveryChanged()
+    })
+
+    const preparePromptRecovery = Effect.fnUntraced(function* (input: PromptInput, message: SessionV1.User) {
+      if (input.noReply === true) return
+      const pause = yield* pauses.get(input.sessionID)
+      if (!pause) return
+      const session = yield* sessions.requireExecutionHome(input.sessionID)
+      if (heldWhilePaused(input) && !liftedByRoute(session, pause, message)) return
+      return yield* recoverFinished(input.sessionID, pause)
+    })
+
+    const recoverFinished = Effect.fnUntraced(function* (sessionID: SessionID, pause: SessionPause.Info) {
+      // Snapshot before scanning. Even an answer committed during the scan must be checked on a retry before the clear.
+      const stamp = yield* BackgroundTask.recoveryStamp(db, sessionID)
+      const fence = { pause, stamp }
+      const owner = yield* sessions.get(sessionID).pipe(Effect.orDie)
+      if (!canRecoverFinished(owner, pause)) return fence
+      const children = yield* sessions.children(sessionID)
+      const since = Math.min(pause.at, pause.replaced?.at ?? pause.at)
+      for (const child of [...children, owner]) {
+        if (SessionPause.read(child.metadata)?.stoppedAt !== undefined) continue
+        const result = yield* BackgroundTask.finishedNative({ sessions, db }, child, since)
+        if (!result) continue
+        const item = yield* listedBackgroundItem(result.parentID, child.id)
+        if (item && (!item.wake || item.status === "cancelled" || item.resultMessageID)) continue
+        // A completed step is stored before the run settles. A retry or a Stop can still change the final answer.
+        if (runs.has(child.id) || [...starting].some((start) => start.sessionID === child.id) ||
+          [...marking].some((entry) => entry.sessionID === child.id))
+          return yield* new BackgroundRecoveryChanged()
+        const queued = item?.wake === "queue" && !(result.state === "error" && item.failureStartsTurn)
+        const parent = result.parentID === sessionID ? owner : yield* sessions.get(result.parentID).pipe(Effect.orDie)
+        const expected = parent.id === sessionID ? pause : yield* pauses.get(parent.id)
+        const delivery = { ...result, sessionID: child.id, agent: parent.agent, queued }
+        if (expected || queued) {
+          const sent = yield* BackgroundTask.sendResult((input) => prompt(input, undefined, expected), delivery)
+          if (!sent && !(yield* BackgroundTask.delivered(db, parent.id, result.messageID)))
+            return yield* new BackgroundRecoveryChanged()
+          continue
+        }
+        const admitted = yield* Deferred.make<void, AdmissionError>()
+        // Wait for the receipt only: the parent's tools may themselves need this release to finish.
+        yield* BackgroundTask.sendResult((input) => prompt(input, admitted), delivery).pipe(
+          Effect.ensuring(Deferred.fail(admitted, new AdmissionRejected({ message: "Background result was not admitted" }))),
+          Effect.interruptible,
+          (work) => OwnerQuiescence.fork(work, scope, true, true),
+          OwnerQuiescence.subject(parent.id),
+        )
+        const sent = yield* Effect.exit(Deferred.await(admitted))
+        if (Exit.isFailure(sent) && !(yield* BackgroundTask.delivered(db, parent.id, result.messageID)))
+          return yield* new BackgroundRecoveryChanged()
+      }
+      return fence
     })
 
     const resumeOrphans = Effect.fnUntraced(function* (orphans: readonly Starting[], executionRecorded = false) {
@@ -4020,7 +4116,7 @@ const layer = Layer.effect(
       deferred > 0 || (pause.held?.length ?? 0) > 0 || pause.stoppedAt !== undefined ||
       pause.error?.retryMessageID !== undefined
 
-    const releaseGuarded = Effect.fnUntraced(function* (input: UnpauseInput) {
+    const releaseGuarded = Effect.fnUntraced(function* (input: UnpauseInput, recovery: BackgroundRecoveryFence | undefined) {
       const { sessionID } = input
       const rule = queueRule(yield* config.get())
       const sequence = yield* EventV2.latestSequence(db, sessionID)
@@ -4067,9 +4163,10 @@ const layer = Layer.effect(
           const handoff = resume && run && !run.drained ? run : undefined
           if (!stored || claimedRetry(session, stored) || session.time.archived !== undefined || JSON.stringify(stored) !== JSON.stringify(observed) ||
             sequence !== (yield* EventV2.latestSequence(db, sessionID)) ||
-            (!handoff && targets.some((target) => !target || withdrawals.get(sessionID)?.has(target.id))) ||
-            !(yield* reopenRecovered(session, stored)))
+            (!handoff && targets.some((target) => !target || withdrawals.get(sessionID)?.has(target.id))))
             return yield* new SessionPause.ChangedError({ sessionID })
+          yield* checkRecoveryFence(sessionID, stored, recovery)
+          if (!(yield* reopenRecovered(session, stored))) return yield* new SessionPause.ChangedError({ sessionID })
 
           // Before the handoff below is told that it is committed: what that one leaves must stay.
           if (selection) yield* supersedeLeft(sessionID)
@@ -4097,8 +4194,15 @@ const layer = Layer.effect(
       yield* retireUnsendable(request.sessionID)
       // The TUI sends its current model with every unpause; a linked turn stays on the route its parent chose.
       const input = request.selection && (yield* storedLinkedTurn(request.sessionID)) ? { ...request, selection: undefined } : request
-      const guarded = hasPauseExpectation(input) ? yield* releaseGuarded(input) : undefined
-      const current = guarded ? guarded.pause : yield* release(input)
+      const { guarded, current } = yield* Effect.gen(function* () {
+        const pause = yield* pauses.get(input.sessionID)
+        const recovery = pause && (input.expectedPauseAt === undefined || input.expectedPauseAt === pause.at) &&
+          (input.expectedPauseSource === undefined || SessionPause.sameSource(input.expectedPauseSource, pause.source))
+          ? yield* recoverFinished(input.sessionID, pause) : undefined
+        const guarded = hasPauseExpectation(input) ? yield* releaseGuarded(input, recovery) : undefined
+        return { guarded, current: guarded ? guarded.pause : yield* release(input, recovery) }
+      }).pipe(retryBackgroundRecovery, Effect.catchTag("BackgroundRecoveryChanged", () =>
+        new SessionPause.ChangedError({ sessionID: input.sessionID })))
       if (!current)
         return yield* announced(input.sessionID, (start) => Effect.gen(function* () {
           const { orphans, orphaned: _, ...result } = yield* finishRelease(input, current)
@@ -4189,11 +4293,11 @@ const layer = Layer.effect(
       return { sessionID: input.sessionID, discarded: count }
     })
 
-    const hold = Effect.fnUntraced(function* (sessionID: SessionID, message: SessionV1.WithParts) {
+    const hold = Effect.fnUntraced(function* (sessionID: SessionID, message: SessionV1.WithParts, force = false) {
       const current = yield* pauses.get(sessionID)
       if (!current) return false
       if (
-        message.info.role === "user" &&
+        !force && message.info.role === "user" &&
         !message.parts.some(ApprovedActionReceiptPart.ownsPart) &&
         liftedByRoute(yield* sessions.get(sessionID).pipe(Effect.orDie), current, message.info)
       ) return false
@@ -4228,7 +4332,10 @@ const layer = Layer.effect(
             return true
           }),
         )
-        .pipe(Effect.catchTag("PauseChangedError", () => Effect.succeed(false)))
+        .pipe(Effect.catchTags({
+          PauseChangedError: () => Effect.succeed(false),
+          ProtectedMessageHistoryError: () => Effect.succeed(false),
+        }))
     })
 
     /*
@@ -4358,7 +4465,11 @@ const layer = Layer.effect(
         const next = { ...current, error: refusal }
         yield* pauses.write(sessionID, next)
         return { pause: next, created: false }
-      })).pipe(Effect.orDie)
+      })).pipe(
+        Effect.catchTag("ProtectedMessageHistoryError", () => Effect.void),
+        Effect.catchTag("PauseChangedError", Effect.die),
+      )
+      if (!parked) return
       if (parked.created) yield* announcePause(parkInput, parked.pause, { error: refusal, preserved: input.preserveAttempt })
       if (input.session.parentID) return yield* waitForUnpause(sessionID, parked.pause, input.cutTurn)
     })
@@ -4502,7 +4613,10 @@ const layer = Layer.effect(
             : Effect.void
           ).pipe(Effect.as(true)),
         )
-        .pipe(Effect.catchTag("PauseChangedError", () => Effect.succeed(false)))
+        .pipe(Effect.catchTags({
+          PauseChangedError: () => Effect.succeed(false),
+          ProtectedMessageHistoryError: () => Effect.succeed(false),
+        }))
     })
 
     /*
@@ -4848,7 +4962,8 @@ const layer = Layer.effect(
         const info = message.info
         // As before any admission: a pause whose input an old home may have sent becomes the relaunch pause first.
         yield* retireUnsendable(input.sessionID)
-        const prepared = yield* live.guard(input.sessionID, DatabaseTransaction.boundedBatch(db, Effect.gen(function* () {
+        const prepareMoved = (recovery: BackgroundRecoveryFence | false | undefined) =>
+          live.guard(input.sessionID, DatabaseTransaction.boundedBatch(db, Effect.gen(function* () {
           const owner = yield* sessions.requireExecutionHome(input.sessionID)
           yield* MessageHistoryState.assertWritable(owner)
           if (owner.revert) return { reverted: true } as const
@@ -4861,9 +4976,12 @@ const layer = Layer.effect(
           yield* refuseFinal(pause)
           if (pause && heldWhilePaused(input) && !liftedByRoute(owner, pause, info)) return { held: true } as const
           yield* SessionArchive.admit(sessions, input)
-          const cleared = yield* clearPromptPause(input, owner, info)
+          const cleared = yield* clearPromptPause(input, owner, info, recovery)
           return { held: false, cleared } as const
-        })).pipe(Effect.catchTag("SqlError", Effect.die)))
+          })).pipe(Effect.catchTag("SqlError", Effect.die)))
+        const prepared = yield* Effect.gen(function* () {
+          return yield* prepareMoved(BackgroundTask.resultMessageID(input.parts) ? false : yield* preparePromptRecovery(input, info))
+        }).pipe(retryPromptRecovery)
         if (!prepared) {
           const moved = yield* movedPromptID(input.sessionID, current)
           if (!moved || moved === current) return yield* new AdmissionRejected({ message: "The moved prompt no longer exists" })
@@ -4910,6 +5028,10 @@ const layer = Layer.effect(
         ).pipe(
           Busy.track("prompt.admit", { session: input.sessionID, root: true }),
         )
+        if (result.duplicate) {
+          yield* Deferred.succeed(admission, undefined)
+          return result.duplicate
+        }
         if (input.unpause === true) yield* letGoOn(input.sessionID)
         if (result.moved !== undefined) {
           const retried = yield* retryMoved(input, result.moved, admission, result.waits)
@@ -4958,7 +5080,7 @@ const layer = Layer.effect(
           compareMessageTime(linked.value.info, info) > 0) return linked.value
         return yield* drive(sessionID, info.id, undefined, false, start)
       }).pipe(
-        Effect.mapError(MachineProvenance.afterAdmission),
+        Effect.mapError((error) => MachineProvenance.isExecutionError(error) ? MachineProvenance.afterAdmission(error) : error),
         Effect.onExit((exit) => driven ? dropUnlessLeft(exit) : dropTakingUp(sessionID, cleared)),
         // The sender has its answer. Giving up on a write from here on would leave the prompt stored and never run,
         // unless a Stop came: then what is left shares a minute, as the closing writes of a run do.
@@ -5126,7 +5248,10 @@ const layer = Layer.effect(
       yield* pauses.mutate({ sessionID, expectedPauseAt: pause.at, expectedPauseSource: pause.source }, (current) => Effect.gen(function* () {
         if (!current || !ParkedChildRecovery.isFinal(current)) return
         yield* pauses.write(sessionID, yield* answerStranded(yield* sessions.get(sessionID).pipe(Effect.orDie), current, linkedID))
-      })).pipe(Effect.catchTag("PauseChangedError", () => Effect.void), Effect.orDie)
+      })).pipe(Effect.catchTags({
+        PauseChangedError: () => Effect.void,
+        ProtectedMessageHistoryError: () => Effect.void,
+      }), Effect.orDie)
     })
 
     // A compaction asked for during a turn's last step runs behind it, so the summary is the newest message. What the

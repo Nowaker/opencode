@@ -2040,6 +2040,48 @@ it.instance(
   240_000,
 )
 
+fileBacked.instance("Stop leaves drained paused history alone when a source hold commits ahead of its marks", () =>
+  Effect.gen(function* () {
+    const machineId = "source-machine"
+    yield* machineIs(machineId)
+    const ctx = yield* pausedWithThreeCalls()
+    const sessionID = ctx.chat.id
+    const history = yield* ctx.sessions.messages({ sessionID })
+    const pause = yield* ctx.pauses.get(sessionID)
+    expect(toolParts(history).map(SessionPause.isDeferred)).toEqual([true, true, true])
+
+    const { db } = yield* Database.Service
+    yield* db.run("PRAGMA busy_timeout = 0")
+    const writer = yield* newSqlite(yield* databaseFile)
+    const waiting = yield* Deferred.make<void>()
+    const off = DatabaseTransaction.observeWait(() => {
+      if (writer.inTransaction) Effect.runSync(Deferred.succeed(waiting, undefined))
+      return () => {}
+    })
+    yield* Effect.addFinalizer(() => Effect.sync(off))
+    writer.run("BEGIN IMMEDIATE")
+    const stop = yield* ctx.prompt.cancel(sessionID, { requester: "tui", endsTurn: true }).pipe(Effect.forkScoped)
+    yield* Effect.gen(function* () {
+      yield* awaitWithTimeout(Deferred.await(waiting), "Stop did not wait for the writer", "15 seconds")
+      const hold = { sessionId: sessionID, root: sessionID, jobId: "stop-fixture", machineId,
+        target: "destination", targetMachineId: "destination-machine" }
+      writer.run("UPDATE session SET metadata = json_set(metadata, '$.vibeterm.transferSourceHold', json(?)) WHERE id = ?",
+        [JSON.stringify(hold), sessionID])
+      writer.run("COMMIT")
+    }).pipe(Effect.ensuring(Effect.sync(() => {
+      if (writer.inTransaction) writer.run("ROLLBACK")
+    })))
+
+    yield* awaitWithTimeout(Fiber.join(stop), "Stop did not return after the writer released", "15 seconds")
+    yield* idle(sessionID)
+    expect(yield* ctx.sessions.messages({ sessionID })).toEqual(history)
+    expect(yield* ctx.pauses.get(sessionID)).toEqual(pause)
+    expect(yield* ctx.llm.calls).toBe(1)
+  }),
+  { git: true },
+  120_000,
+)
+
 // The pause comes while the response streams, so the tool call is deferred. Then the turn is stopped: still in that step,
 // when the step is over and the loop has not reported the pause yet, or once the session rests and nothing runs.
 for (const [where, by] of (["in", "after", "at rest after"] as const).flatMap((where) => [[where, "person"], [where, "program"]] as const))

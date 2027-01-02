@@ -252,7 +252,6 @@ export const retireUnsendable = Effect.fnUntraced(function* (sessionID: SessionI
   if (!(yield* unsendable(observed, paused))) return false
   return yield* deps.pauses.mutate({ sessionID }, (pause) => Effect.gen(function* () {
     const session = yield* deps.sessions.get(sessionID).pipe(Effect.orDie)
-    if (MessageHistoryState.sourceHold(session)) return "held" as const
     const journal = ParkedChildResubmission.receipts(session)
     const receipt = yield* unsendable(session, pause)
     if (!journal || !receipt) return false
@@ -260,7 +259,7 @@ export const retireUnsendable = Effect.fnUntraced(function* (sessionID: SessionI
       ? { ...entry, state: "settled" as const, recovery: "outcome-unknown" as const } : entry))
     yield* deps.pauses.write(sessionID, yield* deps.answerStranded(session, outcomeUnknownPause(pause), receipt.messageID))
     return true
-  })).pipe(Effect.orDie)
+  })).pipe(Effect.catchTag("ProtectedMessageHistoryError", () => Effect.succeed("held" as const)), Effect.orDie)
 })
 
 export const mayArm = Effect.fnUntraced(function* (

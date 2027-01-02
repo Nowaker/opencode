@@ -1,14 +1,16 @@
-import { Effect, Fiber, Option, Schema } from "effect"
-import { and, desc, eq, sql } from "drizzle-orm"
+import { Cause, Effect, Fiber, Option, Schema } from "effect"
+import { and, desc, eq, or, sql } from "drizzle-orm"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { DatabaseTransaction } from "@opencode-ai/core/database/transaction"
-import { PartTable } from "@opencode-ai/core/session/sql"
+import { PartTable, SessionTable } from "@opencode-ai/core/session/sql"
+import { EventSequenceTable } from "@opencode-ai/core/event/sql"
 import type { Database } from "@opencode-ai/core/database/database"
 import { ToolBackground } from "@/tool/background"
 import type { SessionPrompt } from "./prompt"
 import type { SessionRunState } from "./run-state"
 import type { Session } from "./session"
-import type { MessageID, SessionID } from "./schema"
+import { MessageID, type SessionID } from "./schema"
+import { MessageV2 } from "./message-v2"
 import type { SessionStatus } from "./status"
 
 /*
@@ -66,10 +68,19 @@ export const write = (sessions: Session.Interface, db: Database.Interface["db"],
     }),
   ).pipe(Effect.catchTag("SqlError", Effect.die))
 
-// Whether the parent already holds the result of this child message, from whichever engine delivered it.
+const ResultMarker = Schema.Struct({ sessionID: Schema.String, messageID: MessageID })
+
+export function resultMessageID(parts: SessionPrompt.PromptInput["parts"]) {
+  for (const part of parts) {
+    if (part.type !== "text" || !part.synthetic) continue
+    const marker = Schema.decodeUnknownOption(ResultMarker)(part.metadata?.[RESULT_KEY])
+    if (Option.isSome(marker)) return marker.value.messageID
+  }
+}
+
 export const delivered = (db: Database.Interface["db"], parentID: SessionID, messageID: MessageID) =>
   db
-    .select({ id: PartTable.id })
+    .select({ id: PartTable.message_id })
     .from(PartTable)
     .where(
       and(
@@ -79,9 +90,24 @@ export const delivered = (db: Database.Interface["db"], parentID: SessionID, mes
     )
     .get()
     .pipe(
-      Effect.map((row) => row !== undefined),
+      Effect.map((row) => row?.id),
       Effect.orDie,
     )
+
+export const recoveryStamp = (db: Database.Interface["db"], sessionID: SessionID) => db
+  .select({ id: SessionTable.id, parent: SessionTable.parent_id, seq: EventSequenceTable.seq })
+  .from(SessionTable)
+  .leftJoin(EventSequenceTable, eq(EventSequenceTable.aggregate_id, SessionTable.id))
+  .where(and(
+    or(eq(SessionTable.id, sessionID), eq(SessionTable.parent_id, sessionID)),
+    sql`case when json_valid(${SessionTable.metadata}) then
+          json_extract(${SessionTable.metadata}, '$.backgroundTask.jobID') = ${SessionTable.id}
+          and json_extract(${SessionTable.metadata}, '$.backgroundTask.parentSessionID') = ${SessionTable.parent_id}
+        end`,
+  ))
+  .orderBy(SessionTable.id)
+  .all()
+  .pipe(Effect.map((rows) => JSON.stringify(rows)), Effect.orDie)
 
 interface Services {
   readonly sessions: Session.Interface
@@ -110,12 +136,32 @@ const backgroundCall = (db: Database.Interface["db"], parentID: SessionID, child
         // A plugin can give a call that waits for its subagent a task ID as well. Handing it over ends that call.
         if (part.type === "tool" && part.state.status === "running") {
           const metadata = part.state.metadata
-          if (metadata?.background !== true && !metadata?.run_in_background) return undefined
+          if (metadata?.background !== true && !metadata?.run_in_background) return null
         }
-        return fromToolPart(childID, part)
+        return fromToolPart(childID, part) ?? null
       }),
       Effect.orDie,
     )
+
+export const finishedNative = Effect.fn("BackgroundTask.finishedNative")(function* (
+  services: Pick<Services, "db" | "sessions">,
+  child: Session.Info,
+  since: number,
+) {
+  const record = read(child.metadata)
+  const parentID = child.parentID
+  if (!parentID || record?.parentSessionID !== parentID || record.jobID !== child.id) return
+  const result = Option.getOrUndefined(yield* services.sessions.findMessage(child.id, ({ info }) =>
+    info.role === "assistant" && !info.summary).pipe(Effect.orDie))
+  if (!result || result.info.role !== "assistant" || result.info.time.completed === undefined ||
+      result.info.time.completed < since || result.info.ended === "cancel" ||
+      SessionV1.AbortedError.isInstance(result.info.error) || (!result.info.error && MessageV2.hasOutstandingTurn(result))) return
+  // A foreground continuation can supersede the durable launch. No tool part at all is normal after a move or compaction.
+  const call = yield* backgroundCall(services.db, parentID, child.id)
+  if (call === null || (call?.jobID !== undefined && call.jobID !== child.id)) return
+  if (yield* delivered(services.db, parentID, result.info.id)) return
+  return { parentID, description: record.description ?? child.id, messageID: result.info.id, ...outcome(result) }
+})
 
 interface Running extends ToolBackground.Running {
   readonly childSessionID: SessionID
@@ -209,6 +255,43 @@ export function renderOutput(input: {
     "</task>",
   ].join("\n")
 }
+
+export const sendResult = (
+  prompt: SessionPrompt.Interface["prompt"],
+  input: {
+    readonly parentID: SessionID
+    readonly sessionID: SessionID
+    readonly description: string
+    readonly messageID?: MessageID
+    readonly state: "completed" | "error"
+    readonly text: string
+    readonly agent?: string
+    readonly variant?: string
+    readonly queued?: boolean
+  },
+) => prompt({
+  sessionID: input.parentID,
+  ...(input.queued && { noReply: true }),
+  ...(input.agent && { agent: input.agent }),
+  ...(input.variant !== undefined && { variant: input.variant }),
+  parts: [{
+    type: "text",
+    synthetic: true,
+    ...(input.messageID && { metadata: { [RESULT_KEY]: { sessionID: input.sessionID, messageID: input.messageID } } }),
+    text: renderOutput({
+      sessionID: input.sessionID,
+      state: input.state,
+      summary: `Background task ${input.state === "completed" ? "completed" : "failed"}: ${input.description}`,
+      text: input.text,
+    }),
+  }],
+}).pipe(
+  Effect.as(true),
+  Effect.catchCause((cause) => Cause.hasInterruptsOnly(cause) ? Effect.succeed(false) :
+    Effect.logWarning("background task result not delivered", {
+      "session.id": input.parentID, childSessionID: input.sessionID, messageID: input.messageID, cause: Cause.pretty(cause),
+    }).pipe(Effect.as(false))),
+)
 
 // What a finished child turn reports to its parent, as the native task tool reads it.
 export function outcome(result: SessionV1.WithParts): { state: "completed" | "error"; text: string } {

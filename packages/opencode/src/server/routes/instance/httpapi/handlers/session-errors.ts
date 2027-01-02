@@ -94,12 +94,13 @@ export function mapBusy<A, E, R>(self: Effect.Effect<A, Session.BusyError | E, R
 
 export function mapCompactionCut<A, R>(
   sessionID: SessionID,
-  self: Effect.Effect<A, SessionCompaction.CutUnavailable | Session.BusyError | MachineProvenance.ExecutionError, R>,
+  self: Effect.Effect<A, SessionCompaction.CutUnavailable | Session.BusyError | MachineProvenance.ExecutionError | MessageHistoryState.Error, R>,
 ) {
   return mapBusy(self).pipe(
     Effect.mapError((error) => {
       if (error instanceof SessionCompaction.CutUnavailable)
         return new ApiError.ConflictError({ resource: sessionID, message: error.message })
+      if (error instanceof MessageHistoryState.Error) return protectedHistoryConflict(error)
       return MachineProvenance.isExecutionError(error) ? executionConflict(error) : error
     }),
   )

@@ -302,13 +302,11 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       return true
     })
 
-    const update = Effect.fn("SessionHttpApi.update")(function* (ctx: {
+    const updateFields = Effect.fnUntraced(function* (ctx: {
       params: { sessionID: SessionID }
       payload: typeof UpdatePayload.Type
     }) {
       const expected = ctx.payload.expected
-      // Checked before the session is read, so a caller can learn this engine guards switches without touching any row.
-      if (expected !== undefined) yield* expectedOnlyWithModel(ctx.payload)
       const current = yield* requireSession(ctx.params.sessionID)
       const agent = ctx.payload.agent === undefined ? undefined : yield* explicitAgent(ctx.payload.agent, ctx.payload.model)
       if (ctx.payload.title !== undefined) {
@@ -355,6 +353,16 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
         )
       }
       return yield* requireSession(ctx.params.sessionID)
+    })
+
+    const update = Effect.fn("SessionHttpApi.update")(function* (ctx: Parameters<typeof updateFields>[0]) {
+      if (ctx.payload.expected !== undefined) yield* expectedOnlyWithModel(ctx.payload)
+      const fields = updateFields(ctx)
+      if (ctx.payload.time?.archived === undefined) return yield* fields.pipe(SessionError.mapProtectedHistory)
+      return yield* session.withArchiveWrite(ctx.params.sessionID, fields).pipe(
+        Effect.catchTag("NotFoundError", (error) => Effect.fail(notFound(error.message))),
+        SessionError.mapProtectedHistory,
+      )
     })
 
     // A guarded switch is the model (and agent) alone, so a refusal never leaves another field written.
@@ -573,7 +581,7 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
           ? SessionError.mapCompactionCut(cut.sessionID, compactSvc.cut({ ...target, ...cut }))
           : compactSvc
               .create({ ...target, auto: ctx.payload.auto ?? false })
-              .pipe(Effect.mapError(SessionError.executionConflict))
+              .pipe(Effect.mapError((error) => MachineProvenance.isExecutionError(error) ? SessionError.executionConflict(error) : error))
       })
       yield* promptSvc.compact(ctx.params.sessionID, request).pipe(
         Effect.mapError((error) => MachineProvenance.isExecutionError(error) ? new HttpApiError.InternalServerError({}) : error),

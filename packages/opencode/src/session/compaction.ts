@@ -1,6 +1,7 @@
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { Busy } from "@/busy"
 import { Database } from "@opencode-ai/core/database/database"
+import { DatabaseTransaction } from "@opencode-ai/core/database/transaction"
 import { OwnerQuiescence } from "@/owner/quiescence"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { ConfigV1 } from "@opencode-ai/core/v1/config/config"
@@ -8,6 +9,7 @@ import { Session } from "./session"
 import { SessionID, MessageID, PartID } from "./schema"
 import { Provider } from "@/provider/provider"
 import { MessageV2 } from "./message-v2"
+import { MessageHistoryState } from "./message-history-state"
 import type { MachineProvenance } from "./machine-provenance"
 import { Token } from "@/util/token"
 import { SessionProcessor } from "./processor"
@@ -359,7 +361,7 @@ export interface Interface {
     continuationMessageID?: MessageID
     /** The request's time, from a run that knows its history. */
     created?: number
-  }) => Effect.Effect<MessageID, MachineProvenance.ExecutionError>
+  }) => Effect.Effect<MessageID, MachineProvenance.ExecutionError | MessageHistoryState.Error>
   /**
    * Requests a compaction cut at a chosen message: everything older is summarized, everything from the cut on stays
    * as it is. `after` cuts right behind the message; behind the newest one nothing is left to hold back, which is an
@@ -367,7 +369,7 @@ export interface Interface {
    */
   readonly cut: (
     input: CutInput & { agent: string; model: { providerID: ProviderV2.ID; modelID: ModelV2.ID } },
-  ) => Effect.Effect<MessageID, Session.BusyError | CutUnavailable | MachineProvenance.ExecutionError>
+  ) => Effect.Effect<MessageID, Session.BusyError | CutUnavailable | MachineProvenance.ExecutionError | MessageHistoryState.Error>
   /**
    * Fails exactly when `cut` would, storing nothing. A pending revert counts as applied, so a caller checks before it
    * applies one: a refused cut then leaves the reverted messages restorable.
@@ -1158,25 +1160,30 @@ const layer = Layer.effect(
       continuationMessageID?: MessageID
       created?: number
     }) {
-      const msg = yield* session.createMessage({
-        id: MessageID.ascending(),
-        role: "user",
-        model: input.model,
-        sessionID: input.sessionID,
-        agent: input.agent,
-        time: { created: input.created ?? (yield* nextTime(input.sessionID)) },
-      })
-      yield* session.updatePart({
-        id: PartID.ascending(),
-        messageID: msg.id,
-        sessionID: msg.sessionID,
-        type: "compaction",
-        auto: input.auto,
-        overflow: input.overflow,
-        ...(input.cut && { cut: input.cut }),
-        ...(input.continuationMessageID && { continuation_message_id: input.continuationMessageID }),
-      })
-      return msg.id
+      const created = input.created ?? (yield* nextTime(input.sessionID))
+      return yield* live.guard(input.sessionID, DatabaseTransaction.batch(database.db, Effect.gen(function* () {
+        const current = yield* session.get(input.sessionID).pipe(Effect.orDie)
+        if (MessageHistoryState.sourceHold(current)) yield* MessageHistoryState.assertWritable(current)
+        const msg = yield* session.createMessage({
+          id: MessageID.ascending(),
+          role: "user",
+          model: input.model,
+          sessionID: input.sessionID,
+          agent: input.agent,
+          time: { created },
+        })
+        yield* session.updatePart({
+          id: PartID.ascending(),
+          messageID: msg.id,
+          sessionID: msg.sessionID,
+          type: "compaction",
+          auto: input.auto,
+          overflow: input.overflow,
+          ...(input.cut && { cut: input.cut }),
+          ...(input.continuationMessageID && { continuation_message_id: input.continuationMessageID }),
+        })
+        return msg.id
+      }))).pipe(Effect.catchTag("SqlError", Effect.die))
     })
 
     /** The first message a cut holds back, or nothing for a cut behind the newest one. */

@@ -593,7 +593,9 @@ export interface Interface {
     readonly title: string
     readonly onlyIfDefault?: true
   }) => Effect.Effect<void>
-  readonly setArchived: (input: { sessionID: SessionID; time?: number }) => Effect.Effect<void>
+  readonly withArchiveWrite: <A, E, R>(sessionID: SessionID, work: Effect.Effect<A, E, R>) =>
+    Effect.Effect<A, E | NotFound | MessageHistoryState.Error, R>
+  readonly setArchived: (input: { sessionID: SessionID; time?: number }) => Effect.Effect<void, MessageHistoryState.Error>
   readonly setMetadata: (input: typeof SetMetadataInput.Type) => Effect.Effect<void>
   readonly recordPromptMoves: (sessionID: SessionID, moves: ReadonlyMap<string, MessageID>) => Effect.Effect<void>
   readonly finishPromptMoves: (sessionID: SessionID, targets: ReadonlySet<MessageID>) => Effect.Effect<void>
@@ -1220,11 +1222,19 @@ const layer: Layer.Layer<
       return yield* guardedPatch(input.sessionID, { model: input.model }, input.expected)
     })
 
-    const setArchived = Effect.fn("Session.setArchived")(function* (input: { sessionID: SessionID; time?: number }) {
-      yield* patch(input.sessionID, { time: { archived: input.time } }).pipe(Effect.orDie)
-      if (input.time === undefined) return
-      yield* stopKeptCommands(input.sessionID)
-    })
+    const withArchiveWrite: Interface["withArchiveWrite"] = (sessionID, work) =>
+      live.guard(sessionID, DatabaseTransaction.batch(db, Effect.gen(function* () {
+        const current = yield* get(sessionID)
+        if (MessageHistoryState.sourceHold(current)) yield* MessageHistoryState.assertWritable(current)
+        return yield* work
+      })).pipe(Effect.catchTag("SqlError", Effect.die)))
+
+    const setArchived = Effect.fn("Session.setArchived")((input: { sessionID: SessionID; time?: number }) =>
+      withArchiveWrite(input.sessionID, Effect.gen(function* () {
+        yield* publishPatch(input.sessionID, { time: { archived: input.time } }).pipe(Effect.orDie)
+        if (input.time !== undefined) yield* DatabaseTransaction.afterCommit(stopKeptCommands(input.sessionID))
+      })).pipe(Effect.catchTag("NotFoundError", Effect.die)),
+    )
 
     /** Background commands that may outlive their opencode would run on for an archived session, which nobody opens. */
     const stopKeptCommands = Effect.fnUntraced(function* (sessionID: SessionID) {
@@ -1593,6 +1603,7 @@ const layer: Layer.Layer<
       touch,
       get,
       setTitle,
+      withArchiveWrite,
       setArchived,
       setMetadata,
       recordPromptMoves,

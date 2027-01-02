@@ -21,7 +21,10 @@ import { ToolBackground } from "@/tool/background"
 import { AutoSwitch } from "./auto-switch"
 import { LeftSelection } from "./left-selection"
 import type { MachineProvenance } from "./machine-provenance"
+import type { MessageHistoryState } from "./message-history-state"
 import { type ExactOwnerFence, claimExactOwner } from "./exact-owner-fence"
+
+type RunError = MachineProvenance.ExecutionError | MessageHistoryState.Error
 
 type ExactAbortResult =
   | { readonly kind: "accepted" }
@@ -57,20 +60,20 @@ export interface Interface {
   readonly ensureRunning: (
     sessionID: SessionID,
     onInterrupt: Effect.Effect<SessionV1.WithParts>,
-    work: Effect.Effect<SessionV1.WithParts, MachineProvenance.ExecutionError>,
+    work: Effect.Effect<SessionV1.WithParts, RunError>,
     again?: () => boolean,
     executionRecorded?: boolean,
     /** Asked as each run begins, before anything is recorded. When it holds, the run ends at once with `onInterrupt`. */
     stopped?: () => boolean,
     /** Runs when a run is interrupted while it is still being recorded, so before `work` can tidy up after itself. */
     unrecorded?: Effect.Effect<void, MachineProvenance.ExecutionError>,
-  ) => Effect.Effect<SessionV1.WithParts, MachineProvenance.ExecutionError>
+  ) => Effect.Effect<SessionV1.WithParts, RunError>
   readonly startShell: (
     sessionID: SessionID,
     onInterrupt: Effect.Effect<SessionV1.WithParts>,
     work: Effect.Effect<SessionV1.WithParts, MachineProvenance.ExecutionError>,
     ready?: Latch.Latch,
-  ) => Effect.Effect<SessionV1.WithParts, Session.BusyError | MachineProvenance.ExecutionError>
+  ) => Effect.Effect<SessionV1.WithParts, Session.BusyError | RunError>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/SessionRunState") {}
@@ -89,7 +92,7 @@ const layer = Layer.effect(
         const scope = yield* Scope.Scope
         const disposal: SessionAbort.State = {}
         const runners = new Map<SessionID, {
-          runner: Runner.Runner<SessionV1.WithParts, MachineProvenance.ExecutionError>
+          runner: Runner.Runner<SessionV1.WithParts, RunError>
           abort: SessionAbort.State
           run: string | undefined
         }>()
@@ -121,7 +124,7 @@ const layer = Layer.effect(
       if (existing) return existing
       let abort: SessionAbort.State = {}
       let run: string | undefined
-      const next = Runner.make<SessionV1.WithParts, MachineProvenance.ExecutionError>(data.scope, {
+      const next = Runner.make<SessionV1.WithParts, RunError>(data.scope, {
         prepare: (work) => {
           abort = { sessionID, metadata: data.disposal.metadata }
           run = crypto.randomUUID()
@@ -263,7 +266,7 @@ const layer = Layer.effect(
     const ensureRunning = Effect.fn("SessionRunState.ensureRunning")(function* (
       sessionID: SessionID,
       onInterrupt: Effect.Effect<SessionV1.WithParts>,
-      work: Effect.Effect<SessionV1.WithParts, MachineProvenance.ExecutionError>,
+      work: Effect.Effect<SessionV1.WithParts, RunError>,
       again?: () => boolean,
       executionRecorded = false,
       stopped: () => boolean = () => false,

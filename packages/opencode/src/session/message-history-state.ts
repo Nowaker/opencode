@@ -57,7 +57,8 @@ export function assertWritable(session: SessionMetadata): Effect.Effect<void, Er
     sessionID: session.id,
     code: "protected-message-history",
     message: `This session is being moved to ${hold.target} (transfer ${hold.jobId}); it cannot change here unless that move ` +
-      `rolls back. To finish or roll back the move, run on ${hold.target}: vt-transfer-session session=${hold.root}`,
+      `rolls back. To finish or roll back the move, run on ${hold.target}: vt-transfer-session session=${hold.root}; ` +
+      `if ${hold.target} cannot be reached, here: vt-transfer-session session=${hold.root} keep_here=true (the session stays here)`,
   }))
   const stored = read(session)
   if (!stored || (stored !== "unknown" && stored.boundaryMessageID === null && !stored.conflict)) return Effect.void

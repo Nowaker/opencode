@@ -212,33 +212,16 @@ export const TaskTool = Tool.define(
         const reported = yield* sessions
           .findMessage(nextSession.id, ({ info }) => info.role === "assistant" && !(state === "completed" && info.summary))
           .pipe(Effect.orDie, Effect.map(Option.getOrUndefined))
-        yield* ops
-          .prompt({
-            sessionID: ctx.sessionID,
-            agent: currentParent.agent ?? ctx.agent,
-            variant,
-            parts: [
-              {
-                type: "text",
-                synthetic: true,
-                ...(reported && {
-                  metadata: {
-                    [BackgroundTask.RESULT_KEY]: { sessionID: nextSession.id, messageID: reported.info.id },
-                  },
-                }),
-                text: BackgroundTask.renderOutput({
-                  sessionID: nextSession.id,
-                  state,
-                  summary:
-                    state === "completed"
-                      ? `Background task completed: ${params.description}`
-                      : `Background task failed: ${params.description}`,
-                  text,
-                }),
-              },
-            ],
-          })
-          .pipe(Effect.ignore, (work) => OwnerQuiescence.fork(work, scope, true, true), OwnerQuiescence.subject(ctx.sessionID))
+        yield* BackgroundTask.sendResult(ops.prompt, {
+          parentID: ctx.sessionID,
+          sessionID: nextSession.id,
+          description: params.description,
+          messageID: reported?.info.id,
+          state,
+          text,
+          agent: currentParent.agent ?? ctx.agent,
+          variant,
+        }).pipe((work) => OwnerQuiescence.fork(work, scope, true, true), OwnerQuiescence.subject(ctx.sessionID))
       })
 
       const notify = Effect.fn("TaskTool.notifyBackgroundResult")(function* (jobID: string) {

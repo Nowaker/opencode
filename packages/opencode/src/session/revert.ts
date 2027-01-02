@@ -111,11 +111,15 @@ const layer = Layer.effect(
     const updateRevert = (
       sessionID: SessionID,
       update: (session: Session.Info) => Effect.Effect<Pick<Session.Info, "revert" | "summary"> | undefined>,
+      fileUndoAlreadyPerformed = false,
     ) =>
       inTransaction(
         sessionID,
         Effect.gen(function* () {
-          const next = yield* update(yield* sessions.get(sessionID).pipe(Effect.orDie))
+          const current = yield* sessions.get(sessionID).pipe(Effect.orDie)
+          if (!fileUndoAlreadyPerformed && MessageHistoryState.sourceHold(current))
+            yield* MessageHistoryState.assertWritable(current)
+          const next = yield* update(current)
           if (next) yield* sessions.setRevert({ sessionID, revert: next.revert, summary: next.summary })
         }),
       ).pipe(Effect.andThen(sessions.get(sessionID).pipe(Effect.orDie)))
@@ -336,6 +340,7 @@ const layer = Layer.effect(
                   },
           }
         }),
+        true,
       )
     })
 
@@ -411,7 +416,12 @@ const layer = Layer.effect(
         input.sessionID,
         sessions.get(input.sessionID).pipe(
           Effect.orDie,
-          Effect.flatMap(({ revert }) => sessions.clearRevert(input.sessionID).pipe(Effect.as(revert?.kept ?? []))),
+          Effect.flatMap((current) => Effect.gen(function* () {
+            if (!session.revert?.snapshot && MessageHistoryState.sourceHold(current))
+              yield* MessageHistoryState.assertWritable(current)
+            yield* sessions.clearRevert(input.sessionID)
+            return current.revert?.kept ?? []
+          })),
         ),
       )
       closed?.(kept)
