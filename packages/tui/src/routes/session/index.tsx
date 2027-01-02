@@ -1245,14 +1245,16 @@ export function Session(props: {
           })
           return
         }
-        void sdk.client.session
-          .summarize(
-            {
-              sessionID: route.sessionID,
-              modelID: selectedModel.modelID,
-              providerID: selectedModel.providerID,
-            },
-            { throwOnError: true },
+        void sdk.requests
+          .send(route.sessionID, (headers) =>
+            sdk.client.session.summarize(
+              {
+                sessionID: route.sessionID,
+                modelID: selectedModel.modelID,
+                providerID: selectedModel.providerID,
+              },
+              { throwOnError: true, headers },
+            ),
           )
           .catch((error: unknown) => {
             toast.show({ title: "Failed to summarize session", message: errorMessage(error), variant: "error" })

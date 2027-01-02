@@ -90,14 +90,16 @@ export function DialogMessage(props: {
                 }
                 void requireMessageCut(sdk.client)
                   .then(() =>
-                    sdk.client.session.summarize(
-                      {
-                        sessionID: props.sessionID,
-                        modelID: model.modelID,
-                        providerID: model.providerID,
-                        cut: { messageID: props.messageID, side },
-                      },
-                      { throwOnError: true },
+                    sdk.requests.send(props.sessionID, (headers) =>
+                      sdk.client.session.summarize(
+                        {
+                          sessionID: props.sessionID,
+                          modelID: model.modelID,
+                          providerID: model.providerID,
+                          cut: { messageID: props.messageID, side },
+                        },
+                        { throwOnError: true, headers },
+                      ),
                     ),
                   )
                   .catch((error: unknown) =>

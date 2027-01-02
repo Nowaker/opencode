@@ -38,15 +38,15 @@ Quoted in [the feature](../features/2026-12-31-stop-beside-paused-turn.md).
 
 ## Unknowns and blocked verification
 
-- No test sends the parameter through the HTTP route; the real terminal does.
+- None left from the first round: the HTTP route has a test since 2027-01-02.
 
 ## Second round, after an outside review
 
 The review by `ses_d36cf4bc2ffeyQ3IYYbdXr2n1K` cleared none of the parts. Done on 2026-12-31: a Stop while the paused step saves its snapshots keeps the turn, an early Stop names its requests, and the abort's answer tells whether the paused turn was kept.
 
+Done on 2027-01-02: both `/compact` calls of the TUI (the command and the message menu) go through `sdk.requests.send`, and `session-actions.test.ts` sends the names and reads `X-Opencode-Paused-Turn` through the HTTP routes.
+
 Left, in this order:
 
-1. `/compact` in the TUI, as a commit of its own: both `summarize` calls (`routes/session/index.tsx`, `dialog-message.tsx`) through `sdk.requests.send`, with the headers. The engine already takes the name. Tests: a Stop that overtakes a `/compact` in `pause.test.ts`, and the names in the TUI.
-2. A test that sends the names through the HTTP route and reads `X-Opencode-Paused-Turn`, in `session-abort.test.ts`.
-3. opencode-tools, `feat/stop-keeps-paused-turn`: say that the session is paused only when that header came.
-4. One compiled build with the real-OpenCode test of opencode-tools, then the same reader again, by Fri Jan 8 18:00Z.
+1. opencode-tools, `feat/stop-keeps-paused-turn`: say that the session is paused only when that header came.
+2. One compiled build with the real-OpenCode test of opencode-tools, then the same reader again, by Fri Jan 8 18:00Z.

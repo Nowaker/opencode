@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `early-stop-counts`, on `de8c800ac8`
 - First local commit: the commit titled "fix(tui): an ESC right after an unpause or a ! command stops its turn"
-- Current local commit(s): that one, and "fix(session): an early Stop ends the requests it was meant for" on `stop-keeps-resting-turn`
+- Current local commit(s): that one, and "fix(session): an early Stop ends the requests it was meant for" and "fix(tui): an early ESC stops a /compact too" on `stop-keeps-resting-turn`
 - Upstream base when introduced: `v1.19.6`
 - Last checked against upstream: not checked
 - Upstream: none

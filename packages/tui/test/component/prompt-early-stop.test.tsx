@@ -10,7 +10,7 @@ setDefaultTimeout(30_000)
 
 const sessionID = "ses_prompt_app"
 const paused: SessionPause = { at: 1, mode: "soft", state: "paused", source: { kind: "tui" } }
-type Kind = "unpause" | "shell"
+type Kind = "unpause" | "shell" | "summarize"
 type Abort = { requests: string[]; onlyRequests: string | null; keepsPausedTurn: string | null }
 
 /*
@@ -21,9 +21,13 @@ function idleSession(
   body: (rig: PromptRig, engine: Engine) => Promise<void>,
   options: { paused?: boolean; abort?: () => Response } = {},
 ) {
-  const answers = { unpause: Promise.withResolvers<Response>(), shell: Promise.withResolvers<Response>() }
+  const answers = {
+    unpause: Promise.withResolvers<Response>(),
+    shell: Promise.withResolvers<Response>(),
+    summarize: Promise.withResolvers<Response>(),
+  }
   const held: { paused?: SessionPause } = options.paused === false ? {} : { paused }
-  const names: Record<Kind, string[]> = { unpause: [], shell: [] }
+  const names: Record<Kind, string[]> = { unpause: [], shell: [], summarize: [] }
   const aborts: Abort[] = []
   return withPrompt(
     (rig) =>
@@ -46,7 +50,7 @@ function idleSession(
       width: 160,
       fetch: async (url, request) => {
         if (url.pathname === "/session/status") return json({ [sessionID]: { type: "idle", ...held } })
-        for (const kind of ["unpause", "shell"] as const)
+        for (const kind of ["unpause", "shell", "summarize"] as const)
           if (url.pathname === `/session/${sessionID}/${kind}`) {
             names[kind].push(request.headers.get("x-opencode-request-id") ?? "unnamed")
             return answers[kind].promise.then((response) => response.clone())
@@ -229,6 +233,19 @@ for (const held of [true, false])
       expect(rig.frame()).not.toContain("aborting")
     }, { paused: held })
   })
+
+test.each([true, false])("two Escapes right after /compact stop that compaction (paused=%p)", async (held) => {
+  await idleSession(async (rig, engine) => {
+    rig.api.keymap.dispatchCommand("session.compact")
+    await wait(() => engine.names.summarize.length > 0)
+    await stopTwice(rig)
+    await wait(() => engine.aborts.length > 0)
+    expect(engine.aborts).toEqual([only(...engine.names.summarize)])
+    expect(engine.names.summarize).not.toContain("unnamed")
+    await engine.answer("summarize", json(true))
+    expect(rig.frame()).not.toContain("aborting")
+  }, { paused: held })
+})
 
 test("Escapes after the command ended, before its answer is here, are for that command alone", async () => {
   await idleSession(async (rig, engine) => {
