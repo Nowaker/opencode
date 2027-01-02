@@ -42,10 +42,12 @@ export type SubagentData = {
   details: Map<string, DetailState>
 }
 
+type Child = { id: string; title?: string; agent?: string }
+
 export type BootstrapSubagentInput = {
   data: SubagentData
   messages: SessionMessage[]
-  children: Array<{ id: string; title?: string }>
+  children: Child[]
   permissions: PermissionRequest[]
   questions: QuestionRequest[]
 }
@@ -436,11 +438,12 @@ function appendCommits(detail: DetailState, commits: StreamCommit[]) {
 function ensureBlockerTab(
   data: SubagentData,
   sessionID: string,
-  sessionTitle: string | undefined,
+  child: Child | undefined,
   kind: "permission" | "question",
 ) {
   // The task tool titles a child `<description> (@<agent> subagent)`. Agents are named as tui.json agent_display says.
-  const title = text(sessionTitle?.replace(/ ?\(@.+ subagent\)$/, ""))
+  const ending = ` (@${child?.agent} subagent)`
+  const title = text(child?.title?.endsWith(ending) ? child.title.slice(0, -ending.length) : child?.title)
   const current = data.tabs.get(sessionID)
   if (current) {
     ensureDetail(data, sessionID)
@@ -730,7 +733,7 @@ export function bootstrapSubagentData(input: BootstrapSubagentInput) {
       continue
     }
 
-    changed = ensureBlockerTab(input.data, item.sessionID, child.get(item.sessionID)?.title, "permission") || changed
+    changed = ensureBlockerTab(input.data, item.sessionID, child.get(item.sessionID), "permission") || changed
   }
 
   for (const item of input.questions) {
@@ -738,7 +741,7 @@ export function bootstrapSubagentData(input: BootstrapSubagentInput) {
       continue
     }
 
-    changed = ensureBlockerTab(input.data, item.sessionID, child.get(item.sessionID)?.title, "question") || changed
+    changed = ensureBlockerTab(input.data, item.sessionID, child.get(item.sessionID), "question") || changed
   }
 
   for (const sessionID of input.data.tabs.keys()) {

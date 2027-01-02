@@ -269,14 +269,22 @@ describe("run subagent data", () => {
       data,
       messages: [],
       children: [
-        { id: "child-1", title: "Scan paths (@Sisyphus - ultraworker subagent)" },
-        { id: "child-2", title: " (@explore subagent)" },
-        { id: "child-3", title: "Renamed (by hand)" },
+        { id: "child-1", title: "Scan paths (@Sisyphus - ultraworker subagent)", agent: "Sisyphus - ultraworker" },
+        { id: "child-2", title: " (@explore subagent)", agent: "explore" },
+        { id: "child-3", title: "Review PR (@alice) (@explore subagent)", agent: "explore" },
+        { id: "child-4", title: "Started by another (@plan subagent)", agent: "build" },
+        { id: "child-5", title: "Without an agent (@plan subagent)" },
       ],
       permissions: [],
-      questions: ["child-1", "child-2", "child-3"].map((id) => question(`question-${id}`, id)),
+      questions: ["child-1", "child-2", "child-3", "child-4", "child-5"].map((id) => question(`question-${id}`, id)),
     })
-    expect(snapshotSubagentData(data).tabs.map((tab) => tab.label).toSorted()).toEqual(["Question", "Renamed (by hand)", "Scan paths"])
+    expect(snapshotSubagentData(data).tabs.map((tab) => tab.label).toSorted()).toEqual([
+      "Question",
+      "Review PR (@alice)",
+      "Scan paths",
+      "Started by another (@plan subagent)",
+      "Without an agent (@plan subagent)",
+    ])
   })
 
   test("marks interrupted task tabs as cancelled during bootstrap", () => {
