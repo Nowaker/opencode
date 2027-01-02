@@ -1,5 +1,9 @@
 #!/bin/sh
 set -e
+# Vibeterm's check for unsigned commits and landing holds, where this clone names it (`vibeterm.pushGuard`).
+# It reads what git writes to this hook, and refuses before the type check takes its minutes.
+guard=$(git config vibeterm.pushGuard || true)
+if [ -n "$guard" ] && [ -x "$guard" ]; then "$guard" "$@"; fi
 # Check if bun version matches package.json
 # keep in sync with packages/script/src/index.ts semver qualifier
 bun -e '
