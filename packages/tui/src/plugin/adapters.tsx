@@ -197,6 +197,8 @@ export function createTuiApiAdapters(input: Input): Omit<TuiPluginApi, "lifecycl
     }),
     input.composerSeal,
     input.promptSend,
+    // Ahead of the listener that takes the composer off the screen.
+    (close) => input.renderer.prependOnceListener("destroy", close),
   )
   const profile = createPromptProfile(input.local, () => {
     const sessionID = input.route.data.type === "session" ? input.route.data.sessionID : null

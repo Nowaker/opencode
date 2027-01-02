@@ -213,7 +213,8 @@ export async function withPrompt(
       })
     } finally {
       // A prompt that unmounts with text hands it to the next one mounted in this process, in any test file.
-      for (let attempt = 0; api.prompt.read().input; attempt++) {
+      // Ctrl+C outside the prompt closes the TUI, which still reads as what the prompt held then.
+      for (let attempt = 0; !setup.renderer.isDestroyed && api.prompt.read().input; attempt++) {
         if (attempt === 5) throw new Error("the prompt kept its text")
         await press("\x03")
       }

@@ -145,9 +145,17 @@ for (const terminal of ["open", "closed"]) test(`app.exit prints the session epi
 
 test("an exit waits for a prompt being stored, and a plugin shutting down still finds the unsent text", async () => {
   const texts: string[] = []
+  const reasons: string[] = []
   const waited: boolean[] = []
   await whileRunning({
-    onDispose: (api) => texts.push(api.prompt.read().input),
+    onDispose: async (api) => {
+      texts.push(api.prompt.read().input)
+      // The plugin host waits for other plugins first. By then the prompt is gone from the screen.
+      await new Promise((resolve) => setImmediate(resolve))
+      const { input, ready, reason } = api.prompt.read()
+      texts.push(input)
+      reasons.push(`${ready} ${reason}`)
+    },
     onExit: (waits) => waited.push(waits),
   }, async (rig) => {
     rig.submit("sent")
@@ -156,7 +164,8 @@ test("an exit waits for a prompt being stored, and a plugin shutting down still 
     rig.input.pressKey("i")
     await rig.advance(0)
   })
-  expect(texts).toEqual(["hi"])
+  expect(texts).toEqual(["hi", "hi"])
+  expect(reasons).toEqual(["false unmounted"])
   expect(waited).toEqual([true])
 
   await whileRunning({ onExit: (waits) => waited.push(waits) }, async (rig) => {

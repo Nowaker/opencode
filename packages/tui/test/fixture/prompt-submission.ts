@@ -137,7 +137,7 @@ export async function whileRunning(
     /** Receives the body of each server command the TUI runs. */
     onCommand?: (body: string) => void
     /** Runs when the TUI shuts its plugins down. */
-    onDispose?: (api: TuiPluginApi) => void
+    onDispose?: (api: TuiPluginApi) => void | Promise<void>
     /** Told, before the server answers the prompts still open, whether the exit waits for them. */
     onExit?: (waits: boolean) => void
   },
@@ -286,7 +286,7 @@ export async function whileRunning(
             started.resolve(input.api)
           },
           async dispose() {
-            if (plugins.api) options.onDispose?.(plugins.api)
+            if (plugins.api) await options.onDispose?.(plugins.api)
           },
         },
       }).pipe(

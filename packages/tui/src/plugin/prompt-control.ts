@@ -34,6 +34,8 @@ export function createPromptControl(
   state: () => State,
   composerSeal?: ComposerSeal,
   send?: PromptSend,
+  /** Calls back as the TUI closes, while the composer is still there. */
+  onClose?: (close: () => void) => void,
 ): TuiComposerApi {
   let active: TuiPromptRef | undefined
   let generation = randomUUID()
@@ -61,8 +63,16 @@ export function createPromptControl(
     return { ref, current, handoff, flags, reason }
   }
 
+  // What the composer held as the TUI closed. Plugins shut down after it is gone, and may still want to save its text.
+  let last: TuiComposerDraft | undefined
+  onClose?.(() => {
+    const held = draft()
+    last = { ...held, parts: copyPromptParts(held.parts), caret: held.caret && structuredClone(held.caret) }
+  })
+
   function draft(): TuiComposerDraft {
-    const { current, handoff, flags, reason } = observe()
+    const { ref, current, handoff, flags, reason } = observe()
+    if (!ref && last) return { ...last, ready: false, reason }
     return {
       generation, revision: handoff?.revision ?? 0, ready: reason === "ready", reason, sessionID: flags.sessionID,
       mode: current?.mode ?? "normal", input: current?.input ?? "", parts: current?.parts ?? [],
