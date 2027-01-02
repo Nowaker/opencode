@@ -9,11 +9,14 @@ import { ProviderV2 } from "@opencode-ai/core/provider"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { Session } from "@/session/session"
 import { MessageV2 } from "@/session/message-v2"
+import { SessionRevert } from "@/session/revert"
 import { resolveResubmittedText } from "@/session/resubmitted-text"
 import { MessageID, PartID, SessionID } from "@/session/schema"
 import { testEffect } from "../lib/effect"
 
-const it = testEffect(LayerNode.compile(LayerNode.group([Session.node, SessionProjector.node, Database.node, BackgroundJob.node])))
+const it = testEffect(
+  LayerNode.compile(LayerNode.group([Session.node, SessionProjector.node, Database.node, BackgroundJob.node, SessionRevert.node])),
+)
 
 const model = { providerID: ProviderV2.ID.make("test"), modelID: ModelV2.ID.make("test") }
 
@@ -134,6 +137,51 @@ const linked = Effect.fn("test.linked")(function* (sessionID: SessionID, resubmi
 })
 
 describe("session fork", () => {
+  it.instance("preserves hosted search IDs in a full copy but drops the search at a fork cut or applied undo", () =>
+    Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const revert = yield* SessionRevert.Service
+      const source = yield* compacted(false)
+      const prompt = yield* user(source.id, "find the status tool")
+      const answer = yield* assistant(source.id, prompt.id, true)
+      const id = PartID.ascending()
+      const identity = {
+        callID: "tsc_fork_status",
+        metadata: { providerExecuted: true, openai: { itemId: "tsc_fork_status" } },
+      }
+      yield* sessions.updatePart({
+        id, messageID: answer, sessionID: source.id, type: "tool", tool: "tool_search", ...identity,
+        state: {
+          status: "completed",
+          input: { query: "status" },
+          output: '{"tools":[]}',
+          title: "tool_search",
+          metadata: { hostedToolSearchOutputId: "tso_fork_status" },
+          time: { start: 1, end: 2 },
+        },
+      })
+
+      const full = yield* sessions.fork({ sessionID: source.id })
+      const copy = (yield* MessageV2.filterCompactedEffect(full.id)).at(-1)
+      expect(full.id).not.toBe(source.id)
+      expect(copy?.info.id).not.toBe(answer)
+      expect(copy?.parts[0]?.id).not.toBe(id)
+      expect(copy?.parts).toMatchObject([{
+        type: "tool", tool: "tool_search", sessionID: full.id, messageID: copy?.info.id, ...identity,
+        state: { status: "completed", metadata: { hostedToolSearchOutputId: "tso_fork_status" } },
+      }])
+
+      const cut = yield* sessions.fork({ sessionID: source.id, messageID: prompt.id })
+      const kept = ["compact", "summary", "new", "new answer"]
+      expect(texts(yield* sessions.messages({ sessionID: cut.id }))).toEqual(["old", "old answer", ...kept])
+      expect(texts(yield* MessageV2.filterCompactedEffect(cut.id))).toEqual(kept)
+
+      yield* revert.revert({ sessionID: source.id, messageID: prompt.id, files: false })
+      expect((yield* revert.apply({ sessionID: source.id })).revert).toBeUndefined()
+      expect(texts(yield* MessageV2.filterCompactedEffect(source.id))).toEqual(kept)
+    }),
+  )
+
   it.instance("full history remaps a direct prompt link without modifying the source or materializing copied parts", () =>
     Effect.gen(function* () {
       const sessions = yield* Session.Service

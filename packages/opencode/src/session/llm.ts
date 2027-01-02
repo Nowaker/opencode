@@ -36,6 +36,7 @@ import * as OtelTracer from "@effect/opentelemetry/Tracer"
 import { LLMAISDK } from "./llm/ai-sdk"
 import { LLMNativeRuntime } from "./llm/native-runtime"
 import { LLMRequestPrep } from "./llm/request"
+import { replayHostedToolSearch } from "./llm/hosted-tool-search"
 
 export const OUTPUT_TOKEN_MAX = ProviderTransform.OUTPUT_TOKEN_MAX
 const isSessionID = Schema.is(SessionID)
@@ -444,6 +445,7 @@ const live: Layer.Layer<
                       input.model,
                       prepared.messageTransformOptions,
                     )
+                    if (input.model.api.npm === "@ai-sdk/openai") return replayHostedToolSearch(args.params, prepared.messages)
                   }
                   return args.params
                 },
