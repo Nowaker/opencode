@@ -358,19 +358,27 @@ describe("HttpApi Server.listen", () => {
   // The port is open before the routes are there. Holds the start until `send` has reached the server in between, and with
   // `leave`, which makes the caller hang up, until the server has noticed that too. `heard` counts the requests
   // handed out so far: an early one to what holds it, and again to the routes.
-  async function listenWith<A>(event: "request" | "upgrade", send: (url: URL) => Promise<A>, leave?: () => void) {
+  async function listenWith<A>(event: "request" | "upgrade", send: (url: URL) => Promise<A>, leave?: (target: http.ServerResponse | net.Socket) => void) {
     let heard = 0
+    let retainedCloseListener = false
+    const closeListeners = new Set<Function>()
     const listen = http.Server.prototype.listen
     const sent = Promise.withResolvers<A>()
     const spy = spyOn(http.Server.prototype, "listen").mockImplementation(function (this: http.Server, ...args: unknown[]) {
       const opened = args.pop() as () => void
       const emit = this.emit
       this.emit = (name: string | symbol, ...rest: unknown[]) => {
+        const answer = rest[1]
+        const target = name === event && (answer instanceof http.ServerResponse || answer instanceof net.Socket) ? answer : undefined
+        const before = target?.rawListeners("close") ?? []
+        if (heard === 1) retainedCloseListener = before.some((listener) => closeListeners.has(listener))
         const result = Reflect.apply(emit, this, [name, ...rest])
         if (name === event && ++heard === 1) {
-          if (leave) (rest[1] as http.ServerResponse).once("close", opened)
+          if (target) for (const listener of target.rawListeners("close"))
+            if (!before.includes(listener)) closeListeners.add(listener)
+          if (leave && target) target.once("close", opened)
           else opened()
-          leave?.()
+          if (target) leave?.(target)
         }
         return result
       }
@@ -380,12 +388,12 @@ describe("HttpApi Server.listen", () => {
       }])
     })
     const listener = await withTimeout(startNoAuthListener(), 20_000, "the listener never started").finally(() => spy.mockRestore())
-    return { listener, heard: () => heard, sent: withTimeout(sent.promise, 5_000, "the first request was never answered") }
+    return { listener, heard: () => heard, retainedCloseListener: () => retainedCloseListener, sent: withTimeout(sent.promise, 5_000, "the first request was never answered") }
   }
 
   test("answers a request that arrives before the routes are there", async () => {
     await using tmp = await tmpdir({ git: true, config: { formatter: false, lsp: false } })
-    const { listener, sent } = await listenWith("request", (url) =>
+    const { listener, sent, retainedCloseListener } = await listenWith("request", (url) =>
       fetch(new URL("/session", url), {
         method: "POST",
         headers: { "x-opencode-directory": tmp.path, "content-type": "application/json" },
@@ -393,6 +401,7 @@ describe("HttpApi Server.listen", () => {
       }))
     try {
       expect(await (await sent).json()).toMatchObject({ title: "the first request" })
+      expect(retainedCloseListener()).toBe(false)
     } finally {
       await stop(listener, "timed out cleaning up listener")
     }
@@ -408,7 +417,24 @@ describe("HttpApi Server.listen", () => {
     }
   })
 
-  // A websocket's caller is not covered: its hanging up shows only once somebody reads the socket, which the route does.
+  testPty("does not replay an early upgrade whose server-side socket closes before the routes are there", async () => {
+    let caller: net.Socket | undefined
+    const { listener, heard } = await listenWith("upgrade", async (url) => {
+      caller = net.connect(Number(url.port), url.hostname)
+      caller.write([
+        "GET /global/health HTTP/1.1", `Host: ${url.host}`, "Connection: Upgrade", "Upgrade: websocket",
+        "Sec-WebSocket-Version: 13", `Sec-WebSocket-Key: ${btoa("the sample nonce")}`, "", "",
+      ].join("\r\n"))
+    }, (target) => target.destroy())
+    try {
+      expect((await fetch(new URL("/global/health", listener.url))).status).toBe(200)
+      expect(heard()).toBe(1)
+    } finally {
+      caller?.destroy()
+      await stop(listener, "timed out cleaning up listener")
+    }
+  })
+
   test("does not start an event stream whose caller has hung up before the routes are there", async () => {
     await using tmp = await tmpdir({ git: true, config: { formatter: false, lsp: false } })
     let caller: net.Socket | undefined
