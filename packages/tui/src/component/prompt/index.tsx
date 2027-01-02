@@ -189,6 +189,12 @@ function pastedFilepath(value: string, platform: string) {
   return raw.replace(/\\(.)/g, "$1")
 }
 
+/** Why an Enter on a text that nobody typed there is not taken at once. */
+const heldEnter = {
+  undo: "undo put this prompt back",
+  start: "this is the text given with --prompt",
+}
+
 export type PromptRef = {
   readonly handoff?: {
     readonly revision: number
@@ -207,8 +213,8 @@ export type PromptRef = {
   }
   focused: boolean
   current: PromptInfo & { promptOptions?: TuiPromptOptions } & SessionTitleDraft
-  /** With `holdEnter`, Enter does not send the text until another key is pressed or the text changes. */
-  set(prompt: PromptInfo & { promptOptions?: TuiPromptOptions } & SessionTitleDraft, options?: { holdEnter?: boolean }): void
+  /** With `holdEnter`, who put the text there, Enter does not send it until another key is pressed or the text changes. */
+  set(prompt: PromptInfo & { promptOptions?: TuiPromptOptions } & SessionTitleDraft, options?: { holdEnter?: keyof typeof heldEnter }): void
   reset(): void
   blur(): void
   focus(): void
@@ -1818,7 +1824,7 @@ export function Prompt(props: PromptProps) {
         if (promptOptions !== undefined) setPromptOptions(readPromptOptions(promptOptions))
         restoreExtmarksFromParts(prompt.parts)
         input.gotoBufferEnd()
-        heldText = options?.holdEnter && input.plainText ? input.plainText : undefined
+        putBack = options?.holdEnter && input.plainText ? { by: options.holdEnter, text: input.plainText } : undefined
       })
     },
     reset() {
@@ -2568,6 +2574,8 @@ export function Prompt(props: PromptProps) {
   }))
 
   let submitting = false
+  // The session made for a prompt on the home screen that then did not go out: the next one goes there, not into one more.
+  let created: { asked: string; sessionID: string } | undefined
   // What the prompt held when a person pressed Enter while a submit was under way: that is what they want sent.
   let enteredMeanwhile: ExpectedPrompt | undefined
   // `key` is the key press this call handles, `shown` the agent and model on screen at that moment. They stay out of the
@@ -2698,33 +2706,38 @@ export function Prompt(props: PromptProps) {
       // A title still being written is left to the engine, which writes one after the first prompt.
       sessionTitle.cancel()
       const named = sessionTitle.draft()
-      const res = await sdk.client.session.create({
-        directory,
-        workspace: workspaceID,
-        title: named.title ?? initialSessionTitle,
-        titleModel: named.titleModel,
-        agent: pick.agent,
-        model: {
-          providerID: pick.model.providerID,
-          id: pick.model.modelID,
-          variant: pick.variant,
-        },
-      })
-
-      if (res.error) {
-        if (finishMoveProgress) move.finishSubmit()
-        console.log("Creating a session failed:", res.error)
-
-        toast.show({
-          message: "Creating a session failed. Open console for more details.",
-          variant: "error",
+      const asked = JSON.stringify([directory, workspaceID, named.title ?? initialSessionTitle, named.titleModel])
+      if (created?.asked === asked) sessionID = created.sessionID
+      else {
+        const res = await sdk.client.session.create({
+          directory,
+          workspace: workspaceID,
+          title: named.title ?? initialSessionTitle,
+          titleModel: named.titleModel,
+          agent: pick.agent,
+          model: {
+            providerID: pick.model.providerID,
+            id: pick.model.modelID,
+            variant: pick.variant,
+          },
         })
 
-        return true
-      }
+        if (res.error) {
+          if (finishMoveProgress) move.finishSubmit()
+          console.log("Creating a session failed:", res.error)
 
-      sessionID = res.data.id
-      if (bindOwner) await bindOwner(sessionID).catch(toast.error)
+          toast.show({
+            message: "Creating a session failed. Open console for more details.",
+            variant: "error",
+          })
+
+          return true
+        }
+
+        sessionID = res.data.id
+        created = { asked, sessionID }
+        if (bindOwner) await bindOwner(sessionID).catch(toast.error)
+      }
     }
 
     // Emptied since, there is nothing to send. Edited since, only what was asked for or a later Enter meant goes out.
@@ -2901,6 +2914,7 @@ export function Prompt(props: PromptProps) {
     }
     // Sent on, a pick made by hand is the session's choice, and what comes after can move it again. A `!command` and a
     // prompt with an agent, model or variant for its own turn leave the session's choice as it was.
+    created = undefined
     if (!props.sessionID) local.start(sessionID, pick, typing.draftID)
     else if (currentMode !== "shell" && !hasProfile(startupTurnOptions()) && !hasProfile(nextTurnState()?.pending)) {
       local.sending(sessionID, pick, typing.draftID)
@@ -3664,13 +3678,13 @@ export function Prompt(props: PromptProps) {
 
   // An undone prompt lands in the box right where the Enter that ran /undo was pressed, so one Enter too many would send
   // it again. Enter is held until another key shows the person is at the prompt.
-  let heldText: string | undefined
+  let putBack: { by: keyof typeof heldEnter; text: string } | undefined
   onCleanup(keymap.intercept("key", ({ event }) => {
-    if (event.name !== "return" && event.name !== "kpenter") heldText = undefined
+    if (event.name !== "return" && event.name !== "kpenter") putBack = undefined
   }))
   function enterHeld() {
-    if (heldText === undefined || heldText !== input.plainText) return false
-    toast.show({ message: "Not sent: undo put this prompt back. Press any other key first, then Enter.", variant: "info", duration: 4000 })
+    if (!putBack || putBack.text !== input.plainText) return false
+    toast.show({ message: `Not sent: ${heldEnter[putBack.by]}. Press any other key first, then Enter.`, variant: "info", duration: 4000 })
     return true
   }
 

@@ -146,7 +146,7 @@ export function Home() {
     queueMicrotask(() => {
       if (ref() !== r || r.current.input || r.current.parts.length > 0) return
       startup.takeBack()
-      r.set({ input: text, parts: [] })
+      r.set({ input: text, parts: [] }, { holdEnter: "start" })
     })
   })
 

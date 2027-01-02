@@ -44,7 +44,7 @@ export function createRevertComposer(input: { sync: Sync; sessionID: string; pro
         const now = read()
         return now && press.held && same(now, press.held) ? now : undefined
       }
-      const write = (prompt: Content, options?: { holdEnter: boolean }) => {
+      const write = (prompt: Content, options?: Parameters<PromptRef["set"]>[1]) => {
         const before = untouched()
         if (!before) return
         input.prompt()?.set(prompt, options)
@@ -60,7 +60,7 @@ export function createRevertComposer(input: { sync: Sync; sessionID: string; pro
         undone(message: UserMessage) {
           // Undoing a resubmitted row takes no text from the person: the original prompt is still in the history.
           if (message.resubmittedFrom) return
-          const content = write(messagePrompt(input.sync.data.part[message.id] ?? []), { holdEnter: true })
+          const content = write(messagePrompt(input.sync.data.part[message.id] ?? []), { holdEnter: "undo" })
           if (content) undone.set(input.sessionID, { messageID: message.id, content })
         },
         /**

@@ -307,11 +307,16 @@ test("the up arrow after ctrl+n brings --prompt back without sending it", async 
 test("--prompt for a subagent's session, whose screen has no prompt, waits on the home screen for an Enter", async () => {
   const run = launch()
   await withPrompt(async (rig) => {
-    expect(await rig.settle()).toContain("was not sent. It is on")
+    expect(await rig.settle()).toContain("was not sent. The home")
     await home(rig.api)
     await wait(() => rig.text() === "say hello")
-    await rig.settle()
+    await rig.press("\r")
+    await wait(() => rig.frame().includes("Not sent: this is the text given with --prompt"))
     expect([run.creating.asked, run.sends]).toEqual([false, []])
+    await rig.press("\x1b[F")
+    await rig.press("\r")
+    await wait(() => run.sends.length > 0)
+    expect(run.sends).toEqual(["say hello"])
   }, {
     prompt: "say hello", args: { sessionID: opened }, session: { parentID: "ses_parent" }, fetch: run.fetch, noPrompt: true,
     starting: async ({ api }) => {
@@ -347,6 +352,11 @@ const line = (input: string) => JSON.stringify({ input, parts: [] }) + "\n"
 test.each([
   { read: "what the file holds", answer: (file: string) => file, recalled: ["say hello", "second", "first"] },
   { read: "nothing, although the file has a history", answer: () => "", recalled: ["say hello"] },
+  {
+    read: "the very same prompt further up",
+    answer: (file: string, path: string) => readFileSync(path, "utf8").slice(file.length) + file,
+    recalled: ["say hello", "second", "first", "first"],
+  },
 ])("a prompt sent before the history was read stays, and so does the file, when the read gives $read", async ({ answer, recalled }) => {
   const persistence = await import("../../src/util/persistence")
   const before = line("first") + line("second")
@@ -358,7 +368,7 @@ test.each([
     path = file
     await Bun.write(file, before)
     await release.promise
-    return answer(before)
+    return answer(before, path)
   })
   const run = launch()
   try {
@@ -379,6 +389,40 @@ test.each([
   } finally {
     read.mockRestore()
   }
+})
+
+test("why a session could not be opened stays readable above what became of --prompt", async () => {
+  const run = launch()
+  await withPrompt(async (rig) => {
+    await wait(() => rig.text() === "say hello")
+    const shown = await rig.settle()
+    expect(shown).toContain("Session not found")
+    expect(shown).toContain("was not sent")
+  }, {
+    prompt: "say hello", args: { sessionID: "ses_gone" },
+    fetch: (url, request) => url.pathname === "/session/ses_gone" ? new Response("null", { headers: { "content-type": "application/json" } }) : run.fetch(url, request),
+    starting: async () => run.load(),
+  })
+})
+
+test("a prompt that did not go out after its session was made leaves no second, empty one behind", async () => {
+  const run = launch()
+  const made = Promise.withResolvers<void>()
+  run.creating.wait = made.promise
+  await withPrompt(async (rig) => {
+    await rig.press("one")
+    await rig.press("\r")
+    await wait(() => run.creating.asked)
+    await rig.press("\x15")
+    made.resolve()
+    await rig.settle()
+    expect([rig.text(), run.sends]).toEqual(["", []])
+    run.creating.asked = false
+    await rig.press("two")
+    await rig.press("\r")
+    await wait(() => run.sends.length > 0)
+    expect([run.sends, run.into, run.creating.asked]).toEqual([["two"], [sessionID], false])
+  }, { home: true, fetch: run.fetch, starting: async () => run.load() })
 })
 
 test.each([

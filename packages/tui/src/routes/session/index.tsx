@@ -941,10 +941,10 @@ export function Session(props: {
 
   // An unqueued prompt goes back to the composer above anything typed there since, as a prompt that failed to
   // send does.
-  const restorePrompt = (draft: PromptInfo) => {
+  const restorePrompt = (draft: PromptInfo, options?: Parameters<PromptRef["set"]>[1]) => {
     const current = prompt?.current
     if (!prompt || !current) return
-    if (!current.input && current.parts.length === 0) return prompt.set(draft)
+    if (!current.input && current.parts.length === 0) return prompt.set(draft, options)
     const merged = mergeFailedPrompt(draft, current)
     if (merged) prompt.set(merged.prompt)
   }
@@ -1163,14 +1163,20 @@ export function Session(props: {
     // The prompt that has just sent something else empties itself after it has said so.
     queueMicrotask(() => {
       if (!composer()) return startup.giveBack()
-      toast.show({ message: "The text given with --prompt was not sent. It is in the prompt.", variant: "warning" })
-      restorePrompt({ input: text, parts: [] })
+      sayStartupUnsent("It is in the prompt.")
+      restorePrompt({ input: text, parts: [] }, { holdEnter: "start" })
     })
+  }
+  // Below an error that is still shown, such as why this session could not be opened.
+  function sayStartupUnsent(where: string) {
+    const message = `The text given with --prompt was not sent. ${where}`
+    const error = toast.currentToast?.variant === "error" ? toast.currentToast : undefined
+    toast.show(error ? { ...error, message: `${error.message}\n${message}` } : { message, variant: "warning" })
   }
   function leaveStartupPrompt() {
     if (!waitsForSession()) return
     startup.giveBack()
-    toast.show({ message: "The text given with --prompt was not sent. It is on the home screen.", variant: "warning" })
+    sayStartupUnsent("The home screen's prompt shows it once that is empty.")
   }
   onCleanup(leaveStartupPrompt)
   // A subagent's screen has no prompt that could send it.

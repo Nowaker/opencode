@@ -5,7 +5,7 @@ import type { AgentPart, FilePart, TextPart } from "@opencode-ai/sdk/v2"
 import { createSimpleContext } from "../context/helper"
 import { useTuiPaths } from "../context/runtime"
 import { useTuiConfig } from "../config"
-import { appendText, readText, writeText } from "../util/persistence"
+import { appendText, readText, writeTextAtomic } from "../util/persistence"
 
 export type PromptInfo = {
   draftID?: string
@@ -100,14 +100,15 @@ export const { use: usePromptHistory, provider: PromptHistoryProvider } = create
     const historyPath = path.join(paths.state, "prompt-history.jsonl")
     onMount(async () => {
       const saved = parsePromptHistory(await readText(historyPath).catch(() => ""), scope())
-      // A prompt sent before this was read stays, whether or not the file has it already.
-      const known = new Set(saved.map((entry) => JSON.stringify(entry)))
-      const lines = retainPromptHistory([...saved, ...unwrap(store.history).filter((entry) => !known.has(JSON.stringify(entry)))], scope())
+      // A prompt sent before this was read is the newest, once, whether or not the file has it already.
+      const sent = unwrap(store.history)
+      const known = new Set(sent.map((entry) => JSON.stringify(entry)))
+      const lines = retainPromptHistory([...saved.filter((entry) => !known.has(JSON.stringify(entry))), ...sent], scope())
       setStore("history", lines)
 
       // Rewrite valid retained entries to self-heal corruption and enforce the limit. A read that failed or gave nothing
       // says nothing about the file: it must not be replaced with what was sent since.
-      if (saved.length > 0) writeText(historyPath, serialize(lines)).catch(() => {})
+      if (saved.length > 0) writeTextAtomic(historyPath, serialize(lines)).catch(() => {})
     })
 
     const [store, setStore] = createStore({
@@ -162,7 +163,8 @@ export const { use: usePromptHistory, provider: PromptHistoryProvider } = create
         appendText(historyPath, JSON.stringify(entry) + "\n")
           .then(async () => {
             if (!trimmed) return
-            await writeText(historyPath, serialize(parsePromptHistory(await readText(historyPath), scope())))
+            const entries = parsePromptHistory(await readText(historyPath), scope())
+            if (entries.length > 0) await writeTextAtomic(historyPath, serialize(entries))
           })
           .catch(() => {})
       },
