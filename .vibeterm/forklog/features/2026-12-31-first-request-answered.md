@@ -19,18 +19,20 @@ None from a person. Found by `ses_d63614081ffe82fwaUbRl4Y8KI` on 2026-12-31: a s
 
 - `NodeHttpServer` opens the port and adds its handler only after all routes are built, about 0.2 seconds later on a quiet machine and longer on a busy one. Node emits a request that comes in between to nobody, so nothing ever answers or ends it.
 - The server keeps such requests and websockets and hands them over once the handler is there. Opening the port later would need a change in `effect`.
-- A caller that went away in the meantime needs no rule of its own: its request ends by itself. Tried with and without a body; no session was created.
+- A request whose caller hung up in the meantime is dropped (`370ac08452`). A POST would end by itself, but an event stream stayed open and kept the server from stopping. A websocket's caller is not noticed before the route reads the socket.
 
 ## Changes
 
 | Commit | Workday | Change | Stable seam |
 |---|---|---|---|
 | `55612a2f8f` | 2026-12-31 | see the release note | `holdEarly` in `packages/opencode/src/server/server.ts`; "... before the routes are there" in `packages/opencode/test/server/httpapi-listen.test.ts` |
+| `370ac08452` | 2027-01-01 | An early request whose caller has hung up is not handed to the routes | the same function; "does not start an event stream whose caller has hung up" in the same test file |
 
 ## Verification
 
 - Real starts of `opencode serve` from source, with a client that asks from the launch on: on `0e35059fd7` the first request that connected was lost in 8 of 8 starts, with the change in 0 of 12, answered after 168 to 218 ms.
 - Both new cases fail without `holdEarly`; `httpapi-listen.test.ts` passes whole, 13, three times.
+- `370ac08452`: see its [session record](../sessions/2027-01-01-abandoned-early-requests.md).
 
 ## Next step
 

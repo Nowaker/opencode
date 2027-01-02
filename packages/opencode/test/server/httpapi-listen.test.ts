@@ -355,20 +355,24 @@ describe("HttpApi Server.listen", () => {
     }
   })
 
-  // The port is open before the routes are there. Holds the start until `send` has reached the server in between.
-  async function listenWith<A>(event: "request" | "upgrade", send: (url: URL) => Promise<A>) {
+  // The port is open before the routes are there. Holds the start until `send` has reached the server in between, and with
+  // `leave`, which makes the caller hang up, until the server has noticed that too. `heard` counts the requests
+  // handed out so far: an early one to what holds it, and again to the routes.
+  async function listenWith<A>(event: "request" | "upgrade", send: (url: URL) => Promise<A>, leave?: () => void) {
+    let heard = 0
     const listen = http.Server.prototype.listen
     const sent = Promise.withResolvers<A>()
     const spy = spyOn(http.Server.prototype, "listen").mockImplementation(function (this: http.Server, ...args: unknown[]) {
       const opened = args.pop() as () => void
       const emit = this.emit
       this.emit = (name: string | symbol, ...rest: unknown[]) => {
-        const heard = Reflect.apply(emit, this, [name, ...rest])
-        if (name === event) {
-          this.emit = emit
-          opened()
+        const result = Reflect.apply(emit, this, [name, ...rest])
+        if (name === event && ++heard === 1) {
+          if (leave) (rest[1] as http.ServerResponse).once("close", opened)
+          else opened()
+          leave?.()
         }
-        return heard
+        return result
       }
       return Reflect.apply(listen, this, [...args, () => {
         const address = this.address() as net.AddressInfo
@@ -376,7 +380,7 @@ describe("HttpApi Server.listen", () => {
       }])
     })
     const listener = await withTimeout(startNoAuthListener(), 20_000, "the listener never started").finally(() => spy.mockRestore())
-    return { listener, sent: withTimeout(sent.promise, 5_000, "the first request was never answered") }
+    return { listener, heard: () => heard, sent: withTimeout(sent.promise, 5_000, "the first request was never answered") }
   }
 
   test("answers a request that arrives before the routes are there", async () => {
@@ -399,6 +403,26 @@ describe("HttpApi Server.listen", () => {
       expectSocketRejected(new URL(PtyPaths.connect.replace(":ptyID", "pty_missing"), url.href.replace("http", "ws"))))
     try {
       await sent
+    } finally {
+      await stop(listener, "timed out cleaning up listener")
+    }
+  })
+
+  // A websocket's caller is not covered: its hanging up shows only once somebody reads the socket, which the route does.
+  test("does not start an event stream whose caller has hung up before the routes are there", async () => {
+    await using tmp = await tmpdir({ git: true, config: { formatter: false, lsp: false } })
+    let caller: net.Socket | undefined
+    const { listener, heard } = await listenWith(
+      "request",
+      async (url) => {
+        caller = net.connect(Number(url.port), url.hostname)
+        caller.write(["GET /event HTTP/1.1", "host: localhost", `x-opencode-directory: ${tmp.path}`, "", ""].join("\r\n"))
+      },
+      () => caller?.destroy(),
+    )
+    try {
+      expect((await fetch(new URL("/global/health", listener.url))).status).toBe(200)
+      expect(heard()).toBe(2)
     } finally {
       await stop(listener, "timed out cleaning up listener")
     }
