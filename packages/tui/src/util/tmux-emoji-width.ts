@@ -1,5 +1,5 @@
 import { createCliRenderer, type CliRendererConfig } from "@opentui/core"
-import { execFile } from "node:child_process"
+import { askTmux, inTmux } from "./tmux"
 
 // OpenTUI 0.4.5 counts a narrow symbol with an emoji selector, such as ⚠️ (U+26A0 U+FE0F), as one column in every tmux.
 // tmux draws two while its option variation-selector-always-wide is on, the default, so the cell written next erases
@@ -32,28 +32,11 @@ const LOCAL_KEYS = [
 
 /** The environment keys to forward with the switch, or undefined when OpenTUI's own choice stands. */
 export async function tmuxWidthKeys(env: NodeJS.ProcessEnv = process.env) {
-  // A terminal or multiplexer started inside tmux inherits TMUX, but not its TERM.
-  if (!env.TMUX || !/^(tmux|screen)/.test(env.TERM ?? "") || env.ZELLIJ || env.STY) return
+  if (!inTmux(env)) return
   if ([FORCE_WIDE, "OPENTUI_FORCE_WCWIDTH", "OPENTUI_FORCE_NOZWJ"].some((key) => env[key] !== undefined)) return
-  if (!(await drawsWide(env))) return
+  if ((await askTmux(env, ["show-options", "-sv", "variation-selector-always-wide"], TMUX_ANSWER_MS)) !== "on") return
   const ssh = ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "MOSH_CONNECTION"].some((key) => env[key] !== undefined)
   return [...(ssh ? SSH_KEYS : LOCAL_KEYS), FORCE_WIDE]
-}
-
-function drawsWide(env: NodeJS.ProcessEnv) {
-  return new Promise<boolean>((resolve) => {
-    // The start never waits longer: the end of a killed program can be reported late.
-    const timer = setTimeout(() => resolve(false), TMUX_ANSWER_MS)
-    execFile(
-      env.VIBETERM_TMUX_BIN || "tmux",
-      ["show-options", "-sv", "variation-selector-always-wide"],
-      { env, timeout: TMUX_ANSWER_MS, killSignal: "SIGKILL" },
-      (error, stdout) => {
-        clearTimeout(timer)
-        resolve(!error && stdout.trim() === "on")
-      },
-    )
-  })
 }
 
 export async function createTuiRenderer(keys: string[] | undefined, config: CliRendererConfig) {
